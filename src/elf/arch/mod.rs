@@ -1494,12 +1494,13 @@ macro_rules! for_each_relocation {
     ($arch:expr, $relas:expr, |$rel:ident| $body:block) => {{
         let arch: $crate::elf::arch::Arch = $arch;
         if arch.annotates() {
-            $relas.for_each_peek(|current, next| {
-                let $rel = arch.annotate(current, next);
+            let mut relocations = $relas.iter().peekable();
+            while let Some(current) = relocations.next() {
+                let $rel = arch.annotate(current, relocations.peek());
                 $body
-            });
+            }
         } else {
-            $relas.for_each(|$rel| $body);
+            for $rel in $relas.iter() $body
         }
     }};
 }

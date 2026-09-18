@@ -10,15 +10,18 @@
 //! reached through [`AnySymbols::for_each`] and
 //! [`AnyRelocations::for_each`], so they stay monomorphized.
 
-use super::consts::{SHT_REL, SHT_RELA};
-use super::format::{Elf32Be, Elf32Le, Elf64Be, Elf64Le, ElfKind};
+use super::consts::{
+    SHN_ABS, SHN_COMMON, SHN_LORESERVE, SHN_UNDEF, SHN_XINDEX, SHT_REL, SHT_RELA,
+};
+use super::format::{Elf32Be, Elf32Le, Elf64Be, Elf64Le, ElfFormat, ElfKind, Endian, RawRecord};
+use super::source::entry_offset;
 use super::{
     CompressionHeader, DynEntry, DynamicSymbol, EhFrameEntry, FileHeader, GnuProperties, Group,
     ObjectFile, RawSymbol, RelaSlice, Relocation, Relocations, SectionHeader, SectionIndex,
-    SharedObject, Source, StringTable, Symbol, SymbolTable, SymbolVersion, VersionInfo,
+    RelSlice, SharedObject, Source, StringTable, Symbol, SymbolTable, SymbolVersion, VersionInfo,
 };
 use crate::error::Result;
-use crate::target::Architecture;
+use crate::target::{Architecture, Endianness};
 
 /// Defines a four-way enum over [`ElfFormat`] and its `kind` accessor.
 macro_rules! any_enum {
@@ -115,132 +118,312 @@ macro_rules! build {
     };
 }
 
-any_copy_enum! {
-    /// A symbol table of a class and byte order known at run time.
-    AnySymbols, SymbolTable
+/// A symbol table whose class and byte order are known only at run time.
+///
+/// The table is kept as bytes with an entry size rather than as one of four
+/// typed slices: the entry layout is the only thing the class changes, so a
+/// lookup costs one well-predicted branch and everything around it — the
+/// string table, the extended index table, the section rules — is shared.
+#[derive(Clone, Copy, Debug)]
+pub struct AnySymbols<'a> {
+    kind: ElfKind,
+    raw: &'a [u8],
+    entsize: usize,
+    strtab: StringTable<'a>,
+    shndx: &'a [[u8; 4]],
+    count: usize,
+    first_global: usize,
+    section_index: u32,
+    file_offset: u64,
+    source: Source<'a>,
+}
+
+/// Decodes one symbol of format `F` from the bytes of its entry.
+#[inline(always)]
+fn decode_sym<F: ElfFormat>(bytes: &[u8]) -> RawSymbol {
+    match <F::Sym as RawRecord>::slice_from(bytes).0.first() {
+        Some(raw) => F::decode_sym(raw),
+        None => RawSymbol {
+            st_name: 0,
+            st_info: 0,
+            st_other: 0,
+            st_shndx: 0,
+            st_value: 0,
+            st_size: 0,
+        },
+    }
 }
 
 impl<'a> AnySymbols<'a> {
+    /// Wraps a typed table.
+    #[must_use]
+    pub fn new<F: ElfFormat>(table: &SymbolTable<'a, F>) -> Self {
+        let (raw, strtab, shndx, file_offset, source) = table.parts();
+        Self {
+            kind: F::KIND,
+            raw,
+            entsize: <F::Sym as RawRecord>::SIZE,
+            strtab,
+            shndx,
+            count: table.len(),
+            first_global: table.first_global(),
+            section_index: table.section_index(),
+            file_offset,
+            source,
+        }
+    }
+
     /// An empty table.
     #[must_use]
     pub fn empty(kind: ElfKind, source: Source<'a>) -> Self {
-        build!(AnySymbols, kind, |F| SymbolTable::<F>::empty(source))
+        Self {
+            kind,
+            raw: &[],
+            entsize: usize::try_from(kind.sym_size()).unwrap_or(24),
+            strtab: StringTable::default(),
+            shndx: &[],
+            count: 0,
+            first_global: 0,
+            section_index: 0,
+            file_offset: 0,
+            source,
+        }
+    }
+
+    /// The class and byte order the entries are in.
+    #[must_use]
+    #[inline]
+    pub fn kind(&self) -> ElfKind {
+        self.kind
     }
 
     /// Number of symbols, the null symbol included.
     #[must_use]
     #[inline]
     pub fn len(&self) -> usize {
-        on!(self, |t| t.len())
+        self.count
     }
 
     /// Whether the table has no entries.
     #[must_use]
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.count == 0
     }
 
     /// Index of the first global symbol.
     #[must_use]
     #[inline]
     pub fn first_global(&self) -> usize {
-        on!(self, |t| t.first_global())
+        self.first_global
     }
 
     /// The section index of the table itself.
     #[must_use]
     #[inline]
     pub fn section_index(&self) -> u32 {
-        on!(self, |t| t.section_index())
+        self.section_index
     }
 
     /// The linked string table.
     #[must_use]
     #[inline]
     pub fn strtab(&self) -> StringTable<'a> {
-        on!(self, |t| t.strtab())
+        self.strtab
     }
 
     /// Decodes symbol `index`.
+    ///
+    /// The bytes are split into records of the class's size first, so the
+    /// stride is a constant in each arm and the lookup is one bounds check.
     #[must_use]
     #[inline(always)]
     pub fn get_raw(&self, index: usize) -> Option<RawSymbol> {
-        on!(self, |t| t.get_raw(index))
-    }
-
-    /// Decodes symbol `index` with its name and section.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the reader's errors.
-    #[inline]
-    pub fn get(&self, index: usize) -> Result<Symbol<'a>> {
-        on!(self, |t| t.get(index))
-    }
-
-    /// The name of symbol `index`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the reader's errors.
-    #[inline]
-    pub fn name(&self, index: usize, raw: &RawSymbol) -> Result<&'a [u8]> {
-        on!(self, |t| t.name(index, raw))
-    }
-
-    /// Where symbol `index` is defined.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the reader's errors.
-    #[inline]
-    pub fn section(&self, index: usize, raw: &RawSymbol) -> Result<SectionIndex> {
-        on!(self, |t| t.section(index, raw))
-    }
-
-    /// Where symbol `index` is defined, or `None` when it cannot be read.
-    #[must_use]
-    #[inline(always)]
-    pub fn section_of(&self, index: usize, raw: &RawSymbol) -> Option<SectionIndex> {
-        on!(self, |t| t.section_of(index, raw))
-    }
-
-    /// Decodes symbol `index` from a raw entry already read.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the reader's errors.
-    #[inline]
-    pub fn resolve(&self, index: usize, raw: &RawSymbol) -> Result<Symbol<'a>> {
-        on!(self, |t| t.resolve(index, raw))
-    }
-
-    /// Every symbol, decoded one at a time.
-    ///
-    /// The iterator branches on the format per entry; prefer
-    /// [`for_each`](Self::for_each) in loops that matter.
-    #[must_use]
-    pub fn iter_raw(&self) -> AnyRawSymbolIter<'_> {
-        AnyRawSymbolIter {
-            table: *self,
-            index: 0,
-            len: self.len(),
+        if index >= self.count {
+            return None;
+        }
+        macro_rules! at {
+            ($f:ty) => {{
+                const N: usize = <<$f as ElfFormat>::Sym as RawRecord>::SIZE;
+                self.raw
+                    .get(index.wrapping_mul(N)..)
+                    .and_then(<[u8]>::first_chunk::<N>)
+                    .map(<$f as ElfFormat>::decode_sym)
+            }};
+        }
+        match self.kind {
+            ElfKind::Elf64Le => at!(Elf64Le),
+            ElfKind::Elf32Le => at!(Elf32Le),
+            ElfKind::Elf64Be => at!(Elf64Be),
+            ElfKind::Elf32Be => at!(Elf32Be),
         }
     }
 
-    /// Symbol `index` with where it is defined, in one dispatch.
+    /// Where symbol `index` is defined, or `None` when it uses
+    /// `SHN_XINDEX` and the extended index table has no entry for it.
+    #[must_use]
+    #[inline(always)]
+    pub fn section_of(&self, index: usize, raw: &RawSymbol) -> Option<SectionIndex> {
+        Some(match raw.st_shndx {
+            SHN_UNDEF => SectionIndex::Undefined,
+            SHN_ABS => SectionIndex::Absolute,
+            SHN_COMMON => SectionIndex::Common,
+            SHN_XINDEX => SectionIndex::Section(self.extended(index)?),
+            n if n >= SHN_LORESERVE => SectionIndex::Reserved(n),
+            n => SectionIndex::Section(u32::from(n)),
+        })
+    }
+
+    /// The extended section index of symbol `index`.
+    #[inline]
+    fn extended(&self, index: usize) -> Option<u32> {
+        let word = *self.shndx.get(index)?;
+        Some(match self.kind.endianness() {
+            Endianness::Little => u32::from_le_bytes(word),
+            Endianness::Big => u32::from_be_bytes(word),
+        })
+    }
+
+    /// Symbol `index` decoded as format `F`.
+    ///
+    /// The loops that walk relocations pick the format once and call this,
+    /// so the decode is monomorphized: the compiler knows the entry layout
+    /// and drops the fields the caller does not read. A table of another
+    /// format (which a valid link cannot hold, since its objects all have
+    /// one machine) falls back to the run-time decoder.
+    #[must_use]
+    #[inline(always)]
+    pub fn get_raw_as<F: ElfFormat>(&self, index: usize) -> Option<RawSymbol> {
+        if self.kind != F::KIND {
+            return self.get_raw_mixed(index);
+        }
+        const fn size<F: ElfFormat>() -> usize {
+            <F::Sym as RawRecord>::SIZE
+        }
+        let start = index.checked_mul(size::<F>())?;
+        self.raw
+            .get(start..)
+            .and_then(<F::Sym as RawRecord>::first)
+            .map(F::decode_sym)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_raw_mixed(&self, index: usize) -> Option<RawSymbol> {
+        self.get_raw(index)
+    }
+
+    /// Where symbol `index` is defined, decoded as format `F`.
+    #[must_use]
+    #[inline(always)]
+    pub fn section_of_as<F: ElfFormat>(
+        &self,
+        index: usize,
+        raw: &RawSymbol,
+    ) -> Option<SectionIndex> {
+        Some(match raw.st_shndx {
+            SHN_UNDEF => SectionIndex::Undefined,
+            SHN_ABS => SectionIndex::Absolute,
+            SHN_COMMON => SectionIndex::Common,
+            SHN_XINDEX => {
+                SectionIndex::Section(<F::Endian as Endian>::u32(*self.shndx.get(index)?))
+            }
+            n if n >= SHN_LORESERVE => SectionIndex::Reserved(n),
+            n => SectionIndex::Section(u32::from(n)),
+        })
+    }
+
+    /// Symbol `index` with where it is defined, decoded as format `F`.
+    #[must_use]
+    #[inline(always)]
+    pub fn defined_as<F: ElfFormat>(&self, index: usize) -> Option<(RawSymbol, SectionIndex)> {
+        let raw = self.get_raw_as::<F>(index)?;
+        let section = self.section_of_as::<F>(index, &raw)?;
+        Some((raw, section))
+    }
+
+    /// Symbol `index` with where it is defined.
     ///
     /// The relocation loops ask for both, so reading them together halves
     /// the run-time format checks they pay.
     #[must_use]
     #[inline(always)]
     pub fn defined(&self, index: usize) -> Option<(RawSymbol, SectionIndex)> {
-        on!(self, |t| {
-            let raw = t.get_raw(index)?;
-            let section = t.section_of(index, &raw)?;
-            Some((raw, section))
+        let raw = self.get_raw(index)?;
+        let section = self.section_of(index, &raw)?;
+        Some((raw, section))
+    }
+
+    /// Where symbol `index` is defined.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`](crate::Error::Malformed) when the symbol uses
+    /// `SHN_XINDEX` and the extended index table has no entry for it.
+    #[inline]
+    pub fn section(&self, index: usize, raw: &RawSymbol) -> Result<SectionIndex> {
+        self.section_of(index, raw)
+            .ok_or_else(|| self.error(index, "extended section index (missing)"))
+    }
+
+    /// The name of symbol `index`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`](crate::Error::Malformed) when the name offset is
+    /// outside the string table.
+    #[inline]
+    pub fn name(&self, index: usize, raw: &RawSymbol) -> Result<&'a [u8]> {
+        self.strtab
+            .get(raw.st_name)
+            .ok_or_else(|| self.error(index, "symbol name offset"))
+    }
+
+    /// Decodes symbol `index` with its name and section.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`](crate::Error::Malformed) when `index` is out of
+    /// range, or the name or section index cannot be read.
+    #[inline]
+    pub fn get(&self, index: usize) -> Result<Symbol<'a>> {
+        let raw = self
+            .get_raw(index)
+            .ok_or_else(|| self.error(index, "symbol index (out of range)"))?;
+        self.resolve(index, &raw)
+    }
+
+    /// Completes a raw symbol read from entry `index`.
+    ///
+    /// # Errors
+    ///
+    /// See [`name`](Self::name) and [`section`](Self::section).
+    #[inline]
+    pub fn resolve(&self, index: usize, raw: &RawSymbol) -> Result<Symbol<'a>> {
+        Ok(Symbol {
+            name: self.name(index, raw)?,
+            value: raw.st_value,
+            size: raw.st_size,
+            info: raw.st_info,
+            other: raw.st_other,
+            section: self.section(index, raw)?,
         })
+    }
+
+    fn error(&self, index: usize, what: &str) -> crate::error::Error {
+        self.source.malformed(
+            entry_offset(self.file_offset, index, self.entsize),
+            format!("{what} of symbol {index}"),
+        )
+    }
+
+    /// Every symbol, decoded one at a time.
+    #[must_use]
+    pub fn iter_raw(&self) -> AnyRawSymbolIter<'a> {
+        AnyRawSymbolIter {
+            table: *self,
+            index: 0,
+        }
     }
 
     /// Runs `body` for every symbol from `start`, with its index.
@@ -249,11 +432,23 @@ impl<'a> AnySymbols<'a> {
     /// entries without branching on class or byte order.
     #[inline(always)]
     pub fn for_each(&self, start: usize, mut body: impl FnMut(usize, RawSymbol)) {
-        on!(self, |t| {
-            for (offset, raw) in t.iter_raw().skip(start).enumerate() {
-                body(start.saturating_add(offset), raw);
-            }
-        });
+        macro_rules! walk {
+            ($f:ty) => {{
+                let records = <<$f as ElfFormat>::Sym as RawRecord>::slice_from(self.raw).0;
+                for (offset, raw) in records.get(start..).unwrap_or_default().iter().enumerate() {
+                    body(
+                        start.saturating_add(offset),
+                        <$f as ElfFormat>::decode_sym(raw),
+                    );
+                }
+            }};
+        }
+        match self.kind {
+            ElfKind::Elf64Le => walk!(Elf64Le),
+            ElfKind::Elf32Le => walk!(Elf32Le),
+            ElfKind::Elf64Be => walk!(Elf64Be),
+            ElfKind::Elf32Be => walk!(Elf32Be),
+        }
     }
 }
 
@@ -262,7 +457,6 @@ impl<'a> AnySymbols<'a> {
 pub struct AnyRawSymbolIter<'a> {
     table: AnySymbols<'a>,
     index: usize,
-    len: usize,
 }
 
 impl Iterator for AnyRawSymbolIter<'_> {
@@ -276,53 +470,156 @@ impl Iterator for AnyRawSymbolIter<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.len.saturating_sub(self.index);
+        let left = self.table.len().saturating_sub(self.index);
         (left, Some(left))
     }
 }
 
 impl ExactSizeIterator for AnyRawSymbolIter<'_> {}
 
-any_copy_enum! {
-    /// The relocations of one section, of a format known at run time.
-    AnyRelocations, Relocations
+/// The relocations of one section, of a format known only at run time.
+///
+/// Like [`AnySymbols`], this is the raw bytes with an entry size, so the
+/// class costs one branch per lookup and none at all in
+/// [`for_each`](Self::for_each), which picks the decoder once.
+#[derive(Clone, Copy, Debug)]
+pub struct AnyRelocations<'a> {
+    kind: ElfKind,
+    /// `SHT_RELA` (explicit addends) rather than `SHT_REL`.
+    rela: bool,
+    raw: &'a [u8],
+    entsize: usize,
+    count: usize,
 }
 
-impl AnyRelocations<'_> {
+/// Decodes one relocation of format `F` from the bytes of its entry.
+#[inline(always)]
+fn decode_rel<F: ElfFormat>(bytes: &[u8], rela: bool) -> Relocation {
+    if rela {
+        match <F::Rela as RawRecord>::slice_from(bytes).0.first() {
+            Some(raw) => F::decode_rela(raw),
+            None => Relocation::default(),
+        }
+    } else {
+        match <F::Rel as RawRecord>::slice_from(bytes).0.first() {
+            Some(raw) => F::decode_rel(raw),
+            None => Relocation::default(),
+        }
+    }
+}
+
+impl<'a> AnyRelocations<'a> {
+    /// Wraps a typed relocation slice.
+    #[must_use]
+    pub fn new<F: ElfFormat>(relocations: Relocations<'a, F>) -> Self {
+        let (rela, raw, entsize) = match relocations {
+            Relocations::Rela(slice) => (true, slice.bytes(), <F::Rela as RawRecord>::SIZE),
+            Relocations::Rel(slice) => (false, slice.bytes(), <F::Rel as RawRecord>::SIZE),
+        };
+        Self {
+            kind: F::KIND,
+            rela,
+            raw,
+            entsize,
+            count: relocations.len(),
+        }
+    }
+
     /// An empty `SHT_RELA` slice of `kind`.
     #[must_use]
     pub fn empty(kind: ElfKind) -> Self {
-        build!(AnyRelocations, kind, |F| Relocations::Rela(
-            RelaSlice::<F>::default()
-        ))
+        Self {
+            kind,
+            rela: true,
+            raw: &[],
+            entsize: usize::try_from(kind.rela_size()).unwrap_or(24),
+            count: 0,
+        }
+    }
+
+    /// The class and byte order the entries are in.
+    #[must_use]
+    #[inline]
+    pub fn kind(&self) -> ElfKind {
+        self.kind
     }
 
     /// Number of relocations.
     #[must_use]
     #[inline]
     pub fn len(&self) -> usize {
-        on!(self, |r| r.len())
+        self.count
     }
 
     /// Whether there are none.
     #[must_use]
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.count == 0
     }
 
     /// Whether addends are explicit (`SHT_RELA`).
     #[must_use]
     #[inline]
     pub fn is_rela(&self) -> bool {
-        on!(self, |r| r.is_rela())
+        self.rela
+    }
+
+    /// The relocations as a typed slice of format `F`.
+    ///
+    /// Relocation loops take this once per section so their body is
+    /// monomorphized. Entries of another format decode as empty, which a
+    /// valid link never produces.
+    #[must_use]
+    #[inline]
+    pub fn typed<F: ElfFormat>(&self) -> Relocations<'a, F> {
+        if self.kind != F::KIND {
+            return Relocations::Rela(RelaSlice::default());
+        }
+        if self.rela {
+            Relocations::Rela(RelaSlice::from_bytes(self.raw))
+        } else {
+            Relocations::Rel(RelSlice::from_bytes(self.raw))
+        }
+    }
+
+    /// The entries as bytes, to rebuild a typed slice of the same format.
+    #[must_use]
+    #[inline]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.raw
     }
 
     /// Decodes relocation `index`.
     #[must_use]
     #[inline(always)]
     pub fn get(&self, index: usize) -> Option<Relocation> {
-        on!(self, |r| r.get(index))
+        if index >= self.count {
+            return None;
+        }
+        macro_rules! at {
+            ($f:ty) => {
+                if self.rela {
+                    const N: usize = <<$f as ElfFormat>::Rela as RawRecord>::SIZE;
+                    self.raw
+                        .get(index.wrapping_mul(N)..)
+                        .and_then(<[u8]>::first_chunk::<N>)
+                        .map(<$f as ElfFormat>::decode_rela)
+                } else {
+                    const M: usize = <<$f as ElfFormat>::Rel as RawRecord>::SIZE;
+                    self.raw
+                        .get(index.wrapping_mul(M)..)
+                        .and_then(<[u8]>::first_chunk::<M>)
+                        .map(<$f as ElfFormat>::decode_rel)
+                }
+            };
+        }
+        match self.kind {
+            ElfKind::Elf64Le => at!(Elf64Le),
+            ElfKind::Elf32Le => at!(Elf32Le),
+            ElfKind::Elf64Be => at!(Elf64Be),
+            ElfKind::Elf32Be => at!(Elf32Be),
+        }
     }
 
     /// Every relocation, decoded one at a time.
@@ -330,11 +627,10 @@ impl AnyRelocations<'_> {
     /// The iterator branches on the format per entry; prefer
     /// [`for_each`](Self::for_each) in loops that matter.
     #[must_use]
-    pub fn iter(&self) -> AnyRelocIter<'_> {
+    pub fn iter(&self) -> AnyRelocIter<'a> {
         AnyRelocIter {
             relocations: *self,
             index: 0,
-            len: self.len(),
         }
     }
 
@@ -348,39 +644,44 @@ impl AnyRelocations<'_> {
 
     /// Runs `body` for every relocation, in order.
     ///
-    /// The format is chosen once, so the loop inside is monomorphized.
+    /// The format and the addend form are chosen once, so the loop inside
+    /// is monomorphized.
     #[inline(always)]
     pub fn for_each(&self, mut body: impl FnMut(Relocation)) {
-        on!(self, |r| match r {
-            Relocations::Rel(s) => {
-                for rel in s.iter() {
-                    body(rel);
+        macro_rules! walk {
+            ($f:ty) => {{
+                if self.rela {
+                    for raw in <<$f as ElfFormat>::Rela as RawRecord>::slice_from(self.raw).0 {
+                        body(<$f as ElfFormat>::decode_rela(raw));
+                    }
+                } else {
+                    for raw in <<$f as ElfFormat>::Rel as RawRecord>::slice_from(self.raw).0 {
+                        body(<$f as ElfFormat>::decode_rel(raw));
+                    }
                 }
-            }
-            Relocations::Rela(s) => {
-                for rel in s.iter() {
-                    body(rel);
-                }
-            }
-        });
+            }};
+        }
+        match self.kind {
+            ElfKind::Elf64Le => walk!(Elf64Le),
+            ElfKind::Elf32Le => walk!(Elf32Le),
+            ElfKind::Elf64Be => walk!(Elf64Be),
+            ElfKind::Elf32Be => walk!(Elf32Be),
+        }
     }
 
     /// Runs `body` for every relocation with the one that follows it, for
     /// the architectures whose relocations come in annotated pairs.
     #[inline(always)]
     pub fn for_each_peek(&self, mut body: impl FnMut(Relocation, Option<&Relocation>)) {
-        macro_rules! walk {
-            ($slice:expr) => {{
-                let mut relocations = $slice.iter().peekable();
-                while let Some(current) = relocations.next() {
-                    body(current, relocations.peek());
-                }
-            }};
-        }
-        on!(self, |r| match r {
-            Relocations::Rel(s) => walk!(s),
-            Relocations::Rela(s) => walk!(s),
+        let mut previous: Option<Relocation> = None;
+        self.for_each(|rel| {
+            if let Some(current) = previous.replace(rel) {
+                body(current, Some(&rel));
+            }
         });
+        if let Some(last) = previous {
+            body(last, None);
+        }
     }
 }
 
@@ -389,7 +690,6 @@ impl AnyRelocations<'_> {
 pub struct AnyRelocIter<'a> {
     relocations: AnyRelocations<'a>,
     index: usize,
-    len: usize,
 }
 
 impl Iterator for AnyRelocIter<'_> {
@@ -403,12 +703,14 @@ impl Iterator for AnyRelocIter<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.len.saturating_sub(self.index);
+        let left = self.relocations.len().saturating_sub(self.index);
         (left, Some(left))
     }
 }
 
 impl ExactSizeIterator for AnyRelocIter<'_> {}
+
+
 
 /// A relocation section with its header, of a format known at run time.
 #[derive(Clone, Copy, Debug)]
@@ -509,7 +811,7 @@ impl<'a> AnyObject<'a> {
 
     /// The file identity used in error messages.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn source(&self) -> Source<'a> {
         on!(self, |o| o.source())
     }
@@ -548,7 +850,7 @@ impl<'a> AnyObject<'a> {
     ///
     /// [`Error::Malformed`](crate::Error::Malformed) when `index` is out of
     /// range.
-    #[inline]
+    #[inline(always)]
     pub fn section_header(&self, index: u32) -> Result<SectionHeader> {
         on!(self, |o| o.section_header(index))
     }
@@ -566,7 +868,7 @@ impl<'a> AnyObject<'a> {
     ///
     /// [`Error::Malformed`](crate::Error::Malformed) when the name cannot be
     /// read.
-    #[inline]
+    #[inline(always)]
     pub fn section_name(&self, header: &SectionHeader) -> Result<&'a [u8]> {
         on!(self, |o| o.section_name(header))
     }
@@ -577,7 +879,7 @@ impl<'a> AnyObject<'a> {
     ///
     /// [`Error::Malformed`](crate::Error::Malformed) when they lie outside
     /// the file.
-    #[inline]
+    #[inline(always)]
     pub fn section_data(&self, header: &SectionHeader) -> Result<&'a [u8]> {
         on!(self, |o| o.section_data(header))
     }
@@ -592,7 +894,7 @@ impl<'a> AnyObject<'a> {
     #[must_use]
     #[inline]
     pub fn symbols(&self) -> AnySymbols<'a> {
-        remap!(self, AnySymbols, |o| *o.symbols())
+        on!(self, |o| AnySymbols::new(o.symbols()))
     }
 
     /// Reads a relocation section, or `Ok(None)` for other section types.
@@ -601,6 +903,7 @@ impl<'a> AnyObject<'a> {
     ///
     /// [`Error::Malformed`](crate::Error::Malformed) when the contents are
     /// out of bounds or not a whole number of entries.
+    #[inline]
     pub fn relocation_section(
         &self,
         index: u32,
@@ -609,24 +912,15 @@ impl<'a> AnyObject<'a> {
         if header.sh_type != SHT_REL && header.sh_type != SHT_RELA {
             return Ok(None);
         }
-        macro_rules! read {
-            ($o:expr, $variant:ident) => {
-                $o.relocation_section(index, header)?
-                    .map(|r| AnyRelocationSection {
-                        index: r.index,
-                        header: r.header,
-                        target: r.target,
-                        symtab: r.symtab,
-                        relocations: AnyRelocations::$variant(r.relocations),
-                    })
-            };
-        }
-        Ok(match self {
-            Self::Elf32Le(o) => read!(o, Elf32Le),
-            Self::Elf32Be(o) => read!(o, Elf32Be),
-            Self::Elf64Le(o) => read!(o, Elf64Le),
-            Self::Elf64Be(o) => read!(o, Elf64Be),
-        })
+        Ok(on!(self, |o| o
+            .relocation_section(index, header)?
+            .map(|r| AnyRelocationSection {
+                index: r.index,
+                header: r.header,
+                target: r.target,
+                symtab: r.symtab,
+                relocations: AnyRelocations::new(r.relocations),
+            })))
     }
 
     /// The index of the relocation section targeting each section, or 0.
@@ -732,21 +1026,14 @@ impl<'a> AnyObject<'a> {
         header: &SectionHeader,
         relocations: Option<AnyRelocations<'a>>,
     ) -> Result<Vec<EhFrameEntry<'a>>> {
-        macro_rules! split {
-            ($o:expr, $variant:ident) => {{
-                let relocs = match relocations {
-                    Some(AnyRelocations::$variant(r)) => r,
-                    _ => Relocations::Rela(RelaSlice::default()),
-                };
-                $o.eh_frame_records(header, relocs)
-            }};
-        }
-        match self {
-            Self::Elf32Le(o) => split!(o, Elf32Le),
-            Self::Elf32Be(o) => split!(o, Elf32Be),
-            Self::Elf64Le(o) => split!(o, Elf64Le),
-            Self::Elf64Be(o) => split!(o, Elf64Be),
-        }
+        on!(self, |o| {
+            let relocs = match relocations {
+                Some(r) if r.is_rela() => Relocations::Rela(RelaSlice::from_bytes(r.bytes())),
+                Some(r) => Relocations::Rel(RelSlice::from_bytes(r.bytes())),
+                None => Relocations::Rela(RelaSlice::default()),
+            };
+            o.eh_frame_records(header, relocs)
+        })
     }
 
     /// Whether the object carries GCC LTO IR.
@@ -850,7 +1137,7 @@ impl<'a> AnyShared<'a> {
     #[must_use]
     #[inline]
     pub fn symbols(&self) -> AnySymbols<'a> {
-        remap!(self, AnySymbols, |s| *s.symbols())
+        on!(self, |s| AnySymbols::new(s.symbols()))
     }
 
     /// Number of dynamic symbols.
@@ -884,3 +1171,4 @@ impl<'a> AnyShared<'a> {
         on!(self, |s| s.dynamic_symbols().collect())
     }
 }
+

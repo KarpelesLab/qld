@@ -28,6 +28,7 @@
 use rayon::prelude::*;
 
 use crate::diag::{Diagnostic, Location};
+use crate::elf::read::Relocations;
 use crate::elf::read::consts::SHF_ALLOC;
 use crate::ids::SymbolId;
 use crate::symbols::SymbolFlags;
@@ -194,6 +195,18 @@ fn type_name(arch: Arch, r_type: u32) -> String {
 }
 
 fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileScan {
+    // Once per file: the loop below decodes symbols and relocations with
+    // the format resolved at compile time.
+    crate::elf::read::format::with_format!(refs.kind, |F| {
+        scan_file_as::<F>(refs, file_index, context)
+    })
+}
+
+fn scan_file_as<F: crate::elf::read::ElfFormat>(
+    refs: &Refs<'_, '_>,
+    file_index: usize,
+    context: &Context,
+) -> FileScan {
     let mut result = FileScan::default();
     let Some(file) = refs.files.get(file_index) else {
         return result;
@@ -240,8 +253,7 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
             }
             _ => continue,
         };
-        let relas = relocations;
-        if !relas.is_rela() {
+        let Relocations::Rela(relas) = relocations.typed::<F>() else {
             result.errors.push(
                 Diagnostic::error(format!(
                     "{}: SHT_REL relocations are not supported for {}",
@@ -251,7 +263,7 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
                 .order(order),
             );
             continue;
-        }
+        };
         let eh_frame = section.kind == SectionKind::EhFrame;
         let mut dyn_section = DynSection {
             section: section_index,
@@ -268,9 +280,9 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
                 if let Some(id) = refs.global_id(file_index, rel.symbol as usize) {
                     refs.symbols.set_flags(id, REF_LIVE);
                 }
-                return;
+                continue;
             }
-            let Some(target) = refs.target(file_index, rel.symbol as usize) else {
+            let Some(target) = refs.target_as::<F>(file_index, rel.symbol as usize) else {
                 result.errors.push(
                     Diagnostic::error(format!(
                         "{}: relocation refers to invalid symbol index {}",
@@ -279,7 +291,7 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
                     ))
                     .order(order),
                 );
-                return;
+                continue;
             };
             let flags = target
                 .global
@@ -311,13 +323,13 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
                                 .at(location(refs, file_index, section_index, rel.offset))
                                 .order(order),
                         );
-                        return;
+                        continue;
                     }
                 };
             let class = decision.class;
             skip = class.skip_next;
             if class.kind == Kind::None {
-                return;
+                continue;
             }
             result.uses_got_base |= class.uses_got_base();
             result.tls_ld |= decision.tls_ld;
@@ -358,7 +370,7 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
                         .at(location(refs, file_index, section_index, rel.offset))
                         .order(order),
                 );
-                return;
+                continue;
             }
             match decision.dynamic {
                 Dynamic::None => {}

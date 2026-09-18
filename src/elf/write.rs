@@ -24,7 +24,7 @@ use crate::elf::read::consts::{ET_DYN, ET_EXEC, SHF_ALLOC, SHF_EXECINSTR};
 use crate::elf::read::format::with_format;
 use crate::elf::read::{
     AnyRelocations, ElfFormat, ElfKind, Endian, FileHeader, ProgramHeader, RawRecord,
-    SectionHeader,
+    Relocations, SectionHeader,
 };
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
@@ -1545,6 +1545,18 @@ fn write_patches(
 
 #[allow(clippy::too_many_lines)]
 fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8]) -> Result<()> {
+    // Once per section: the relocation loop below is monomorphized over the
+    // input format.
+    with_format!(input.addresses.refs.kind, |F| {
+        relocate_input_as::<F>(input, id, out)
+    })
+}
+
+fn relocate_input_as<F: ElfFormat>(
+    input: &WriteInput<'_, '_, '_>,
+    id: SectionId,
+    out: &mut [u8],
+) -> Result<()> {
     let addresses = input.addresses;
     let refs = &addresses.refs;
     let (file_index, section_index) = refs
@@ -1599,7 +1611,7 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
         .map(|r| object.elf.relocation_section(section.relocs, &r.header))
         .transpose()?
         .flatten();
-    let Some(relas) = relocations.map(|r| r.relocations).filter(AnyRelocations::is_rela) else {
+    let Some(Relocations::Rela(relas)) = relocations.map(|r| r.relocations.typed::<F>()) else {
         return Ok(());
     };
     let alloc = section.header.sh_flags & SHF_ALLOC != 0;
@@ -1620,7 +1632,7 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
     arch::for_each_relocation!(arch, relas, |rel| {
         if skip {
             skip = false;
-            return;
+            continue;
         }
         let report = |message: String| {
             input.diagnostics.emit(
@@ -1629,8 +1641,8 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
                     .order(order),
             );
         };
-        let Some(target) = refs.target(file_index, rel.symbol as usize) else {
-            return;
+        let Some(target) = refs.target_as::<F>(file_index, rel.symbol as usize) else {
+            continue;
         };
         if let Some((from, to)) = prohibited_cross_reference(input, id, &target) {
             let name = cross_reference_name(refs, file_index, rel.symbol, &target);
@@ -1649,12 +1661,12 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
             flags,
             section.header.sh_flags,
         ) else {
-            return; // Reported by the scan.
+            continue; // Reported by the scan.
         };
         let class = decision.class;
         skip = class.skip_next;
         if class.kind == Kind::None || (alloc && decision.problem.is_some()) {
-            return;
+            continue;
         }
         let place = base.wrapping_add(rel.offset);
         let owner = Addresses::owner(&target, file_index, rel.symbol);
@@ -1665,7 +1677,7 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
         {
             let value = crate::debug::tombstone::truncate(value, width_bytes(class.width));
             let _ = arch::write_value(out, rel.offset, class.width, value);
-            return;
+            continue;
         }
         let resolved = addresses.symbol_address(&target, rel.addend);
         let (mut s, a) = match resolved {
@@ -1676,18 +1688,18 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
                     report(format!(
                         "relocation refers to a symbol in a discarded section: {name}"
                     ));
-                    return;
+                    continue;
                 }
                 // Both labels of a difference in a discarded section count
                 // from zero, which keeps the difference (lld does the same).
                 if let Some(delta) = add_delta(class.kind, rel.addend as u64) {
                     let _ = arch::add_value(out, rel.offset, class.width, delta);
-                    return;
+                    continue;
                 }
                 let value = tombstone.get(DeadTarget::Discarded).unwrap_or(0);
                 let value = crate::debug::tombstone::truncate(value, width_bytes(class.width));
                 let _ = arch::write_value(out, rel.offset, class.width, value);
-                return;
+                continue;
             }
         };
         if alloc {
@@ -1837,7 +1849,7 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
                     addresses,
                     file_index,
                     &rel,
-                    relas,
+                    AnyRelocations::new(Relocations::Rela(relas)),
                     &pinned_toc,
                     input.context.mode.pic,
                     sa,
@@ -1927,7 +1939,7 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
         // AArch64 ADRP relaxations: they look at pairs of relocations, so
         // they run over the relocated section rather than in the loop.
         let got_target = |symbol: u32| -> Option<u64> {
-            let target = refs.target(file_index, symbol as usize)?;
+            let target = refs.target_as::<F>(file_index, symbol as usize)?;
             let flags = target
                 .global
                 .map_or(SymbolFlags::EMPTY, |id| refs.symbols.flags(id));

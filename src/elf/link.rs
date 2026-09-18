@@ -77,6 +77,16 @@ const MAX_REFERENCES: usize = 3;
 /// Returns [`Error::Unimplemented`] for output kinds of later milestones,
 /// [`Error::Reported`] when errors were reported to `diagnostics`, and any
 /// I/O or parse error.
+/// The ELF class and byte order of a link's objects: the first object's,
+/// since a link's inputs all have one machine.
+#[must_use]
+fn elf_kind(files: &[inputs::ElfInput<'_>]) -> crate::elf::read::ElfKind {
+    files
+        .iter()
+        .find_map(|f| f.object.as_ref())
+        .map_or(crate::elf::read::ElfKind::Elf64Le, |o| o.symbols.kind())
+}
+
 pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     // `-plugin` needs no check here: compiler drivers always pass it, and
     // an IR input is reported as Unimplemented (M6) when it is loaded.
@@ -467,6 +477,7 @@ fn link_inputs<'a>(
     let mut eh_frames = narrow.run(|| ehframe::split(files, &sections))?;
     if options.gc_sections {
         let refs = Refs {
+            kind: elf_kind(files),
             files,
             symbols: &symbols,
             resolution: &resolution,
@@ -495,6 +506,7 @@ fn link_inputs<'a>(
     }
 
     let refs = Refs {
+        kind: elf_kind(files),
         files,
         symbols: &symbols,
         resolution: &resolution,
@@ -601,6 +613,7 @@ fn link_inputs<'a>(
     let mut debug_indexes = debug_indexes?;
     debug_indexes.apply(files, &resolution, &mut sections, diagnostics);
     let refs = Refs {
+        kind: elf_kind(files),
         files,
         symbols: &symbols,
         resolution: &resolution,
@@ -1023,6 +1036,7 @@ fn link_relocatable<'a>(
         };
         let eh_frames = ehframe::split(files, &sections)?;
         let refs = Refs {
+            kind: elf_kind(files),
             files,
             symbols,
             resolution,
@@ -1054,6 +1068,7 @@ fn link_relocatable<'a>(
         options.check_cancelled()?;
     }
     let refs = Refs {
+        kind: elf_kind(files),
         files,
         symbols,
         resolution,

@@ -120,6 +120,13 @@ pub trait RawRecord: Copy + Debug + Send + Sync + 'static {
     /// Splits `bytes` into whole records and a trailing remainder.
     fn slice_from(bytes: &[u8]) -> (&[Self], &[u8]);
 
+    /// The bytes of a slice of records, the inverse of
+    /// [`slice_from`](Self::slice_from).
+    fn flatten(records: &[Self]) -> &[u8];
+
+    /// The record `bytes` starts with, if it is long enough.
+    fn first(bytes: &[u8]) -> Option<&Self>;
+
     /// Returns the raw bytes of the record.
     fn as_bytes(&self) -> &[u8];
 }
@@ -132,6 +139,16 @@ impl<const N: usize> RawRecord for [u8; N] {
         // `N` is never zero for the records used here; `as_chunks` only
         // panics for `N == 0`, which is a compile-time constant, not input.
         bytes.as_chunks::<N>()
+    }
+
+    #[inline(always)]
+    fn flatten(records: &[Self]) -> &[u8] {
+        records.as_flattened()
+    }
+
+    #[inline(always)]
+    fn first(bytes: &[u8]) -> Option<&Self> {
+        bytes.first_chunk::<N>()
     }
 
     #[inline(always)]
@@ -228,6 +245,8 @@ pub trait ElfFormat: Copy + Default + Debug + Eq + Send + Sync + 'static {
     /// The byte order.
     type Endian: Endian;
 
+    /// This class and byte order as a run-time value.
+    const KIND: ElfKind;
     /// `e_ident[EI_CLASS]` for this class.
     const CLASS: u8;
     /// Pointer width of the class.
@@ -328,6 +347,10 @@ fn ident_fields(b: &[u8]) -> (u8, u8, u8, u8) {
 
 impl<E: Endian> ElfFormat for Elf64<E> {
     type Endian = E;
+    const KIND: ElfKind = match E::ENDIANNESS {
+        Endianness::Little => ElfKind::Elf64Le,
+        Endianness::Big => ElfKind::Elf64Be,
+    };
     const CLASS: u8 = ELFCLASS64;
     const POINTER_WIDTH: PointerWidth = PointerWidth::Bits64;
     const WORD_SIZE: usize = 8;
@@ -566,6 +589,10 @@ impl<E: Endian> ElfFormat for Elf64<E> {
 
 impl<E: Endian> ElfFormat for Elf32<E> {
     type Endian = E;
+    const KIND: ElfKind = match E::ENDIANNESS {
+        Endianness::Little => ElfKind::Elf32Le,
+        Endianness::Big => ElfKind::Elf32Be,
+    };
     const CLASS: u8 = ELFCLASS32;
     const POINTER_WIDTH: PointerWidth = PointerWidth::Bits32;
     const WORD_SIZE: usize = 4;

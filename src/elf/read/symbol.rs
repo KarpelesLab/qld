@@ -289,6 +289,20 @@ impl<'a, F: ElfFormat> SymbolTable<'a, F> {
         self.raw
     }
 
+    /// The table's bytes, the string table, the extended index table, the
+    /// file offset and the source: what [`AnySymbols`](super::AnySymbols)
+    /// keeps instead of the typed slice.
+    #[must_use]
+    pub fn parts(&self) -> (&'a [u8], StringTable<'a>, &'a [[u8; 4]], u64, Source<'a>) {
+        (
+            <F::Sym as RawRecord>::flatten(self.raw),
+            self.strtab,
+            self.shndx,
+            self.file_offset,
+            self.source,
+        )
+    }
+
     /// Decodes symbol `index` without looking up its name.
     #[inline]
     #[must_use]

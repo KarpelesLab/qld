@@ -83,6 +83,9 @@ impl Target {
 /// Read-only access to everything needed to resolve relocation targets.
 #[derive(Clone, Copy)]
 pub struct Refs<'r, 'a> {
+    /// The ELF class and byte order every input has (a link's objects all
+    /// have one machine, so one class and byte order).
+    pub kind: crate::elf::read::ElfKind,
     /// All inputs.
     pub files: &'r [ElfInput<'a>],
     /// The global symbol table.
@@ -106,28 +109,67 @@ impl<'a> Refs<'_, 'a> {
             .copied()
     }
 
-    /// Resolves symbol `index` of `file`.
-    #[inline(always)]
+    /// Resolves symbol `index` of `file`, reading the symbol table with the
+    /// run-time reader.
+    ///
+    /// Out of line: the loops that matter call
+    /// [`target_as`](Self::target_as) with the format they picked, and
+    /// inlining four copies of the reader at every other call site costs
+    /// more than it saves.
+    #[inline]
     #[must_use]
     pub fn target(&self, file: usize, index: usize) -> Option<Target> {
         let object = self.files.get(file)?.object.as_ref()?;
+        crate::elf::read::format::with_format!(object.symbols.kind(), |F| {
+            self.target_as::<F>(file, index)
+        })
+    }
+
+    /// Resolves symbol `index` of `file`, decoding it as format `F`.
+    ///
+    /// The relocation loops pick the format once per file or section and
+    /// call this, so the symbol decode inside them is monomorphized.
+    #[inline(always)]
+    #[must_use]
+    pub fn target_as<F: crate::elf::read::ElfFormat>(
+        &self,
+        file: usize,
+        index: usize,
+    ) -> Option<Target> {
+        let object = self.files.get(file)?.object.as_ref()?;
         if index < object.first_global {
-            let (raw, section) = object.symbols.defined(index)?;
+            let (raw, section) = object.symbols.defined_as::<F>(index)?;
             return Some(Target {
                 global: None,
                 def: local_def(file, &raw, section),
                 raw: Some(raw),
             });
         }
-        let raw = object.symbols.get_raw(index)?;
+        let raw = object.symbols.get_raw_as::<F>(index)?;
         let id = self.global_id(file, index)?;
-        Some(self.global_target(id, raw.binding() == STB_WEAK))
+        Some(self.global_target_as::<F>(id, raw.binding() == STB_WEAK))
     }
 
     /// Resolves global symbol `id`; `weak` is the binding of the reference.
-    #[inline(always)]
+    ///
+    /// Out of line, like [`target`](Self::target).
+    #[inline]
     #[must_use]
     pub fn global_target(&self, id: SymbolId, weak: bool) -> Target {
+        crate::elf::read::format::with_format!(self.kind, |F| {
+            self.global_target_as::<F>(id, weak)
+        })
+    }
+
+    /// [`global_target`](Self::global_target), decoding symbol tables as
+    /// format `F`.
+    #[inline(always)]
+    #[must_use]
+    pub fn global_target_as<F: crate::elf::read::ElfFormat>(
+        &self,
+        id: SymbolId,
+        weak: bool,
+    ) -> Target {
         let def = self.symbols.definition(id);
         let undefined = Target {
             global: Some(id),
@@ -176,7 +218,7 @@ impl<'a> Refs<'_, 'a> {
                 let Some(index) = (def.index as usize).checked_add(object.first_global) else {
                     return undefined;
                 };
-                match object.symbols.defined(index) {
+                match object.symbols.defined_as::<F>(index) {
                     Some((raw, section)) => Target {
                         global: Some(id),
                         def: local_def(file, &raw, section),

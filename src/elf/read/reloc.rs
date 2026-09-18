@@ -74,6 +74,24 @@ macro_rules! reloc_slice {
                 self.raw
             }
 
+            /// The records as bytes, for
+            /// [`AnyRelocations`](super::AnyRelocations).
+            #[inline]
+            #[must_use]
+            pub fn bytes(&self) -> &'a [u8] {
+                <F::$raw as $crate::elf::read::RawRecord>::flatten(self.raw)
+            }
+
+            /// Wraps whole records of `bytes`; a partial trailing record is
+            /// dropped (the reader validated the size).
+            #[inline]
+            #[must_use]
+            pub fn from_bytes(bytes: &'a [u8]) -> Self {
+                Self {
+                    raw: <F::$raw as $crate::elf::read::RawRecord>::slice_from(bytes).0,
+                }
+            }
+
             /// Decodes relocation `index`.
             #[inline]
             #[must_use]
