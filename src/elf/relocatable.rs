@@ -65,7 +65,7 @@ use crate::elf::read::consts::{
     STB_LOCAL, STB_WEAK, STT_NOTYPE, STT_OBJECT, STT_SECTION, STV_DEFAULT, STV_HIDDEN,
     STV_INTERNAL, STV_PROTECTED,
 };
-use crate::elf::read::{RawSymbol, Relocation, Relocations, SectionIndex};
+use crate::elf::read::{RawSymbol, Relocation, SectionIndex};
 use crate::error::{Error, Result};
 use crate::ids::SymbolId;
 use crate::output::{ChunkRange, FileMode, OutputFile, OutputOptions};
@@ -526,19 +526,19 @@ fn plan<'a>(input: &RelocatableInput<'_, 'a>) -> Result<Plan<'a>> {
         if slot(&sections.base, file_index) == NONE {
             continue;
         }
-        if object.elf.elf().header().os_abi == ELFOSABI_GNU {
+        if object.elf.header().os_abi == ELFOSABI_GNU {
             os_abi = ELFOSABI_GNU;
         }
         let file_u32 = index_u32(file_index)?;
-        let mut comdat = object.elf.groups().filter(|g| match g {
-            Ok(group) => group.is_comdat(),
-            Err(_) => true,
-        });
+        let mut comdat = object
+            .elf
+            .groups()?
+            .into_iter()
+            .filter(super::read::AnyGroup::is_comdat);
         let mut outs_of_file = Vec::with_capacity(object.groups.len());
         for (group_index, group) in object.groups.iter().enumerate() {
             let header = comdat
                 .next()
-                .transpose()?
                 .ok_or_else(|| Error::Internal("COMDAT group list mismatch".into()))?;
             let live = group
                 .members
@@ -548,14 +548,17 @@ fn plan<'a>(input: &RelocatableInput<'_, 'a>) -> Result<Plan<'a>> {
                 outs_of_file.push(NONE);
                 continue;
             }
-            let name = object.elf.section_name(&header.header).unwrap_or(b".group");
+            let name = object
+                .elf
+                .section_name(&header.header())
+                .unwrap_or(b".group");
             let out = index_u32(outs.len())?;
             let mut section = OutSection::new(
                 name,
                 OutKind::Group {
                     file: file_u32,
                     group: index_u32(group_index)?,
-                    symbol: header.signature_symbol,
+                    symbol: header.signature_symbol(),
                 },
                 SHT_GROUP,
             );
@@ -564,7 +567,7 @@ fn plan<'a>(input: &RelocatableInput<'_, 'a>) -> Result<Plan<'a>> {
             outs.push(section);
             outs_of_file.push(out);
             if let Some(plan) = file_plans.get_mut(file_index) {
-                plan.groups.push((header.index, out));
+                plan.groups.push((header.index(), out));
             }
             kept.entry(group.signature)
                 .or_insert((file_u32, index_u32(group_index)?));
@@ -1272,7 +1275,7 @@ fn rewrite(
             addend: rel.addend,
         });
     }
-    let symbols = object.elf.symbols();
+    let symbols = object.symbols;
     let raw = symbols
         .get_raw(index)
         .ok_or_else(|| object.malformed(0, format!("relocation symbol index {index}")))?;
@@ -1318,7 +1321,7 @@ fn rewrite(
 fn relocations_of<'a>(
     object: &ObjectInput<'a>,
     section: &InputSection<'a>,
-) -> Result<Option<crate::elf::read::RelaSlice<'a, crate::elf::read::Elf64Le>>> {
+) -> Result<Option<crate::elf::read::AnyRelocations<'a>>> {
     if section.relocs == 0 {
         return Ok(None);
     }
@@ -1326,13 +1329,11 @@ fn relocations_of<'a>(
         return Ok(None);
     };
     match object.elf.relocation_section(section.relocs, &header)? {
-        Some(r) => match r.relocations {
-            Relocations::Rela(rela) => Ok(Some(rela)),
-            Relocations::Rel(_) => Err(Error::Unimplemented(format!(
-                "SHT_REL relocations in relocatable output from {}",
-                object.source().path.display()
-            ))),
-        },
+        Some(r) if r.relocations.is_rela() => Ok(Some(r.relocations)),
+        Some(_) => Err(Error::Unimplemented(format!(
+            "SHT_REL relocations in relocatable output from {}",
+            object.source().path.display()
+        ))),
         None => Ok(None),
     }
 }
@@ -1400,7 +1401,7 @@ fn local_place(
     index: usize,
     raw: &RawSymbol,
 ) -> Option<(Place, u64)> {
-    match object.elf.symbols().section(index, raw).ok()? {
+    match object.symbols.section(index, raw).ok()? {
         SectionIndex::Section(section) => {
             if let Some((out, offset)) = context.placed(file_index, section) {
                 return Some((Place::Out(out), raw.st_value.wrapping_add(offset)));
@@ -1434,7 +1435,7 @@ fn keep_locals(
     if slot(&context.refs.sections.base, file_index) == NONE {
         return Ok((kept, names));
     }
-    let symbols = object.elf.symbols();
+    let symbols = object.symbols;
     for index in 1..object.first_global {
         let Some(raw) = symbols.get_raw(index) else {
             break;
@@ -1496,7 +1497,7 @@ fn plan_globals(
             let ids = refs
                 .resolution
                 .symbol_ids(crate::ids::FileId::new(file_index));
-            let table = object.elf.symbols();
+            let table = object.symbols;
             for (local, &id) in ids.iter().enumerate() {
                 let Some(raw) = local
                     .checked_add(object.first_global)
@@ -2107,7 +2108,7 @@ fn group_signature_index<'a>(
             .global_id(file as usize, symbol as usize)
             .map_or(0, |id| slot(&plan.global_index, id.index()));
     }
-    let symbols = object.elf.symbols();
+    let symbols = object.symbols;
     let Some(raw) = symbols.get_raw(symbol as usize) else {
         return 0;
     };
@@ -2425,7 +2426,7 @@ fn write_symtab<'a>(
             else {
                 return;
             };
-            let symbols = object.elf.symbols();
+            let symbols = object.symbols;
             let mut name = file_plan.names;
             let mut entries = out.as_chunks_mut::<24>().0.iter_mut();
             if let Some(file_name) = &file_plan.file_name
@@ -2510,7 +2511,7 @@ fn write_shndx<'a>(input: &RelocatableInput<'_, 'a>, plan: &Plan<'a>, out: &mut 
             else {
                 return;
             };
-            let symbols = object.elf.symbols();
+            let symbols = object.symbols;
             let skip = usize::from(file_plan.file_name.is_some());
             for (&index, entry) in file_plan
                 .locals
@@ -2571,7 +2572,7 @@ fn write_strtab<'a>(input: &RelocatableInput<'_, 'a>, plan: &Plan<'a>, out: &mut
             let Some(object) = refs.files.get(file_index).and_then(|f| f.object.as_ref()) else {
                 return;
             };
-            let symbols = object.elf.symbols();
+            let symbols = object.symbols;
             let mut at = 0usize;
             if let Some(file_name) = &file_plan.file_name {
                 at = put_bytes(out, at, file_name).saturating_add(1);

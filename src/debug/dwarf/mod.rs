@@ -69,6 +69,22 @@ impl LineLookup {
     /// sections or compressed debug sections cannot be read. Problems
     /// inside individual units are not errors; see
     /// [`problems`](Self::problems).
+    pub fn parse_any(object: &crate::elf::read::AnyObject<'_>) -> Result<Self> {
+        use crate::elf::read::AnyObject;
+        match object {
+            AnyObject::Elf32Le(o) => Self::parse(o),
+            AnyObject::Elf32Be(o) => Self::parse(o),
+            AnyObject::Elf64Le(o) => Self::parse(o),
+            AnyObject::Elf64Be(o) => Self::parse(o),
+        }
+    }
+
+    /// Parses the line tables of a generic `object`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Malformed` if the object's section table, relocation
+    /// sections or compressed debug sections cannot be read.
     pub fn parse<F: ElfFormat>(object: &ObjectFile<'_, F>) -> Result<Self> {
         let ctx = Context::load(object)?;
         let mut errors = Vec::new();

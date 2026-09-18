@@ -51,7 +51,7 @@ pub fn allocate(refs: &Refs<'_, '_>) -> Commons {
             }
             let object = refs.files.get(def.file.index())?.object.as_ref()?;
             let index = (def.index as usize).checked_add(object.first_global)?;
-            let raw = object.elf.symbols().get_raw(index)?;
+            let raw = object.symbols.get_raw(index)?;
             let align = raw.st_value.max(1);
             let align = if align.is_power_of_two() { align } else { 1 };
             Some((

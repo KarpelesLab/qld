@@ -23,7 +23,7 @@
 use hashbrown::HashMap;
 use rayon::prelude::*;
 
-use crate::elf::read::{EhFrameRecordKind, Elf64Le, RelaSlice, Relocations};
+use crate::elf::read::{AnyRelocations, EhFrameRecordKind};
 use crate::error::Result;
 use crate::ids::SectionId;
 
@@ -66,7 +66,7 @@ pub struct EhSection<'a> {
     /// The section contents.
     pub data: &'a [u8],
     /// Its relocations.
-    pub relocs: RelaSlice<'a, Elf64Le>,
+    pub relocs: AnyRelocations<'a>,
     /// The records.
     pub records: Vec<Record>,
     /// Output size (live records only).
@@ -111,19 +111,9 @@ pub fn split<'a>(files: &[ElfInput<'a>], sections: &Sections) -> Result<EhFrames
                     }
                     _ => None,
                 };
-                let relocs = match reloc_section.map(|r| r.relocations) {
-                    Some(Relocations::Rela(relas)) => relas,
-                    Some(Relocations::Rel(_)) => {
-                        return Err(object.malformed(
-                            section.header.sh_offset,
-                            ".eh_frame relocations (SHT_REL on x86-64)",
-                        ));
-                    }
-                    None => RelaSlice::default(),
-                };
-                let entries = object
-                    .elf
-                    .eh_frame(&section.header, reloc_section.as_ref())?;
+                let relocs = reloc_section
+                    .map_or_else(|| AnyRelocations::empty(object.elf.kind()), |r| r.relocations);
+                let entries = object.elf.eh_frame(&section.header, Some(relocs))?;
                 let mut records = Vec::with_capacity(entries.len());
                 let mut by_offset: Vec<(usize, u32)> = Vec::new();
                 for entry in &entries {
@@ -379,7 +369,7 @@ fn reloc_section(refs: &Refs<'_, '_>, section: &EhSection<'_>, index: u32) -> Op
 fn reloc_section_of(
     refs: &Refs<'_, '_>,
     file: usize,
-    relocs: &RelaSlice<'_, Elf64Le>,
+    relocs: &AnyRelocations<'_>,
     index: u32,
 ) -> Option<SectionId> {
     let rel = relocs.get(index as usize)?;

@@ -130,6 +130,31 @@ impl<'a> CompressedSection<'a> {
     ///
     /// Returns `Error::Malformed` if the contents or name cannot be read,
     /// the compression header is truncated, or its type is unknown.
+    pub fn detect_any(
+        object: &crate::elf::read::AnyObject<'a>,
+        header: &SectionHeader,
+    ) -> Result<Option<Self>> {
+        if let Some((chdr, data)) = object.compressed_data(header)? {
+            let offset = header.sh_offset.saturating_add(object.chdr_size());
+            return Self::from_chdr(&chdr, data, offset, object.source()).map(Some);
+        }
+        if header.is_nobits() || !object.section_name(header)?.starts_with(ZDEBUG_PREFIX) {
+            return Ok(None);
+        }
+        let contents = object.section_data(header)?;
+        Ok(Self::from_zdebug(
+            contents,
+            header.sh_offset,
+            header.sh_addralign,
+        ))
+    }
+
+    /// Recognizes a compressed section of `object` (generic reader).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Malformed` if the contents or name cannot be read,
+    /// the compression header is truncated, or its type is unknown.
     pub fn detect<F: ElfFormat>(
         object: &ObjectFile<'a, F>,
         header: &SectionHeader,

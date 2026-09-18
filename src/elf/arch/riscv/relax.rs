@@ -102,7 +102,7 @@ pub fn global_pointer(input: &LayoutInput<'_, '_>, layout: &Layout<'_>) -> Optio
 #[allow(clippy::too_many_lines)]
 pub fn decide(pass: &Pass<'_, '_, '_>, section: &SectionInput<'_, '_>) -> Result<Edits> {
     let mut edits = Edits::default();
-    let rvc = section.object.elf.elf().header().e_flags & EF_RISCV_RVC != 0;
+    let rvc = section.object.elf.header().e_flags & EF_RISCV_RVC != 0;
     let relocs = &section.relocs;
     // The state of the TLS descriptor sequence being relaxed.
     let mut desc_relax = false;

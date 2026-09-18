@@ -42,6 +42,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+pub mod any;
 pub mod consts;
 pub mod dynamic;
 pub mod eh_frame;
@@ -58,6 +59,10 @@ pub mod source;
 pub mod strtab;
 pub mod symbol;
 
+pub use any::{
+    AnyGroup, AnyObject, AnyRawSymbolIter, AnyRelocIter, AnyRelocationSection, AnyRelocations,
+    AnyShared, AnySymbols,
+};
 pub use dynamic::{DynEntry, DynamicSymbol, SharedObject, SymbolVersion, VersionInfo, VersionKind};
 pub use eh_frame::{EhFrameEntry, EhFrameIter, EhFrameRecord, EhFrameRecordKind, split_eh_frame};
 pub use file::ElfFile;

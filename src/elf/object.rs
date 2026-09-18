@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use crate::debug::section::{CompressedSection, ZDEBUG_PREFIX};
 use crate::elf::read::consts::SHF_COMPRESSED;
-use crate::elf::read::{Elf64Le, GnuProperties, ObjectFile, SectionHeader, SectionIndex, Source};
+use crate::elf::read::{AnyObject, AnySymbols, GnuProperties, SectionHeader, SectionIndex, Source};
 use crate::error::{Error, Result};
 use crate::input::FileTable;
 use crate::passes::merge::{MergeKind, SplitSection, split_section};
@@ -184,12 +184,12 @@ type Decompressed<'a> = (SectionHeader, &'a [u8], &'a [u8]);
 
 /// Decompresses a compressed non-allocated section into the file table.
 fn decompress_section<'a>(
-    elf: &ObjectFile<'a, Elf64Le>,
+    elf: &AnyObject<'a>,
     header: &SectionHeader,
     name: &'a [u8],
     config: &ParseConfig<'a>,
 ) -> Result<Option<Decompressed<'a>>> {
-    let Some(compressed) = CompressedSection::detect(elf, header)? else {
+    let Some(compressed) = CompressedSection::detect_any(elf, header)? else {
         return Ok(None);
     };
     let source = elf.source();
@@ -231,7 +231,10 @@ fn decompress_section<'a>(
 #[derive(Debug)]
 pub struct ObjectInput<'a> {
     /// The underlying ELF reader.
-    pub elf: ObjectFile<'a, Elf64Le>,
+    pub elf: AnyObject<'a>,
+    /// Its symbol table, kept here so the hot paths reach it without
+    /// rebuilding the run-time reader.
+    pub symbols: AnySymbols<'a>,
     /// Index of the first global symbol.
     pub first_global: usize,
     /// Global symbol names, in symbol table order from `first_global`.
@@ -313,8 +316,8 @@ impl<'a> ObjectInput<'a> {
     /// Returns [`Error::Malformed`] for malformed files, and
     /// [`Error::Unimplemented`] for objects qld cannot link yet.
     pub fn parse(data: &'a [u8], source: Source<'a>, config: &ParseConfig<'a>) -> Result<Self> {
-        let elf = ObjectFile::<Elf64Le>::parse(data, source)?;
-        if crate::elf::arch::Arch::from_machine(elf.elf().header().e_machine).is_none() {
+        let elf = AnyObject::parse(data, source)?;
+        if crate::elf::arch::Arch::from_machine(elf.header().e_machine).is_none() {
             return Err(source.malformed(18, "ELF machine (not an architecture qld links)"));
         }
 
@@ -326,7 +329,7 @@ impl<'a> ObjectInput<'a> {
         let mut addrsig = 0u32;
         let mut warnings = Vec::new();
         let mut has_lto_ir = false;
-        for (index, header) in elf.elf().enumerate_sections() {
+        for (index, header) in elf.enumerate_sections() {
             let mut name = elf.section_name(&header)?;
             has_lto_ir |= name.starts_with(GCC_LTO_PREFIX);
             let mut header = header;
@@ -336,7 +339,7 @@ impl<'a> ObjectInput<'a> {
             if !stripped && (header.is_compressed() || name.starts_with(ZDEBUG_PREFIX)) {
                 if header.sh_flags & SHF_ALLOC != 0 {
                     return Err(source.malformed(
-                        elf.elf().section_header_offset(index),
+                        elf.section_header_offset(index),
                         "section flags (SHF_COMPRESSED on an allocated section)",
                     ));
                 }
@@ -392,7 +395,7 @@ impl<'a> ObjectInput<'a> {
                 }
                 if header.sh_addralign > 1 && !header.sh_addralign.is_power_of_two() {
                     return Err(source.malformed(
-                        elf.elf().section_header_offset(index),
+                        elf.section_header_offset(index),
                         "section alignment (not a power of two)",
                     ));
                 }
@@ -410,7 +413,7 @@ impl<'a> ObjectInput<'a> {
 
         // Relocation sections: attach them to their targets. A merge section
         // with relocations is copied as a regular section instead.
-        for (index, header) in elf.elf().enumerate_sections() {
+        for (index, header) in elf.enumerate_sections() {
             if !matches!(header.sh_type, SHT_REL | SHT_RELA) {
                 continue;
             }
@@ -422,19 +425,19 @@ impl<'a> ObjectInput<'a> {
                 // GNU as emits relocation sections for nothing only in broken
                 // objects; treat a zero target as malformed.
                 return Err(source.malformed(
-                    elf.elf().section_header_offset(index),
+                    elf.section_header_offset(index),
                     "relocation section target",
                 ));
             };
             if header.sh_link != elf.symbols().section_index() && header.sh_link != 0 {
                 return Err(source.malformed(
-                    elf.elf().section_header_offset(index),
+                    elf.section_header_offset(index),
                     "relocation section symbol table link",
                 ));
             }
             if target.relocs != 0 {
                 return Err(source.malformed(
-                    elf.elf().section_header_offset(index),
+                    elf.section_header_offset(index),
                     "relocation section target (duplicate)",
                 ));
             }
@@ -446,8 +449,7 @@ impl<'a> ObjectInput<'a> {
 
         // COMDAT groups.
         let mut groups = Vec::new();
-        for group in elf.groups() {
-            let group = group?;
+        for group in elf.groups()? {
             if !group.is_comdat() {
                 continue;
             }
@@ -455,7 +457,7 @@ impl<'a> ObjectInput<'a> {
             let group_number = u32::try_from(groups.len())
                 .ok()
                 .and_then(|n| n.checked_add(1))
-                .ok_or_else(|| source.malformed(group.header.sh_offset, "section group count"))?;
+                .ok_or_else(|| source.malformed(group.header().sh_offset, "section group count"))?;
             let mut members = Vec::with_capacity(group.member_count());
             for member in group.members() {
                 let section = usize::try_from(member)
@@ -463,11 +465,11 @@ impl<'a> ObjectInput<'a> {
                     .and_then(|m| sections.get_mut(m))
                     .filter(|_| member != 0)
                     .ok_or_else(|| {
-                        source.malformed(group.header.sh_offset, "section group member")
+                        source.malformed(group.header().sh_offset, "section group member")
                     })?;
                 if section.group != 0 {
                     return Err(source.malformed(
-                        group.header.sh_offset,
+                        group.header().sh_offset,
                         "section group member (in two groups)",
                     ));
                 }
@@ -518,7 +520,7 @@ impl<'a> ObjectInput<'a> {
             None
         };
 
-        let symbols = *elf.symbols();
+        let symbols = elf.symbols();
         let first_global = symbols.first_global();
         let global_count = symbols.len().saturating_sub(first_global);
         let mut names = Vec::with_capacity(global_count);
@@ -570,6 +572,7 @@ impl<'a> ObjectInput<'a> {
         }
 
         Ok(Self {
+            symbols: elf.symbols(),
             elf,
             first_global,
             names,
@@ -599,7 +602,7 @@ impl<'a> ObjectInput<'a> {
     /// [`groups`](Self::groups)): their global definitions stop taking part
     /// in resolution, so references bind to the kept copy.
     pub fn discard_groups(&mut self, discarded: Vec<bool>) {
-        let symbols = *self.elf.symbols();
+        let symbols = self.symbols;
         for (local, use_) in self.uses.iter_mut().enumerate() {
             if !matches!(use_, SymbolUse::Definition { .. }) {
                 continue;
@@ -634,7 +637,7 @@ impl<'a> ObjectInput<'a> {
         if !self.has_default_versions {
             return None;
         }
-        let symbols = self.elf.symbols();
+        let symbols = self.symbols;
         let index = local.checked_add(self.first_global)?;
         let raw = symbols.get_raw(index)?;
         let name = symbols.name(index, &raw).ok()?;

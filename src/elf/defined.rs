@@ -423,7 +423,7 @@ fn symbol_def(symbols: &SymbolTable<'_>, files: &[ElfInput<'_>], id: SymbolId) -
             let Some(object) = files.get(file).and_then(|f| f.object.as_ref()) else {
                 return SymbolDef::Other;
             };
-            let table = object.elf.symbols();
+            let table = object.symbols;
             let Some(index) = (def.index as usize).checked_add(object.first_global) else {
                 return SymbolDef::Undefined;
             };

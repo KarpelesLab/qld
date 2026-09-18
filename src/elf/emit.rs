@@ -28,7 +28,7 @@ use crate::elf::read::consts::x86_64::{
     R_X86_64_32, R_X86_64_32S, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_NONE, R_X86_64_PC32,
     R_X86_64_REX_GOTPCRELX,
 };
-use crate::elf::read::{Elf64Le, RelaSlice, Relocation, Relocations};
+use crate::elf::read::{AnyRelocations, Relocation};
 use crate::error::{Error, Result};
 
 use super::arch::x86_64::Kind;
@@ -46,21 +46,18 @@ use crate::symbols::SymbolFlags;
 /// Size of an `Elf64_Rela`.
 const RELA_SIZE: usize = 24;
 
-fn relocations<'a>(object: &ObjectInput<'a>, index: u32) -> Option<RelaSlice<'a, Elf64Le>> {
+fn relocations<'a>(object: &ObjectInput<'a>, index: u32) -> Option<AnyRelocations<'a>> {
     let section = object.section(index)?;
     if section.relocs == 0 {
         return None;
     }
     let header = object.section(section.relocs)?.header;
-    match object
+    let relocations = object
         .elf
         .relocation_section(section.relocs, &header)
         .ok()??
-        .relocations
-    {
-        Relocations::Rela(rela) => Some(rela),
-        Relocations::Rel(_) => None,
-    }
+        .relocations;
+    relocations.is_rela().then_some(relocations)
 }
 
 /// The number of relocations one output section member contributes.

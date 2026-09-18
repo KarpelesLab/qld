@@ -61,7 +61,7 @@ fn mapping_symbol(name: &[u8]) -> Option<bool> {
 
 /// The mapping symbols of `object`, as `(section, value, code)`, sorted.
 fn mapping_symbols(object: &ObjectInput<'_>) -> Vec<(u32, u64, bool)> {
-    let symbols = object.elf.symbols();
+    let symbols = object.symbols;
     let mut out: Vec<(u32, u64, bool)> = symbols
         .iter_raw()
         .enumerate()

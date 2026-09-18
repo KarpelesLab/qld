@@ -35,7 +35,6 @@
 use crate::arch::aarch64;
 use crate::elf::layout::{Layout, LayoutInput};
 use crate::elf::object::SectionKind;
-use crate::elf::read::Relocations;
 use crate::elf::read::consts::{SHF_ALLOC, SHF_EXECINSTR};
 use crate::elf::refs::Def;
 use crate::elf::synth::Owner;
@@ -353,10 +352,10 @@ pub fn plan(input: &LayoutInput<'_, '_>, layout: &Layout<'_>, previous: &Thunks)
             else {
                 continue;
             };
-            let Relocations::Rela(relas) = relocations.relocations else {
+            if !relocations.relocations.is_rela() {
                 continue;
-            };
-            for rel in relas.iter() {
+            }
+            for rel in relocations.relocations.iter() {
                 if !arch.is_thunk_branch(rel.r_type) {
                     continue;
                 }

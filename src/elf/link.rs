@@ -1265,7 +1265,7 @@ fn report_undefined(
                 refs.files
                     .get(reference.file)
                     .and_then(|f| f.object.as_ref())
-                    .and_then(|o| crate::debug::dwarf::LineLookup::parse(&o.elf).ok())
+                    .and_then(|o| crate::debug::dwarf::LineLookup::parse_any(&o.elf).ok())
             });
             if let Some(lookup) = lookup {
                 location.source = lookup.find(reference.section, reference.offset);

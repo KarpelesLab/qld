@@ -28,7 +28,7 @@ use crate::elf::export::PREEMPTIBLE;
 use crate::elf::object::InputSection;
 use crate::elf::read::consts::riscv::*;
 use crate::elf::read::consts::{SHF_ALLOC, SHT_RISCV_ATTRIBUTES};
-use crate::elf::read::{Relocation, Relocations};
+use crate::elf::read::Relocation;
 use crate::elf::refs::{Def, Target};
 use crate::elf::reloc::{self, Dynamic};
 use crate::elf::scan::location;
@@ -119,7 +119,7 @@ pub fn write_section(
             .flatten()
     };
     let relas = match relocations.map(|r| r.relocations) {
-        Some(Relocations::Rela(relas)) => relas.iter().collect::<Vec<Relocation>>(),
+        Some(relocations) if relocations.is_rela() => relocations.to_vec(),
         _ => Vec::new(),
     };
     let (ordered, _) = shrink::ordered(relas);

@@ -98,7 +98,7 @@ fn global_visibility(refs: &Refs<'_, '_>, linker: &LinkerSymbols, id: SymbolId) 
 
 /// Whether an input has a `STT_FILE` symbol.
 pub(crate) fn has_file_symbol(object: &super::object::ObjectInput<'_>) -> bool {
-    let symbols = object.elf.symbols();
+    let symbols = object.symbols;
     (1..object.first_global).any(|index| {
         symbols
             .get_raw(index)
@@ -140,13 +140,11 @@ fn referenced_locals(
         else {
             continue;
         };
-        if let crate::elf::read::Relocations::Rela(relas) = relocations.relocations {
-            for rel in relas.iter() {
-                if let Some(slot) = referenced.get_mut(rel.symbol as usize) {
-                    *slot = true;
-                }
+        relocations.relocations.for_each(|rel| {
+            if let Some(slot) = referenced.get_mut(rel.symbol as usize) {
+                *slot = true;
             }
-        }
+        });
     }
     referenced
 }
@@ -197,7 +195,7 @@ pub fn plan(
             {
                 return (kept, names, None);
             }
-            let symbols = object.elf.symbols();
+            let symbols = object.symbols;
             // With --emit-relocs, locals that relocations name stay symbols.
             let referenced = if options.emit_relocs {
                 referenced_locals(refs, file_index, object)
@@ -558,7 +556,7 @@ fn write_symtab_as<F: ElfFormat>(
             let Some(object) = refs.files.get(file_index).and_then(|f| f.object.as_ref()) else {
                 return;
             };
-            let symbols = object.elf.symbols();
+            let symbols = object.symbols;
             let mut name_offset = plan.local_names.get(file_index).copied().unwrap_or(0);
             let kept = plan.locals.get(file_index).map_or(&[][..], Vec::as_slice);
             let mut slice = slice;
@@ -777,7 +775,7 @@ pub fn write_strtab(plan: &SymtabPlan, refs: &Refs<'_, '_>, out: &mut [u8]) {
             ) else {
                 return;
             };
-            let symbols = object.elf.symbols();
+            let symbols = object.symbols;
             let mut cursor = 0usize;
             if let Some(Some(name)) = plan.file_names.get(file_index) {
                 cursor = put_name(slice, cursor, name);

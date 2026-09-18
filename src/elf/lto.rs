@@ -699,7 +699,7 @@ mod plugin_link {
             }
             let ids = resolution.symbol_ids(id);
             if let Some(object) = &file.object {
-                let table = object.elf.symbols();
+                let table = object.symbols;
                 for (local, &symbol) in ids.iter().enumerate() {
                     if !matches!(object.uses.get(local), Some(SymbolUse::Ignore) | None) {
                         symbols.set_flags(symbol, LTO_REGULAR);

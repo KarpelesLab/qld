@@ -369,8 +369,22 @@ impl<'a, F: ElfFormat> ObjectFile<'a, F> {
         header: &SectionHeader,
         relocations: Option<&RelocationSection<'a, F>>,
     ) -> Result<Vec<EhFrameEntry<'a>>> {
-        let data = self.section_data(header)?;
         let relocs = relocations.map_or(Relocations::Rela(RelaSlice::default()), |r| r.relocations);
+        self.eh_frame_records(header, relocs)
+    }
+
+    /// Splits `.eh_frame` into records, given its relocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Malformed` for malformed records or relocations; see
+    /// [`split_eh_frame`].
+    pub fn eh_frame_records(
+        &self,
+        header: &SectionHeader,
+        relocs: Relocations<'a, F>,
+    ) -> Result<Vec<EhFrameEntry<'a>>> {
+        let data = self.section_data(header)?;
         split_eh_frame::<F>(data, relocs, header.sh_offset, self.source())
     }
 

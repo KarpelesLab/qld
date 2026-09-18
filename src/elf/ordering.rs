@@ -378,7 +378,7 @@ fn locate_local(refs: &Refs<'_, '_>, file: usize, index: usize) -> Located {
     let Some(object) = refs.files.get(file).and_then(|f| f.object.as_ref()) else {
         return Located::Nothing;
     };
-    let symbols = object.elf.symbols();
+    let symbols = object.symbols;
     let Some(raw) = symbols.get_raw(index) else {
         return Located::Nothing;
     };
@@ -495,7 +495,7 @@ pub fn symbol_order(
             if !refs.resolution.is_live(crate::ids::FileId::new(file)) {
                 return found;
             }
-            let symbols = object.elf.symbols();
+            let symbols = object.symbols;
             for index in 1..object.first_global.min(symbols.len()) {
                 let Some(raw) = symbols.get_raw(index) else {
                     continue;

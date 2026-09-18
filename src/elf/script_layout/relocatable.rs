@@ -219,7 +219,7 @@ impl Context<'_, '_> {
         }
         let file = def.file.index();
         let object = self.files.get(file)?.object.as_ref()?;
-        let table = object.elf.symbols();
+        let table = object.symbols;
         let index = (def.index as usize).checked_add(object.first_global)?;
         let raw = table.get_raw(index)?;
         match table.section(index, &raw).ok()? {

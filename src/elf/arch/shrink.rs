@@ -45,7 +45,7 @@ use crate::elf::inputs::ElfInput;
 use crate::elf::layout::{Layout, LayoutInput};
 use crate::elf::object::{InputSection, ObjectInput, SectionKind};
 use crate::elf::read::consts::{SHF_ALLOC, SHF_EXECINSTR};
-use crate::elf::read::{Relocation, Relocations};
+use crate::elf::read::Relocation;
 use crate::elf::refs::Def;
 use crate::elf::reloc::{self, Context};
 use crate::elf::synth::Owner;
@@ -808,10 +808,10 @@ fn prepare<'s, 'a>(
     else {
         return Ok(None);
     };
-    let Relocations::Rela(relas) = relocations.relocations else {
+    if !relocations.relocations.is_rela() {
         return Ok(None);
-    };
-    let relocs: Vec<Relocation> = relas.iter().collect();
+    }
+    let relocs: Vec<Relocation> = relocations.relocations.to_vec();
     let offsets: Vec<u64> = relocs.iter().map(|r| r.offset).collect();
     let order = sorted_order(&offsets);
     let relocs: Vec<Relocation> = match &order {

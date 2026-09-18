@@ -28,7 +28,6 @@ use hashbrown::HashMap;
 use rayon::prelude::*;
 
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
-use crate::elf::read::Relocations;
 use crate::elf::read::consts::{
     SHF_ALLOC, SHF_EXECINSTR, SHF_TLS, SHF_WRITE, SHT_NOBITS, x86_64::R_X86_64_PLT32,
 };
@@ -173,18 +172,15 @@ pub fn fold(
                 else {
                     continue;
                 };
-                let Relocations::Rela(relas) = relocations.relocations else {
-                    continue;
-                };
-                for rel in relas.iter() {
+                relocations.relocations.for_each(|rel| {
                     if rel.r_type == R_X86_64_PLT32 {
-                        continue;
+                        return;
                     }
                     let Some(target) = refs.target(file_index, rel.symbol as usize) else {
-                        continue;
+                        return;
                     };
                     let Some(target_id) = refs.target_section(&target) else {
-                        continue;
+                        return;
                     };
                     let target_file = refs
                         .files
@@ -195,7 +191,7 @@ pub fn fold(
                     if !has_addrsig && let Some(flag) = significant.get(target_id.index()) {
                         flag.store(true, Ordering::Relaxed);
                     }
-                }
+                });
             }
         });
 
@@ -252,9 +248,13 @@ pub fn fold(
                 return 0;
             };
             let mut written = 0usize;
-            for (rel, out) in relas.iter().zip(slot.iter_mut()) {
+            let mut slot = slot.iter_mut();
+            relas.for_each(|rel| {
+                let Some(out) = slot.next() else {
+                    return;
+                };
                 let Some(target) = refs.target(file, rel.symbol as usize) else {
-                    continue;
+                    return;
                 };
                 let (target, addend) = icf_target(refs, merged, &target, rel.addend);
                 *out = IcfReloc {
@@ -264,7 +264,7 @@ pub fn fold(
                     target,
                 };
                 written = written.saturating_add(1);
-            }
+            });
             written
         },
     )
@@ -306,10 +306,7 @@ pub fn fold(
 fn section_relocs<'a>(
     refs: &Refs<'_, 'a>,
     id: SectionId,
-) -> Option<(
-    usize,
-    crate::elf::read::RelaSlice<'a, crate::elf::read::Elf64Le>,
-)> {
+) -> Option<(usize, crate::elf::read::AnyRelocations<'a>)> {
     let (file, index) = refs.sections.locate(id)?;
     let object = refs.files.get(file)?.object.as_ref()?;
     let section = object.section(index)?;
@@ -317,15 +314,12 @@ fn section_relocs<'a>(
         return None;
     }
     let header = object.section(section.relocs)?.header;
-    match object
+    let relocations = object
         .elf
         .relocation_section(section.relocs, &header)
         .ok()??
-        .relocations
-    {
-        Relocations::Rela(relas) => Some((file, relas)),
-        Relocations::Rel(_) => None,
-    }
+        .relocations;
+    relocations.is_rela().then_some((file, relocations))
 }
 
 fn icf_target(

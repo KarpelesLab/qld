@@ -60,7 +60,7 @@ use crate::arch::ppc64::{
     write_insn, write_prefixed,
 };
 use crate::elf::read::consts::ppc64::*;
-use crate::elf::read::{Relocation, Relocations};
+use crate::elf::read::Relocation;
 
 use super::{
     ApplyError, Branch, Class, ClassifyContext, ClassifyError, GotKind, Kind, RelaxValues, TlsMode,
@@ -655,12 +655,12 @@ pub fn write_call_stub(out: &mut [u8], slot: u64, toc: u64) -> Result<(), ApplyE
 pub fn pinned_toc_entries(
     refs: &crate::elf::refs::Refs<'_, '_>,
     file: usize,
-    relocations: Relocations<'_, crate::elf::read::Elf64Le>,
+    relocations: crate::elf::read::AnyRelocations<'_>,
 ) -> Vec<(u32, u64)> {
-    let Relocations::Rela(relas) = relocations else {
+    if !relocations.is_rela() {
         return Vec::new();
-    };
-    let mut pinned: Vec<(u32, u64)> = relas
+    }
+    let mut pinned: Vec<(u32, u64)> = relocations
         .iter()
         .filter(|rel| rel.r_type == R_PPC64_TOC16_LO)
         .filter_map(|rel| toc_entry(refs, file, &rel))
@@ -722,14 +722,14 @@ pub fn toc_indirection(
     }
     let object = refs.files.get(file)?.object.as_ref()?;
     let toc = object.section(entry.0)?;
-    let Relocations::Rela(relas) = object
+    let relas = object
         .elf
         .relocation_section(toc.relocs, &object.section(toc.relocs)?.header)
         .ok()??
-        .relocations
-    else {
+        .relocations;
+    if !relas.is_rela() {
         return None;
-    };
+    }
     // `.rela.toc` holds one `R_PPC64_ADDR64` per 8-byte entry, sorted, so
     // the entry is usually at index offset / 8; entries holding constants
     // have none, so search down from there.

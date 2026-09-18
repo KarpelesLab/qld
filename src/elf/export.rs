@@ -321,7 +321,7 @@ pub fn plan(
         .for_each(|(index, file)| {
             let ids = resolution.symbol_ids(FileId::new(index));
             if let Some(object) = &file.object {
-                let table = object.elf.symbols();
+                let table = object.symbols;
                 for (local, &id) in ids.iter().enumerate() {
                     let Some(raw) = local
                         .checked_add(object.first_global)

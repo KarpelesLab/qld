@@ -447,7 +447,7 @@ impl Arch {
     pub fn of_files(files: &[super::inputs::ElfInput<'_>]) -> Option<Self> {
         files.iter().find_map(|file| {
             let object = file.object.as_ref()?;
-            Self::from_machine(object.elf.elf().header().e_machine)
+            Self::from_machine(object.elf.header().e_machine)
         })
     }
 
@@ -463,7 +463,7 @@ impl Arch {
             return None;
         }
         let flags = |f: &super::inputs::ElfInput<'_>| {
-            f.object.as_ref().map(|o| o.elf.elf().header().e_flags)
+            f.object.as_ref().map(|o| o.elf.header().e_flags)
         };
         let (first_index, first) = files
             .iter()
@@ -589,7 +589,7 @@ impl Arch {
                 files
                     .iter()
                     .filter_map(|f| f.object.as_ref())
-                    .map(|o| o.elf.elf().header().e_flags),
+                    .map(|o| o.elf.header().e_flags),
             );
         }
         if self != Self::LoongArch64 {
@@ -597,7 +597,7 @@ impl Arch {
         }
         loongarch::output_flags(files.iter().filter_map(|file| {
             let object = file.object.as_ref()?;
-            let header = object.elf.elf().header();
+            let header = object.elf.header();
             if header.e_machine != EM_LOONGARCH {
                 return None;
             }
@@ -1480,24 +1480,26 @@ pub fn add_value(out: &mut [u8], offset: u64, width: Width, delta: u64) -> Resul
     Ok(())
 }
 
-/// Runs `$body` for every relocation of `$relas` (a relocation slice), with
-/// `$rel` bound to it, as a `for` loop does (`continue` and `break` work).
+/// Runs `$body` for every relocation of `$relas` (an
+/// [`AnyRelocations`](crate::elf::read::AnyRelocations)), with `$rel` bound
+/// to it. The body is a closure, so `return` skips to the next relocation
+/// and `continue`, `break` and `?` are not available.
 ///
 /// On architectures that [`Arch::annotates`], `$rel` is
 /// [`Arch::annotate`]d with the relocation that follows it. The choice is
-/// made once, and the body is expanded into two loops, so architectures
-/// without annotation pay nothing per relocation.
+/// made once, and the closure runs inside a loop the ELF format
+/// monomorphizes, so neither the architecture nor the class or byte order
+/// costs anything per relocation.
 macro_rules! for_each_relocation {
     ($arch:expr, $relas:expr, |$rel:ident| $body:block) => {{
         let arch: $crate::elf::arch::Arch = $arch;
         if arch.annotates() {
-            let mut relocations = $relas.iter().peekable();
-            while let Some(current) = relocations.next() {
-                let $rel = arch.annotate(current, relocations.peek());
+            $relas.for_each_peek(|current, next| {
+                let $rel = arch.annotate(current, next);
                 $body
-            }
+            });
         } else {
-            for $rel in $relas.iter() $body
+            $relas.for_each(|$rel| $body);
         }
     }};
 }

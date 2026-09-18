@@ -23,7 +23,8 @@ use crate::diag::{Collect, Diagnostic, DiagnosticSink, Severity};
 use crate::elf::read::consts::{ET_DYN, ET_EXEC, SHF_ALLOC, SHF_EXECINSTR};
 use crate::elf::read::format::with_format;
 use crate::elf::read::{
-    ElfFormat, ElfKind, Endian, FileHeader, ProgramHeader, RawRecord, Relocations, SectionHeader,
+    AnyRelocations, ElfFormat, ElfKind, Endian, FileHeader, ProgramHeader, RawRecord,
+    SectionHeader,
 };
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
@@ -1285,12 +1286,12 @@ fn section_dyn_relocs(
     else {
         return out;
     };
-    let Relocations::Rela(relas) = relocations.relocations else {
+    if !relocations.relocations.is_rela() {
         return out;
-    };
+    }
     let base = addresses.section_address(id).unwrap_or(0);
     let mut skip = false;
-    for rel in relas.iter() {
+    for rel in relocations.relocations.iter() {
         if skip {
             skip = false;
             continue;
@@ -1598,7 +1599,7 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
         .map(|r| object.elf.relocation_section(section.relocs, &r.header))
         .transpose()?
         .flatten();
-    let Some(Relocations::Rela(relas)) = relocations.map(|r| r.relocations) else {
+    let Some(relas) = relocations.map(|r| r.relocations).filter(AnyRelocations::is_rela) else {
         return Ok(());
     };
     let alloc = section.header.sh_flags & SHF_ALLOC != 0;
@@ -1619,7 +1620,7 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
     arch::for_each_relocation!(arch, relas, |rel| {
         if skip {
             skip = false;
-            continue;
+            return;
         }
         let report = |message: String| {
             input.diagnostics.emit(
@@ -1629,7 +1630,7 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
             );
         };
         let Some(target) = refs.target(file_index, rel.symbol as usize) else {
-            continue;
+            return;
         };
         if let Some((from, to)) = prohibited_cross_reference(input, id, &target) {
             let name = cross_reference_name(refs, file_index, rel.symbol, &target);
@@ -1648,12 +1649,12 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
             flags,
             section.header.sh_flags,
         ) else {
-            continue; // Reported by the scan.
+            return; // Reported by the scan.
         };
         let class = decision.class;
         skip = class.skip_next;
         if class.kind == Kind::None || (alloc && decision.problem.is_some()) {
-            continue;
+            return;
         }
         let place = base.wrapping_add(rel.offset);
         let owner = Addresses::owner(&target, file_index, rel.symbol);
@@ -1664,7 +1665,7 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
         {
             let value = crate::debug::tombstone::truncate(value, width_bytes(class.width));
             let _ = arch::write_value(out, rel.offset, class.width, value);
-            continue;
+            return;
         }
         let resolved = addresses.symbol_address(&target, rel.addend);
         let (mut s, a) = match resolved {
@@ -1675,18 +1676,18 @@ fn relocate_input(input: &WriteInput<'_, '_, '_>, id: SectionId, out: &mut [u8])
                     report(format!(
                         "relocation refers to a symbol in a discarded section: {name}"
                     ));
-                    continue;
+                    return;
                 }
                 // Both labels of a difference in a discarded section count
                 // from zero, which keeps the difference (lld does the same).
                 if let Some(delta) = add_delta(class.kind, rel.addend as u64) {
                     let _ = arch::add_value(out, rel.offset, class.width, delta);
-                    continue;
+                    return;
                 }
                 let value = tombstone.get(DeadTarget::Discarded).unwrap_or(0);
                 let value = crate::debug::tombstone::truncate(value, width_bytes(class.width));
                 let _ = arch::write_value(out, rel.offset, class.width, value);
-                continue;
+                return;
             }
         };
         if alloc {
@@ -2022,18 +2023,14 @@ fn ppc64_toc_access(
     addresses: &Addresses<'_, '_>,
     file_index: usize,
     rel: &crate::elf::read::Relocation,
-    relas: crate::elf::read::RelaSlice<'_, crate::elf::read::Elf64Le>,
+    relas: AnyRelocations<'_>,
     pinned: &std::cell::OnceCell<Vec<(u32, u64)>>,
     pic: bool,
     sa: u64,
     width: Width,
 ) -> std::result::Result<(), ApplyError> {
     let pinned = pinned.get_or_init(|| {
-        super::arch::ppc64::pinned_toc_entries(
-            &addresses.refs,
-            file_index,
-            Relocations::Rela(relas),
-        )
+        super::arch::ppc64::pinned_toc_entries(&addresses.refs, file_index, relas)
     });
     let (sa, width) =
         match super::arch::ppc64::toc_indirection(addresses, file_index, rel, pinned, pic) {

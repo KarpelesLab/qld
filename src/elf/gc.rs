@@ -23,7 +23,6 @@
 use rayon::prelude::*;
 
 use crate::diag::{Diagnostic, DiagnosticSink};
-use crate::elf::read::Relocations;
 use crate::elf::read::consts::{SHF_ALLOC, SHF_LINK_ORDER, SHT_NOTE};
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
@@ -164,18 +163,17 @@ pub fn collect(
             && let Some(Ok(Some(relocations))) = object
                 .section(input.relocs)
                 .map(|r| object.elf.relocation_section(input.relocs, &r.header))
-            && let Relocations::Rela(relas) = relocations.relocations
         {
-            for rel in relas.iter() {
+            relocations.relocations.for_each(|rel| {
                 let Some(target) = refs.target(file_index, rel.symbol as usize) else {
-                    continue;
+                    return;
                 };
                 if let Def::Section { .. } = target.def
                     && let Some(to) = refs.target_section(&target)
                 {
                     push(to);
                 }
-            }
+            });
         }
         let from = extra.partition_point(|(f, _)| *f < section);
         let to = extra.partition_point(|(f, _)| *f <= section);

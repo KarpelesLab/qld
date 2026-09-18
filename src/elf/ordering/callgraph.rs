@@ -28,7 +28,6 @@ use rayon::prelude::*;
 
 use crate::args::options::CallGraphSort;
 use crate::diag::{Diagnostic, DiagnosticSink};
-use crate::elf::read::Relocations;
 use crate::elf::read::consts::{SHF_EXCLUDE, STT_SECTION};
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
@@ -120,10 +119,7 @@ pub fn from_objects(refs: &Refs<'_, '_>, diagnostics: &dyn DiagnosticSink) -> Re
             if section.relocs != 0 {
                 let header = object.elf.section_header(section.relocs)?;
                 if let Some(rel) = object.elf.relocation_section(section.relocs, &header)? {
-                    match rel.relocations {
-                        Relocations::Rela(list) => symbols.extend(list.iter().map(|r| r.symbol)),
-                        Relocations::Rel(list) => symbols.extend(list.iter().map(|r| r.symbol)),
-                    }
+                    rel.relocations.for_each(|r| symbols.push(r.symbol));
                 }
             }
             if symbols.is_empty() {
@@ -184,7 +180,7 @@ pub fn from_file(
         if !refs.resolution.is_live(crate::ids::FileId::new(file)) {
             continue;
         }
-        let symbols = object.elf.symbols();
+        let symbols = object.symbols;
         for index in 1..symbols.len() {
             let Some(raw) = symbols.get_raw(index) else {
                 continue;
@@ -525,7 +521,7 @@ pub fn print_symbol_order(refs: &Refs<'_, '_>, order: &[SectionId], path: &Path)
         let Some(object) = refs.files.get(file).and_then(|f| f.object.as_ref()) else {
             continue;
         };
-        let symbols = object.elf.symbols();
+        let symbols = object.symbols;
         for index in 1..symbols.len() {
             let Some(raw) = symbols.get_raw(index) else {
                 continue;

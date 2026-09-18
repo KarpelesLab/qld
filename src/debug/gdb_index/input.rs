@@ -13,7 +13,7 @@ use std::cell::Cell;
 
 use crate::elf::object::ObjectInput;
 use crate::elf::read::consts::SHF_GROUP;
-use crate::elf::read::{Elf64Le, Relocation, Relocations, SectionIndex};
+use crate::elf::read::{AnyRelocations, Relocation, SectionIndex};
 use crate::error::Result;
 
 /// A debug section with its relocations.
@@ -60,7 +60,7 @@ impl Section<'_> {
 enum Relocs<'a> {
     None,
     /// Already sorted by offset in the file (the usual case).
-    Sorted(Relocations<'a, Elf64Le>),
+    Sorted(AnyRelocations<'a>),
     /// Sorted copies.
     Copied(Vec<Relocation>, bool),
 }
@@ -298,7 +298,7 @@ impl<'o, 'a> DebugObject<'o, 'a> {
         let Some(reloc) = section.relocs.get(at).filter(|r| r.offset == offset) else {
             return (raw, None);
         };
-        let symbols = self.object.elf.symbols();
+        let symbols = self.object.symbols;
         let Some(sym) = symbols.get_raw(reloc.symbol as usize) else {
             return (raw, None);
         };

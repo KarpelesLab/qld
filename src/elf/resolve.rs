@@ -403,10 +403,10 @@ fn in_dead_section(files: &[ElfInput<'_>], sections: &Sections, def: &Definition
     let Some(symbol_index) = (def.index as usize).checked_add(object.first_global) else {
         return false;
     };
-    let Some(raw) = object.elf.symbols().get_raw(symbol_index) else {
+    let Some(raw) = object.symbols.get_raw(symbol_index) else {
         return false;
     };
-    match object.elf.symbols().section(symbol_index, &raw) {
+    match object.symbols.section(symbol_index, &raw) {
         Ok(SectionIndex::Section(section)) => !sections.is_live_in(file_index, section),
         _ => false,
     }
@@ -456,7 +456,7 @@ pub fn definition_site(files: &[ElfInput<'_>], def: &Definition) -> String {
         return file.display();
     };
     let index = (def.index as usize).saturating_add(object.first_global);
-    let Ok(symbol) = object.elf.symbols().get(index) else {
+    let Ok(symbol) = object.symbols.get(index) else {
         return file.display();
     };
     match symbol.section {

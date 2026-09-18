@@ -28,7 +28,6 @@
 use rayon::prelude::*;
 
 use crate::diag::{Diagnostic, Location};
-use crate::elf::read::Relocations;
 use crate::elf::read::consts::SHF_ALLOC;
 use crate::ids::SymbolId;
 use crate::symbols::SymbolFlags;
@@ -241,7 +240,8 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
             }
             _ => continue,
         };
-        let Relocations::Rela(relas) = relocations else {
+        let relas = relocations;
+        if !relas.is_rela() {
             result.errors.push(
                 Diagnostic::error(format!(
                     "{}: SHT_REL relocations are not supported for {}",
@@ -251,7 +251,7 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
                 .order(order),
             );
             continue;
-        };
+        }
         let eh_frame = section.kind == SectionKind::EhFrame;
         let mut dyn_section = DynSection {
             section: section_index,
@@ -268,7 +268,7 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
                 if let Some(id) = refs.global_id(file_index, rel.symbol as usize) {
                     refs.symbols.set_flags(id, REF_LIVE);
                 }
-                continue;
+                return;
             }
             let Some(target) = refs.target(file_index, rel.symbol as usize) else {
                 result.errors.push(
@@ -279,7 +279,7 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
                     ))
                     .order(order),
                 );
-                continue;
+                return;
             };
             let flags = target
                 .global
@@ -311,13 +311,13 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
                                 .at(location(refs, file_index, section_index, rel.offset))
                                 .order(order),
                         );
-                        continue;
+                        return;
                     }
                 };
             let class = decision.class;
             skip = class.skip_next;
             if class.kind == Kind::None {
-                continue;
+                return;
             }
             result.uses_got_base |= class.uses_got_base();
             result.tls_ld |= decision.tls_ld;
@@ -358,7 +358,7 @@ fn scan_file(refs: &Refs<'_, '_>, file_index: usize, context: &Context) -> FileS
                         .at(location(refs, file_index, section_index, rel.offset))
                         .order(order),
                 );
-                continue;
+                return;
             }
             match decision.dynamic {
                 Dynamic::None => {}

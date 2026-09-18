@@ -111,16 +111,15 @@ impl<'a> Refs<'_, 'a> {
     #[must_use]
     pub fn target(&self, file: usize, index: usize) -> Option<Target> {
         let object = self.files.get(file)?.object.as_ref()?;
-        let symbols = object.elf.symbols();
-        let raw = symbols.get_raw(index)?;
         if index < object.first_global {
-            let def = local_def(file, index, &raw, symbols)?;
+            let (raw, section) = object.symbols.defined(index)?;
             return Some(Target {
                 global: None,
-                def,
+                def: local_def(file, &raw, section),
                 raw: Some(raw),
             });
         }
+        let raw = object.symbols.get_raw(index)?;
         let id = self.global_id(file, index)?;
         Some(self.global_target(id, raw.binding() == STB_WEAK))
     }
@@ -174,17 +173,13 @@ impl<'a> Refs<'_, 'a> {
                         raw: None,
                     };
                 };
-                let symbols = object.elf.symbols();
                 let Some(index) = (def.index as usize).checked_add(object.first_global) else {
                     return undefined;
                 };
-                let Some(raw) = symbols.get_raw(index) else {
-                    return undefined;
-                };
-                match local_def(file, index, &raw, symbols) {
-                    Some(d) => Target {
+                match object.symbols.defined(index) {
+                    Some((raw, section)) => Target {
                         global: Some(id),
-                        def: d,
+                        def: local_def(file, &raw, section),
                         raw: Some(raw),
                     },
                     None => undefined,
@@ -197,7 +192,7 @@ impl<'a> Refs<'_, 'a> {
     #[must_use]
     pub fn symbol_name(&self, file: usize, symbol: u32) -> Option<String> {
         let object = self.files.get(file)?.object.as_ref()?;
-        let symbol = object.elf.symbols().get(symbol as usize).ok()?;
+        let symbol = object.symbols.get(symbol as usize).ok()?;
         Some(String::from_utf8_lossy(symbol.name).into_owned())
     }
 
@@ -212,13 +207,8 @@ impl<'a> Refs<'_, 'a> {
 }
 
 #[inline(always)]
-fn local_def(
-    file: usize,
-    index: usize,
-    raw: &RawSymbol,
-    symbols: &crate::elf::read::SymbolTable<'_, crate::elf::read::Elf64Le>,
-) -> Option<Def> {
-    Some(match symbols.section_of(index, raw)? {
+fn local_def(file: usize, raw: &RawSymbol, section: SectionIndex) -> Def {
+    match section {
         SectionIndex::Section(section) => Def::Section {
             file,
             section,
@@ -229,5 +219,5 @@ fn local_def(
             weak: raw.binding() == STB_WEAK,
         },
         SectionIndex::Common | SectionIndex::Reserved(_) => Def::Absolute(0),
-    })
+    }
 }
