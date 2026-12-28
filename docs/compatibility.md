@@ -466,7 +466,8 @@ estimated; and without `PHDRS`, code gets segments of its own only where
   GNU ld does, at the option; nothing is printed without one, as by a GNU
   ld configured without a sysroot.
 - **`-r` with `-T`** runs the script for relocatable output, with GNU's rules:
-  COMDAT members never match wildcards, orphans follow the script's sections,
+  section group members (COMDAT or not) never match wildcards, orphans
+  follow the script's sections,
   and `. = ALIGN(n)` pads as GNU does. Without a script, x86-64, i386,
   x32 and 32-bit Arm use GNU's built-in `-r` section order (the `.xr`
   script of the emulation; `-m armelf` and `-m armelfb` take the

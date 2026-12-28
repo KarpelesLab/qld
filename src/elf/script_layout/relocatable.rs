@@ -13,7 +13,8 @@
 //!
 //! [`place`] matches input sections with the final-link matcher, which
 //! knows what a relocatable link differs in: as in GNU ld's
-//! `unique_section_p`, members of COMDAT groups only match `/DISCARD/`, and
+//! `unique_section_p`, members of section groups (COMDAT or not) only
+//! match `/DISCARD/`, and
 //! they get an orphan statement each. The relocatable writer
 //! ([`crate::elf::relocatable`]) groups orphans itself and writes them
 //! after the script's sections in input order, as GNU ld does. [`layout`]

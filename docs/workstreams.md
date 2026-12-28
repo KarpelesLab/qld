@@ -746,10 +746,7 @@ the output needs an Amiga emulator and the user asked not to use one.
 - **W38 (scripts):** `.dynstr` tail merging; GNU's spare `.dynamic` slots
   and tag order; version-definition symbols in `.symtab`; a built-in `-r`
   layout for AArch64, RISC-V, PowerPC64, s390x and LoongArch (the x86
-  family and 32-bit Arm have theirs, `defaults::relocatable_script`); under
-  `-r -T`, members of section groups that are not COMDAT should not match
-  wildcards (`script_layout/relocatable.rs` checks COMDAT membership
-  only). `-r` `.eh_frame` editing is done (`src/elf/relocatable.rs`,
+  family and 32-bit Arm have theirs, `defaults::relocatable_script`). `-r` `.eh_frame` editing is done (`src/elf/relocatable.rs`,
   `EhEdit`).
 - **W37 (AArch64):** done: `$x` for thunks and erratum patches and the
   patches' names (`src/elf/arch/aarch64_mapping.rs`, through the hooks

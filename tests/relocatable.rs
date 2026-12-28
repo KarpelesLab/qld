@@ -707,6 +707,37 @@ fn relocatable_output_keeps_plain_section_groups() {
         section_list(&dir, &suite, "q.o"),
         section_list(&dir, &suite, "g.o")
     );
+    // Under a script no member of a group matches a wildcard, COMDAT or
+    // not: each stays a section of its own, unless `/DISCARD/` takes it.
+    for (name, discard) in [("keep", ""), ("drop", "/DISCARD/ : { *(.text.loc) }")] {
+        let script = format!("{name}.ld");
+        fs::write(
+            dir.join(&script),
+            format!(
+                "SECTIONS {{ .text : {{ *(.text .text.*) }} .data : {{ *(.data .data.*) }} \
+                 {discard} }}\n"
+            ),
+        )
+        .unwrap();
+        let link = ["-r", "-T", script.as_str(), "g1.o", "g2.o", "-o"];
+        qld(&dir, &[&link[..], &["qs.o"]].concat());
+        run_ok(&dir, &suite.ld, &[&link[..], &["gs.o"]].concat());
+        let scripted = readelf(&dir, &suite, &["-g"], "qs.o");
+        assert_eq!(scripted, readelf(&dir, &suite, &["-g"], "gs.o"), "{name}");
+        let expected = if discard.is_empty() { 3 } else { 2 };
+        assert_eq!(
+            scripted.matches("\ngroup section").count(),
+            expected,
+            "{name}: {scripted}"
+        );
+        let list = section_list(&dir, &suite, "qs.o");
+        assert_eq!(list, section_list(&dir, &suite, "gs.o"), "{name}");
+        assert_eq!(
+            list.iter().filter(|s| s.starts_with(".text.a ")).count(),
+            2,
+            "{name}: {list:?}"
+        );
+    }
     // The signature symbols are local symbols of the group sections.
     let symbols = readelf(&dir, &suite, &["-sW"], "q.o");
     assert_eq!(

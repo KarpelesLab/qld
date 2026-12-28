@@ -448,8 +448,8 @@ struct Orphan<'a> {
     /// A linker-generated section that may turn out empty: it gets a
     /// statement but does not steer later orphans.
     tentative: bool,
-    /// A COMDAT group member of a relocatable link: always a statement of
-    /// its own (GNU ld's `SPECIAL` constraint).
+    /// A section group member of a relocatable link: always a statement
+    /// of its own (GNU ld's `SPECIAL` constraint).
     special: bool,
     what: OrphanWhat,
     /// The input file, for `--orphan-handling` messages (`None` for
@@ -917,6 +917,12 @@ impl<'a> Placer<'_, 'a> {
     }
 }
 
+/// Whether `section` is a member of a section group: a COMDAT group the
+/// reader recorded, or any other, whose members carry `SHF_GROUP`.
+fn in_group(section: &crate::elf::object::InputSection<'_>) -> bool {
+    section.group != 0 || section.header.sh_flags & SHF_GROUP != 0
+}
+
 fn hold_flags(hold: Hold, flags: u32) -> u32 {
     match hold {
         Hold::Rel | Hold::NonAlloc => hold.flags(),
@@ -1114,9 +1120,10 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                         continue;
                     }
                     let header = &section.header;
-                    // In a relocatable link, COMDAT group members only match
-                    // `/DISCARD/` (GNU ld's `unique_section_p`).
-                    let unique = relocatable && section.group != 0;
+                    // In a relocatable link, the members of a section group,
+                    // COMDAT or not, only match `/DISCARD/` (GNU ld's
+                    // `unique_section_p`).
+                    let unique = relocatable && in_group(section);
                     let found = if unique {
                         descs.iter().find(|d| {
                             discard_output(d.output)
@@ -1370,7 +1377,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                 ),
                 align: section.header.sh_addralign.max(1),
                 tentative: false,
-                special: relocatable && section.group != 0,
+                special: relocatable && in_group(section),
                 what: OrphanWhat::Section(id),
                 file: Some(file_index),
             });
