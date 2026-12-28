@@ -801,20 +801,53 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
 
 ## PowerPC64 BE (ELFv1)
 
-- **Static output only.** Dynamic output needs ELFv1's `.plt` of function
-  descriptors, which qld does not build yet; `-shared`, PIE and an
-  executable that links a shared object are refused with a clear error
-  rather than written wrong.
-- Static IFUNCs use `R_PPC64_IRELATIVE` against a `.got.plt` word with a
-  seven-instruction stub; GNU ld uses `R_PPC64_JMP_IREL` against a `.iplt`
-  entry that is itself the descriptor. glibc's static startup accepts both.
-  Taking an IFUNC's address is reported as unimplemented.
-- `--gc-sections` does not split `.opd`, so a descriptor keeps its function
-  alive; GNU ld's `ppc64_elf_edit_opd` drops unreferenced ones.
-- `.gnu.attributes`: qld keeps the first input's section, where GNU ld
-  merges the tag values, so a hard-float and soft-float mix is not
-  diagnosed. (qld used to concatenate them, which produced a section
-  `readelf` refused to parse; that affected PowerPC64 LE too.)
+- **Dynamic output** follows the ELFv1 ABI and glibc's `dl-machine.h`, with
+  qld's section names: the array of function descriptors the dynamic
+  linker fills (`DT_PLTGOT`, `R_PPC64_JMP_SLOT`; GNU ld's `.plt`) is
+  `.got.plt`, three words a slot after the three reserved for the dynamic
+  linker; the lazy resolution code (GNU ld's `.glink`, `DT_PPC64_GLINK`) is
+  `.plt`; and the call stubs GNU ld puts in stub sections inside `.text`
+  are `.plt.sec`. `.got.plt` is `SHT_PROGBITS` zeros where GNU ld's `.plt`
+  is `SHT_NOBITS`, and is present (with `DT_PLTGOT`) in every dynamic
+  output, with or without PLT entries.
+- Call stubs are always GNU ld's thread-safe form (the one that compares
+  the entry point with zero is not needed: `xor r2,r12,r12; add r11,r11,r2`
+  orders the loads), always with the `addis`, 32 bytes; GNU ld drops the
+  `addis` when the PLT is within 32 KiB of the TOC pointer and the
+  thread-safe part when it finds no use of threads. They never load the static
+  chain (`r11`), as GNU ld's do not by default (`--no-plt-static-chain`).
+- There are no canonical PLT entries: a function's address is the address
+  of its descriptor, so a pointer to a function of a shared library is an
+  `R_PPC64_ADDR64` dynamic relocation against the symbol. In read-only
+  data or non-PIC code of an executable that is an error asking for
+  `-fPIC`/`-fPIE`; GNU ld copy-relocates the descriptor into `.dynbss`
+  with a warning.
+- An IFUNC's PLT entry is filled by `R_PPC64_JMP_IREL`, as GNU ld's
+  `.iplt` entries are (in `.rela.plt` of a static executable, in
+  `.rela.dyn` of a dynamic one), and has an unused lazy entry in `.plt`.
+  The address of an IFUNC is the address of that entry, a descriptor
+  filled before any code runs; GNU ld resolves an address taken in data
+  with an `R_PPC64_IRELATIVE` on the word instead, so the two give
+  different (equally callable) pointers, the same one throughout a
+  module.
+- `--gc-sections` does not take liveness from `.opd`, which holds the
+  descriptors of all of an object's functions: a reference to a descriptor
+  keeps the function it is for. The descriptor of a collected function
+  stays in `.opd` as three zero words, without relocations or a symbol;
+  GNU ld's `ppc64_elf_edit_opd` removes it. A reference that names no
+  one descriptor (into the middle of one, or from `.eh_frame`, whose
+  edges are kept by section) keeps every function that `.opd` describes.
+- `.gnu.attributes` is merged as GNU ld merges it for
+  `Tag_GNU_Power_ABI_FP` (PowerPC64 LE too): the float ABI and the
+  `long double` format each come from the first object stating one, and
+  hard with soft float, 64-bit with 128-bit and IBM with IEEE
+  `long double` are errors with GNU ld's messages. For
+  `Tag_GNU_Power_ABI_Vector` a specific ABI replaces "generic"; for every
+  other tag the first value stated is kept without a diagnostic. Only the
+  `gnu` vendor's file attributes are kept. `-r` merges without
+  diagnosing.
+- The register save and restore routines are provided as for PowerPC64 LE
+  (below): the same code, as code symbols without function descriptors.
 
 ## RISC-V 32
 

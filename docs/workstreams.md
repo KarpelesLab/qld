@@ -699,18 +699,25 @@ the output needs an Amiga emulator and the user asked not to use one.
   `--execute-only` (AArch64 segment splitting), `--no-define-common`,
   `--no-fortran-common`.
 
-- **W48 (PowerPC64 BE):** dynamic ELFv1 output is the big one — `DT_PLTGOT`
-  names a `.plt` of 24-byte descriptors the dynamic linker fills, with
-  `.glink` holding the code, which does not fit qld's "code in `.plt`,
-  words in `.got.plt`" model and needs `synth.rs`/`rules.rs`/`layout.rs`
-  rather than an arch hook. Then `.opd` splitting for `--gc-sections`,
-  IFUNC addresses, and `.gnu.attributes` merging.
-- **`.toc` folded into `.got`** is done for PowerPC64 LE (W52) and still
-  open for BE (`rules.rs`).
+- **W48 (PowerPC64 BE):** dynamic ELFv1 output is in: `DT_PLTGOT` names
+  the `.got.plt` part, whose slots are 24-byte descriptors there
+  (`Arch::got_plt_slot_words`), the `.plt` part is the ABI's `.glink` and
+  `.plt.sec` holds the call stubs; an IFUNC's PLT entry is filled by
+  `R_PPC64_JMP_IREL`, so its address can be taken. `--gc-sections` follows
+  references to descriptors (`ppc64_elfv1::descriptor_edges`) and zeroes
+  dead ones, `.gnu.attributes` is merged (`arch/ppc64_attributes.rs`, both
+  byte orders), the save/restore routines are provided, and `.toc` is part
+  of `.got` as for LE. Still open: no ELFv1 GNU ld, GCC or qemu was at hand,
+  so the dynamic output was checked against the ABI and glibc's
+  `dl-machine.h` by structure (`tests/ppc64be.rs`), not run; the
+  `ppc64-hello-dynamic-c`, `ppc64-shared-lib-exe` and `ppc64-ifunc`
+  fixtures and `dynamic_output_matches_gnu_ld` run in CI's `ppc64be` job
+  and are the first thing to look at there. Dead `.opd` entries are zeroed,
+  not removed.
 
 - **W52/W59 (PowerPC64 LE):** still open: inline PLT
   (`PLTSEQ`/`PLTCALL`/`PLT16_*`, needs `powerpc64le-*-ld` as the oracle),
-  multi-TOC; the save/restore routines for ELFv1 BE.
+  multi-TOC.
 
 - **W44 (RV32):** 
   `tests/riscv32.rs` duplicates ~600 lines of the RV64 symbolizer.

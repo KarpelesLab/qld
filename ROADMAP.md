@@ -29,11 +29,10 @@ parts of M4, M5 and M9.
   been run under qemu yet.
 - **PowerPC64 LE:** inline PLT sequences (`-fno-plt`/`-mlongcall`:
   `PLTSEQ`/`PLTCALL`/`PLT16_*`; GNU ld is the only oracle), multi-TOC.
-- **PowerPC64 BE (ELFv1):** dynamic output (ELFv1's `.plt` of descriptors
-  with the code in `.glink`; refused with a clear error today), `.opd`
-  splitting for `--gc-sections`, taking an IFUNC's address,
-  `.gnu.attributes` merging, `.toc` folded into `.got`, the save/restore
-  routines.
+- **PowerPC64 BE (ELFv1):** running the dynamic output under qemu and
+  comparing it with `powerpc64-linux-gnu-ld` (CI's `ppc64be` job does; no
+  ELFv1 toolchain was at hand when it was written), removing dead `.opd`
+  entries rather than zeroing them.
 - **s390x:** with GNU `as` objects, a shared object linked from `-r`
   output places some data four bytes away from a direct link's (seen in
   CI; `tests/s390x.rs` compares the code without those addresses).
