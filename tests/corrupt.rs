@@ -340,16 +340,11 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
 // ---------------------------------------------------------------------------
 
 fn target(arch: Architecture, format: BinaryFormat, os: OperatingSystem) -> Target {
-    Target {
-        arch,
-        os,
-        format,
-        endian: Endianness::Little,
-        pointer_width: match arch {
-            Architecture::X86 | Architecture::Arm => PointerWidth::Bits32,
-            _ => PointerWidth::Bits64,
-        },
-    }
+    let pointer_width = match arch {
+        Architecture::X86 | Architecture::Arm => PointerWidth::Bits32,
+        _ => PointerWidth::Bits64,
+    };
+    Target::new(format, arch, Endianness::Little, pointer_width, os)
 }
 
 /// Links `inputs` in memory, writing nothing and printing nothing.

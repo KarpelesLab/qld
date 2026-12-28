@@ -89,13 +89,13 @@ fn lld() -> Option<String> {
 
 /// GNU ld's `arm64pe` target.
 fn arm64_target() -> Target {
-    Target {
-        arch: Architecture::Aarch64,
-        os: OperatingSystem::Windows,
-        format: BinaryFormat::Pe,
-        endian: Endianness::Little,
-        pointer_width: PointerWidth::Bits64,
-    }
+    Target::new(
+        BinaryFormat::Pe,
+        Architecture::Aarch64,
+        Endianness::Little,
+        PointerWidth::Bits64,
+        OperatingSystem::Windows,
+    )
 }
 
 /// An ARM64 COFF object whose only content is `size` bytes of zeros in

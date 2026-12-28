@@ -168,13 +168,13 @@ fn split_words(line: &str) -> Vec<String> {
 
 /// The PE target qld links for.
 fn pe_target() -> Target {
-    Target {
-        arch: Architecture::X86_64,
-        os: OperatingSystem::Windows,
-        format: BinaryFormat::Pe,
-        endian: Endianness::Little,
-        pointer_width: PointerWidth::Bits64,
-    }
+    Target::new(
+        BinaryFormat::Pe,
+        Architecture::X86_64,
+        Endianness::Little,
+        PointerWidth::Bits64,
+        OperatingSystem::Windows,
+    )
 }
 
 /// Parses `argv` — the whole MinGW link line, PE options included — into
@@ -2077,13 +2077,13 @@ fn i386_gcc() -> Option<String> {
 
 /// GNU ld's `i386pe` target.
 fn i386_target() -> Target {
-    Target {
-        arch: Architecture::X86,
-        os: OperatingSystem::Windows,
-        format: BinaryFormat::Pe,
-        endian: Endianness::Little,
-        pointer_width: PointerWidth::Bits32,
-    }
+    Target::new(
+        BinaryFormat::Pe,
+        Architecture::X86,
+        Endianness::Little,
+        PointerWidth::Bits32,
+        OperatingSystem::Windows,
+    )
 }
 
 /// A prebuilt fixture from `tests/data/coff_link`.

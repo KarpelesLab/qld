@@ -432,13 +432,13 @@ fn hunk_target_links_through_the_library() {
     options.kind = OutputKind::StaticExecutable;
     options.threads = Some(2);
     options.output = Some(out.clone());
-    options.target = Some(Target {
-        format: BinaryFormat::Hunk,
-        arch: Architecture::M68k,
-        endian: Endianness::Big,
-        pointer_width: PointerWidth::Bits32,
-        os: OperatingSystem::None,
-    });
+    options.target = Some(Target::new(
+        BinaryFormat::Hunk,
+        Architecture::M68k,
+        Endianness::Big,
+        PointerWidth::Bits32,
+        OperatingSystem::None,
+    ));
     for object in ["main.o", "helper.o"] {
         options.push_input(InputKind::File(dir.join(object)), InputAttrs::default());
     }
