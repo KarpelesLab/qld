@@ -30,8 +30,8 @@
 //! ([`write_glink_header`], [`write_glink_entry`]); and the `.plt.sec`
 //! part holds the call stubs ([`write_call_stub`]) that `bl`s to
 //! preemptible functions reach. `DT_PPC64_GLINK` points 32 bytes before
-//! the first lazy entry, and `DT_PPC64_OPD`/`DT_PPC64_OPDSZ` describe
-//! `.opd`. In position-independent output a descriptor's two words get
+//! the first lazy entry; `DT_PPC64_OPD`/`DT_PPC64_OPDSZ` are not written,
+//! as GNU ld does not. In position-independent output a descriptor's two words get
 //! `R_PPC64_RELATIVE` relocations like any other address.
 //!
 //! The address of a function of a shared library is the address of its

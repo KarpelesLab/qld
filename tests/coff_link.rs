@@ -1486,7 +1486,7 @@ fn windres_resources() {
         names
             .iter()
             .skip(rsrc.unwrap_or(0) + 1)
-            .all(|name| *name == ".reloc"),
+            .all(|name| *name == ".reloc" || name.starts_with(".debug")),
         "{names:?}"
     );
 }

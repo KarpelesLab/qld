@@ -933,8 +933,8 @@ fn shared_objects_call_through_the_plt() {
 
 /// In position-independent output a function descriptor is relocated by
 /// the dynamic linker: `R_PPC64_RELATIVE` on the entry point and on the TOC
-/// pointer. `DT_PPC64_OPD` and `DT_PPC64_OPDSZ` say where the descriptors
-/// are, and a pointer to a preemptible function is bound by name.
+/// pointer. There is no `DT_PPC64_OPD` or `DT_PPC64_OPDSZ` (GNU ld writes
+/// neither), and a pointer to a preemptible function is bound by name.
 #[test]
 fn descriptors_are_relocated_in_pic_output() {
     let tools = require!();
@@ -947,8 +947,8 @@ fn descriptors_are_relocated_in_pic_output() {
     let image = elf::Elf::read(&dir.join("lib.so"));
     let opd = image.section(".opd");
     let text = image.section(".text");
-    assert_eq!(image.dynamic(DT_PPC64_OPD), Some(opd.addr));
-    assert_eq!(image.dynamic(DT_PPC64_OPDSZ), Some(opd.size));
+    assert_eq!(image.dynamic(DT_PPC64_OPD), None);
+    assert_eq!(image.dynamic(DT_PPC64_OPDSZ), None);
     let relocs = image.relocs(".rela.dyn");
     let relative = |at: u64| {
         relocs
@@ -1655,9 +1655,8 @@ fn dynamic_output_matches_gnu_ld() {
         // index 0, `li r0, 0`.
         let glink = image.dynamic(DT_PPC64_GLINK).expect("DT_PPC64_GLINK");
         assert_eq!(image.insn(glink + 32), 0x3800_0000);
-        let opd = image.section(".opd");
-        assert_eq!(image.dynamic(DT_PPC64_OPD), Some(opd.addr));
-        assert_eq!(image.dynamic(DT_PPC64_OPDSZ), Some(opd.size));
+        assert_eq!(image.dynamic(DT_PPC64_OPD), None);
+        assert_eq!(image.dynamic(DT_PPC64_OPDSZ), None);
     }
     let relative = |image: &elf::Elf| {
         let opd = image.section(".opd");

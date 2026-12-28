@@ -2125,7 +2125,8 @@ fn relocatable_variants() {
             );
             let symbol = symbols(&bytes)
                 .into_iter()
-                .find(|s| s.name == "_hidden_answer")
+                // not the debug map's N_FUN entry of the same name
+                .find(|s| s.name == "_hidden_answer" && s.n_type & 0xe0 == 0)
                 .expect("_hidden_answer");
             // N_PEXT | N_EXT when kept, a plain local otherwise.
             assert_eq!(

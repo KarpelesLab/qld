@@ -668,7 +668,12 @@ fn verbose_frame_is_gnu_ld_s() {
     assert!(text.ends_with(&expected_tail), "{text}");
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) && tool("ld.bfd").is_some() {
         let gnu = run_ok(&dir, "ld.bfd", &["-T", "mine.ld", "--verbose"]);
-        assert!(gnu.ends_with(&expected_tail), "{gnu}");
+        // GNU ld before 2.43 does not name the script on that line.
+        let unnamed = expected_tail.replacen(" mine.ld", "", 1);
+        assert!(
+            gnu.ends_with(&expected_tail) || gnu.ends_with(&unnamed),
+            "{gnu}"
+        );
     }
     // With --print-output-format: the script, then the format.
     let (text, ok) = printed(&qld(
