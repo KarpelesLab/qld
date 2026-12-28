@@ -53,7 +53,7 @@ exports:
                        _getenv, _gethostname, _killpg, _mach_error_string,
                        _mach_wait_until, _memcmp, _memcpy, _memmove, _memset,
                        _mkfifo, _nanosleep, _opendir, _opendir$INODE64, _pause,
-                       _printf, _putchar, _puts, _readdir_r,
+                       _printf, _putchar, _puts, _readdir, _readdir$INODE64, _readdir_r,
                        _readdir_r$INODE64, _realpath$DARWIN_EXTSN, _setenv,
                        _sigaddset, _sigemptyset, _signal, _snprintf, _sprintf,
                        _strcmp, _strcpy, _strerror_r, _strlen, _strncmp,
