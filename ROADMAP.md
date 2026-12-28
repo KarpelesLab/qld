@@ -24,10 +24,7 @@ parts of M4, M5 and M9.
 - **AArch64:** `$x` and `__CortexA53843419_*` symbols for erratum patches;
   an input section longer than a branch's reach; check
   `DT_AARCH64_VARIANT_PCS`.
-- **RISC-V:** `DT_RISCV_VARIANT_CC`; `PT_RISCV_ATTRIBUTES` under linker
-  scripts; `.sbss` next to `.sdata` for `--relax-gp`; `__rela_iplt_end`
-  takes the following section's index at a boundary; no riscv32 host case
-  in `target.rs::default_target()`.
+- **RISC-V:** no riscv32 host case in `src/elf/target.rs::default_target()`.
 - **ARM (32-bit):** BE8 (big-endian ELF32 exists now), GNU TLS descriptors,
   group relocations past G0.
 - **PowerPC64 LE:** inline PLT sequences (`-fno-plt`/`-mlongcall`:

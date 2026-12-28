@@ -712,8 +712,8 @@ the output needs an Amiga emulator and the user asked not to use one.
   multi-TOC; the save/restore routines for ELFv1 BE.
 
 - **W44 (RV32):** 
-  `target.rs::default_target()` has no riscv32 host case;
-  `__rela_iplt_end` takes the following section's index at a boundary;
+  `src/elf/target.rs::default_target()` has no riscv32 host case (it
+  needs a `target_arch = "riscv32"` arm beside the riscv64 one);
   `tests/riscv32.rs` duplicates ~600 lines of the RV64 symbolizer.
 
 - **W32/W52 (LoongArch64):** open: move the `R_LARCH_*` constants to
@@ -741,10 +741,12 @@ the output needs an Amiga emulator and the user asked not to use one.
   method name has no selector reference; fold it into the selector-stub
   attempt. arm64_32 later.
 - **W30 (RISC-V):** remove the +1.7% x86-64 instruction cost (in progress);
-  reuse the previous layout between relaxation passes; `.sbss` next to
-  `.sdata` for `--relax-gp`; `PT_RISCV_ATTRIBUTES` under scripts;
-  `DT_RISCV_VARIANT_CC`. LoongArch shrinking can now plug into
-  `src/elf/arch/shrink.rs`.
+  reuse the previous layout between relaxation passes. Done: `.sbss`
+  next to `.sdata` (`rules::RISCV_RULES`), `PT_RISCV_ATTRIBUTES` under
+  scripts, `DT_RISCV_VARIANT_CC`, and end symbols (`__rela_iplt_end`,
+  `__init_array_end`, …) keeping their own section index
+  (`defined::linker_shndx`, all architectures). LoongArch shrinking can
+  now plug into `src/elf/arch/shrink.rs`.
 - **W33 (PE):** a BRANCH26 thunk test past ±128 MB; GNU's automatic DLL image
   base; `__nm_` symbols in qld-written import libraries; export hints;
   `--oformat pe-i386` without `-m` still selects ELF; import libraries and

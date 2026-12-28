@@ -544,6 +544,17 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   unless `--relax-gp` is given; GNU ld does it by default.
 - **`__global_pointer$`** is lld's: `.sdata` + 0x800, or the image base +
   0x800.
+- **Small data:** `.sdata` and `.sbss` are adjacent, between `.data1` and
+  `.bss`, as in GNU ld and lld. `.srodata` stays a read-only section of
+  its own, as in lld; GNU ld's script folds it into `.sdata`.
+- **`DT_RISCV_VARIANT_CC`** is written when a symbol with a lazy PLT entry
+  is marked `STO_RISCV_VARIANT_CC`, and `.dynsym` keeps the mark, as in
+  both. A symbol counts as marked when its definition or any object's
+  reference to it is.
+- **`PT_RISCV_ATTRIBUTES`** is also written under a linker script without
+  `PHDRS`, with its memory size equal to its file size, as lld writes it
+  (GNU ld leaves the memory size 0). With `PHDRS`, the script's segments
+  are all there are, as in GNU ld; lld adds the segment anyway.
 - **Output bytes:**
   - code gaps are zero-filled;
   - `.got[0]` does not hold `_DYNAMIC`.

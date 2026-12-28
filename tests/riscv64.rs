@@ -730,6 +730,19 @@ fn section_bytes(tools: &Tools, dir: &Path, file: &str, name: &str) -> Vec<u8> {
     image.data[s.offset as usize..(s.offset + s.size) as usize].to_vec()
 }
 
+/// The section names of `file`, in section header order.
+fn section_names(tools: &Tools, dir: &Path, file: &str) -> Vec<String> {
+    run_ok(dir, &tools.readelf, &["-SW", file])
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix('[')?;
+            let (index, rest) = rest.split_once(']')?;
+            index.trim().parse::<u32>().ok()?;
+            rest.split_whitespace().next().map(str::to_string)
+        })
+        .collect()
+}
+
 const MAIN_C: &str = r#"
 extern int far_func(int);
 extern int near_func(int);
@@ -1345,15 +1358,35 @@ fn global_pointer_relaxation_matches_lld() {
     }
     // With `--relax-gp`, `lui` + `%lo` pairs of data within 2 KiB of
     // `__global_pointer$` become `gp`-relative accesses to the same
-    // variables. Which variables are that close depends on where each
-    // linker puts `.sbss`, so the relaxed code is checked against the
-    // unrelaxed one rather than against lld's.
-    let (_, ours) = link_both(
+    // variables. `.sbss` follows `.sdata` in both linkers (and in GNU
+    // ld), ahead of the 4 KiB of `.bss`, so both reach the same variables.
+    let (lld, ours) = link_both(
         tools,
         &dir,
         "relax-gp",
         &["-static", "--relax-gp", "small.o"],
     );
+    assert_same(tools, &dir, &lld, &ours);
+    for file in [&lld, &ours] {
+        let names = section_names(tools, &dir, file);
+        let at = |name: &str| {
+            names
+                .iter()
+                .position(|n| n == name)
+                .unwrap_or_else(|| panic!("{file} has no {name}: {names:?}"))
+        };
+        assert_eq!(at(".sbss"), at(".sdata") + 1, "{file}: {names:?}");
+        assert!(at(".sbss") < at(".bss"), "{file}: {names:?}");
+    }
+    // The `.sbss` variables are addressed from `gp`: no `lui` is left for
+    // them, which was not so with `.bss` between the two.
+    let code = listing(tools, &dir, &ours);
+    for line in code.lines().filter(|l| l.starts_with("  lui ")) {
+        assert!(
+            !line.contains("hidden_total") && !line.contains("small_array"),
+            "{line}\n{code}"
+        );
+    }
     let without_lui = |file: &str| {
         listing(tools, &dir, file)
             .lines()
@@ -1417,4 +1450,259 @@ fn section_symbol_offsets_follow_relaxation() {
     assert_eq!(word("by_section"), word("by_name"));
     let code = listing(tools, &dir, ours);
     assert!(code.contains("jal ra callee"), "{code}");
+}
+
+/// A library whose function has a non-standard calling convention.
+const VARIANT_LIB_S: &str = r#"
+    .text
+    .globl vfunc
+    .type vfunc,@function
+    .variant_cc vfunc
+vfunc:
+    ret
+    .size vfunc, .-vfunc
+    .globl plain
+    .type plain,@function
+plain:
+    ret
+    .size plain, .-plain
+"#;
+
+/// A caller of it: the assembler marks the reference as well.
+const VARIANT_CALL_S: &str = r#"
+    .text
+    .globl _start
+    .type _start,@function
+    .variant_cc vfunc
+_start:
+    call vfunc@plt
+    call plain@plt
+    ret
+    .size _start, .-_start
+"#;
+
+/// A caller of standard functions only.
+const PLAIN_CALL_S: &str = r#"
+    .text
+    .globl _start
+    .type _start,@function
+_start:
+    call plain@plt
+    ret
+    .size _start, .-_start
+"#;
+
+/// The `.dynsym` line of `name`.
+fn dynsym_line(tools: &Tools, dir: &Path, file: &str, name: &str) -> String {
+    run_ok(dir, &tools.readelf, &["--dyn-syms", "-W", file])
+        .lines()
+        .find(|l| l.split_whitespace().last() == Some(name))
+        .unwrap_or_else(|| panic!("{file} has no dynamic symbol {name}"))
+        .to_string()
+}
+
+/// `DT_RISCV_VARIANT_CC` is written when a symbol with a lazy PLT entry is
+/// marked `STO_RISCV_VARIANT_CC`, and the mark stays in `.dynsym`, where
+/// the dynamic linker reads it: such a function must be bound at load
+/// time.
+#[test]
+fn variant_cc_is_announced() {
+    let tools = require!();
+    let dir = scratch("variant-cc");
+    compile(tools, &dir, "lib.s", VARIANT_LIB_S, "lib.o", &["-fPIC"]);
+    compile(tools, &dir, "call.s", VARIANT_CALL_S, "call.o", &["-fPIC"]);
+    compile(tools, &dir, "plain.s", PLAIN_CALL_S, "plain.o", &["-fPIC"]);
+    let has_tag =
+        |file: &str| run_ok(&dir, &tools.readelf, &["-dW", file]).contains("RISCV_VARIANT_CC");
+    let marked =
+        |file: &str, name: &str| dynsym_line(tools, &dir, file, name).contains("VARIANT_CC");
+    let both = |name: &str, args: &[&str]| {
+        let (lld, ours) = link_both(tools, &dir, name, args);
+        [lld, ours]
+    };
+
+    // The library only defines the function: the mark, and no tag.
+    let lib = both("libv", &["-shared", "-soname=libv.so", "lib.o"]);
+    for file in &lib {
+        assert!(marked(file, "vfunc"), "{file}");
+        assert!(!marked(file, "plain"), "{file}");
+        assert!(!has_tag(file), "{file}");
+    }
+    let lib = lib[0].as_str();
+
+    // An executable calling it through the PLT; the definition is the
+    // library's.
+    for file in both("exe", &["-pie", "call.o", lib]) {
+        assert!(has_tag(&file), "{file}");
+        assert!(marked(&file, "vfunc"), "{file}");
+        assert!(!marked(&file, "plain"), "{file}");
+    }
+    // The same with nothing defining it: the reference alone is marked.
+    for file in both("undef", &["-shared", "call.o"]) {
+        assert!(has_tag(&file), "{file}");
+        assert!(marked(&file, "vfunc"), "{file}");
+    }
+    // A library calling its own preemptible function.
+    for file in both("own", &["-shared", "call.o", "lib.o"]) {
+        assert!(has_tag(&file), "{file}");
+        assert!(marked(&file, "vfunc"), "{file}");
+    }
+    // Bound locally, there is no PLT entry and no tag.
+    for file in both("symbolic", &["-shared", "-Bsymbolic", "call.o", "lib.o"]) {
+        assert!(!has_tag(&file), "{file}");
+    }
+    // Standard functions only.
+    for file in both("plain", &["-pie", "plain.o", lib]) {
+        assert!(!has_tag(&file), "{file}");
+        assert!(!marked(&file, "plain"), "{file}");
+    }
+}
+
+/// One program header line of `readelf -lW`: offset, file and memory size.
+fn attributes_segment(tools: &Tools, dir: &Path, file: &str) -> Option<(u64, u64, u64)> {
+    run_ok(dir, &tools.readelf, &["-lW", file])
+        .lines()
+        .find_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [kind, offset, _vaddr, _paddr, filesz, memsz, ..] = fields.as_slice() else {
+                return None;
+            };
+            // `ATTRIBUTES` (llvm-readelf) or `RISCV_ATTRIBUT` (binutils).
+            if !kind.contains("ATTRIBUT") {
+                return None;
+            }
+            Some((hex(offset)?, hex(filesz)?, hex(memsz)?))
+        })
+}
+
+/// Under a linker script without `PHDRS`, `PT_RISCV_ATTRIBUTES` covers
+/// `.riscv.attributes` as it does in the default layout; with `PHDRS`,
+/// the script's segments are all there are.
+#[test]
+fn attributes_segment_under_a_script() {
+    let tools = require!();
+    let dir = scratch("attributes-script");
+    compile(
+        tools,
+        &dir,
+        "a.c",
+        "int v = 1;\nint z;\nvoid _start(void) { for (;;) z += v; }\n",
+        "a.o",
+        &[],
+    );
+    fs::write(
+        dir.join("plain.ld"),
+        "SECTIONS {\n  . = 0x10000 + SIZEOF_HEADERS;\n  .text : { *(.text*) }\n  \
+         . = ALIGN(0x1000);\n  .data : { *(.data*) *(.sdata*) }\n  \
+         .bss : { *(.sbss*) *(.bss*) }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("phdrs.ld"),
+        "PHDRS { all PT_LOAD FILEHDR PHDRS; }\nSECTIONS {\n  . = 0x10000 + SIZEOF_HEADERS;\n  \
+         .text : { *(.text*) } :all\n  .data : { *(.data*) *(.sdata*) }\n  \
+         .bss : { *(.sbss*) *(.bss*) }\n}\n",
+    )
+    .unwrap();
+    let section = |file: &str| {
+        let image = Image::load(tools, &dir, file);
+        let s = image
+            .sections
+            .iter()
+            .find(|s| s.name == ".riscv.attributes")
+            .unwrap_or_else(|| panic!("{file} has no .riscv.attributes"));
+        (s.offset, s.size)
+    };
+    let (lld, ours) = link_both(tools, &dir, "plain", &["-static", "-T", "plain.ld", "a.o"]);
+    for file in [&lld, &ours] {
+        let (offset, size) = section(file);
+        assert_ne!(size, 0, "{file}");
+        assert_eq!(
+            attributes_segment(tools, &dir, file),
+            Some((offset, size, size)),
+            "{file}"
+        );
+    }
+    // The same segment as without the script.
+    let (_, default) = link_both(tools, &dir, "default", &["-static", "a.o"]);
+    let (offset, size) = section(&default);
+    assert_eq!(
+        attributes_segment(tools, &dir, &default),
+        Some((offset, size, size))
+    );
+    // (lld adds the segment to the script's; GNU ld does not.)
+    let (_, ours) = link_both(tools, &dir, "phdrs", &["-static", "-T", "phdrs.ld", "a.o"]);
+    assert_eq!(attributes_segment(tools, &dir, &ours), None);
+    let headers = run_ok(&dir, &tools.readelf, &["-lW", &ours]);
+    assert!(headers.contains("There are 1 program headers"), "{headers}");
+}
+
+const IPLT_C: &str = r#"
+static int one(void) { return 1; }
+static int two(void) { return 2; }
+volatile int which;
+/* Not a constant, or the compiler calls the result directly. */
+static void *pick(void) { return which ? two : one; }
+int chosen(void) __attribute__((ifunc("pick")));
+/* Two, so that the 24-byte relocations end on `.plt`'s 16-byte alignment. */
+int other(void) __attribute__((ifunc("pick")));
+__attribute__((section(".init_array"), used)) static void *const first = (void *)one;
+__attribute__((section(".fini_array"), used)) static void *const last = (void *)one;
+extern const char __rela_iplt_start[], __rela_iplt_end[];
+extern const char __init_array_start[], __init_array_end[];
+long _start(void) {
+  return (__rela_iplt_end - __rela_iplt_start) + (__init_array_end - __init_array_start)
+      + chosen() + other();
+}
+"#;
+
+/// A symbol that ends a section belongs to it, not to the section that
+/// starts at the same address: `__rela_iplt_end` to `.rela.plt` (or
+/// wherever the linker keeps `IRELATIVE` relocations) and
+/// `__init_array_end` to `.init_array`, as in GNU ld and lld.
+#[test]
+fn end_symbols_keep_their_section() {
+    let tools = require!();
+    let dir = scratch("end-symbols");
+    compile(tools, &dir, "iplt.c", IPLT_C, "iplt.o", &["-fno-pic"]);
+    let (lld, ours) = link_both(tools, &dir, "iplt", &["-static", "iplt.o"]);
+    // `name` → (value, the name of its section).
+    let symbol = |file: &str, name: &str| {
+        let names = section_names(tools, &dir, file);
+        let line = run_ok(&dir, &tools.readelf, &["-sW", file])
+            .lines()
+            .find(|l| l.split_whitespace().last() == Some(name))
+            .unwrap_or_else(|| panic!("{file} has no {name}"))
+            .to_string();
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let value = hex(fields[1]).unwrap();
+        let index: usize = fields[6]
+            .parse()
+            .unwrap_or_else(|_| panic!("{file}: {name} has no section: {line}"));
+        (value, names[index].clone())
+    };
+    for file in [&lld, &ours] {
+        let image = Image::load(tools, &dir, file);
+        for (start, end) in [
+            ("__rela_iplt_start", "__rela_iplt_end"),
+            ("__init_array_start", "__init_array_end"),
+        ] {
+            let (from, holder) = symbol(file, start);
+            let (to, end_holder) = symbol(file, end);
+            assert!(to > from, "{file}: {start}..{end} is empty");
+            assert_eq!(end_holder, holder, "{file}: {end}");
+            let s = image.sections.iter().find(|s| s.name == holder).unwrap();
+            assert_eq!((from, to), (s.addr, s.addr + s.size), "{file}: {holder}");
+        }
+    }
+    // In qld's layout another section starts right where each one ends,
+    // which is what used to claim the symbol.
+    let image = Image::load(tools, &dir, &ours);
+    for end in ["__rela_iplt_end", "__init_array_end"] {
+        let (to, _) = symbol(&ours, end);
+        assert!(
+            image.sections.iter().any(|s| s.addr == to && s.size != 0),
+            "nothing starts at {end}"
+        );
+    }
 }
