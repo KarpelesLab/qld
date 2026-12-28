@@ -1720,7 +1720,13 @@ fn big_endian_output_matches_gnu_ld() {
         gnu_args.extend_from_slice(&common);
         gnu_args.extend_from_slice(&["-o", &gnu_out]);
         run_ok(dir.as_path(), &linker, &gnu_args);
-        let mut our_args = vec!["-m", "armelfb_linux_eabi", "--threads=2"];
+        // BE32 as `gcc -mbig-endian` asks for it: `-EB` with the
+        // little-endian emulation's name.
+        let mut our_args = if be8 {
+            vec!["-m", "armelfb_linux_eabi", "--threads=2"]
+        } else {
+            vec!["-EB", "-m", "armelf_linux_eabi", "--threads=2"]
+        };
         our_args.extend_from_slice(extra);
         our_args.extend_from_slice(&common);
         our_args.extend_from_slice(&["-o", &our_out]);

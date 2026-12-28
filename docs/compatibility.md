@@ -750,9 +750,8 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
 - `--be8` in a little-endian link is an error. GNU ld prints "BE8 images
   only valid in big-endian mode" and still exits with success; lld sets
   `EF_ARM_BE8` on a little-endian file.
-- `-EB` does not turn `-m armelf_linux_eabi` into its big-endian twin, as
-  it does in GNU ld: name `armelfb_linux_eabi`, or give no `-m` and let the
-  first object decide.
+- `-EB` and `-EL` pick the byte order of an Arm emulation, as in GNU ld
+  (`gcc -mbig-endian` passes `-EB -m armelf_linux_eabi`).
 - `--target1-rel`, `--target2=`, `--fix-cortex-a8`, `--long-plt` and
   `--pic-veneer` are not supported.
 - Group relocations, `THM_PC8`, `THM_JUMP6` and the 12-bit GOT and TLS

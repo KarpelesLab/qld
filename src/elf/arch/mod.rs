@@ -525,6 +525,20 @@ impl Arch {
         }
     }
 
+    /// The architecture the emulation (`-m`) of `options` names, if one
+    /// was given and qld links it. `-EB` and `-EL` pick the byte order of
+    /// an Arm emulation, as in GNU ld: `gcc -mbig-endian` passes `-EB`
+    /// with the emulation of its default byte order.
+    #[must_use]
+    pub fn of_emulation(options: &LinkOptions) -> Option<Self> {
+        let arch = options.target.and_then(Self::from_target)?;
+        Some(match (arch, options.endian) {
+            (Self::Arm, Some(crate::target::Endianness::Big)) => Self::ArmBe,
+            (Self::ArmBe, Some(crate::target::Endianness::Little)) => Self::Arm,
+            _ => arch,
+        })
+    }
+
     /// The architecture of a link: the emulation (`-m`) when one was given,
     /// otherwise the first relocatable object's machine, otherwise the
     /// default target's ([`crate::elf::target::default_target`]).
@@ -533,9 +547,7 @@ impl Arch {
         options: &LinkOptions,
         files: &[super::inputs::ElfInput<'_, F>],
     ) -> Self {
-        options
-            .target
-            .and_then(Self::from_target)
+        Self::of_emulation(options)
             .or_else(|| Self::of_files(files))
             .or_else(|| Self::from_target(crate::elf::target::default_target()))
             .unwrap_or_default()

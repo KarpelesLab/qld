@@ -100,7 +100,7 @@ pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<(
 /// one (an object, a GCC LTO object, LLVM bitcode, or the first such member
 /// of an archive), else the default target's ([`super::target`]).
 pub(crate) fn input_kind(options: &LinkOptions) -> ElfKind {
-    if let Some(arch) = options.target.and_then(super::arch::Arch::from_target) {
+    if let Some(arch) = super::arch::Arch::of_emulation(options) {
         return arch.kind();
     }
     options
