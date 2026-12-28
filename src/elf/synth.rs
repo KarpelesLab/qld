@@ -202,6 +202,10 @@ pub struct Synth {
     pub verdef_count: u64,
     /// RISC-V: the merged `.riscv.attributes`.
     pub riscv_attributes: Option<super::arch::riscv::attributes::Output>,
+    /// RISC-V, dynamic outputs: the symbols an object marks
+    /// `STO_RISCV_VARIANT_CC`, sorted
+    /// ([`super::arch::riscv::variant_cc_symbols`]).
+    pub riscv_variant_cc: Vec<SymbolId>,
     /// PowerPC64: the first live `.gnu.attributes` input section, the only
     /// one kept ([`Arch::one_gnu_attributes`]).
     pub gnu_attributes: Option<crate::ids::SectionId>,
@@ -370,6 +374,9 @@ impl Synth {
         }
         if self.arch.is_riscv() {
             self.riscv_attributes = super::arch::riscv::attributes::collect(refs);
+            if dynamic {
+                self.riscv_variant_cc = super::arch::riscv::variant_cc_symbols(refs);
+            }
         }
         if self.arch.one_gnu_attributes() {
             self.gnu_attributes = first_gnu_attributes(refs);

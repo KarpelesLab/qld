@@ -60,6 +60,86 @@ pub const EF_RISCV_RVE: u32 = 0x8;
 /// `p_type` of the segment that holds `.riscv.attributes`.
 pub const PT_RISCV_ATTRIBUTES: u32 = 0x7000_0003;
 
+/// `st_other`: the function does not follow the standard calling
+/// convention (the vector ABI, say), so a lazy binding stub, which only
+/// preserves the standard argument registers, must not run between its
+/// caller and it.
+pub const STO_RISCV_VARIANT_CC: u8 = 0x80;
+/// `DT_RISCV_VARIANT_CC`: some `R_RISCV_JUMP_SLOT` relocation is against
+/// a [`STO_RISCV_VARIANT_CC`] symbol, which the dynamic linker then binds
+/// at load time.
+pub const DT_RISCV_VARIANT_CC: i64 = 0x7000_0001;
+
+/// The global symbols some object marks [`STO_RISCV_VARIANT_CC`], in a
+/// definition or in a reference, sorted. (The assembler's `.variant_cc`
+/// marks both; a definition in a shared library carries the mark itself
+/// and needs no entry.)
+#[must_use]
+pub fn variant_cc_symbols<F: crate::elf::read::ElfFormat>(
+    refs: &crate::elf::refs::Refs<'_, '_, F>,
+) -> Vec<crate::ids::SymbolId> {
+    let mut marked = Vec::new();
+    for file in 0..refs.files.len() {
+        let Some(targets) = refs.for_file(file) else {
+            continue;
+        };
+        let Some(object) = refs.files.get(file).and_then(|f| f.object.as_ref()) else {
+            continue;
+        };
+        let symbols = object.elf.symbols();
+        for index in object.first_global..symbols.len() {
+            if symbols
+                .get_raw(index)
+                .is_some_and(|raw| raw.st_other & STO_RISCV_VARIANT_CC != 0)
+                && let Some(id) = targets.global_id(index)
+            {
+                marked.push(id);
+            }
+        }
+    }
+    marked.sort_unstable();
+    marked.dedup();
+    marked
+}
+
+/// The architecture bits of the `st_other` of dynamic symbol `id`, whose
+/// definition (if any) has `st_other`: [`STO_RISCV_VARIANT_CC`] where an
+/// object or the defining library marks it, as GNU ld and lld keep it;
+/// 0 for other architectures.
+#[must_use]
+pub fn dynamic_st_other(
+    synth: &crate::elf::synth::Synth,
+    id: crate::ids::SymbolId,
+    st_other: u8,
+) -> u8 {
+    if !synth.arch.is_riscv() {
+        return 0;
+    }
+    if st_other & STO_RISCV_VARIANT_CC != 0 || synth.riscv_variant_cc.binary_search(&id).is_ok() {
+        STO_RISCV_VARIANT_CC
+    } else {
+        0
+    }
+}
+
+/// Whether the output needs [`DT_RISCV_VARIANT_CC`]: a symbol with a lazy
+/// `.plt` entry is marked [`STO_RISCV_VARIANT_CC`] (GNU ld's and lld's
+/// rule).
+#[must_use]
+pub fn plt_has_variant_cc<F: crate::elf::read::ElfFormat>(
+    synth: &crate::elf::synth::Synth,
+    refs: &crate::elf::refs::Refs<'_, '_, F>,
+) -> bool {
+    synth.arch.is_riscv()
+        && synth.plt.iter().any(|owner| match owner {
+            crate::elf::synth::Owner::Global(id) => {
+                let st_other = refs.global_target(id, true).raw.map_or(0, |r| r.st_other);
+                dynamic_st_other(synth, id, st_other) != 0
+            }
+            crate::elf::synth::Owner::Local { .. } => false,
+        })
+}
+
 /// lld's `INTERNAL_R_RISCV_*` numbers are above 255; qld does not need
 /// them, since relaxation records its rewrites separately ([`relax`]).
 const fn class(kind: Kind, field: Field) -> Class {

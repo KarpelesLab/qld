@@ -1327,6 +1327,9 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
                 .map(|tag| (tag, Value(0))),
         );
     }
+    if crate::elf::arch::riscv::plt_has_variant_cc(synth, refs) {
+        entries.push((crate::elf::arch::riscv::DT_RISCV_VARIANT_CC, Value(0)));
+    }
     let symbolic = options.symbolic == crate::args::SymbolicMode::All && mode.shared;
     if symbolic {
         entries.push((DT_SYMBOLIC, Value(0)));
@@ -1484,6 +1487,10 @@ pub fn write_dynsym<F: ElfFormat>(
             };
             let target = refs.global_target(id, true);
             let raw = target.raw.unwrap_or_default();
+            // RISC-V keeps `STO_RISCV_VARIANT_CC`, which tells the dynamic
+            // linker not to bind the symbol lazily.
+            let arch_other =
+                crate::elf::arch::riscv::dynamic_st_other(addresses.synth, id, raw.st_other);
             let copy = addresses.synth.copy_of(id).is_some();
             let import = match target.def {
                 Def::Shared(_) => !copy,
@@ -1507,7 +1514,7 @@ pub fn write_dynsym<F: ElfFormat>(
                     slot,
                     name,
                     (binding << 4) | kind,
-                    STV_DEFAULT,
+                    STV_DEFAULT | arch_other,
                     SHN_UNDEF,
                     if canonical { value } else { 0 },
                     0,
@@ -1571,7 +1578,7 @@ pub fn write_dynsym<F: ElfFormat>(
                 slot,
                 name,
                 (binding << 4) | kind,
-                visibility,
+                visibility | arch_other,
                 shndx,
                 value,
                 size,
