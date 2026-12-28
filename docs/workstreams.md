@@ -712,8 +712,6 @@ the output needs an Amiga emulator and the user asked not to use one.
   multi-TOC; the save/restore routines for ELFv1 BE.
 
 - **W44 (RV32):** 
-  `src/elf/target.rs::default_target()` has no riscv32 host case (it
-  needs a `target_arch = "riscv32"` arm beside the riscv64 one);
   `tests/riscv32.rs` duplicates ~600 lines of the RV64 symbolizer.
 
 - **W32/W52 (LoongArch64):** open: move the `R_LARCH_*` constants to

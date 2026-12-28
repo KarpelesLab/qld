@@ -17,6 +17,8 @@ pub fn default_target() -> Target {
         Architecture::Aarch64
     } else if cfg!(target_arch = "riscv64") {
         Architecture::Riscv64
+    } else if cfg!(target_arch = "riscv32") {
+        Architecture::Riscv32
     } else if cfg!(target_arch = "loongarch64") {
         Architecture::LoongArch64
     } else if cfg!(all(target_arch = "powerpc64", target_endian = "little")) {
