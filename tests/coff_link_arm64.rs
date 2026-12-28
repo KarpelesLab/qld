@@ -459,6 +459,179 @@ fn arm64_links_from_and_to_memory() {
     );
 }
 
+/// An ARM64 COFF object that reserves `size` bytes of `.text` without
+/// carrying them: an uninitialized section, so that a test can put
+/// hundreds of megabytes between two functions with a 64-byte input.
+fn reserving_object(size: u32) -> Vec<u8> {
+    let mut out = padding_object(0);
+    out[36..40].copy_from_slice(&size.to_le_bytes()); // SizeOfRawData
+    out[40..44].copy_from_slice(&0u32.to_le_bytes()); // PointerToRawData
+    // CNT_UNINITIALIZED_DATA | ALIGN_4BYTES | MEM_EXECUTE | MEM_READ
+    out[56..60].copy_from_slice(&0x6030_0080u32.to_le_bytes());
+    out
+}
+
+/// A PE image in memory, read just far enough to find a symbol and the
+/// instructions at an address.
+struct Image {
+    bytes: Vec<u8>,
+    /// `(rva, virtual size, file offset)` of each section.
+    sections: Vec<(u32, u32, u32)>,
+    symbols: Vec<(String, u32)>,
+}
+
+impl Image {
+    fn u16_at(bytes: &[u8], at: usize) -> u32 {
+        u32::from(u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()))
+    }
+
+    fn u32_at(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    fn parse(bytes: Vec<u8>) -> Self {
+        let pe = Self::u32_at(&bytes, 0x3c) as usize;
+        assert_eq!(&bytes[pe..pe + 4], b"PE\0\0");
+        let count = Self::u16_at(&bytes, pe + 6) as usize;
+        let symbol_table = Self::u32_at(&bytes, pe + 12) as usize;
+        let symbol_count = Self::u32_at(&bytes, pe + 16) as usize;
+        let table = pe + 24 + Self::u16_at(&bytes, pe + 20) as usize;
+        let sections: Vec<(u32, u32, u32)> = (0..count)
+            .map(|index| {
+                let at = table + index * 40;
+                (
+                    Self::u32_at(&bytes, at + 12),
+                    Self::u32_at(&bytes, at + 8),
+                    Self::u32_at(&bytes, at + 20),
+                )
+            })
+            .collect();
+        let strings = symbol_table + symbol_count * 18;
+        let mut symbols = Vec::new();
+        let mut index = 0;
+        while index < symbol_count {
+            let at = symbol_table + index * 18;
+            let name = if Self::u32_at(&bytes, at) == 0 {
+                let start = strings + Self::u32_at(&bytes, at + 4) as usize;
+                let end = start + bytes[start..].iter().position(|&b| b == 0).unwrap();
+                &bytes[start..end]
+            } else {
+                let field = &bytes[at..at + 8];
+                &field[..field.iter().position(|&b| b == 0).unwrap_or(8)]
+            };
+            let section = Self::u16_at(&bytes, at + 12) as usize;
+            if (1..=count).contains(&section) {
+                let rva = sections[section - 1].0 + Self::u32_at(&bytes, at + 8);
+                symbols.push((String::from_utf8_lossy(name).into_owned(), rva));
+            }
+            index += 1 + usize::from(bytes[at + 17]);
+        }
+        Self {
+            bytes,
+            sections,
+            symbols,
+        }
+    }
+
+    fn symbol(&self, name: &str) -> u32 {
+        self.symbols
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .unwrap_or_else(|| panic!("{name} is not in the symbol table"))
+            .1
+    }
+
+    /// The instruction at `rva`.
+    fn insn(&self, rva: u32) -> u32 {
+        let &(start, _, offset) = self
+            .sections
+            .iter()
+            .find(|&&(start, size, _)| rva >= start && rva - start < size)
+            .unwrap_or_else(|| panic!("{rva:#x} is in no section"));
+        Self::u32_at(&self.bytes, (offset + (rva - start)) as usize)
+    }
+
+    /// The destination of the range-extension thunk at `rva`: `adrp x16`,
+    /// `add x16, x16, #lo12`, `br x16`.
+    fn thunk_target(&self, rva: u32) -> u32 {
+        let (adrp, add, br) = (self.insn(rva), self.insn(rva + 4), self.insn(rva + 8));
+        assert_eq!(adrp & 0x9f00_001f, 0x9000_0010, "adrp x16 at {rva:#x}");
+        assert_eq!(add & 0xffc0_03ff, 0x9100_0210, "add x16 at {rva:#x}");
+        assert_eq!(br, 0xd61f_0200, "br x16 at {rva:#x}");
+        let pages = i64::from(((adrp >> 5) & 0x7_ffff) << 2 | ((adrp >> 29) & 3));
+        // Sign-extend the 21-bit page count.
+        let pages = (pages << 43) >> 43;
+        let page = i64::from(rva & !0xfff) + (pages << 12);
+        u32::try_from(page + i64::from((add >> 10) & 0xfff)).unwrap()
+    }
+}
+
+/// `b` (`BRANCH26`) reaches ±128 MiB. With more than that between
+/// `near_dispatch` and the functions it tail-calls — in either direction
+/// — all three of its branches, the unconditional one included, go
+/// through thunks placed right after it, and each thunk's `adrp`/`add`
+/// lands on its function.
+///
+/// The gap is an uninitialized `.text` contribution and the image goes to
+/// a buffer, so the test moves no large file.
+#[test]
+fn arm64_branch26_thunks_past_128_mib() {
+    const GAP: u32 = 0x810_0000; // 129 MiB
+    for forward in [true, false] {
+        let mut code = vec![
+            ("near.o", std::fs::read(fixture("arm64-near.o")).unwrap()),
+            ("gap.o", reserving_object(GAP)),
+            ("far.o", std::fs::read(fixture("arm64-far.o")).unwrap()),
+        ];
+        if !forward {
+            code.reverse();
+        }
+        let mut options = LinkOptions::new();
+        options.target = Some(arm64_target());
+        options.output = Some(PathBuf::from("branch26.exe"));
+        options.entry = Some("near_dispatch".to_owned());
+        for (name, data) in code {
+            options.push_input(InputKind::bytes(name, data), InputAttrs::default());
+        }
+        let buffer = OutputBuffer::new();
+        options.output_buffer = Some(buffer.clone());
+        let pe = PeOptions::from_link_options(&options);
+        if let Err(error) = qld_link(&options, &pe) {
+            panic!("qld failed to link (forward: {forward}):\n{error}");
+        }
+        let image = Image::parse(buffer.take().expect("the link fills the buffer"));
+
+        let near = image.symbol("near_dispatch");
+        let distance = i64::from(image.symbol("far_even")) - i64::from(near);
+        assert_eq!(distance > 0, forward);
+        assert!(
+            distance.abs() > 128 << 20,
+            "far_even is only {distance:#x} away"
+        );
+        // `near_dispatch` is `tbnz`, `cbz`, `b`; its thunks follow it.
+        let branch = image.insn(near + 8);
+        assert_eq!(branch & 0xfc00_0000, 0x1400_0000, "not a `b`: {branch:#x}");
+        let offset = i64::from(branch & 0x03ff_ffff) << 38 >> 36;
+        let thunk = u32::try_from(i64::from(near + 8) + offset).unwrap();
+        assert!(
+            (near + 12..near + 12 + 3 * 12).contains(&thunk),
+            "`b far_even` goes to {thunk:#x}, not to a thunk after {near:#x}"
+        );
+        assert_eq!(image.thunk_target(thunk), image.symbol("far_even"));
+        // The block holds one thunk for each of the three destinations.
+        let mut reached: Vec<u32> = (0..3)
+            .map(|index| image.thunk_target(near + 12 + index * 12))
+            .collect();
+        reached.sort_unstable();
+        let mut expected: Vec<u32> = ["far_odd", "far_zero", "far_even"]
+            .iter()
+            .map(|name| image.symbol(name))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(reached, expected, "forward: {forward}");
+    }
+}
+
 /// ARM64EC and ARM64X hybrids are refused rather than linked as ARM64.
 #[test]
 fn arm64ec_is_refused() {
