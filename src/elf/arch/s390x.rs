@@ -3,7 +3,7 @@
 //! s390x is big-endian, uses `SHT_RELA`, and counts PC-relative offsets of
 //! instructions in halfwords (`R_390_PC32DBL`, `R_390_PLT32DBL`, …; see
 //! [`crate::arch::s390x`]). Everything follows GNU ld's `elf64-s390.c`,
-//! the reference (lld has no s390x port).
+//! the reference.
 //!
 //! **The GOT pointer** (`_GLOBAL_OFFSET_TABLE_`, which PIC code keeps in
 //! `%r12` and `R_390_GOTPCDBL` computes) is at the very start of the GOT,
@@ -39,8 +39,10 @@
 //!   `IEENT` keeps its GOT entry, which then holds a constant.
 //!
 //! `R_390_GOTPLT*` relocations use the symbol's GOT entry, not its
-//! `.got.plt` slot (GNU ld's choice when the symbol has a PLT entry), and
-//! `R_390_PLTOFF*`, which gcc does not emit, are not linked.
+//! `.got.plt` slot (GNU ld's choice when the symbol has a PLT entry).
+//! `R_390_PLTOFF16`, `PLTOFF32` and `PLTOFF64` are the GOT-relative
+//! address of the symbol's PLT entry, or of the symbol itself when it
+//! binds locally and has none ([`is_branch`], [`Kind::GotRel`]).
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -281,12 +283,16 @@ const fn field(field: Field) -> Width {
     Width::S390(field)
 }
 
-/// Whether relocation `r_type` is a call or jump through the PLT.
+/// Whether relocation `r_type` is a call or jump through the PLT, or the
+/// GOT-relative address of a PLT entry (`R_390_PLTOFF*`).
 #[must_use]
 pub fn is_branch(r_type: u32) -> bool {
     matches!(
         r_type,
-        R_390_PLT12DBL
+        R_390_PLTOFF16
+            | R_390_PLTOFF32
+            | R_390_PLTOFF64
+            | R_390_PLT12DBL
             | R_390_PLT16DBL
             | R_390_PLT24DBL
             | R_390_PLT32DBL
@@ -368,6 +374,11 @@ pub fn classify(
         R_390_GOTOFF16 => class(K::GotRel, W::Any16),
         R_390_GOTOFF32 => class(K::GotRel, W::Any32),
         R_390_GOTOFF64 => class(K::GotRel, W::W64),
+        // `L + A - GOT`: [`is_branch`] makes the symbol's PLT entry stand
+        // for it when it has one.
+        R_390_PLTOFF16 => class(K::GotRel, W::Any16),
+        R_390_PLTOFF32 => class(K::GotRel, W::Any32),
+        R_390_PLTOFF64 => class(K::GotRel, W::W64),
         R_390_GOTPC => class(K::GotBasePc, W::W64),
         R_390_GOTPCDBL => class(K::GotBasePc, field(Field::Pc32Dbl)),
 
@@ -625,6 +636,25 @@ mod tests {
         assert_eq!(reloc_name(R_390_PLT24DBL), Some("R_390_PLT24DBL"));
         assert_eq!(reloc_name(R_390_GNU_VTENTRY), Some("R_390_GNU_VTENTRY"));
         assert_eq!(reloc_name(66), None);
+    }
+
+    /// `R_390_PLTOFF*` are GOT-relative and reach the PLT as calls do.
+    #[test]
+    fn pltoff_is_got_relative_and_goes_through_the_plt() {
+        for (r_type, width) in [
+            (R_390_PLTOFF16, Width::Any16),
+            (R_390_PLTOFF32, Width::Any32),
+            (R_390_PLTOFF64, Width::W64),
+        ] {
+            let class = classify(r_type, &[0; 8], 0, context(TlsMode::Dynamic, true)).unwrap();
+            assert_eq!(class.kind, Kind::GotRel);
+            assert_eq!(class.width, width);
+            assert!(class.uses_got_base());
+            assert!(!class.needs_got());
+            assert!(is_branch(r_type));
+        }
+        // A plain GOT offset never goes through the PLT.
+        assert!(!is_branch(R_390_GOTOFF64));
     }
 
     fn values(got: u64, place: u64, got_base: u64) -> RelaxValues {

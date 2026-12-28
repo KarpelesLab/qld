@@ -1877,7 +1877,7 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 s = stub;
             }
             if flags.contains(SymbolFlags::NEEDS_PLT | PREEMPTIBLE)
-                && class.kind == Kind::Pc
+                && matches!(class.kind, Kind::Pc | Kind::GotRel)
                 && arch.is_branch(rel.r_type)
                 && let Some(plt) = addresses.plt_address(owner)
             {

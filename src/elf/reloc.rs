@@ -323,6 +323,14 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
                 decision.flags |= SymbolFlags::NEEDS_PLT;
             }
         }
+        // The GOT-relative address of a PLT entry (`R_390_PLTOFF*`): the
+        // entry is needed as for a call, but its address escapes.
+        Kind::GotRel if context.arch.is_branch(rel.r_type) => {
+            if p.preemptible || (p.undefined_weak && mode.dynamic) {
+                decision.flags |= SymbolFlags::NEEDS_PLT;
+            }
+            decision.flags |= SymbolFlags::ADDRESS_TAKEN;
+        }
         Kind::Abs => {
             // An absolute value packed into an instruction is the low half
             // of a PC-relative pair (`adrp` plus `add`/`ldr`): it never
