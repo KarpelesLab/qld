@@ -175,13 +175,7 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
             Value::OutputEnd(output) => {
                 layout.output_places.get(output as usize).map_or(0, |p| p.1)
             }
-            Value::GotBase if self.synth.arch.toc_bias().is_some() => self.got_base(),
-            // s390x's GOT pointer is where the reserved words are.
-            Value::GotBase if self.synth.got_header > 0 => self.got_base(),
-            Value::GotBase => layout
-                .synthetic(Synthetic::GotPlt)
-                .or_else(|| layout.synthetic(Synthetic::Got))
-                .map_or(named(".got.plt").0, |(addr, ..)| addr),
+            Value::GotBase => self.got_base(),
             Value::RelaIpltStart => layout
                 .synthetic(Synthetic::RelaPlt)
                 .map_or(named(".rela.plt").0, |(addr, ..)| addr),
@@ -452,10 +446,12 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
                 .synthetic(Synthetic::Got)
                 .map_or(0, |(addr, ..)| addr);
         }
+        // Without a GOT, where it would be: the symbol and the
+        // relocations that use the base agree on it.
         self.layout
             .synthetic(Synthetic::GotPlt)
             .or_else(|| self.layout.synthetic(Synthetic::Got))
-            .map_or(0, |(addr, ..)| addr)
+            .map_or(self.layout.got_place, |(addr, ..)| addr)
     }
 
     /// The owner key of a relocation target in `file`.

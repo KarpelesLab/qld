@@ -214,6 +214,41 @@ impl LinkerSymbols {
     }
 }
 
+/// Takes `_GLOBAL_OFFSET_TABLE_` back out of an x86 link that turned out
+/// to have no GOT and nothing that uses the GOT base: the assembler adds an
+/// undefined `_GLOBAL_OFFSET_TABLE_` to every object with a GOT relocation,
+/// and when the linker relaxes them all away, GNU ld removes the symbol
+/// from the symbol table rather than give it an address
+/// (`_bfd_x86_elf_late_size_sections`). Other backends keep it.
+///
+/// `has_got` says that `.got`, `.got.plt` or a PLT has an entry, or that a
+/// relocation uses the GOT base or names the symbol. Call it once the GOT
+/// and PLT entries are planned, before the symbol tables are.
+pub fn drop_unused_got_base(
+    symbols: &SymbolTable<'_>,
+    linker: &LinkerSymbols,
+    arch: super::arch::Arch,
+    has_got: bool,
+) {
+    use super::arch::Arch;
+    if has_got || !matches!(arch, Arch::X86_64 | Arch::I386 | Arch::X32) {
+        return;
+    }
+    for (slot, &(id, value)) in linker.entries.iter().enumerate() {
+        let definition = symbols.definition(id);
+        if value == Value::GotBase
+            && definition.file == LINKER_FILE
+            && u32::try_from(slot).ok() == Some(definition.index)
+        {
+            symbols.replace_definition(id, &Definition::undefined());
+            symbols.clear_flags(
+                id,
+                super::dso::REF_REGULAR | SymbolFlags::REFERENCED | SymbolFlags::WEAK_REFERENCED,
+            );
+        }
+    }
+}
+
 fn wanted(symbols: &SymbolTable<'_>, id: SymbolId) -> bool {
     matches!(
         symbols.definition_kind(id),

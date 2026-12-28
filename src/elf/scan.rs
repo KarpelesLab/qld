@@ -254,6 +254,12 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
         return result;
     };
     let order = file.position.raw();
+    let got_symbol = if matches!(context.arch, Arch::X86_64 | Arch::I386 | Arch::X32) {
+        refs.symbols
+            .lookup(&crate::symbols::SymbolName::new(b"_GLOBAL_OFFSET_TABLE_"))
+    } else {
+        None
+    };
     if let Some(error) = context.arch.incompatible(refs.files, file_index) {
         result.errors.push(Diagnostic::error(error).order(order));
     }
@@ -384,7 +390,10 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
             if class.kind == Kind::None {
                 continue;
             }
-            result.uses_got_base |= class.uses_got_base();
+            // On x86, any relocation that names `_GLOBAL_OFFSET_TABLE_`
+            // keeps the GOT, as in GNU ld (`got_referenced`).
+            result.uses_got_base |=
+                class.uses_got_base() || (got_symbol.is_some() && target.global == got_symbol);
             result.tls_ld |= decision.tls_ld;
             result.static_tls |= class.needs_gottpoff();
             if let Def::Undefined { weak: false } = target.def

@@ -754,6 +754,18 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         nonempty
     });
     narrow.run(|| synth.plan_entries(&refs, &scan, mode));
+    {
+        use super::rules::Synthetic::{Got, GotPlt, Plt};
+        defined::drop_unused_got_base(
+            &symbols,
+            &linker,
+            context.arch,
+            scan.uses_got_base()
+                || [Got, GotPlt, Plt]
+                    .iter()
+                    .any(|&kind| synth.size_align(kind).0 != 0),
+        );
+    }
     if context.arch.is_arm() {
         // Entries that repeat the one before are dropped only when the
         // order the exception index is planned in is the one layout will
