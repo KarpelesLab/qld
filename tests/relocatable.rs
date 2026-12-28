@@ -585,3 +585,150 @@ int main(void) { printf("%d %d %s %s\n", one_fn(), helper(4), one_msg(), msg); r
         assert_eq!(String::from_utf8_lossy(&output.stdout), "3 40 one two\n");
     }
 }
+
+/// The C compiler (as an assembler driver), GNU ld and readelf, for the
+/// comparisons with GNU ld on the host's architecture.
+struct GnuSuite {
+    cc: PathBuf,
+    ld: PathBuf,
+    readelf: PathBuf,
+}
+
+fn gnu_suite() -> Option<GnuSuite> {
+    if !elf_host() {
+        return None;
+    }
+    let t = tools();
+    let (Some(cc), Some(ld), Some(readelf)) = (t.cc.clone(), t.gnu_ld.clone(), t.readelf.clone())
+    else {
+        assert!(!tools_required(), "no C compiler, GNU ld or readelf");
+        skip("no C compiler, GNU ld or readelf");
+        return None;
+    };
+    Some(GnuSuite { cc, ld, readelf })
+}
+
+/// Assembles `source` (written to `name.s`) into `name.o` with `flags`.
+/// Returns `false` when the compiler cannot build for those flags.
+fn assemble(dir: &Path, cc: &Path, name: &str, source: &str, flags: &[&str]) -> bool {
+    let file = format!("{name}.s");
+    let object = format!("{name}.o");
+    fs::write(dir.join(&file), source).unwrap();
+    let mut args = flags.to_vec();
+    args.extend(["-c", "-o", &object, &file]);
+    run(dir, cc, &args).status.success()
+}
+
+/// `readelf` output for `path`.
+fn readelf(dir: &Path, suite: &GnuSuite, args: &[&str], path: &str) -> String {
+    let mut all = args.to_vec();
+    all.push(path);
+    String::from_utf8_lossy(&run_ok(dir, &suite.readelf, &all).stdout).into_owned()
+}
+
+/// The `(name, type, flags)` of every section of `path`, in header order.
+fn section_list(dir: &Path, suite: &GnuSuite, path: &str) -> Vec<String> {
+    readelf(dir, suite, &["-SW"], path)
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix('[')?;
+            let (number, rest) = rest.split_once(']')?;
+            number.trim().parse::<u32>().ok()?;
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            // Name Type Address Off Size ES [Flg] Lk Inf Al
+            let flags = if fields.len() >= 10 { fields[6] } else { "" };
+            Some(format!(
+                "{} {} {flags}",
+                fields.first()?,
+                fields.get(1).copied().unwrap_or("")
+            ))
+        })
+        .collect()
+}
+
+const GROUPS_ONE_S: &str = r#"
+	.section .text.a,"axG",@progbits,grp
+	.globl fa
+fa:	call helper
+	ret
+	.section .data.a,"awG",@progbits,grp
+da:	.quad fa
+	.quad da
+	.section .text.loc,"axG",@progbits,lsig
+lsig:	nop
+	.section .rodata.c,"aG",@progbits,cg,comdat
+	.globl cg
+cg:	.long 1
+	.text
+	.globl main
+main:	call fa
+	ret
+"#;
+
+const GROUPS_TWO_S: &str = r#"
+	.section .text.a,"axG",@progbits,grp
+	.globl fb
+fb:	ret
+	.section .rodata.c,"aG",@progbits,cg,comdat
+	.globl cg
+cg:	.long 1
+	.text
+	.globl helper
+helper: ret
+"#;
+
+/// Section groups that are not COMDAT stay groups in `-r` output: every
+/// input's copy is kept, its members are not combined with another
+/// group's sections of the same name, and the group section lists the new
+/// indices of the members and of their relocation sections. The result is
+/// GNU ld's, section for section.
+#[test]
+fn relocatable_output_keeps_plain_section_groups() {
+    let Some(suite) = gnu_suite() else { return };
+    let dir = scratch("plain-groups");
+    if !assemble(&dir, &suite.cc, "g1", GROUPS_ONE_S, &[])
+        || !assemble(&dir, &suite.cc, "g2", GROUPS_TWO_S, &[])
+    {
+        skip("the C compiler cannot assemble x86-64 sources");
+        return;
+    }
+    qld(&dir, &["-r", "-o", "q.o", "g1.o", "g2.o"]);
+    run_ok(&dir, &suite.ld, &["-r", "-o", "g.o", "g1.o", "g2.o"]);
+    let groups = readelf(&dir, &suite, &["-g"], "q.o");
+    assert_eq!(groups, readelf(&dir, &suite, &["-g"], "g.o"));
+    assert_eq!(groups.matches("\ngroup section").count(), 3, "{groups}");
+    assert_eq!(
+        groups.matches("COMDAT group section").count(),
+        1,
+        "{groups}"
+    );
+    assert!(groups.contains(".rela.data.a"), "{groups}");
+    assert_eq!(
+        section_list(&dir, &suite, "q.o"),
+        section_list(&dir, &suite, "g.o")
+    );
+    // The signature symbols are local symbols of the group sections.
+    let symbols = readelf(&dir, &suite, &["-sW"], "q.o");
+    assert_eq!(
+        symbols
+            .lines()
+            .filter(|line| line.ends_with(" grp") && line.contains("LOCAL"))
+            .count(),
+        2,
+        "{symbols}"
+    );
+    // A second pass keeps them, and both linkers link the result.
+    qld(&dir, &["-r", "-o", "q2.o", "q.o"]);
+    assert_eq!(groups, readelf(&dir, &suite, &["-g"], "q2.o"));
+    qld(&dir, &["-e", "main", "-o", "q.out", "q2.o"]);
+    run_ok(&dir, &suite.ld, &["-e", "main", "-o", "g.out", "q2.o"]);
+    // Garbage collection keeps or drops a group as a whole: `main` calls
+    // `fa`, so `.data.a` of the same group stays, and the groups nothing
+    // refers to go.
+    let gc = ["-r", "--gc-sections", "-e", "main", "g1.o", "g2.o", "-o"];
+    qld(&dir, &[&gc[..], &["qgc.o"]].concat());
+    run_ok(&dir, &suite.ld, &[&gc[..], &["ggc.o"]].concat());
+    let kept = readelf(&dir, &suite, &["-g"], "qgc.o");
+    assert_eq!(kept, readelf(&dir, &suite, &["-g"], "ggc.o"));
+    assert!(kept.contains(".rela.data.a"), "{kept}");
+}

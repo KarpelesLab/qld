@@ -27,7 +27,7 @@ use rayon::prelude::*;
 
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::elf::read::Relocations;
-use crate::elf::read::consts::{SHF_ALLOC, SHF_LINK_ORDER, SHT_NOTE};
+use crate::elf::read::consts::{SHF_ALLOC, SHF_LINK_ORDER, SHT_GROUP, SHT_NOTE};
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
 use crate::passes::{SectionGraph, collect_garbage, mark_reachable};
@@ -76,7 +76,11 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
             let Some(object) = &file.object else {
                 return edges;
             };
+            let mut group_sections = 0usize;
             for (index, section) in object.sections.iter().enumerate() {
+                if section.header.sh_type == SHT_GROUP {
+                    group_sections = group_sections.saturating_add(1);
+                }
                 if section.header.sh_flags & SHF_LINK_ORDER == 0 {
                     continue;
                 }
@@ -89,15 +93,14 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
                 };
                 edges.push((from, to));
             }
-            for group in &object.groups {
-                let ids: Vec<SectionId> = group
-                    .members
-                    .iter()
-                    .filter_map(|&m| refs.sections.id(file_index, m))
+            // Members of a group live together: a cycle through them.
+            let mut together = |members: &mut dyn Iterator<Item = u32>| {
+                let ids: Vec<SectionId> = members
+                    .filter_map(|m| refs.sections.id(file_index, m))
                     .filter(|&id| refs.sections.is_live(id))
                     .collect();
                 if ids.len() < 2 {
-                    continue;
+                    return;
                 }
                 for pair in ids.windows(2) {
                     if let [a, b] = pair {
@@ -106,6 +109,19 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
                 }
                 if let (Some(&last), Some(&first)) = (ids.last(), ids.first()) {
                     edges.push((last, first));
+                }
+            };
+            for group in &object.groups {
+                together(&mut group.members.iter().copied());
+            }
+            // Groups that are not COMDAT are not in `object.groups`; they
+            // are rare, so the group sections are read again only when
+            // the object has more of them than COMDAT groups.
+            if group_sections > object.groups.len() {
+                for group in object.elf.groups().filter_map(std::result::Result::ok) {
+                    if !group.is_comdat() {
+                        together(&mut group.members());
+                    }
                 }
             }
             edges

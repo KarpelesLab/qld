@@ -65,12 +65,11 @@ use rayon::prelude::*;
 use crate::args::{DiscardMode, LinkOptions, StripMode};
 use crate::elf::read::consts::STT_FILE;
 use crate::elf::read::consts::{
-    ELFOSABI_GNU, ET_REL, GRP_COMDAT, SHF_ALLOC, SHF_EXECINSTR, SHF_GROUP, SHF_INFO_LINK,
-    SHF_LINK_ORDER, SHF_MERGE, SHF_STRINGS, SHF_TLS, SHF_WRITE, SHN_ABS, SHN_COMMON, SHN_LORESERVE,
-    SHN_UNDEF, SHN_XINDEX, SHT_GROUP, SHT_LLVM_ADDRSIG, SHT_NOBITS, SHT_NOTE, SHT_NULL,
-    SHT_PROGBITS, SHT_REL, SHT_RELA, SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_GLOBAL,
-    STB_LOCAL, STB_WEAK, STT_NOTYPE, STT_OBJECT, STT_SECTION, STV_DEFAULT, STV_HIDDEN,
-    STV_INTERNAL, STV_PROTECTED,
+    ELFOSABI_GNU, ET_REL, SHF_ALLOC, SHF_EXECINSTR, SHF_GROUP, SHF_INFO_LINK, SHF_LINK_ORDER,
+    SHF_MERGE, SHF_STRINGS, SHF_TLS, SHF_WRITE, SHN_ABS, SHN_COMMON, SHN_LORESERVE, SHN_UNDEF,
+    SHN_XINDEX, SHT_GROUP, SHT_LLVM_ADDRSIG, SHT_NOBITS, SHT_NOTE, SHT_NULL, SHT_PROGBITS, SHT_REL,
+    SHT_RELA, SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_GLOBAL, STB_LOCAL, STB_WEAK,
+    STT_NOTYPE, STT_OBJECT, STT_SECTION, STV_DEFAULT, STV_HIDDEN, STV_INTERNAL, STV_PROTECTED,
 };
 use crate::elf::read::{
     ElfFormat, Endian, RawRecord, RawSymbol, Relocation, Relocations, SectionHeader, SectionIndex,
@@ -217,9 +216,10 @@ pub struct RelocatableInput<'r, 'a, F: crate::elf::read::ElfFormat = crate::elf:
 enum OutKind {
     /// Input sections (and, for `.bss` with `-d`, the common block).
     Content,
-    /// A COMDAT group of `file`: its index in [`ObjectInput::groups`] and the
-    /// signature symbol index.
-    Group { file: u32, group: u32, symbol: u32 },
+    /// A section group of `file`: its signature symbol index and its flag
+    /// word (`GRP_COMDAT` or 0). The input members are in
+    /// [`OutSection::group_inputs`].
+    Group { file: u32, symbol: u32, flags: u32 },
     /// The merged `.note.gnu.property`.
     Property,
     /// `.note.gnu.build-id` (`--build-id`).
@@ -234,8 +234,8 @@ enum Key<'a> {
         sh_type: u32,
         flags: u64,
     },
+    /// A member of the group with this output section list index.
     Group {
-        file: u32,
         group: u32,
         name: &'a [u8],
         sh_type: u32,
@@ -254,9 +254,10 @@ enum Key<'a> {
 }
 
 /// The output section key of a copied section that is not
-/// `SHF_LINK_ORDER`: its group's copy for group members, else its name, type
-/// class and allocation.
-fn content_key<'a>(section: &InputSection<'a>, file: u32, group: u32) -> Key<'a> {
+/// `SHF_LINK_ORDER`: its group's copy for group members (`group` is the
+/// group's output section list index), else its name, type class and
+/// allocation.
+fn content_key<'a>(section: &InputSection<'a>, group: u32) -> Key<'a> {
     let header = &section.header;
     let type_class = if header.sh_type == SHT_NOBITS {
         SHT_PROGBITS
@@ -265,8 +266,7 @@ fn content_key<'a>(section: &InputSection<'a>, file: u32, group: u32) -> Key<'a>
     };
     if group != NONE {
         Key::Group {
-            file,
-            group: section.group,
+            group,
             name: section.name,
             sh_type: type_class,
         }
@@ -322,6 +322,8 @@ struct OutSection<'a> {
     rela_name_offset: u32,
     /// For group sections, the header indices of the members.
     group_members: Vec<u32>,
+    /// For group sections, the input section indices of the members.
+    group_inputs: Vec<u32>,
     /// The linker script output this section is, by index in
     /// [`RelocatableScript::outputs`].
     script: Option<u32>,
@@ -350,6 +352,7 @@ impl<'a> OutSection<'a> {
             name_offset: 0,
             rela_name_offset: 0,
             group_members: Vec::new(),
+            group_inputs: Vec::new(),
             script: None,
         }
     }
@@ -666,6 +669,20 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     // Group sections first.
     let mut outs: Vec<OutSection<'a>> = Vec::new();
     let mut file_groups: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
+    // For each file with groups that are not COMDAT, the output section
+    // list index plus one of the group each input section is in.
+    let mut file_plain_groups: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
+    // The sections a linker script placed.
+    let mut script_placed = vec![false; sections.len()];
+    if let Some(script) = input.script {
+        for member in script.outputs.iter().flat_map(|o| &o.members) {
+            if let Some(id) = sections.id(member.file as usize, member.section)
+                && let Some(slot) = script_placed.get_mut(id.index())
+            {
+                *slot = true;
+            }
+        }
+    }
     let mut file_plans: Vec<FilePlan> = (0..files.len()).map(|_| FilePlan::default()).collect();
     let mut os_abi = 0u8;
     // `-m`, else the first object's, else the default (`-b binary` inputs
@@ -691,47 +708,91 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             os_abi = ELFOSABI_GNU;
         }
         let file_u32 = index_u32(file_index)?;
-        let mut comdat = object.elf.groups().filter(|g| match g {
-            Ok(group) => group.is_comdat(),
-            Err(_) => true,
-        });
+        // Every group keeps a group section: COMDAT groups that won
+        // deduplication, and the others always (their members are never
+        // combined with another file's, as with GNU ld and lld).
         let mut outs_of_file = Vec::with_capacity(object.groups.len());
-        for (group_index, group) in object.groups.iter().enumerate() {
-            let header = comdat
-                .next()
-                .transpose()?
-                .ok_or_else(|| Error::Internal("COMDAT group list mismatch".into()))?;
-            let live = group
-                .members
-                .iter()
-                .any(|&m| sections.is_live_in(file_index, m));
-            if !live {
-                outs_of_file.push(NONE);
-                continue;
-            }
+        let mut plain_of_file: Vec<u32> = Vec::new();
+        let mut comdat_number = 0usize;
+        for header in object.elf.groups() {
+            let header = header?;
+            let comdat = header.is_comdat();
+            let members: Vec<u32> = if comdat {
+                let group_index = comdat_number;
+                comdat_number = comdat_number.saturating_add(1);
+                let group = object
+                    .groups
+                    .get(group_index)
+                    .ok_or_else(|| Error::Internal("COMDAT group list mismatch".into()))?;
+                let live = group
+                    .members
+                    .iter()
+                    .any(|&m| sections.is_live_in(file_index, m));
+                if !live {
+                    outs_of_file.push(NONE);
+                    continue;
+                }
+                kept.entry(group.signature)
+                    .or_insert((file_u32, index_u32(group_index)?));
+                group.members.clone()
+            } else {
+                // A section belongs to one group: the first that lists it.
+                // What a linker script placed has left its group.
+                let members: Vec<u32> = header
+                    .members()
+                    .filter(|&m| {
+                        object.section(m).is_some_and(|s| s.group == 0)
+                            && slot(&plain_of_file, m as usize).checked_sub(1).is_none()
+                            && sections.is_live_in(file_index, m)
+                            && sections
+                                .id(file_index, m)
+                                .is_some_and(|id| !slot(&script_placed, id.index()))
+                    })
+                    .collect();
+                if members.is_empty() {
+                    continue;
+                }
+                members
+            };
             let name = object.elf.section_name(&header.header).unwrap_or(b".group");
             let out = index_u32(outs.len())?;
             let mut section = OutSection::new(
                 name,
                 OutKind::Group {
                     file: file_u32,
-                    group: index_u32(group_index)?,
                     symbol: header.signature_symbol,
+                    flags: header.flags,
                 },
                 SHT_GROUP,
             );
             section.align = 4;
             section.entsize = 4;
+            if comdat {
+                outs_of_file.push(out);
+            } else {
+                if plain_of_file.is_empty() {
+                    plain_of_file = vec![0; object.sections.len()];
+                }
+                for &member in &members {
+                    if let Some(slot) = plain_of_file.get_mut(member as usize) {
+                        *slot = out.saturating_add(1);
+                    }
+                }
+            }
+            section.group_inputs = members;
             outs.push(section);
-            outs_of_file.push(out);
             if let Some(plan) = file_plans.get_mut(file_index) {
                 plan.groups.push((header.index, out));
             }
-            kept.entry(group.signature)
-                .or_insert((file_u32, index_u32(group_index)?));
+        }
+        if let Some(plan) = file_plans.get_mut(file_index) {
+            plan.groups.sort_unstable();
         }
         if let Some(slot) = file_groups.get_mut(file_index) {
             *slot = outs_of_file;
+        }
+        if let Some(slot) = file_plain_groups.get_mut(file_index) {
+            *slot = plain_of_file;
         }
     }
 
@@ -814,15 +875,21 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         }
     }
 
-    let group_of =
-        |file_index: usize, section: &InputSection<'_>| match section.group.checked_sub(1) {
-            Some(g) => file_groups
-                .get(file_index)
-                .and_then(|groups| groups.get(g as usize))
-                .copied()
-                .unwrap_or(NONE),
-            None => NONE,
-        };
+    let group_of = |file_index: usize, index: usize, section: &InputSection<'_>| match section
+        .group
+        .checked_sub(1)
+    {
+        Some(g) => file_groups
+            .get(file_index)
+            .and_then(|groups| groups.get(g as usize))
+            .copied()
+            .unwrap_or(NONE),
+        None => file_plain_groups
+            .get(file_index)
+            .and_then(|groups| groups.get(index))
+            .and_then(|out| out.checked_sub(1))
+            .unwrap_or(NONE),
+    };
 
     // The keys link-order sections may link to, numbered in order of first
     // appearance: as GNU ld does (`elf_orphan_compatible`), link-order
@@ -835,7 +902,6 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         let Some(object) = &file.object else {
             continue;
         };
-        let file_u32 = index_u32(file_index)?;
         for (index, section) in object.sections.iter().enumerate() {
             let Some(id) = sections.id(file_index, index_u32(index)?) else {
                 continue;
@@ -844,7 +910,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                 continue;
             }
             let key = match slot(&assign, id.index()) {
-                NONE => content_key(section, file_u32, group_of(file_index, section)),
+                NONE => content_key(section, group_of(file_index, index, section)),
                 script => Key::Script(script),
             };
             let next = index_u32(base_keys.len())?;
@@ -894,7 +960,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             {
                 continue;
             }
-            let group = group_of(file_index, section);
+            let group = group_of(file_index, index as usize, section);
             let key = if header.sh_flags & SHF_LINK_ORDER != 0 {
                 let linked = sections
                     .id(file_index, header.sh_link)
@@ -910,7 +976,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                     None => Key::Unique(id.as_u32()),
                 }
             } else {
-                content_key(section, file_u32, group)
+                content_key(section, group)
             };
             let out_index = match keys.entry(key) {
                 Entry::Occupied(entry) => *entry.get(),
@@ -1248,18 +1314,11 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         .map(|o| (o.index, if o.relocs > 0 { o.rela_index } else { 0 }))
         .collect();
     for out in &mut outs {
-        let OutKind::Group { file, group, .. } = out.kind else {
+        let OutKind::Group { file, .. } = out.kind else {
             continue;
         };
-        let Some(members) = files
-            .get(file as usize)
-            .and_then(|f| f.object.as_ref())
-            .and_then(|o| o.groups.get(group as usize))
-            .map(|g| &g.members)
-        else {
-            continue;
-        };
-        for &member in members {
+        let members = std::mem::take(&mut out.group_inputs);
+        for &member in &members {
             let Some(id) = sections.id(file as usize, member) else {
                 continue;
             };
@@ -2159,7 +2218,10 @@ fn write_chunk<'a, F: crate::elf::read::ElfFormat>(
             let Some(section) = plan.outs.get(index as usize) else {
                 return Ok(());
             };
-            let words = std::iter::once(GRP_COMDAT).chain(section.group_members.iter().copied());
+            let OutKind::Group { flags, .. } = section.kind else {
+                return Ok(());
+            };
+            let words = std::iter::once(flags).chain(section.group_members.iter().copied());
             for (word, dest) in words.zip(out.as_chunks_mut::<4>().0.iter_mut()) {
                 *dest = F::Endian::put_u32(word);
             }
