@@ -266,7 +266,7 @@ fn every_option_in_every_spelling() {
                         );
                         assert!(options.ignored.is_empty(), "{what}: {:?}", options.ignored);
                     }
-                    Ok(ParseOutcome::Help | ParseOutcome::Version | ParseOutcome::Print(_)) => {}
+                    Ok(_) => {}
                     Err(error) => panic!("{what}: {error}"),
                 },
                 Status::Ignored => {
