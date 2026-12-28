@@ -116,13 +116,26 @@ jobs:
       - name: What the tools produce now, against what is committed
         run: git diff --stat -- tests/data/hunk
       - run: git checkout -- tests/data/hunk
-      # m68k Linux: GNU ld is the oracle of tests/m68k.rs, and qemu-m68k
-      # runs what both linkers produced
+      - run: cargo test --all-features --test hunk -- --nocapture
+
+  # m68k Linux: GNU ld is the oracle of tests/m68k.rs, and qemu-m68k runs
+  # what both linkers produced. Its own job: the Hunk oracle above cannot
+  # be built while vasm and vlink have no public source archive.
+  m68k:
+    name: m68k Linux links compared with GNU ld
+    runs-on: ubuntu-24.04
+    env:
+      # a missing tool fails this job instead of skipping
+      QLD_REQUIRE_M68K_TOOLS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: |
           sudo apt-get update
           sudo apt-get install -y gcc-m68k-linux-gnu binutils-m68k-linux-gnu \
             qemu-user-static
-      - run: cargo test --all-features --test hunk --test m68k -- --nocapture
+      - run: cargo test --all-features --test m68k -- --nocapture
 
   corruption:
     name: randomized corruption of every fixture
