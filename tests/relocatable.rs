@@ -608,6 +608,22 @@ fn gnu_suite() -> Option<GnuSuite> {
     Some(GnuSuite { cc, ld, readelf })
 }
 
+/// [`gnu_suite`] when its GNU ld lays `-r` output out as the current one
+/// does. GNU ld 2.42 (Ubuntu 24.04) keeps `.rodata.str*`, `.note.GNU-stack`
+/// and the orphans in other places than 2.46, which is what qld follows
+/// and what these comparisons were written against; the versions between
+/// were not looked at.
+fn current_gnu_suite() -> Option<GnuSuite> {
+    let suite = gnu_suite()?;
+    match common::fixture::binutils_version(&suite.ld) {
+        Some(version) if version >= (2, 46) => Some(suite),
+        version => {
+            skip(format!("GNU ld {version:?} has another -r layout"));
+            None
+        }
+    }
+}
+
 /// Assembles `source` (written to `name.s`) into `name.o` with `flags`.
 /// Returns `false` when the compiler cannot build for those flags.
 fn assemble(dir: &Path, cc: &Path, name: &str, source: &str, flags: &[&str]) -> bool {
@@ -684,7 +700,9 @@ helper: ret
 /// GNU ld's, section for section.
 #[test]
 fn relocatable_output_keeps_plain_section_groups() {
-    let Some(suite) = gnu_suite() else { return };
+    let Some(suite) = current_gnu_suite() else {
+        return;
+    };
     let dir = scratch("plain-groups");
     if !assemble(&dir, &suite.cc, "g1", GROUPS_ONE_S, &[])
         || !assemble(&dir, &suite.cc, "g2", GROUPS_TWO_S, &[])
@@ -1382,7 +1400,9 @@ fn relocatable_output_ignores_section_ordering() {
 #[test]
 fn relocatable_output_orders_sections_as_gnu_ld_does() {
     let Some(suite) = suite() else { return };
-    let Some(gnu) = gnu_suite() else { return };
+    let Some(gnu) = current_gnu_suite() else {
+        return;
+    };
     let c = "__thread int tv = 3; __thread int tb;\n\
              static const char *const names[] = {\"a\", \"b\"};\n\
              int common_v; int data_v = 4; static int bss_v; const int ro = 5;\n\
