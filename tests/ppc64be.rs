@@ -1349,6 +1349,142 @@ fn the_toc_is_part_of_the_got() {
     );
 }
 
+const COLLECTED: &str = r#"
+int live_data_qld = 42;
+int dead_data_qld = 13;
+volatile int sink_qld;
+__attribute__((noinline)) int live_function_qld(void) { return live_data_qld; }
+__attribute__((noinline)) int dead_function_qld(void) { return dead_data_qld; }
+__attribute__((noinline)) int pointed_function_qld(void) { return 1; }
+int (*pointer_qld)(void) = pointed_function_qld;
+void _start(void) {
+    sink_qld = live_function_qld() + pointer_qld();
+    for (;;) {}
+}
+"#;
+
+/// `--gc-sections`: `.opd` holds the descriptors of all of an object's
+/// functions, so a function is kept by the references to its descriptor (a
+/// call, a pointer), not by `.opd`. The dead function goes with the data
+/// only it reads and with its symbol; its descriptor stays, zeroed and
+/// without dynamic relocations.
+#[test]
+fn gc_sections_follows_descriptors() {
+    let tools = require!();
+    let dir = scratch("gc");
+    let flags = ["-O2", "-ffunction-sections", "-fdata-sections"];
+    compile(tools, &dir, "exe.c", COLLECTED, &flags);
+    let mut pie_flags = flags.to_vec();
+    pie_flags.push("-fPIE");
+    compile(tools, &dir, "pie.c", COLLECTED, &pie_flags);
+    for (out, object, extra) in [("exe", "exe.o", "-static"), ("pie", "pie.o", "-pie")] {
+        qld_ok(
+            &dir,
+            &["-m", "elf64ppc", "--gc-sections", extra, "-o", out, object],
+        );
+        let image = elf::Elf::read(&dir.join(out));
+        for name in [
+            "live_function_qld",
+            "pointed_function_qld",
+            "live_data_qld",
+            "_start",
+        ] {
+            assert!(image.symbols.contains_key(name), "{out}: {name} must stay");
+        }
+        for name in ["dead_function_qld", "dead_data_qld"] {
+            assert!(!image.symbols.contains_key(name), "{out}: {name} must go");
+        }
+        let opd = image.section(".opd");
+        let text = image.section(".text");
+        assert_eq!(opd.size, 4 * 24, "{out}: .opd keeps its size");
+        let relocs = image.relocs(".rela.dyn");
+        let mut dead = 0;
+        for descriptor in (opd.addr..opd.addr + opd.size).step_by(24) {
+            let relocated = relocs
+                .iter()
+                .filter(|r| r.offset >= descriptor && r.offset < descriptor + 24)
+                .count();
+            if image.symbol_at(descriptor).is_none() {
+                dead += 1;
+                assert_eq!(
+                    image.at(descriptor, 24),
+                    [0u8; 24],
+                    "{out}: the dead descriptor is zero"
+                );
+                assert_eq!(relocated, 0, "{out}: and is not relocated");
+                continue;
+            }
+            let entry = if extra == "-pie" {
+                assert_eq!(relocated, 2, "{out}: entry point and TOC pointer");
+                relocs
+                    .iter()
+                    .find(|r| r.offset == descriptor)
+                    .unwrap()
+                    .addend
+            } else {
+                image.word(descriptor)
+            };
+            assert!(
+                entry >= text.addr && entry < text.addr + text.size,
+                "{out}: a live descriptor points into .text"
+            );
+        }
+        assert_eq!(dead, 1, "{out}: one function was collected");
+        // The live functions' code is all that is left: the dead
+        // function's two instructions and the padding are not.
+        let live_code: Vec<u64> = ["live_function_qld", "pointed_function_qld", "_start"]
+            .iter()
+            .map(|name| {
+                let descriptor = image.symbols[*name].value;
+                if extra == "-pie" {
+                    relocs
+                        .iter()
+                        .find(|r| r.offset == descriptor)
+                        .unwrap()
+                        .addend
+                } else {
+                    image.word(descriptor)
+                }
+            })
+            .collect();
+        assert_eq!(
+            live_code
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            3,
+            "{out}: three distinct live functions"
+        );
+    }
+    // `--why-live` reports the function, not the `.opd` it is described in.
+    let output = qld(
+        &dir,
+        &[
+            "-m",
+            "elf64ppc",
+            "--gc-sections",
+            "-static",
+            "-o",
+            "why",
+            "exe.o",
+            "--why-live",
+            "dead_function_qld",
+            "--why-live",
+            "live_function_qld",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("dead_function_qld is removed"),
+        "--why-live must say the function is gone:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("live symbol: live_function_qld"),
+        "{stderr}"
+    );
+}
+
 /// When GNU ld is installed: it binds the same functions through the PLT
 /// and records the same ELFv1 dynamic tags.
 #[test]

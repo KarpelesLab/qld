@@ -205,6 +205,16 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     }
     let discard = options.discard;
     let shared = options.kind == crate::args::OutputKind::Shared;
+    // PowerPC64 ELFv1 with `--gc-sections`: the descriptor of a function
+    // that was collected stays in `.opd`, zeroed, but its symbol goes with
+    // the function, as with GNU ld.
+    let descriptors = options.gc_sections
+        && super::arch::Arch::of_files(refs.files) == Some(super::arch::Arch::Ppc64Be);
+    let dead_descriptor = |target: Option<super::refs::Target>| {
+        descriptors
+            && target
+                .is_some_and(|target| super::arch::ppc64_elfv1::is_dead_descriptor(refs, &target))
+    };
     let per_file: Vec<(Vec<u32>, usize, Option<Vec<u8>>)> = refs
         .files
         .par_iter()
@@ -254,6 +264,15 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                 if !live && raw.kind() != STT_FILE {
                     continue;
                 }
+                if raw.kind() != STT_SECTION
+                    && dead_descriptor(
+                        descriptors
+                            .then(|| refs.target(file_index, index))
+                            .flatten(),
+                    )
+                {
+                    continue;
+                }
                 kept.push(u32::try_from(index).unwrap_or(u32::MAX));
                 names = names.saturating_add(name.len()).saturating_add(1);
             }
@@ -279,6 +298,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                     match target.def {
                         Def::Section { file, section, .. } => {
                             refs.sections.is_present_in(file, section)
+                                && !dead_descriptor(Some(target))
                         }
                         _ => true,
                     }

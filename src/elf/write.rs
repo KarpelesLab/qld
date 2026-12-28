@@ -1434,6 +1434,7 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
         return out;
     };
     let mut skip = false;
+    let mut dead_descriptors = arch::ppc64_elfv1::DeadDescriptors::new(arch, section.name);
     arch::for_each_relocation!(arch, relocations.relocations, data, |rel| {
         if skip {
             skip = false;
@@ -1442,6 +1443,9 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
         let Some(target) = targets.target(rel.symbol as usize) else {
             continue;
         };
+        if dead_descriptors.skips(refs, &target, &rel) {
+            continue;
+        }
         let flags = target
             .global
             .map_or(SymbolFlags::EMPTY, |id| refs.symbols.flags(id));
@@ -1815,6 +1819,7 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
     // the other loops are compiled without them (`annotated` is a constant
     // in each).
     debug_assert!(relax.is_none() || arch.annotates());
+    let mut dead_descriptors = arch::ppc64_elfv1::DeadDescriptors::new(arch, section.name);
     arch::for_each_relocation!(arch, relocations, data, |rel, annotated| {
         if skip {
             skip = false;
@@ -1845,6 +1850,11 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
         let Some(target) = targets.target(rel.symbol as usize) else {
             continue;
         };
+        // PowerPC64 ELFv1: the descriptor of a function that is not in
+        // the output stays zero.
+        if dead_descriptors.skips(refs, &target, &rel) {
+            continue;
+        }
         if nocrossrefs && let Some((from, to)) = prohibited_cross_reference(input, id, &target) {
             let name = cross_reference_name(refs, file_index, rel.symbol, &target);
             report(format!(

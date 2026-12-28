@@ -311,6 +311,8 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
             packable: 0,
         };
         let mut skip = false;
+        let mut dead_descriptors =
+            super::arch::ppc64_elfv1::DeadDescriptors::new(context.arch, section.name);
         super::arch::for_each_relocation!(context.arch, relocations, data, |rel| {
             if skip {
                 // The call a TLS relaxation removed still counts as a use
@@ -335,6 +337,9 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
                 );
                 continue;
             };
+            if dead_descriptors.skips(refs, &target, &rel) {
+                continue;
+            }
             let flags = target
                 .global
                 .map_or(SymbolFlags::EMPTY, |id| refs.symbols.flags(id));

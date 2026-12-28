@@ -7,6 +7,9 @@
 //! its dependent), from COMDAT groups (members live together), and from
 //! `.eh_frame`: a live function keeps its LSDA and personality routine, but
 //! FDEs themselves do not keep functions alive ([`EhFrames::gc_edges`]).
+//! On PowerPC64 ELFv1 a reference to a function descriptor is an edge to the
+//! function as well, and `.opd` itself adds none
+//! ([`super::arch::ppc64_elfv1::descriptor_edges`]).
 //! Other non-allocated sections (debug info) are roots but add no edges, or
 //! they would keep every function they describe alive. Notes do add edges,
 //! as in GNU ld and lld: SystemTap's `.note.stapsdt` keeps `.stapsdt.base`.
@@ -58,6 +61,9 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
     want_graph: bool,
 ) -> Result<(Vec<SectionId>, Option<SectionGraph>)> {
     let total = refs.sections.len();
+    // PowerPC64 ELFv1: a function is kept by the references to its
+    // descriptor, not by the `.opd` section the descriptor is in.
+    let descriptors = super::arch::Arch::of_files(refs.files) == Some(super::arch::Arch::Ppc64Be);
 
     // Extra edges: eh_frame, link order, groups.
     let mut extra: Vec<(SectionId, SectionId)> = eh_frames.gc_edges(refs);
@@ -110,6 +116,32 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
     }
     extra.par_sort_unstable();
     extra.dedup();
+    // PowerPC64 ELFv1: `(function's section, the `.opd` with its
+    // descriptor)`. A live function keeps its descriptor in the output.
+    let mut described: Vec<(SectionId, SectionId)> = Vec::new();
+    if descriptors {
+        for (file_index, file) in refs.files.iter().enumerate() {
+            let Some(object) = &file.object else {
+                continue;
+            };
+            for (index, section) in object.sections.iter().enumerate() {
+                if section.name != super::arch::ppc64_elfv1::OPD_SECTION {
+                    continue;
+                }
+                let index = u32::try_from(index).unwrap_or(u32::MAX);
+                let Some(opd) = refs.sections.id(file_index, index) else {
+                    continue;
+                };
+                super::arch::ppc64_elfv1::opd_edges(refs, file_index, index, &mut |code| {
+                    if code != opd {
+                        described.push((code, opd));
+                    }
+                });
+            }
+        }
+        described.sort_unstable();
+        described.dedup();
+    }
 
     // Roots.
     let mut roots: Vec<SectionId> = (0..total)
@@ -142,6 +174,26 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
             }
         }
     }
+    if descriptors {
+        let mut code = Vec::new();
+        let mut root = |target: &super::refs::Target| {
+            super::arch::ppc64_elfv1::descriptor_edges(refs, target, 0, &mut |section| {
+                code.push(section);
+            });
+        };
+        for id in refs.symbols.ids() {
+            let flags = refs.symbols.flags(id);
+            if flags.contains(exported) || flags.contains(super::dso::REF_DYNAMIC) {
+                root(&refs.global_target(id, true));
+            }
+        }
+        for (name, _) in &internal.names {
+            if let Some(id) = refs.symbols.lookup(&SymbolName::new(name)) {
+                root(&refs.global_target(id, false));
+            }
+        }
+        roots.extend(code);
+    }
     if !linker.start_stop_outputs.is_empty() {
         roots.par_extend((0..total).into_par_iter().filter_map(|index| {
             let output = placement.out.get(index)?;
@@ -161,11 +213,12 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
             && input.relocs != 0
             && input.kind != SectionKind::EhFrame
             && contributes_edges(input.header.sh_flags, input.header.sh_type)
+            && !(descriptors && input.name == super::arch::ppc64_elfv1::OPD_SECTION)
             && let Some(Ok(Some(relocations))) = object
                 .section(input.relocs)
                 .map(|r| object.elf.relocation_section(input.relocs, &r.header))
         {
-            let mut edge = |symbol: u32| {
+            let mut edge = |symbol: u32, addend: i64| {
                 let Some(target) = refs.target(file_index, symbol as usize) else {
                     return;
                 };
@@ -173,19 +226,25 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
                     && let Some(to) = refs.target_section(&target)
                 {
                     push(to);
+                    if descriptors {
+                        super::arch::ppc64_elfv1::descriptor_edges(
+                            refs, &target, addend, &mut *push,
+                        );
+                    }
                 }
             };
-            // The addends are not needed here, so `SHT_REL` relocations
-            // (i386, Arm) are read as they are.
+            // The addends are not needed here (but to choose a PowerPC64
+            // ELFv1 descriptor, which is `SHT_RELA`), so `SHT_REL`
+            // relocations (i386, Arm) are read as they are.
             match relocations.relocations {
                 Relocations::Rela(relas) => {
                     for rel in relas.iter() {
-                        edge(rel.symbol);
+                        edge(rel.symbol, rel.addend);
                     }
                 }
                 Relocations::Rel(rels) => {
                     for rel in rels.iter() {
-                        edge(rel.symbol);
+                        edge(rel.symbol, 0);
                     }
                 }
             }
@@ -194,11 +253,28 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
         let to = extra.partition_point(|(f, _)| *f <= section);
         for &(_, target) in extra.get(from..to).unwrap_or_default() {
             push(target);
+            // No symbol says which descriptor of a `.opd` is meant (a
+            // personality routine named by a CIE): keep them all.
+            if descriptors && let Some((file, index)) = refs.sections.locate(target) {
+                super::arch::ppc64_elfv1::opd_edges(refs, file, index, push);
+            }
+        }
+        let from = described.partition_point(|(f, _)| *f < section);
+        let to = described.partition_point(|(f, _)| *f <= section);
+        for &(_, opd) in described.get(from..to).unwrap_or_default() {
+            push(opd);
         }
     };
 
     let (live, graph) = if want_graph {
         let edge_count = |section: SectionId| -> usize {
+            if descriptors {
+                // A reference to a descriptor is more than one edge: count
+                // what the fill below will write.
+                let mut count = 0usize;
+                for_each_edge(section, &mut |_| count = count.saturating_add(1));
+                return count;
+            }
             let base = relocation_count(refs, section);
             let from = extra.partition_point(|(f, _)| *f < section);
             let to = extra.partition_point(|(f, _)| *f <= section);
@@ -250,6 +326,7 @@ pub fn report_why_live<F: crate::elf::read::ElfFormat>(
         .iter()
         .map(|p| crate::script::Pattern::section(p.as_bytes()))
         .collect();
+    let descriptors = super::arch::Arch::of_files(refs.files) == Some(super::arch::Arch::Ppc64Be);
     let mut matches: Vec<(crate::ids::SymbolId, SectionId)> = refs
         .symbols
         .ids()
@@ -259,7 +336,17 @@ pub fn report_why_live<F: crate::elf::read::ElfFormat>(
                 return None;
             }
             let target = refs.global_target(id, true);
-            Some((id, refs.target_section(&target)?))
+            let mut section = refs.target_section(&target)?;
+            if descriptors {
+                // A function is live when its code is, not when the
+                // `.opd` holding its descriptor is.
+                let mut code = None;
+                super::arch::ppc64_elfv1::descriptor_edges(refs, &target, 0, &mut |to| {
+                    code.get_or_insert(to);
+                });
+                section = code.unwrap_or(section);
+            }
+            Some((id, section))
         })
         .collect();
     matches.sort_unstable();

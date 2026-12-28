@@ -190,6 +190,174 @@ pub fn descriptor<F: ElfFormat>(
     None
 }
 
+/// Whether `target` is defined in a `.opd` section.
+fn in_opd<F: ElfFormat>(refs: &Refs<'_, '_, F>, target: &crate::elf::refs::Target) -> bool {
+    let Def::Section { file, section, .. } = target.def else {
+        return false;
+    };
+    refs.files
+        .get(file)
+        .and_then(|f| f.object.as_ref())
+        .and_then(|object| object.section(section))
+        .is_some_and(|opd| opd.name == OPD_SECTION)
+}
+
+/// Whether the function whose descriptor's entry point `entry` fills (a
+/// relocation of `file`) is not in the output: its section was garbage
+/// collected, or discarded with its COMDAT group.
+fn code_discarded<F: ElfFormat>(refs: &Refs<'_, '_, F>, file: usize, entry: &Relocation) -> bool {
+    match refs.target(file, entry.symbol as usize).map(|t| t.def) {
+        Some(Def::Section { file, section, .. }) => !refs.sections.is_present_in(file, section),
+        _ => false,
+    }
+}
+
+/// `--gc-sections`: calls `push` with what a reference to `target + addend`
+/// keeps alive besides the section that defines `target`, when that is a
+/// `.opd` section: the section of the function the descriptor is for.
+///
+/// `.opd` is one section per object, holding the descriptors of all its
+/// functions, so its own relocations are not GC edges (or every function
+/// of a live object would be kept); a function is kept by the references
+/// to its descriptor instead, which is what GNU ld's `.opd` editing
+/// amounts to. A reference that names no descriptor (into the middle of
+/// one, or to a `.opd` without relocations where expected) keeps
+/// everything the section refers to.
+pub fn descriptor_edges<F: ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    target: &crate::elf::refs::Target,
+    addend: i64,
+    push: &mut dyn FnMut(crate::ids::SectionId),
+) {
+    if !in_opd(refs, target) {
+        return;
+    }
+    if let Some((owner, entry)) = descriptor(refs, target, addend) {
+        if let Some(code) = refs
+            .target(owner, entry.symbol as usize)
+            .and_then(|code| refs.target_section(&code))
+        {
+            push(code);
+        }
+        return;
+    }
+    if let Def::Section { file, section, .. } = target.def {
+        opd_edges(refs, file, section, push);
+    }
+}
+
+/// Calls `push` with the section of every function `.opd` section
+/// `section` of `file` holds a descriptor of (nothing when the section is
+/// not a `.opd`).
+///
+/// This is what a reference to the section as a whole keeps alive, and,
+/// read the other way, the functions that keep the section alive: a live
+/// function's descriptor must be in the output even when nothing in the
+/// link refers to it (`DT_INIT` names `_init`'s).
+pub fn opd_edges<F: ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    file: usize,
+    section: u32,
+    push: &mut dyn FnMut(crate::ids::SectionId),
+) {
+    let Some(object) = refs.files.get(file).and_then(|f| f.object.as_ref()) else {
+        return;
+    };
+    let Some(Ok(Some(relocations))) = object
+        .section(section)
+        .filter(|opd| opd.name == OPD_SECTION)
+        .and_then(|opd| {
+            Some(
+                object
+                    .elf
+                    .relocation_section(opd.relocs, &object.section(opd.relocs)?.header),
+            )
+        })
+    else {
+        return;
+    };
+    if let Relocations::Rela(relas) = relocations.relocations {
+        for rel in relas.iter() {
+            if let Some(to) = refs
+                .target(file, rel.symbol as usize)
+                .and_then(|to| refs.target_section(&to))
+            {
+                push(to);
+            }
+        }
+    }
+}
+
+/// Whether `target` is the descriptor of a function that is not in the
+/// output, so the symbol is left out of the symbol table (GNU ld removes
+/// the descriptor too; qld leaves its three words zero).
+#[must_use]
+pub fn is_dead_descriptor<F: ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    target: &crate::elf::refs::Target,
+) -> bool {
+    descriptor(refs, target, 0).is_some_and(|(file, entry)| code_discarded(refs, file, &entry))
+}
+
+/// Finds the relocations of dead descriptors while the relocations of a
+/// section are walked in order: a descriptor whose function is not in the
+/// output keeps its three words zero, with no dynamic relocation, rather
+/// than being a reference to a discarded section.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeadDescriptors {
+    /// The section is a `.opd` of an ELFv1 link.
+    opd: bool,
+    /// The end of the dead descriptor's relocated words.
+    until: u64,
+}
+
+impl DeadDescriptors {
+    /// For the relocations of a section named `name`, in a link for `arch`.
+    #[must_use]
+    pub fn new(arch: super::Arch, name: &[u8]) -> Self {
+        Self {
+            opd: arch == super::Arch::Ppc64Be && name == OPD_SECTION,
+            until: 0,
+        }
+    }
+
+    /// Whether `rel`, a relocation of `file` against `target`, belongs to
+    /// a dead descriptor: the `R_PPC64_ADDR64` of an entry point whose
+    /// section is not in the output, or the `R_PPC64_TOC` after it.
+    #[inline]
+    pub fn skips<F: ElfFormat>(
+        &mut self,
+        refs: &Refs<'_, '_, F>,
+        target: &crate::elf::refs::Target,
+        rel: &Relocation,
+    ) -> bool {
+        self.opd && self.check(refs, target, rel)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check<F: ElfFormat>(
+        &mut self,
+        refs: &Refs<'_, '_, F>,
+        target: &crate::elf::refs::Target,
+        rel: &Relocation,
+    ) -> bool {
+        if rel.offset < self.until {
+            return true;
+        }
+        if super::ppc64::base_type(rel.r_type) == R_PPC64_ADDR64
+            && let Def::Section { file, section, .. } = target.def
+            && !refs.sections.is_present_in(file, section)
+        {
+            // The entry point and the TOC pointer; the third word has no
+            // relocation.
+            self.until = rel.offset.saturating_add(16);
+            return true;
+        }
+        false
+    }
+}
+
 fn encode_error(error: insn::EncodeError) -> ApplyError {
     match error {
         insn::EncodeError::Overflow => ApplyError::Overflow,
