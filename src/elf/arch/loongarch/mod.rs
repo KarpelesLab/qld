@@ -38,6 +38,11 @@
 //!   are what the writer falls back to when a sequence turns out not to
 //!   shrink.
 //!
+//! **Range-extension thunks.** A `b`/`bl` (`R_LARCH_B26`) reaches ±128 MiB;
+//! one that cannot reach its target goes through a thunk in the pools of
+//! [`super::thunk`] ([`is_thunk_branch`], [`branch_thunk`]), which lld and
+//! GNU ld do not have for LoongArch.
+//!
 //! Whether `R_LARCH_RELAX` follows is not part of the relocation, so the
 //! relocation loops mark it in the type ([`RELAX_HINT`], through
 //! [`super::Arch::annotate`]) before classifying.

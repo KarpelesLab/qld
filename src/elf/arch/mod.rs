@@ -2133,8 +2133,20 @@ pub fn add_value_as<E: crate::elf::read::Endian>(
 /// `$rel` is [`Arch::annotate`]d with the relocation that follows it. Each
 /// choice is made once, and the body is expanded into one loop per case,
 /// so an architecture pays per relocation only for what it uses.
+///
+/// With a second name, `|rel, annotated|`, the body also gets a `bool`
+/// that is a constant in each of those loops: `true` in the one for
+/// architectures that annotate. Work only they need (LoongArch's linker
+/// relaxation edits in the writer) is tested against it first, so the
+/// compiler drops it from the other loops instead of testing for it on
+/// every relocation.
 macro_rules! for_each_relocation {
-    ($arch:expr, $relocations:expr, $data:expr, |$rel:ident| $body:block) => {{
+    ($arch:expr, $relocations:expr, $data:expr, |$rel:ident| $body:block) => {
+        $crate::elf::arch::for_each_relocation!($arch, $relocations, $data, |$rel, _annotated| {
+            $body
+        })
+    };
+    ($arch:expr, $relocations:expr, $data:expr, |$rel:ident, $annotated:ident| $body:block) => {{
         let arch: $crate::elf::arch::Arch = $arch;
         match $relocations {
             $crate::elf::read::Relocations::Rela(relas) => {
@@ -2142,10 +2154,14 @@ macro_rules! for_each_relocation {
                     let mut relocations = relas.iter().peekable();
                     while let Some(current) = relocations.next() {
                         let $rel = arch.annotate(current, relocations.peek());
+                        let $annotated = true;
                         $body
                     }
                 } else {
-                    for $rel in relas.iter() $body
+                    for $rel in relas.iter() {
+                        let $annotated = false;
+                        $body
+                    }
                 }
             }
             $crate::elf::read::Relocations::Rel(rels) => {
@@ -2155,6 +2171,7 @@ macro_rules! for_each_relocation {
                         addend: arch.implicit_addend(current.r_type, data, current.offset),
                         ..current
                     };
+                    let $annotated = false;
                     $body
                 }
             }

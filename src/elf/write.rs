@@ -1775,7 +1775,11 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
     };
     let mut skip = false;
     let mut index = 0u32;
-    arch::for_each_relocation!(arch, relocations, data, |rel| {
+    // Only an architecture whose loop is the annotating one has edits, so
+    // the other loops are compiled without them (`annotated` is a constant
+    // in each).
+    debug_assert!(relax.is_none() || arch.annotates());
+    arch::for_each_relocation!(arch, relocations, data, |rel, annotated| {
         if skip {
             skip = false;
             continue;
@@ -1785,7 +1789,7 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
         // classification reads, does not move.
         let mut at = rel.offset;
         let mut rel = rel;
-        if let Some(edits) = relax {
+        if annotated && let Some(edits) = relax {
             at = edits.map(at);
             let edit = edits.edit_of_index(index);
             index = index.wrapping_add(1);
