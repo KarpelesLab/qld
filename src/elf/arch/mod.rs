@@ -989,7 +989,7 @@ impl Arch {
     pub fn needs_thunks(self) -> bool {
         matches!(
             self,
-            Self::AArch64 | Self::Ppc64 | Self::Ppc64Be | Self::Arm
+            Self::AArch64 | Self::Ppc64 | Self::Ppc64Be | Self::Arm | Self::LoongArch64
         )
     }
 
@@ -1007,6 +1007,8 @@ impl Arch {
             Self::Arm => 8 << 20,
             // `bl` reaches ±32 MiB.
             Self::Ppc64 => 16 << 20,
+            // `b`/`bl` reach ±128 MiB.
+            Self::LoongArch64 => 64 << 20,
             _ => 0,
         }
     }
@@ -1017,6 +1019,7 @@ impl Arch {
         match self {
             Self::Ppc64 | Self::Ppc64Be => crate::arch::ppc64::THUNK_SIZE,
             Self::Arm => crate::arch::arm::THUNK_SIZE,
+            Self::LoongArch64 => crate::arch::loongarch::THUNK_SIZE,
             _ => crate::arch::aarch64::THUNK_SIZE,
         }
     }
@@ -1040,6 +1043,8 @@ impl Arch {
             Self::Ppc64Be => crate::arch::ppc64::write_thunk::<Big>(out, at, address, key)
                 .map_err(|_| ApplyError::Overflow),
             Self::Arm => arm::write_thunk(out, at, address, key),
+            Self::LoongArch64 => crate::arch::loongarch::write_thunk(out, at, address, key)
+                .map_err(|_| ApplyError::Overflow),
             _ => crate::arch::aarch64::write_thunk(out, at, address, key)
                 .map_err(|_| ApplyError::Overflow),
         }
@@ -1053,7 +1058,8 @@ impl Arch {
         match self {
             Self::I386 | Self::S390x | Self::M68k => false,
             Self::Arm => arm::is_thunk_branch(r_type),
-            Self::X86_64 | Self::X32 | Self::RiscV64 | Self::RiscV32 | Self::LoongArch64 => false,
+            Self::X86_64 | Self::X32 | Self::RiscV64 | Self::RiscV32 => false,
+            Self::LoongArch64 => loongarch::is_thunk_branch(r_type),
             Self::AArch64 => matches!(r_type, a64::R_AARCH64_CALL26 | a64::R_AARCH64_JUMP26),
             Self::Ppc64 | Self::Ppc64Be => ppc64::is_thunk_branch(r_type),
         }
@@ -1111,7 +1117,8 @@ impl Arch {
             Self::I386 | Self::S390x | Self::Arm | Self::M68k => None,
             // Arm branches are planned by `arm::thunks`, which knows the
             // instruction set of both ends.
-            Self::X86_64 | Self::X32 | Self::RiscV64 | Self::RiscV32 | Self::LoongArch64 => None,
+            Self::X86_64 | Self::X32 | Self::RiscV64 | Self::RiscV32 => None,
+            Self::LoongArch64 => loongarch::branch_thunk(branch),
             Self::AArch64 => (self.is_thunk_branch(branch.r_type)
                 && !crate::arch::aarch64::branch_in_range(branch.place, branch.target))
             .then_some(branch.target),

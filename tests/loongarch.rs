@@ -1518,15 +1518,15 @@ fn relocatable_output_synthesizes_alignment() {
     let theirs = Elf::read(&dir.join("part.o.lld"));
     let ours = Elf::read(&dir.join("part.o.qld"));
     let aligns = |elf: &Elf| -> Vec<(u64, i64)> {
-        let mut out: Vec<(u64, i64)> = elf
-            .relas
-            .iter()
-            .filter(|r| r.kind == 102)
-            .map(|r| (r.offset, r.addend))
+        let mut out: Vec<(u64, i64)> = object_relocations(elf, ".text")
+            .into_iter()
+            .filter(|r| r.1 == R_LARCH_ALIGN)
+            .map(|r| (r.0, r.2))
             .collect();
         out.sort_unstable();
         out
     };
+    assert!(!aligns(&ours).is_empty(), "no R_LARCH_ALIGN in -r output");
     assert_eq!(
         aligns(&theirs),
         aligns(&ours),
@@ -1790,9 +1790,10 @@ fn relocatable_output_links_like_lld() {
             args.extend_from_slice(final_link);
             run_ok(&dir, &tools.lld, &args);
         }
-        // lld's `-r` pads each input section after the first to its
-        // alignment and marks the padding with a synthesized R_LARCH_ALIGN;
-        // qld does not yet, so compare without the padding.
+        // From lld 22, `-r` pads each input section after the first to
+        // its alignment and marks the padding with a synthesized
+        // R_LARCH_ALIGN, as qld does; an older lld does not, so the code
+        // is compared without the padding.
         assert_same_code(&dir, "out", variant == "relax");
     }
 }
@@ -1838,4 +1839,829 @@ _start:
         tokens(&elf, start.value + 8, start.value + 16, false),
         ["pcaddu18i r1", "jirl r1, &0x0"]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Checks of qld's own output, which need no particular lld release.
+// ---------------------------------------------------------------------------
+
+/// The instruction word at `address`.
+fn insn(elf: &Elf, address: u64) -> u32 {
+    elf.bytes(address, 4)
+        .filter(|b| b.len() == 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .unwrap_or_else(|| panic!("no instruction at {address:#x}"))
+}
+
+/// The `count` instruction words from `address`.
+fn insns(elf: &Elf, address: u64, count: u64) -> Vec<u32> {
+    (0..count).map(|i| insn(elf, address + 4 * i)).collect()
+}
+
+/// The value of symbol `name`.
+fn symbol(elf: &Elf, name: &str) -> u64 {
+    elf.symbols
+        .iter()
+        .find(|s| s.name == name)
+        .map(|s| s.value)
+        .unwrap_or_else(|| panic!("no symbol {name}"))
+}
+
+/// The relocations of `.rela<section>` in a relocatable file, as
+/// `(offset, type, addend)`.
+fn object_relocations(elf: &Elf, section: &str) -> Vec<(u64, u32, i64)> {
+    let Some(table) = elf.section(&format!(".rela{section}")) else {
+        return Vec::new();
+    };
+    (0..table.size as usize / 24)
+        .map(|i| {
+            let at = table.offset as usize + i * 24;
+            (
+                u64_at(&elf.data, at),
+                u64_at(&elf.data, at + 8) as u32,
+                u64_at(&elf.data, at + 16) as i64,
+            )
+        })
+        .collect()
+}
+
+const R_LARCH_ALIGN: u32 = 102;
+/// `jirl $zero, $ra, 0`.
+const RET: u32 = 0x4c00_0020;
+
+/// Whether `word` is a `b` or a `bl`.
+fn is_b26(word: u32) -> bool {
+    matches!(word >> 26, 0x14 | 0x15)
+}
+
+/// Where the `b`/`bl` `word` at `at` jumps.
+fn b26_target(at: u64, word: u32) -> u64 {
+    assert!(is_b26(word), "{word:#010x} at {at:#x} is not a b/bl");
+    let offs = ((word >> 10) & 0xffff) | ((word & 0x3ff) << 16);
+    at.wrapping_add((sext(offs, 26) << 2) as u64)
+}
+
+/// Where the range-extension thunk at `at` jumps, when there is one:
+/// `pcaddu18i $t0, hi20; jirl $zero, $t0, lo16`.
+fn thunk_target(elf: &Elf, at: u64) -> Option<u64> {
+    let word = |at: u64| {
+        elf.bytes(at, 4)
+            .filter(|b| b.len() == 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let (hi, lo) = (word(at)?, word(at + 4)?);
+    if hi & 0xfe00_001f != 0x1e00_000c || lo & 0xfc00_03ff != 0x4c00_0180 {
+        return None;
+    }
+    let hi20 = sext((hi >> 5) & 0xf_ffff, 20);
+    let lo16 = sext((lo >> 10) & 0xffff, 16);
+    Some(
+        at.wrapping_add((hi20 << 18) as u64)
+            .wrapping_add((lo16 << 2) as u64),
+    )
+}
+
+/// A branch of the linked code: where it ends up, and the thunk it goes
+/// through to get there.
+#[derive(Debug, PartialEq, Eq)]
+struct Reached {
+    target: u64,
+    thunk: Option<u64>,
+}
+
+/// Follows the `b`/`bl` at `at`, through a thunk if it goes to one.
+fn reach(elf: &Elf, at: u64) -> Reached {
+    let direct = b26_target(at, insn(elf, at));
+    let distance = direct.wrapping_sub(at) as i64;
+    assert!(
+        (-(1 << 27)..(1 << 27)).contains(&distance),
+        "the branch at {at:#x} does not reach {direct:#x}"
+    );
+    match thunk_target(elf, direct) {
+        Some(target) => Reached {
+            target,
+            thunk: Some(direct),
+        },
+        None => Reached {
+            target: direct,
+            thunk: None,
+        },
+    }
+}
+
+/// Every `b`/`bl` in `[start, end)`, in order.
+fn branches(elf: &Elf, start: u64, end: u64) -> Vec<Reached> {
+    (start..end)
+        .step_by(4)
+        .filter(|&at| is_b26(insn(elf, at)))
+        .map(|at| reach(elf, at))
+        .collect()
+}
+
+/// Linker relaxation with shrinking, checked on qld's output alone (the
+/// comparison with lld above needs lld 21): the pairs fold, the calls
+/// become `bl`, the freed instructions are deleted and every
+/// `R_LARCH_ALIGN` is trimmed to what its final address needs.
+#[test]
+fn relaxation_deletes_what_it_frees() {
+    let tools = require!();
+    let dir = scratch("shrink");
+    compile(&tools, &dir, "align", ALIGN_ASM, &["-mrelax"]);
+    let object = Elf::read(&dir.join("align.o"));
+    let input_size = object.section(".text").unwrap().size;
+    assert_eq!(input_size, 0x6c, "the assembler's worst-case code");
+
+    run_ok(
+        &dir,
+        Path::new(env!("CARGO_BIN_EXE_qld")),
+        &["-o", "relaxed", "-static", "-e", "_start", "align.o"],
+    );
+    let elf = Elf::read(&dir.join("relaxed"));
+    let text = elf.section(".text").unwrap();
+    let start = symbol(&elf, "_start");
+    assert_eq!(start % 32, 0, "the section is 32-byte aligned");
+    let far = symbol(&elf, "far");
+    // pcaddi $a0, data; pcaddi $a1, data; bl far; (align 16) nop; bl far;
+    // (align 32) nop; bl far; (capped: 8 bytes needed, 4 allowed) ret; ret.
+    let aligned16 = symbol(&elf, "aligned16");
+    let aligned32 = symbol(&elf, "aligned32");
+    let capped = symbol(&elf, "capped");
+    assert_eq!(aligned16 % 16, 0);
+    assert_eq!(aligned32 % 32, 0);
+    let data = symbol(&elf, "data");
+    let pcaddi = |at: u64, register: u32| {
+        let word = insn(&elf, at);
+        assert_eq!(
+            word & 0xfe00_001f,
+            0x1800_0000 | register,
+            "pcaddi at {at:#x}"
+        );
+        at.wrapping_add((sext((word >> 5) & 0xf_ffff, 20) << 2) as u64)
+    };
+    assert_eq!(pcaddi(start, 4), data);
+    assert_eq!(pcaddi(start + 4, 5), data, "the GOT load folds too");
+    assert_eq!(insn(&elf, start + 8) >> 26, 0x15, "bl");
+    assert_eq!(b26_target(start + 8, insn(&elf, start + 8)), far);
+    // Between the call and each aligned label there is only padding.
+    for at in (start + 12..aligned16).step_by(4) {
+        assert_eq!(insn(&elf, at), NOP);
+    }
+    assert!(aligned16 - (start + 12) < 16);
+    assert_eq!(insn(&elf, aligned16), NOP);
+    assert_eq!(b26_target(aligned16 + 4, insn(&elf, aligned16 + 4)), far);
+    for at in (aligned16 + 8..aligned32).step_by(4) {
+        assert_eq!(insn(&elf, at), NOP);
+    }
+    assert!(aligned32 - (aligned16 + 8) < 32);
+    assert_eq!(insn(&elf, aligned32), NOP);
+    assert_eq!(b26_target(aligned32 + 4, insn(&elf, aligned32 + 4)), far);
+    // The capped alignment would cost 8 bytes with 4 allowed: none stay.
+    assert_eq!(capped, aligned32 + 8);
+    assert_eq!(insns(&elf, capped, 2), [RET, RET]);
+    assert_eq!(far, capped + 4);
+    assert_eq!(text.size, far + 4 - start, "nothing is left after `far`");
+    assert!(text.size < input_size);
+    // Symbol sizes follow the deleted bytes.
+    let size = elf
+        .symbols
+        .iter()
+        .find(|s| s.name == "_start")
+        .unwrap()
+        .size;
+    assert_eq!(size, far - start);
+    // The GOT entry the folded load no longer reads is gone.
+    assert!(elf.section(".got").is_none_or(|got| got.size == 0));
+
+    // `--no-relax` leaves the sequences alone and still trims the padding
+    // to the alignment, as lld does.
+    run_ok(
+        &dir,
+        Path::new(env!("CARGO_BIN_EXE_qld")),
+        &[
+            "-o",
+            "kept",
+            "-static",
+            "-e",
+            "_start",
+            "--no-relax",
+            "align.o",
+        ],
+    );
+    let elf = Elf::read(&dir.join("kept"));
+    let start = symbol(&elf, "_start");
+    // pcalau12i, addi.d, pcalau12i, ld.d, pcaddu18i, jirl.
+    for (index, (mask, opcode)) in [
+        (0xfe00_0000u32, 0x1a00_0000u32),
+        (0xffc0_0000, 0x02c0_0000),
+        (0xfe00_0000, 0x1a00_0000),
+        (0xffc0_0000, 0x28c0_0000),
+        (0xfe00_0000, 0x1e00_0000),
+        (0xfc00_0000, 0x4c00_0000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let word = insn(&elf, start + 4 * index as u64);
+        assert_eq!(word & mask, opcode, "instruction {index}: {word:#010x}");
+    }
+    let (aligned16, aligned32) = (symbol(&elf, "aligned16"), symbol(&elf, "aligned32"));
+    assert_eq!(aligned16 % 16, 0);
+    assert_eq!(aligned32 % 32, 0);
+    assert!(aligned16 - (start + 24) < 16, "padding beyond the boundary");
+    assert!(
+        aligned32 - (aligned16 + 12) < 32,
+        "padding beyond the boundary"
+    );
+    let capped = symbol(&elf, "capped");
+    // Here the boundary is 4 bytes away, within the limit.
+    assert_eq!(capped, aligned32 + 16);
+    assert_eq!(insn(&elf, capped - 4), NOP);
+}
+
+/// Thread-local sequences and a tail call marked `R_LARCH_RELAX`: each
+/// shrinks to one instruction.
+const TLS_SHRINK_ASM: &str = r#"
+	.text
+	.globl	_start
+	.type	_start,@function
+_start:
+	lu12i.w	$a0, %le_hi20_r(tv)
+	add.d	$a0, $a0, $tp, %le_add_r(tv)
+	addi.d	$a0, $a0, %le_lo12_r(tv)
+	la.tls.ie $a1, tv
+	la.tls.desc $a0, tv
+	pcaddu18i $t8, %call36(far)
+	jr	$t8
+	.size	_start, .-_start
+	.globl	far
+	.type	far,@function
+far:
+	ret
+	.size	far, .-far
+
+	.section .tbss,"awT",@nobits
+	.globl	tv
+	.p2align 3
+	.zero	16
+tv:
+	.dword	0
+"#;
+
+#[test]
+fn tls_sequences_and_tail_calls_shrink() {
+    let tools = require!();
+    let dir = scratch("shrink-tls");
+    compile(&tools, &dir, "tls", TLS_SHRINK_ASM, &["-mrelax"]);
+    for (output, extra) in [("exe", &["-static"][..]), ("pie", &["-static", "-pie"][..])] {
+        let mut args = vec!["-o", output, "-e", "_start", "tls.o"];
+        args.extend_from_slice(extra);
+        run_ok(&dir, Path::new(env!("CARGO_BIN_EXE_qld")), &args);
+        let elf = Elf::read(&dir.join(output));
+        let start = symbol(&elf, "_start");
+        let far = symbol(&elf, "far");
+        assert_eq!(far, start + 16, "{output}: eleven instructions become four");
+        assert_eq!(
+            insns(&elf, start, 3),
+            [
+                0x02c0_4044, // addi.d $a0, $tp, 16
+                0x0380_4005, // ori $a1, $zero, 16
+                0x0380_4004, // ori $a0, $zero, 16
+            ],
+            "{output}"
+        );
+        let tail = insn(&elf, start + 12);
+        assert_eq!(tail >> 26, 0x14, "{output}: the tail call is a `b`");
+        assert_eq!(b26_target(start + 12, tail), far);
+        assert_eq!(elf.section(".text").unwrap().size, 20, "{output}");
+    }
+    // Without relaxation the TLS rewrites still happen, in place.
+    run_ok(
+        &dir,
+        Path::new(env!("CARGO_BIN_EXE_qld")),
+        &[
+            "-o",
+            "kept",
+            "-static",
+            "-e",
+            "_start",
+            "--no-relax",
+            "tls.o",
+        ],
+    );
+    let elf = Elf::read(&dir.join("kept"));
+    assert_eq!(symbol(&elf, "far"), symbol(&elf, "_start") + 44);
+}
+
+/// `-r` on qld's output alone (the comparison with lld needs lld 22): the
+/// input's own `R_LARCH_ALIGN`s are kept, a section without relaxation
+/// marks that follows relaxable code gets its alignment padding and a
+/// synthesized `R_LARCH_ALIGN`, and the final link honours all of them.
+#[test]
+fn relocatable_output_keeps_and_synthesizes_alignment() {
+    let tools = require!();
+    let dir = scratch("relocatable-align-own");
+    compile(&tools, &dir, "align", ALIGN_ASM, &["-mrelax"]);
+    compile(&tools, &dir, "wide", WIDE_ASM, &["-mno-relax"]);
+    run_ok(
+        &dir,
+        Path::new(env!("CARGO_BIN_EXE_qld")),
+        &["-r", "-o", "part.o", "align.o", "wide.o"],
+    );
+    let part = Elf::read(&dir.join("part.o"));
+    let aligns: Vec<(u64, i64)> = object_relocations(&part, ".text")
+        .into_iter()
+        .filter(|r| r.1 == R_LARCH_ALIGN)
+        .map(|r| (r.0, r.2))
+        .collect();
+    // The three of align.o, then the one qld adds before `wide`: 28 bytes
+    // of `nop`s, which is the most a 32-byte alignment can need.
+    assert_eq!(
+        aligns,
+        [(0x18, 0xc), (0x30, 0x1c), (0x58, 0x404), (0x6c, 0x1c)]
+    );
+    let wide = symbol(&part, "wide");
+    assert_eq!(wide, 0x6c + 0x1c);
+    let text = part.section(".text").unwrap();
+    let padding: Vec<u32> = (0x6c..wide)
+        .step_by(4)
+        .map(|at| u32_at(&part.data, (text.offset + at) as usize))
+        .collect();
+    assert_eq!(padding, [NOP; 7]);
+    // The other order needs nothing: `wide` starts the output section,
+    // whose own alignment covers it.
+    run_ok(
+        &dir,
+        Path::new(env!("CARGO_BIN_EXE_qld")),
+        &["-r", "-o", "first.o", "wide.o", "align.o"],
+    );
+    let first = Elf::read(&dir.join("first.o"));
+    assert_eq!(symbol(&first, "wide"), 0);
+    assert_eq!(
+        object_relocations(&first, ".text")
+            .iter()
+            .filter(|r| r.1 == R_LARCH_ALIGN)
+            .count(),
+        3
+    );
+    // Linking the partial output shrinks align.o's code and puts `wide`
+    // back on its boundary, without the padding it no longer needs.
+    for (input, output) in [("part.o", "out"), ("first.o", "out.first")] {
+        run_ok(
+            &dir,
+            Path::new(env!("CARGO_BIN_EXE_qld")),
+            &["-o", output, "-static", "-e", "_start", input],
+        );
+        let elf = Elf::read(&dir.join(output));
+        let wide = symbol(&elf, "wide");
+        assert_eq!(wide % 32, 0, "{output}: wide lost its alignment");
+        assert_eq!(insns(&elf, wide, 2), [NOP, RET], "{output}");
+        let (aligned16, aligned32) = (symbol(&elf, "aligned16"), symbol(&elf, "aligned32"));
+        assert_eq!((aligned16 % 16, aligned32 % 32), (0, 0), "{output}");
+        // The same code as a direct link of the two objects.
+        assert_eq!(
+            symbol(&elf, "far") - symbol(&elf, "_start"),
+            0x2c,
+            "{output}"
+        );
+    }
+    let elf = Elf::read(&dir.join("out"));
+    let (far, wide) = (symbol(&elf, "far"), symbol(&elf, "wide"));
+    assert!(wide - (far + 4) < 32, "padding beyond the boundary");
+}
+
+// ---------------------------------------------------------------------------
+// Range-extension thunks.
+// ---------------------------------------------------------------------------
+
+/// Assembles `<name>.o`, which defines the absolute symbol `symbol`.
+fn absolute(tools: &Tools, dir: &Path, name: &str, symbol: &str, value: u64) {
+    let source = format!("\t.globl\t{symbol}\n\t.set\t{symbol}, {value:#x}\n");
+    compile(tools, dir, name, &source, &[]);
+}
+
+/// `bl`s and a `b` to absolute symbols 256 MiB above the image, which no
+/// `R_LARCH_B26` reaches, beside a call that needs no help. The code
+/// before them relaxes, so the branches move. The assembler resolves the
+/// symbol it sees defined (the relocations name no symbol and carry the
+/// address); the other one is defined by another object.
+const FAR_CALLS: &str = r#"
+	.text
+	.globl	_start
+	.type	_start,@function
+_start:
+	la.pcrel $a0, near_qld
+	bl	far_function_qld
+	bl	far_function_qld
+	b	far_tail_qld
+	bl	near_qld
+	ret
+	.size	_start, .-_start
+	.globl	near_qld
+	.type	near_qld,@function
+near_qld:
+	ret
+	.size	near_qld, .-near_qld
+
+	.globl	far_function_qld
+	.set	far_function_qld, 0x130000000
+"#;
+
+/// Under the default layout, a `b`/`bl` out of reach goes through a thunk
+/// at the end of its output section, one per destination. lld (through
+/// 23) and GNU ld have no LoongArch thunks and report the relocation as
+/// out of range; mold links it the same way.
+#[test]
+fn out_of_range_branches_get_thunks() {
+    let tools = require!();
+    for (variant, flag, skipped) in [("relax", "-mrelax", 1u64), ("norelax", "-mno-relax", 2)] {
+        let dir = scratch(&format!("thunks-{variant}"));
+        compile(&tools, &dir, "far", FAR_CALLS, &[flag]);
+        absolute(&tools, &dir, "tail", "far_tail_qld", 0x1_3000_0004);
+        let output = qld(
+            &dir,
+            &["-o", "out", "-static", "-e", "_start", "far.o", "tail.o"],
+        );
+        assert!(
+            output.status.success(),
+            "{variant}: qld failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let elf = Elf::read(&dir.join("out"));
+        let start = symbol(&elf, "_start");
+        let near = symbol(&elf, "near_qld");
+        // `la.pcrel` is one instruction when relaxed, two otherwise.
+        let first = start + 4 * skipped;
+        assert_eq!(near, first + 20, "{variant}");
+        let found = branches(&elf, start, near);
+        let targets: Vec<u64> = found.iter().map(|b| b.target).collect();
+        assert_eq!(
+            targets,
+            [0x1_3000_0000, 0x1_3000_0000, 0x1_3000_0004, near],
+            "{variant}"
+        );
+        // Two calls to one destination share a thunk; the near call has
+        // none.
+        let thunk = found[0].thunk.expect("a thunk");
+        assert_eq!(found[1].thunk, Some(thunk), "{variant}");
+        let tail = found[2].thunk.expect("a thunk");
+        assert_eq!(found[3].thunk, None, "{variant}");
+        // The pool follows the section's code: two thunks of two
+        // instructions.
+        let text = elf.section(".text").unwrap();
+        assert_eq!(thunk, near + 4, "{variant}");
+        assert_eq!(tail, thunk + 8, "{variant}");
+        assert_eq!(text.addr + text.size, tail + 8, "{variant}");
+        // The link register is the caller's: the first two are still
+        // `bl`, the third a `b`.
+        assert_eq!(insn(&elf, first) >> 26, 0x15);
+        assert_eq!(insn(&elf, first + 8) >> 26, 0x14);
+
+        // What the reference linker makes of it.
+        let lld = run(
+            &dir,
+            &tools.lld,
+            &[
+                "-o", "out.lld", "-static", "-e", "_start", "far.o", "tail.o",
+            ],
+        );
+        if !lld.status.success() {
+            let stderr = String::from_utf8_lossy(&lld.stderr);
+            assert!(
+                stderr.contains("R_LARCH_B26 out of range"),
+                "lld failed for another reason:\n{stderr}"
+            );
+        }
+    }
+}
+
+/// A thunk reaches ±128 GiB. A branch to something farther, or to an
+/// address that is not a multiple of four, gets none and is reported as
+/// any relocation out of range is.
+#[test]
+fn branches_no_thunk_can_serve_are_errors() {
+    let tools = require!();
+    let dir = scratch("thunks-too-far");
+    let source = "
+	.text
+	.globl	_start
+_start:
+	bl	target_qld
+	ret
+";
+    compile(&tools, &dir, "far", source, &["-mno-relax"]);
+    for target in [0x2000_0000_0000u64, 0x1_3000_0002] {
+        absolute(&tools, &dir, "abs", "target_qld", target);
+        let output = qld(
+            &dir,
+            &["-o", "out", "-static", "-e", "_start", "far.o", "abs.o"],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{target:#x}: the link succeeded");
+        assert!(
+            stderr.contains("relocation R_LARCH_B26 out of range")
+                && stderr.contains("references 'target_qld'"),
+            "{target:#x}:\n{stderr}"
+        );
+    }
+}
+
+/// Code in two output sections 256 MiB apart that call each other, with
+/// code that relaxes before the branches and before their targets.
+const SCRIPT_CALLS: &str = r#"
+	.text
+	.globl	_start
+	.type	_start,@function
+_start:
+	la.pcrel $a0, data_qld
+	pcaddu18i $ra, %call36(near_qld)
+	jirl	$ra, $ra, 0
+	bl	far_qld
+	b	far_tail_qld
+	.p2align 4
+	.globl	aligned_qld
+aligned_qld:
+	bl	far_qld
+	ret
+	.size	_start, .-_start
+	.globl	near_qld
+	.type	near_qld,@function
+near_qld:
+	ret
+	.size	near_qld, .-near_qld
+
+	.section .text.far,"ax",@progbits
+	.globl	far_qld
+	.type	far_qld,@function
+far_qld:
+	la.pcrel $a0, far_qld
+	bl	aligned_qld
+	bl	near_qld
+	.globl	far_tail_qld
+far_tail_qld:
+	b	_start
+	bl	far_qld
+	ret
+	.size	far_qld, .-far_qld
+
+	.data
+	.globl	data_qld
+data_qld:
+	.word	1
+"#;
+
+const SCRIPT_CALLS_LD: &str = "SECTIONS {
+  . = 0x10000;
+  .text : { *(.text) _etext_qld = .; }
+  .data : { *(.data) }
+  . = 0x10010000;
+  .far : { *(.text.far) _efar_qld = .; }
+  _text_size_qld = SIZEOF(.text);
+  /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame) }
+}
+";
+
+/// The same under a linker script: every pool is part of its output
+/// section, so a symbol assigned after it and `SIZEOF` see it, and each
+/// branch reaches the symbol it names wherever relaxation moved it.
+#[test]
+fn thunks_under_a_linker_script() {
+    let tools = require!();
+    for (variant, flag, extra) in [
+        ("relax", "-mrelax", &[][..]),
+        ("norelax", "-mno-relax", &[][..]),
+        ("kept", "-mrelax", &["--no-relax"][..]),
+    ] {
+        let dir = scratch(&format!("script-thunks-{variant}"));
+        compile(&tools, &dir, "calls", SCRIPT_CALLS, &[flag]);
+        fs::write(dir.join("calls.ld"), SCRIPT_CALLS_LD).unwrap();
+        let mut args = vec!["-o", "out", "-T", "calls.ld", "-e", "_start", "calls.o"];
+        args.extend_from_slice(extra);
+        let output = qld(&dir, &args);
+        assert!(
+            output.status.success(),
+            "{variant}: qld failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let elf = Elf::read(&dir.join("out"));
+        let address = |name: &str| symbol(&elf, name);
+        let (text, far) = (elf.section(".text").unwrap(), elf.section(".far").unwrap());
+        assert_eq!((text.addr, far.addr), (0x10000, 0x1001_0000), "{variant}");
+        let name = |reached: &Reached| -> String {
+            let symbol = [
+                "_start",
+                "aligned_qld",
+                "near_qld",
+                "far_qld",
+                "far_tail_qld",
+            ]
+            .into_iter()
+            .find(|name| address(name) == reached.target)
+            .unwrap_or("?");
+            let how = if reached.thunk.is_some() {
+                "thunk"
+            } else {
+                "direct"
+            };
+            format!("{symbol} {how}")
+        };
+        let names = |start: u64, end: u64| -> Vec<String> {
+            branches(&elf, start, end).iter().map(name).collect()
+        };
+        // The relaxed call to `near_qld` is a `bl` itself.
+        let relaxed = variant == "relax";
+        let mut expected = vec!["far_qld thunk", "far_tail_qld thunk", "far_qld thunk"];
+        if relaxed {
+            expected.insert(0, "near_qld direct");
+        }
+        assert_eq!(
+            names(address("_start"), address("near_qld")),
+            expected,
+            "{variant}"
+        );
+        assert_eq!(
+            names(
+                address("far_qld"),
+                address("far_qld") + if relaxed { 24 } else { 28 }
+            ),
+            [
+                "aligned_qld thunk",
+                "near_qld thunk",
+                "_start thunk",
+                "far_qld direct"
+            ],
+            "{variant}"
+        );
+        assert_eq!(address("aligned_qld") % 16, 0, "{variant}");
+        // `.text` ends with its pool of two thunks, `.far` with three,
+        // and the script's symbols come after them.
+        let end = address("near_qld") + 4;
+        assert_eq!(
+            thunk_target(&elf, end),
+            Some(address("far_qld")),
+            "{variant}"
+        );
+        assert_eq!(
+            thunk_target(&elf, end + 8),
+            Some(address("far_tail_qld")),
+            "{variant}"
+        );
+        assert_eq!(text.size, end + 16 - text.addr, "{variant}");
+        assert_eq!(address("_etext_qld"), text.addr + text.size, "{variant}");
+        assert_eq!(address("_text_size_qld"), text.size, "{variant}");
+        assert_eq!(address("_efar_qld"), far.addr + far.size, "{variant}");
+        assert_eq!(far.size, if relaxed { 24 } else { 28 } + 3 * 8, "{variant}");
+    }
+}
+
+/// A call through the PLT from code the PLT is out of reach of: the thunk
+/// goes to the PLT entry.
+#[test]
+fn thunks_reach_the_plt() {
+    let tools = require!();
+    let dir = scratch("thunks-plt");
+    let source = r#"
+	.text
+	.globl	near_qld
+	.type	near_qld,@function
+near_qld:
+	bl	imported_qld
+	ret
+	.section .text.far,"ax",@progbits
+	.globl	far_qld
+	.type	far_qld,@function
+far_qld:
+	bl	imported_qld
+	ret
+"#;
+    compile(&tools, &dir, "plt", source, &["-mno-relax"]);
+    fs::write(
+        dir.join("plt.ld"),
+        "SECTIONS {
+  . = 0x10000;
+  .hash : { *(.hash) } .gnu.hash : { *(.gnu.hash) }
+  .dynsym : { *(.dynsym) } .dynstr : { *(.dynstr) }
+  .rela.dyn : { *(.rela.dyn) } .rela.plt : { *(.rela.plt) }
+  . = ALIGN(0x4000);
+  .plt : { *(.plt) }
+  .text : { *(.text) }
+  . = 0x10010000;
+  .far : { *(.text.far) }
+  . = ALIGN(0x4000);
+  .dynamic : { *(.dynamic) }
+  .got : { *(.got) } .got.plt : { *(.got.plt) }
+  /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame) }
+}
+",
+    )
+    .unwrap();
+    let output = qld(&dir, &["-o", "out.so", "-shared", "-T", "plt.ld", "plt.o"]);
+    assert!(
+        output.status.success(),
+        "qld failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let elf = Elf::read(&dir.join("out.so"));
+    let plt = elf.section(".plt").unwrap();
+    let near = reach(&elf, symbol(&elf, "near_qld"));
+    let far = reach(&elf, symbol(&elf, "far_qld"));
+    // One lazy entry, after the 32-byte header.
+    assert_eq!(
+        near,
+        Reached {
+            target: plt.addr + 32,
+            thunk: None
+        }
+    );
+    assert_eq!(far.target, plt.addr + 32);
+    let thunk = far.thunk.expect("a thunk");
+    assert!(elf.section_at(thunk).is_some_and(|s| s.name == ".far"));
+}
+
+/// Thunks go between input sections. One longer than the pool spacing
+/// gets a pool right before it as well as the one after it, so a branch
+/// near either end of 258 MiB of one input section is linked; one in the
+/// middle has no pool in reach, and the error says so.
+#[test]
+fn an_input_section_longer_than_a_branch_reaches() {
+    let tools = require!();
+    let dir = scratch("thunks-long-section");
+    let source = r#"
+	.section .text.first,"ax",@progbits
+	.globl	first_qld
+first_qld:
+	ret
+	.section .text.long,"ax",@progbits
+	.globl	head_qld
+head_qld:
+	bl	far_function_qld
+	ret
+	.zero	0x8100000
+	.globl	middle_qld
+middle_qld:
+	.ifdef MIDDLE
+	bl	far_function_qld
+	.endif
+	ret
+	.zero	0x8100000
+	.globl	_start
+_start:
+	bl	far_function_qld
+	ret
+"#;
+    absolute(&tools, &dir, "abs", "far_function_qld", 0x2_0000_0000);
+    compile(&tools, &dir, "long", source, &["-mno-relax"]);
+    let output = qld(
+        &dir,
+        &["-o", "long", "-static", "-e", "_start", "long.o", "abs.o"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let _ = fs::remove_file(dir.join("long.o"));
+    assert!(output.status.success(), "qld failed:\n{stderr}");
+    let elf = Elf::read(&dir.join("long"));
+    let _ = fs::remove_file(dir.join("long"));
+    let (head, start) = (symbol(&elf, "head_qld"), symbol(&elf, "_start"));
+    let (before, after) = (reach(&elf, head), reach(&elf, start));
+    assert_eq!(before.target, 0x2_0000_0000);
+    assert_eq!(after.target, 0x2_0000_0000);
+    let (before, after) = (before.thunk.unwrap(), after.thunk.unwrap());
+    assert!(
+        before < head && head - before <= 8,
+        "{before:#x} is not right before {head:#x}"
+    );
+    assert!(
+        after > start && after - start <= 8,
+        "{after:#x} is not right after {start:#x}"
+    );
+    drop(elf);
+
+    compile(
+        &tools,
+        &dir,
+        "middle",
+        source,
+        &["-mno-relax", "-Wa,--defsym,MIDDLE=1"],
+    );
+    let output = qld(
+        &dir,
+        &[
+            "-o", "middle", "-static", "-e", "_start", "middle.o", "abs.o",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let _ = fs::remove_file(dir.join("middle.o"));
+    let _ = fs::remove_file(dir.join("middle"));
+    assert!(!output.status.success(), "the link succeeded");
+    assert_eq!(
+        stderr.matches("out of range").count(),
+        1,
+        "only the branch in the middle is out of reach:\n{stderr}"
+    );
+    for expected in [
+        "relocation R_LARCH_B26 out of range",
+        "thunks go between input sections",
+        "references 'far_function_qld'",
+        "(.text.long+0x8100008)",
+    ] {
+        assert!(stderr.contains(expected), "no `{expected}` in:\n{stderr}");
+    }
 }

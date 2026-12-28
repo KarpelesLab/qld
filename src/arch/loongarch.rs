@@ -389,6 +389,64 @@ pub fn call36(pcaddu18i: u32, jirl: u32, value: i64) -> Result<[u32; 2], Overflo
     Ok([insert(pcaddu18i, hi20, 5, 20), insert(jirl, lo16, 10, 16)])
 }
 
+/// Whether a `b`/`bl` at `from` can reach `to` directly.
+#[must_use]
+pub fn branch_in_range(from: u64, to: u64) -> bool {
+    let delta = (to as i64).wrapping_sub(from as i64);
+    (-B26_REACH..B26_REACH).contains(&delta)
+}
+
+/// Number of bytes a range-extension thunk occupies.
+pub const THUNK_SIZE: u64 = 8;
+
+/// The instructions of a range-extension thunk at `thunk` that jumps to
+/// `target`: `pcaddu18i $t0, %call36(target); jirl $zero, $t0, 0`.
+///
+/// The pair is the medium code model's tail call, which reaches ±128 GiB
+/// and is position-independent, so one form serves every output kind. It
+/// uses `$t0`, a temporary that no call preserves and that the PLT header
+/// already overwrites, and leaves `$ra` alone, so the callee returns to
+/// the original caller. mold writes the same two instructions.
+///
+/// # Errors
+///
+/// [`Overflow`] when the target is out of the pair's reach or not
+/// word-aligned.
+pub fn thunk(thunk: u64, target: u64) -> Result<[u32; 2], Overflow> {
+    call36(
+        ri20(PCADDU18I, R_T0, 0),
+        jirl(R_ZERO, R_T0),
+        target.wrapping_sub(thunk) as i64,
+    )
+}
+
+/// Whether a thunk `delta` bytes before its target reaches it: the reach
+/// of [`call36`], ±128 GiB less the `0x20000` its rounding takes.
+#[must_use]
+pub fn thunk_reaches(delta: i64) -> bool {
+    delta
+        .checked_add(0x2_0000)
+        .is_some_and(|adjusted| fits_signed(adjusted, 38))
+}
+
+/// Writes the two words of [`thunk`] into `out` at `at`.
+///
+/// # Errors
+///
+/// [`Overflow`] when the target is out of range or `out` is too short.
+pub fn write_thunk(out: &mut [u8], at: u64, address: u64, target: u64) -> Result<(), Overflow> {
+    let words = thunk(address, target)?;
+    let at = usize::try_from(at).map_err(|_| Overflow)?;
+    for (index, word) in words.into_iter().enumerate() {
+        let offset = index
+            .checked_mul(4)
+            .and_then(|o| o.checked_add(at))
+            .ok_or(Overflow)?;
+        write_insn(out, offset, word).ok_or(Overflow)?;
+    }
+    Ok(())
+}
+
 /// Reads the ULEB128 number at the start of `data`: its value and length.
 /// A number longer than ten bytes, or truncated, is `None`.
 #[must_use]
@@ -541,5 +599,49 @@ mod tests {
         assert_eq!(data, [0x81, 0x01]);
         assert_eq!(read_uleb128(&data), Some((0x81, 2)));
         assert_eq!(read_uleb128(&[0x80]), None);
+    }
+
+    /// Where a `pcaddu18i rd, hi` + `jirl _, rd, lo` pair at `pc` jumps.
+    #[allow(clippy::arithmetic_side_effects)]
+    fn call36_target(pc: u64, words: [u32; 2]) -> u64 {
+        let hi = i64::from(((words[0] >> 5) << 12) as i32) >> 12;
+        let lo = i64::from((((words[1] >> 10) & 0xffff) as u16) as i16);
+        pc.wrapping_add((hi << 18) as u64)
+            .wrapping_add((lo << 2) as u64)
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn thunks_jump_through_t0_without_linking() {
+        for (at, target) in [
+            (0x1_2000_0000u64, 0x1_3000_0000u64),
+            (0x1_3000_0010, 0x1_2000_0004),
+            (0x1_2000_0000, 0x1_2002_0000 - 4),
+            (0x1_2000_0000, 0x20_0000_0000),
+            (0x20_0000_0000, 0x1_2000_fffc),
+        ] {
+            let words = thunk(at, target).unwrap();
+            // pcaddu18i $t0, …; jirl $zero, $t0, …
+            assert_eq!(words[0] & 0xfe00_001f, PCADDU18I | R_T0);
+            assert_eq!(words[1] & 0xfc00_03ff, JIRL | (R_T0 << 5));
+            assert_eq!(call36_target(at, words), target, "{at:#x} -> {target:#x}");
+        }
+        // Not word-aligned, and beyond ±128 GiB.
+        assert_eq!(thunk(0x1000, 0x2002), Err(Overflow));
+        assert_eq!(thunk(0, 1 << 38), Err(Overflow));
+        let mut out = [0u8; 12];
+        write_thunk(&mut out, 4, 0x1000, 0x2000).unwrap();
+        assert_eq!(read_insn(&out, 0), Some(0));
+        assert_eq!(read_insn(&out, 4), Some(PCADDU18I | R_T0));
+        assert_eq!(write_thunk(&mut out, 8, 0x1000, 0x2000), Err(Overflow));
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn branch_reach_is_128_mib() {
+        assert!(branch_in_range(0x1000, 0x1000 + (B26_REACH as u64) - 4));
+        assert!(!branch_in_range(0x1000, 0x1000 + B26_REACH as u64));
+        assert!(branch_in_range(B26_REACH as u64, 0));
+        assert!(!branch_in_range(B26_REACH as u64 + 4, 0));
     }
 }

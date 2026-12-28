@@ -1918,8 +1918,10 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
             Kind::Pc => match class.width {
                 // A branch that cannot reach its target goes through the
                 // range-extension thunk layout placed for this output
-                // section (`elf::arch::thunk`).
-                Width::Field(crate::arch::aarch64::Field::Branch26) => {
+                // section (`elf::arch::thunk`). LoongArch `b`/`bl` have the
+                // reach of the AArch64 ones.
+                Width::Field(crate::arch::aarch64::Field::Branch26)
+                | Width::LoongArch(crate::arch::loongarch::Field::B26) => {
                     let mut sa = sa;
                     if !crate::arch::aarch64::branch_in_range(place, sa)
                         && let Some(output) = addresses

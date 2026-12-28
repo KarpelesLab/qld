@@ -47,6 +47,15 @@
 //! and calls to functions that clobber the TOC pointer. The architecture
 //! decides which branches need a thunk and what its key is
 //! ([`Arch::branch_thunk`]), so planning and the writer agree.
+//!
+//! LoongArch64 uses it too: `b`/`bl` (`R_LARCH_B26`) reach ±128 MiB, and a
+//! thunk is `pcaddu18i $t0; jirl $zero, $t0`
+//! ([`crate::arch::loongarch::thunk`]), which reaches ±128 GiB. Its code
+//! also shrinks ([`super::shrink`]), and that fixpoint runs around this
+//! one: each relaxation pass lays out with the bytes the pass before it
+//! deleted ([`LayoutInput::relax`]) and plans thunks for those addresses,
+//! so a branch's place and its target are mapped through the edits here as
+//! the writer maps them.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -560,6 +569,9 @@ fn branch_target<F: crate::elf::read::ElfFormat>(
             if layout.section_shndx.get(id.index()).copied().unwrap_or(0) == 0 {
                 return None;
             }
+            // Linker relaxation moves the symbol with its code (LoongArch;
+            // no edits on the other architectures that have thunks).
+            let value = input.relax.map_or(value, |relax| relax.map(id, value));
             layout
                 .section_addr
                 .get(id.index())
@@ -635,7 +647,12 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                 if !arch.is_thunk_branch(rel.r_type) {
                     continue;
                 }
-                let place = base.wrapping_add(rel.offset);
+                // Where the branch is once linker relaxation has deleted
+                // what it deletes before it (LoongArch).
+                let offset = input
+                    .relax
+                    .map_or(rel.offset, |relax| relax.map(id, rel.offset));
+                let place = base.wrapping_add(offset);
                 let Some((target, stub_slot, st_other)) =
                     branch_target(input, layout, file_index, rel.symbol, rel.addend)
                 else {

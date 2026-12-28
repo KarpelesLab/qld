@@ -55,7 +55,8 @@ use crate::arch::loongarch::{
 };
 
 use super::{
-    ApplyError, Class, ClassifyContext, ClassifyError, GotKind, Kind, RelaxValues, TlsMode, Width,
+    ApplyError, Branch, Class, ClassifyContext, ClassifyError, GotKind, Kind, RelaxValues, TlsMode,
+    Width,
 };
 
 pub mod relax;
@@ -356,6 +357,39 @@ pub fn is_branch(r_type: u32) -> bool {
         base_type(r_type),
         R_LARCH_B16 | R_LARCH_B21 | R_LARCH_B26 | R_LARCH_CALL36
     )
+}
+
+/// Whether relocation `r_type` is a direct branch that range-extension
+/// thunks serve: `b`/`bl`, which reach ±128 MiB. The conditional branches
+/// stay inside a function, and `pcaddu18i` + `jirl` reaches ±128 GiB.
+#[must_use]
+pub fn is_thunk_branch(r_type: u32) -> bool {
+    base_type(r_type) == R_LARCH_B26
+}
+
+/// The key of the range-extension thunk `branch` goes through, when it
+/// cannot reach its target: the target's address, so that every branch of
+/// a pool's reach to one address shares a thunk
+/// ([`crate::arch::loongarch::thunk`]).
+///
+/// lld and GNU ld report such a branch as out of range (mold links it the
+/// same way); compilers reach farther with `-mcmodel=medium`, which calls
+/// through `pcaddu18i` + `jirl`.
+///
+/// A target no thunk within the branch's reach could reach either (beyond
+/// ±128 GiB, or not word-aligned) gets none, so the writer reports the
+/// branch as out of range instead of leaving a thunk it cannot write.
+#[must_use]
+pub fn branch_thunk(branch: Branch) -> Option<u64> {
+    if !is_thunk_branch(branch.r_type) || insn::branch_in_range(branch.place, branch.target) {
+        return None;
+    }
+    let delta = branch.target.wrapping_sub(branch.place) as i64;
+    // The thunk is somewhere within `B26_REACH` of the branch.
+    let nearest = delta.saturating_sub(insn::B26_REACH);
+    let farthest = delta.saturating_add(insn::B26_REACH);
+    (delta & 3 == 0 && insn::thunk_reaches(nearest) && insn::thunk_reaches(farthest))
+        .then_some(branch.target)
 }
 
 /// The page delta a `pcalau12i` relocation (or, in the extreme code
@@ -842,6 +876,41 @@ mod tests {
                 "type {r_type}"
             );
         }
+    }
+
+    #[test]
+    fn far_branches_ask_for_a_thunk() {
+        let branch = |r_type, target| Branch {
+            r_type,
+            place: 0x1_2000_0000,
+            target,
+            st_other: 0,
+            via_stub: false,
+            slot: None,
+        };
+        assert!(is_thunk_branch(R_LARCH_B26));
+        assert!(!is_thunk_branch(R_LARCH_B16));
+        assert!(!is_thunk_branch(R_LARCH_B21));
+        assert!(!is_thunk_branch(R_LARCH_CALL36));
+        // In reach: no thunk.
+        assert_eq!(branch_thunk(branch(R_LARCH_B26, 0x1_27ff_fffc)), None);
+        assert_eq!(branch_thunk(branch(R_LARCH_B26, 0x1_1800_0000)), None);
+        // One instruction further, either way.
+        assert_eq!(
+            branch_thunk(branch(R_LARCH_B26, 0x1_2800_0000)),
+            Some(0x1_2800_0000)
+        );
+        assert_eq!(
+            branch_thunk(branch(R_LARCH_B26, 0x1_17ff_fffc)),
+            Some(0x1_17ff_fffc)
+        );
+        // The conditional branches and the medium model's call have none.
+        assert_eq!(branch_thunk(branch(R_LARCH_B21, 0x2_0000_0000)), None);
+        assert_eq!(branch_thunk(branch(R_LARCH_CALL36, 0x2_0000_0000)), None);
+        // Beyond what a thunk reaches, and a misaligned target: left to
+        // the writer to report.
+        assert_eq!(branch_thunk(branch(R_LARCH_B26, 0x2000_0000_0000)), None);
+        assert_eq!(branch_thunk(branch(R_LARCH_B26, 0x1_3000_0002)), None);
     }
 
     #[test]
