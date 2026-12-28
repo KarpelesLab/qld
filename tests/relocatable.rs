@@ -1344,3 +1344,63 @@ fn relocatable_output_ignores_section_ordering() {
         assert_eq!(symbols("l.o"), plain, "{option}");
     }
 }
+
+/// The x86 family's `-r` output has GNU ld's sections in GNU ld's order
+/// (its built-in `-r` scripts): `.text`, `.rodata`, the unwind tables,
+/// TLS, `.data`, `.bss`, `.comment`, the debug sections, then the orphans.
+#[test]
+fn relocatable_output_orders_sections_as_gnu_ld_does() {
+    let Some(suite) = suite() else { return };
+    let Some(gnu) = gnu_suite() else { return };
+    let c = "__thread int tv = 3; __thread int tb;\n\
+             static const char *const names[] = {\"a\", \"b\"};\n\
+             int common_v; int data_v = 4; static int bss_v; const int ro = 5;\n\
+             __attribute__((constructor)) static void ctor(void) { bss_v++; }\n\
+             int ext(const char *, int);\n\
+             int fa(int x) { ext(names[x & 1], tv + tb + bss_v); return ro; }\n";
+    let cc = "int ext(const char *, int);\n\
+              inline int inl(int v) { return v * 2; }\n\
+              struct S { virtual ~S() {} virtual int f() { return 1; } };\n\
+              int fb(int x) { S s; if (x > 100) throw 3; return inl(x) + s.f() + ext(\"z\", 1); }\n";
+    let mut checked = 0;
+    for target in TARGETS
+        .iter()
+        .filter(|t| ["x86_64", "i386", "x32"].contains(&t.name))
+    {
+        let dir = scratch(&format!("order-{}", target.name));
+        fs::write(dir.join("c.c"), c).unwrap();
+        fs::write(dir.join("d.cc"), cc).unwrap();
+        let triple = format!("--target={}", target.triple);
+        let flags = [triple.as_str(), "-g", "-O1", "-c"];
+        if !run(
+            &dir,
+            &suite.cc,
+            &[&flags[..], &["-fcommon", "c.c"]].concat(),
+        )
+        .status
+        .success()
+            || !run(&dir, &suite.cxx, &[&flags[..], &["d.cc"]].concat())
+                .status
+                .success()
+        {
+            skip(format!("clang cannot build {}", target.triple));
+            continue;
+        }
+        let link = ["-m", target.emulation, "-r", "c.o", "d.o", "-o"];
+        if !run(&dir, &gnu.ld, &[&link[..], &["g.o"]].concat())
+            .status
+            .success()
+        {
+            skip(format!("GNU ld has no {} emulation", target.emulation));
+            continue;
+        }
+        qld(&dir, &[&link[..], &["q.o"]].concat());
+        let ours = section_list(&dir, &gnu, "q.o");
+        assert_eq!(ours, section_list(&dir, &gnu, "g.o"), "{}", target.name);
+        let at = |name: &str| ours.iter().position(|s| s.starts_with(name));
+        assert!(at(".rodata ") < at(".data "), "{ours:?}");
+        assert!(at(".data ") < at(".debug_info "), "{ours:?}");
+        checked += 1;
+    }
+    assert!(checked > 0, "no architecture was checked");
+}
