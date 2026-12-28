@@ -22,6 +22,35 @@
 //! [`Stderr`] therefore renders nothing until [`DiagnosticSink::flush`] is
 //! called, which `qld` does once the link is over, and which [`Stderr`]'s
 //! `Drop` does as a backstop.
+//!
+//! # Sinks
+//!
+//! - [`Collect`] stores diagnostics for the caller to read after the link.
+//! - [`Stderr`] renders them the way the `qld` binary does, to standard
+//!   error or to a writer of the caller's.
+//! - Anything else implements [`DiagnosticSink`]; only
+//!   [`emit`](DiagnosticSink::emit) is required.
+//!
+//! ```
+//! use qld::diag::{Collect, Diagnostic, DiagnosticSink, Location, Severity};
+//!
+//! let sink = Collect::new();
+//! sink.emit(
+//!     Diagnostic::error("undefined symbol: foo")
+//!         .at(Location::file("main.o").section(".text").offset(0x1d))
+//!         .note("did you mean: foo_impl?"),
+//! );
+//! assert_eq!(sink.error_count(), 1);
+//!
+//! let diagnostics = sink.take_sorted();
+//! assert_eq!(diagnostics[0].severity, Severity::Error);
+//! assert_eq!(
+//!     diagnostics[0].render("qld", false),
+//!     "qld: error: undefined symbol: foo\n\
+//!      >>> referenced by main.o:(.text+0x1d)\n\
+//!      >>> note: did you mean: foo_impl?\n\n",
+//! );
+//! ```
 
 use std::fmt;
 use std::io::{IsTerminal, Write};
@@ -36,7 +65,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 pub const DEFAULT_ERROR_LIMIT: u64 = 20;
 
 /// How serious a diagnostic is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+///
+/// The three levels GNU tools use; the set is closed, so a `match` on it
+/// needs no wildcard arm. Levels order by seriousness:
+/// `Note < Warning < Error`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
     /// Informational; attached to a preceding warning or error.
     Note,
@@ -71,7 +104,7 @@ impl fmt::Display for Severity {
 /// How a [`Location`] relates to the diagnostic it hangs under: the words
 /// before it on the `>>>` line.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Relation {
     /// `>>> referenced by`: the place that refers to the symbol or section.
     #[default]
@@ -99,7 +132,24 @@ impl Relation {
 }
 
 /// Where a diagnostic points, in the input.
-#[derive(Clone, Debug, Default)]
+///
+/// Built with [`Location::file`] and the builder methods; the fields can be
+/// read and assigned, and more may be added.
+///
+/// ```
+/// use qld::diag::{Location, Relation, SourceLocation};
+///
+/// let location = Location::file("libfoo.a")
+///     .member("bar.o")
+///     .section(".text")
+///     .offset(0x12)
+///     .source(SourceLocation::new("/src/bar.c", 7))
+///     .relation(Relation::DefinedAt);
+/// assert_eq!(location.object(), "libfoo.a(bar.o):(.text+0x12)");
+/// assert_eq!(location.source_text().as_deref(), Some("bar.c:7 (/src/bar.c:7)"));
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Location {
     /// How this location relates to the diagnostic.
     pub relation: Relation,
@@ -116,7 +166,19 @@ pub struct Location {
 }
 
 /// A source position recovered from debug information or a linker script.
-#[derive(Clone, Debug)]
+///
+/// Built with [`SourceLocation::new`]; the fields can be read and assigned,
+/// and more may be added.
+///
+/// ```
+/// use qld::diag::SourceLocation;
+///
+/// let position = SourceLocation::new("src/main.c", 3);
+/// assert_eq!(position.display(), "src/main.c:3");
+/// assert_eq!(position.column(9).display(), "src/main.c:3:9");
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceLocation {
     /// Source file path as recorded by the compiler.
     pub file: String,
@@ -135,6 +197,13 @@ impl SourceLocation {
             line,
             column: None,
         }
+    }
+
+    /// Sets the 1-based column.
+    #[must_use]
+    pub fn column(mut self, column: u32) -> Self {
+        self.column = Some(column);
+        self
     }
 
     /// `file:line` or `file:line:column`, GNU's and Clang's form.
@@ -162,6 +231,44 @@ impl SourceLocation {
 }
 
 impl Location {
+    /// Creates a location that names an input file and nothing inside it,
+    /// as a [`Relation::ReferencedBy`] location.
+    #[must_use]
+    pub fn file(file: impl Into<PathBuf>) -> Self {
+        Self {
+            file: file.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the archive member, when the file is an archive.
+    #[must_use]
+    pub fn member(mut self, member: impl Into<String>) -> Self {
+        self.member = Some(member.into());
+        self
+    }
+
+    /// Sets the input section name.
+    #[must_use]
+    pub fn section(mut self, section: impl Into<String>) -> Self {
+        self.section = Some(section.into());
+        self
+    }
+
+    /// Sets the offset within the section.
+    #[must_use]
+    pub fn offset(mut self, offset: u64) -> Self {
+        self.offset = Some(offset);
+        self
+    }
+
+    /// Sets the source position.
+    #[must_use]
+    pub fn source(mut self, source: SourceLocation) -> Self {
+        self.source = Some(source);
+        self
+    }
+
     /// Sets how this location relates to its diagnostic.
     #[must_use]
     pub fn relation(mut self, relation: Relation) -> Self {
@@ -215,7 +322,22 @@ impl fmt::Display for Location {
 }
 
 /// One reported problem.
-#[derive(Clone, Debug)]
+///
+/// Built with [`Diagnostic::error`], [`Diagnostic::warning`] or
+/// [`Diagnostic::new`] and the builder methods; the fields can be read and
+/// assigned, and more may be added.
+///
+/// ```
+/// use qld::diag::{Diagnostic, Location, Severity};
+///
+/// let diagnostic = Diagnostic::warning("section .foo is not allocated")
+///     .at(Location::file("a.o").section(".foo"))
+///     .order(3);
+/// assert_eq!(diagnostic.severity, Severity::Warning);
+/// assert_eq!(diagnostic.locations.len(), 1);
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     /// Severity of the problem.
     pub severity: Severity,
@@ -236,7 +358,10 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    /// Creates a diagnostic with no locations or notes.
+    /// Creates a diagnostic with no locations or notes. Its
+    /// [`order`](Self::order) is `u64::MAX`, which sorts it after every
+    /// diagnostic that names an input.
+    #[must_use]
     pub fn new(severity: Severity, message: impl Into<String>) -> Self {
         Self {
             severity,
@@ -249,11 +374,13 @@ impl Diagnostic {
     }
 
     /// Creates an error diagnostic.
+    #[must_use]
     pub fn error(message: impl Into<String>) -> Self {
         Self::new(Severity::Error, message)
     }
 
     /// Creates a warning diagnostic.
+    #[must_use]
     pub fn warning(message: impl Into<String>) -> Self {
         Self::new(Severity::Warning, message)
     }
@@ -350,14 +477,46 @@ impl Diagnostic {
 
 /// Receives diagnostics during a link.
 ///
-/// Implementations must be cheap to call from many threads at once.
+/// Implementations must be cheap to call from many threads at once. Only
+/// [`emit`](Self::emit) is required: the link decides for itself whether it
+/// failed, and returns [`Error::Reported`](crate::Error::Reported) when it
+/// reported errors.
+///
+/// ```
+/// use std::sync::atomic::{AtomicUsize, Ordering};
+///
+/// use qld::diag::{Diagnostic, DiagnosticSink, Severity};
+///
+/// /// Counts warnings and drops everything else.
+/// #[derive(Default)]
+/// struct CountWarnings(AtomicUsize);
+///
+/// impl DiagnosticSink for CountWarnings {
+///     fn emit(&self, diagnostic: Diagnostic) {
+///         if diagnostic.severity == Severity::Warning {
+///             self.0.fetch_add(1, Ordering::Relaxed);
+///         }
+///     }
+/// }
+///
+/// let sink = CountWarnings::default();
+/// sink.emit(Diagnostic::warning("something looks wrong"));
+/// sink.emit(Diagnostic::error("something is wrong"));
+/// assert_eq!(sink.0.load(Ordering::Relaxed), 1);
+/// // A link would be given the sink as `qld::link(&options, &sink)`.
+/// ```
 pub trait DiagnosticSink: Send + Sync {
     /// Reports one diagnostic.
     fn emit(&self, diagnostic: Diagnostic);
 
     /// Number of diagnostics with [`Severity::Error`] seen so far. With
     /// `--fatal-warnings` a sink may count warnings here too.
-    fn error_count(&self) -> usize;
+    ///
+    /// The link does not call this; it is for the sink's owner. The
+    /// provided body returns 0, for a sink that does not count.
+    fn error_count(&self) -> usize {
+        0
+    }
 
     /// Renders anything the sink is holding back. A sink that renders as it
     /// goes, or that only stores diagnostics, does nothing.
@@ -369,6 +528,19 @@ pub trait DiagnosticSink: Send + Sync {
 
 /// A sink that stores diagnostics for the caller to inspect. Used by library
 /// users and by tests.
+///
+/// ```no_run
+/// use qld::diag::{Collect, DiagnosticSink};
+///
+/// let options = qld::LinkOptions::new();
+/// let diagnostics = Collect::new();
+/// let result = qld::link(&options, &diagnostics);
+/// for diagnostic in diagnostics.take_sorted() {
+///     eprint!("{}", diagnostic.render("my-tool", false));
+/// }
+/// result?;
+/// # Ok::<(), qld::Error>(())
+/// ```
 #[derive(Debug, Default)]
 pub struct Collect {
     diagnostics: Mutex<Vec<Diagnostic>>,
@@ -385,13 +557,9 @@ impl Collect {
     /// Removes and returns the diagnostics collected so far, in deterministic
     /// order: sorted by [`Diagnostic::order`], stably, so notes stay under
     /// the diagnostic they were emitted with.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a previous call panicked while holding the internal lock.
     #[must_use]
     pub fn take_sorted(&self) -> Vec<Diagnostic> {
-        let mut diagnostics = std::mem::take(&mut *self.diagnostics.lock().expect("poisoned"));
+        let mut diagnostics = std::mem::take(&mut *lock(&self.diagnostics));
         diagnostics.sort_by_key(|diagnostic| diagnostic.order);
         diagnostics
     }
@@ -402,12 +570,22 @@ impl DiagnosticSink for Collect {
         if diagnostic.severity == Severity::Error {
             self.errors.fetch_add(1, Ordering::Relaxed);
         }
-        self.diagnostics.lock().expect("poisoned").push(diagnostic);
+        lock(&self.diagnostics).push(diagnostic);
     }
 
     fn error_count(&self) -> usize {
         self.errors.load(Ordering::Relaxed)
     }
+}
+
+/// Locks a list of diagnostics. A thread that panicked while holding the
+/// lock leaves a list that is still valid (a push or a take either happened
+/// or did not), so poisoning is ignored rather than turned into a second
+/// panic.
+fn lock(diagnostics: &Mutex<Vec<Diagnostic>>) -> std::sync::MutexGuard<'_, Vec<Diagnostic>> {
+    diagnostics
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// When [`Stderr`] colours its output.
@@ -462,6 +640,52 @@ impl fmt::Debug for Target {
 /// This is the sink the `qld` binary uses. It honours `--color-diagnostics`,
 /// `--error-limit`, `--fatal-warnings` and `-w`, which
 /// [`configure`](Self::configure) takes from the parsed options.
+///
+/// ```no_run
+/// use qld::diag::{DiagnosticSink, Stderr};
+///
+/// let args = ["ld", "-o", "hello", "hello.o", "--fatal-warnings"];
+/// if let qld::ParseOutcome::Link(options) = qld::parse_gnu(&args)? {
+///     let diagnostics = Stderr::new(qld::PROGRAM_NAME);
+///     diagnostics.configure(&options);
+///     let result = qld::link(&options, &diagnostics);
+///     diagnostics.flush(); // everything, sorted, before the error itself
+///     result?;
+/// }
+/// # Ok::<(), qld::Error>(())
+/// ```
+///
+/// [`with_writer`](Self::with_writer) renders the same text somewhere else:
+///
+/// ```
+/// use std::io::Write;
+/// use std::sync::{Arc, Mutex};
+///
+/// use qld::diag::{Diagnostic, DiagnosticSink, Stderr};
+///
+/// #[derive(Clone, Default)]
+/// struct Shared(Arc<Mutex<Vec<u8>>>);
+///
+/// impl Write for Shared {
+///     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+///         self.0.lock().unwrap().extend_from_slice(bytes);
+///         Ok(bytes.len())
+///     }
+///     fn flush(&mut self) -> std::io::Result<()> {
+///         Ok(())
+///     }
+/// }
+///
+/// let log = Shared::default();
+/// let sink = Stderr::with_writer("qld", log.clone());
+/// sink.emit(Diagnostic::warning("second").order(2));
+/// sink.emit(Diagnostic::error("first").order(1));
+/// sink.flush();
+/// assert_eq!(
+///     String::from_utf8_lossy(&log.0.lock().unwrap()),
+///     "qld: error: first\nqld: warning: second\n",
+/// );
+/// ```
 #[derive(Debug)]
 pub struct Stderr {
     program: String,
@@ -487,6 +711,7 @@ impl Stderr {
     /// writes to `writer`. Colour is off unless
     /// [`configure`](Self::configure) sees `--color-diagnostics=always`,
     /// because a writer that is not a terminal cannot be asked.
+    #[must_use]
     pub fn with_writer(program: impl Into<String>, writer: impl Write + Send + 'static) -> Self {
         let sink = Self::with_target(program, Target::Writer(Mutex::new(Box::new(writer))));
         sink.color.store(Color::Never.code(), Ordering::Relaxed);
@@ -559,7 +784,7 @@ impl Stderr {
     /// The diagnostics are sorted by [`Diagnostic::order`] with a stable
     /// sort, then truncated to `--error-limit` errors.
     fn take_rendered(&self) -> String {
-        let mut pending = std::mem::take(&mut *self.pending.lock().expect("poisoned"));
+        let mut pending = std::mem::take(&mut *lock(&self.pending));
         pending.sort_by_key(|diagnostic| diagnostic.order);
         let color = self.colored();
         let limit = self.error_limit.load(Ordering::Relaxed);
@@ -619,7 +844,7 @@ impl DiagnosticSink for Stderr {
         if diagnostic.severity == Severity::Error {
             self.errors.fetch_add(1, Ordering::Relaxed);
         }
-        self.pending.lock().expect("poisoned").push(diagnostic);
+        lock(&self.pending).push(diagnostic);
     }
 
     fn error_count(&self) -> usize {
