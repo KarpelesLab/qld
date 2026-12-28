@@ -3489,3 +3489,36 @@ fn write_strtab<'a, F: crate::elf::read::ElfFormat>(
         at = at.saturating_add(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eh_edit_maps_offsets_past_removed_records() {
+        let edit = EhEdit {
+            section: SectionId::new(7),
+            removed: vec![(0x18, 0x38, 0x20), (0x58, 0x70, 0x38)],
+            fixups: Vec::new(),
+        };
+        assert_eq!(edit.total(), 0x38);
+        assert_eq!(edit.map(0), Some(0));
+        assert_eq!(edit.map(0x17), Some(0x17));
+        assert_eq!(edit.map(0x18), None);
+        assert_eq!(edit.map(0x37), None);
+        assert_eq!(edit.map(0x38), Some(0x18));
+        assert_eq!(edit.map(0x57), Some(0x37));
+        assert_eq!(edit.map(0x60), None);
+        assert_eq!(edit.map(0x70), Some(0x38));
+        // A symbol inside a removed record lands where the record was.
+        assert_eq!(edit.map_value(0x20), 0x18);
+        assert_eq!(edit.map_value(0x60), 0x38);
+        assert_eq!(edit.map_value(0x80), 0x48);
+
+        let edits = [edit];
+        assert!(eh_edit(&edits, Some(SectionId::new(7))).is_some());
+        assert!(eh_edit(&edits, Some(SectionId::new(8))).is_none());
+        assert!(eh_edit(&edits, None).is_none());
+        assert!(eh_edit(&[], Some(SectionId::new(7))).is_none());
+    }
+}
