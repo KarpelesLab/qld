@@ -5,6 +5,8 @@
 //! `system_library_index` (ignored) builds the index over the host's
 //! `/usr/lib64` (or `/usr/lib`) and reports how long that took.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -14,15 +16,14 @@ use qld::hints::{
     render,
 };
 
-/// A scratch directory, removed when dropped.
+/// A scratch directory of its own for one test (see `common::scratch`):
+/// two runs of this test binary never share one, and the files stay behind
+/// for a failed test to be inspected.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("qld-hints-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(common::scratch::scratch_dir("hints-tests", name))
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -34,12 +35,6 @@ impl Scratch {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, text).unwrap();
         path
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

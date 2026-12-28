@@ -86,8 +86,7 @@ struct Toolchain {
 /// Whether `clang` generates code for `arch` (bitcode alone needs no
 /// backend, but libLTO from the same build does).
 fn clang_targets(clang: &Path, arch: &str) -> bool {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("macho_lto_probe");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("probe");
     let source = dir.join("probe.c");
     std::fs::write(&source, "int probe(void) { return 1; }\n").unwrap();
     let object = dir.join(format!(

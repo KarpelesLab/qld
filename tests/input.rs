@@ -6,6 +6,8 @@
 
 #![allow(clippy::type_complexity)] // Table-driven test cases.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,15 +21,14 @@ use qld::input::{
     Source, SymbolIndexKind,
 };
 
-/// A scratch directory, removed when dropped.
+/// A scratch directory of its own for one test (see `common::scratch`):
+/// two runs of this test binary never share one, and the files stay behind
+/// for a failed test to be inspected.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("qld-input-{}-{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(common::scratch::scratch_dir("input-tests", name))
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -38,12 +39,6 @@ impl Scratch {
         let path = self.path(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, data).unwrap();
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

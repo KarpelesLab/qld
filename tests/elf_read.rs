@@ -6,6 +6,8 @@
 //! `tests/data/elf_read/` keep the parsing and corruption tests meaningful
 //! on machines without a toolchain.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -390,10 +392,11 @@ fn data_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/elf_read")
 }
 
+/// One directory for this process's build products (see `common::scratch`).
 fn scratch_dir() -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("elf_read");
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| common::scratch::scratch_dir("elf_read-tests", "build"))
+        .clone()
 }
 
 fn tool_works(tool: &str) -> bool {

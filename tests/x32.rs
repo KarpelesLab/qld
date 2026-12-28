@@ -103,9 +103,7 @@ fn probe() -> Result<Tools, String> {
         .ok_or("no GNU ld")?;
     let objdump = in_path("objdump").ok_or("no objdump")?;
     let readelf = in_path("readelf").ok_or("no readelf")?;
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("x32-probe");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dir = common::scratch::scratch_dir("x32-tests", "probe");
     // A program that exits with status 0 through the x32 `exit` system
     // call, which needs no C library.
     fs::write(
@@ -154,9 +152,7 @@ fn probe() -> Result<Tools, String> {
     let libc = run(&dir, &cc, &["-mx32", "t.c", "-o", "t"])
         .status
         .success();
-    let shim = Path::new(env!("CARGO_TARGET_TMPDIR")).join("x32-ld");
-    let _ = fs::remove_dir_all(&shim);
-    fs::create_dir_all(&shim).map_err(|e| e.to_string())?;
+    let shim = common::scratch::scratch_dir("x32-tests", "ld");
     link_shim(&shim)?;
     let cxx = in_path("g++").filter(|cxx| {
         libc && fs::write(dir.join("t.cpp"), "int main() { return 0; }\n").is_ok()

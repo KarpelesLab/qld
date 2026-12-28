@@ -127,9 +127,7 @@ fn probe() -> Result<Tools, String> {
         &[&format!("{TRIPLE}-readelf"), "readelf"],
     )
     .ok_or("no readelf")?;
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("s390x-probe");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dir = common::scratch::scratch_dir("s390x-tests", "probe");
     fs::write(dir.join("t.c"), "int main(void) { return 0; }\n").map_err(|e| e.to_string())?;
     let compiled = run(&dir, &cc, &["t.c", "-o", "t"]);
     if !compiled.status.success() {
@@ -146,8 +144,7 @@ fn probe() -> Result<Tools, String> {
     if !String::from_utf8_lossy(&emulations.stdout).contains("elf64_s390") {
         return Err(format!("{} has no elf64_s390 emulation", ld.display()));
     }
-    let shim = Path::new(env!("CARGO_TARGET_TMPDIR")).join("s390x-ld");
-    fs::create_dir_all(&shim).map_err(|e| e.to_string())?;
+    let shim = common::scratch::scratch_dir("s390x-tests", "ld");
     link_shim(&shim)?;
     let cxx = tool("QLD_S390X_CXX", &[&format!("{TRIPLE}-g++")]).filter(|cxx| {
         fs::write(dir.join("t.cpp"), "int main() { return 0; }\n").is_ok()
