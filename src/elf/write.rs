@@ -1959,6 +1959,14 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 .ok_or(ApplyError::BadInstruction)
         };
         let put = |out: &mut [u8], value: u64| {
+            // m68k's address space is 32 bits and its images sit at
+            // 0x80000000: a 32-bit field holds any difference of two
+            // addresses, modulo 2^32 (a weak undefined callee, at 0, is
+            // more than 2^31 below its caller).
+            let value = match class.width {
+                arch::Width::Any32 if arch == arch::Arch::M68k => u64::from(value as u32),
+                _ => value,
+            };
             arch::write_value_as::<F::Endian>(out, at, class.width, value)
         };
         let page = crate::arch::aarch64::page;

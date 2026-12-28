@@ -885,6 +885,33 @@ fn a_branch_out_of_range_is_an_error_not_a_stub() {
 }
 
 #[test]
+fn a_long_displacement_wraps_at_32_bits() {
+    // The image is at 0x80000000 and the callee at 0x10 (as a weak
+    // undefined function is at 0 in a static libc): the displacement is
+    // below -2^31 as a number, and fits the field modulo 2^32, as in GNU
+    // ld's output.
+    let dir = scratch("wrap32");
+    // bsr.l low; rts
+    let section = elf::Section {
+        relocs: vec![(2, elf::R_68K_PLT32, "low", 0)],
+        ..elf::text("61ff 0000 0000 4e75", Vec::new())
+    };
+    write_object(
+        &dir,
+        "wrap.o",
+        &[section],
+        &[
+            elf::global("_start", ".text", 0, 8, STT_FUNC),
+            elf::undefined("low"),
+        ],
+    );
+    let image = link(&dir, "wrap", &["-static", "--defsym=low=0x10", "wrap.o"]);
+    let start = image.symbol("_start").value;
+    assert!(start >= 0x8000_0000, "{start:#x}");
+    assert_eq!(image.long(start + 2), 0x10u32.wrapping_sub(start + 2));
+}
+
+#[test]
 fn ifunc_symbols_are_refused() {
     // There is no R_68K_IRELATIVE: an IFUNC cannot be linked on m68k.
     let dir = scratch("ifunc");
