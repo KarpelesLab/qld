@@ -38,8 +38,8 @@ use crate::diag::Diagnostic;
 use crate::elf::arch::thunk::{self, Thunks};
 use crate::elf::layout::{
     CompressedOutput, Layout, LayoutInput, Member, OutSection, Placed, Trailer, add_trailers,
-    arm_mapping_symbols, entsize_of, member_size, reserve_mapping_symbols, set_links,
-    synthetic_flags,
+    arm_mapping_symbols, entsize_of, mapping_names, member_size, reserve_mapping_symbols,
+    set_links, synthetic_flags,
 };
 use crate::elf::object::SectionKind;
 use crate::elf::read::consts::{SHF_ALLOC, SHF_TLS, SHF_WRITE, SHT_NOBITS, SHT_NOTE, SHT_PROGBITS};
@@ -726,6 +726,7 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
             None
         };
         let spacing = self.input.synth.arch.thunk_pool_spacing();
+        let mut pool_spacing = thunk::Spacing::new(if last_run.is_some() { spacing } else { 0 });
         let mut pools: Vec<(u32, u64, u64)> = Vec::new();
         let mut taken = 0u64;
         for (step_index, step) in program.into_iter().enumerate() {
@@ -740,12 +741,10 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
                         else {
                             continue;
                         };
-                        if last_run.is_some()
-                            && spacing != 0
-                            && let Ok(next) = u64::try_from(pools.len().saturating_add(1))
-                            && let Some(boundary) = next.checked_mul(spacing)
-                            && self.dot.wrapping_sub(vma).saturating_sub(taken) >= boundary
-                        {
+                        if pool_spacing.pool_before(
+                            self.dot.wrapping_sub(vma).saturating_sub(taken),
+                            entry.size,
+                        ) {
                             self.reserve_pool(index, vma, &mut pools, &mut taken, fill);
                         }
                         let align = subalign.map_or(entry.align, |s| s.max(1));
@@ -2695,7 +2694,8 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
     // their addresses once the sections have theirs.
     let mapping_count = arm_mapping_symbols(input, engine.thunks, &out_sections, false).len();
     if mapping_count != 0 {
-        reserve_mapping_symbols(&mut out_sections, input.kind(), mapping_count);
+        let names = mapping_names(input, engine.thunks).len();
+        reserve_mapping_symbols(&mut out_sections, input.kind(), mapping_count, names);
     }
 
     // Program headers.
@@ -2762,10 +2762,13 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
     } else {
         (Vec::new(), Vec::new())
     };
-    let mapping_symbols = if mapping_count == 0 {
-        Vec::new()
+    let (mapping_symbols, mapping_names) = if mapping_count == 0 {
+        (Vec::new(), Vec::new())
     } else {
-        arm_mapping_symbols(input, engine.thunks, &out_sections, true)
+        (
+            arm_mapping_symbols(input, engine.thunks, &out_sections, true),
+            mapping_names(input, engine.thunks),
+        )
     };
     let shstrtab_len = u64::try_from(shstrtab.len()).unwrap_or(u64::MAX);
     for section in &mut out_sections {
@@ -2922,6 +2925,7 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         thunks: placed_thunks,
         pools,
         mapping_symbols,
+        mapping_names,
         relax: Default::default(),
         output_places,
         section_addr,

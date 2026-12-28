@@ -1930,6 +1930,18 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                             .and_then(|shndx| addresses.layout.output_of_shndx(shndx))
                         && let Some(thunk) = addresses.layout.thunk_for(output, sa, place)
                     {
+                        // Thunks go between input sections, so one longer
+                        // than a branch reaches can have branches no thunk
+                        // is near enough to.
+                        if !crate::arch::aarch64::branch_in_range(place, thunk) {
+                            report(arch::aarch64::thunk_out_of_reach(
+                                &arch.reloc_label(rel.r_type),
+                                &symbol_name(refs, file_index, rel.symbol),
+                                place.abs_diff(thunk),
+                                out.len(),
+                            ));
+                            continue;
+                        }
                         sa = thunk;
                     }
                     put(out, sa.wrapping_sub(place))

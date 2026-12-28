@@ -1094,9 +1094,10 @@ fn cortex_a53_835769_under_a_script_matches_gnu_ld() {
 }
 
 /// A code section larger than one pool serves (64 MiB of content on
-/// AArch64) has a pool inside it, and the erratum patches of the code
-/// before it go there rather than to the pool at the end, which a branch
-/// from the start of the section might not reach. The output is 64 MiB.
+/// AArch64) has pools inside it, and erratum patches go to the nearest
+/// rather than to the pool at the end, which a branch from the start of
+/// the section might not reach: an input section that long has a pool
+/// before it and one after it. The output is 64 MiB.
 #[test]
 fn erratum_patches_use_the_nearest_pool() {
     let tools = require!();
@@ -1139,9 +1140,10 @@ fn erratum_patches_use_the_nearest_pool() {
         assert_eq!(b_target(patch + 4, back), site + 4);
         found.push(patch);
     }
-    // The first patch is in the pool before `late`, the second after it.
-    assert!(found[0] < late && found[0] > start + 0x4000000);
-    assert!(found[1] > late);
+    // The first patch is in the pool before `_start`, the second in the
+    // one between the two input sections.
+    assert!(found[0] < start);
+    assert!(found[1] < late && found[1] > start + 0x4000000);
     drop(image);
     let _ = fs::remove_dir_all(&dir);
 }

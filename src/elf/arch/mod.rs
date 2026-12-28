@@ -24,6 +24,7 @@
 
 pub mod aarch64;
 pub mod aarch64_errata;
+pub mod aarch64_mapping;
 pub mod arm;
 pub mod i386;
 pub mod loongarch;

@@ -349,9 +349,11 @@ Who works where, and which files each task owns, is in
   lld do. The library API frees everything in the normal way.
 
 Layout reserves thunk pools at fixed content offsets of each output
-section, so a pool's place does not move as the pools grow, and it can grow
-`.symtab` and `.strtab` for symbols a backend generates (32-bit Arm's
-mapping symbols).
+section (every `thunk_pool_spacing` bytes, on both sides of an input
+section longer than that, and at the end), so a pool's place does not move
+as the pools grow, and it can grow `.symtab` and `.strtab` for symbols a
+backend generates (32-bit Arm's mapping symbols; AArch64's `$x` for thunks
+and Cortex-A53 erratum patches, and the patches' names).
 
 ### Stages that run side by side
 

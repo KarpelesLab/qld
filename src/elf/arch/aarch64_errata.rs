@@ -31,6 +31,17 @@ use crate::elf::read::consts::{SHF_ALLOC, SHF_EXECINSTR, SHT_PROGBITS, STT_NOTYP
 use crate::elf::refs::Refs;
 use crate::ids::SectionId;
 
+/// Which erratum a patch works around.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Erratum {
+    /// 843419: an `adrp` at the end of a page, then a load or store
+    /// through its result.
+    #[default]
+    E843419,
+    /// 835769: a multiply-accumulate right after a load or store.
+    E835769,
+}
+
 /// One instruction to patch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Site {
@@ -42,6 +53,8 @@ pub struct Site {
     pub section: SectionId,
     /// Its offset in that input section.
     pub offset: u64,
+    /// The erratum it is patched for.
+    pub erratum: Erratum,
 }
 
 /// Whether either erratum workaround is on.
@@ -161,16 +174,25 @@ pub fn scan<F: crate::elf::read::ElfFormat>(
                 for (start, end) in code_ranges(symbols.get(from..to).unwrap_or_default(), size) {
                     let mut found = Vec::new();
                     if fix_843419 {
-                        found.extend(aarch64::scan_843419(code, base, start, end));
+                        found.extend(
+                            aarch64::scan_843419(code, base, start, end)
+                                .into_iter()
+                                .map(|offset| (offset, Erratum::E843419)),
+                        );
                     }
                     if fix_835769 {
-                        found.extend(aarch64::scan_835769(code, start, end));
+                        found.extend(
+                            aarch64::scan_835769(code, start, end)
+                                .into_iter()
+                                .map(|offset| (offset, Erratum::E835769)),
+                        );
                     }
-                    sites.extend(found.into_iter().map(|offset| Site {
+                    sites.extend(found.into_iter().map(|(offset, erratum)| Site {
                         output,
                         address: base.wrapping_add(offset),
                         section: id,
                         offset,
+                        erratum,
                     }));
                 }
             }
@@ -178,7 +200,8 @@ pub fn scan<F: crate::elf::read::ElfFormat>(
         })
         .collect();
     sites.sort_unstable();
-    sites.dedup();
+    // One instruction gets one patch, whichever erratum found it first.
+    sites.dedup_by_key(|site| (site.output, site.address, site.section, site.offset));
     sites
 }
 

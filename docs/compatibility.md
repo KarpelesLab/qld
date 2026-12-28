@@ -294,8 +294,34 @@ succeed. The error message names the missing search path.
 - Range-extension thunks and Cortex-A53 erratum patches go in pools every
   64 MiB of an output section's content plus one at its end, and a caller
   (or patched instruction) uses the nearest. Pools go only between input
-  sections, so a single input section longer than a branch's reach still
-  reports a relocation overflow.
+  sections, as GNU ld's stub groups and lld's thunk sections do. An input
+  section of 64 MiB or more gets a pool right before it and one right
+  after it, so every branch within 128 MiB of either end of it is linked:
+  any input section up to 256 MiB, and the two ends of a longer one. lld
+  does the same (a thunk section right before or right after the caller's
+  section); GNU ld only has the stubs after it, and fails for a branch at
+  the start of a section longer than 128 MiB. A branch in the middle of a
+  longer section has no place for a thunk in any of the three: qld
+  reports `relocation R_AARCH64_CALL26 out of range: the branch needs a
+  range-extension thunk, and the nearest place for one is … bytes away`,
+  where lld says `InputSection too large for range extension thunk` and
+  GNU ld `relocation truncated to fit`.
+- Thunks and erratum patches are marked with `$x`, one each, as in both
+  linkers. Thunks have no name of their own (GNU ld's `__NAME_veneer`,
+  lld's `__AArch64ADRPThunk_NAME`), because one thunk serves every symbol
+  at its target address. An 843419 patch is named as lld names it,
+  `__CortexA53843419_ADDR` with the address of the instruction it
+  replaces, and an 835769 patch as GNU ld names it,
+  `__erratum_835769_veneer_N`, numbered in address order (GNU ld numbers
+  them in the order it finds them). The names sit in fixed 40-byte slots
+  of `.strtab`, so that table is a few bytes larger than it needs to be.
+  The PLT has no `$x` (GNU ld gives it one, lld does not).
+- `STO_AARCH64_VARIANT_PCS` is merged as GNU ld merges it: a `.dynsym`
+  entry is marked when any input marks the symbol, a reference included,
+  and `DT_AARCH64_VARIANT_PCS` is written when a `.plt` entry belongs to
+  a marked symbol. lld takes the mark from the definition alone when
+  there is one. `.symtab` shows the mark only on symbols the output
+  defines.
 - Under a linker script, a section's last pool goes after its last input
   section description that placed anything, before the script's own
   assignments that follow it (`_etext = .` covers the thunks), as lld

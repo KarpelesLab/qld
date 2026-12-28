@@ -304,9 +304,14 @@ pub struct Layout<'a> {
     /// Where each output section's thunk pools are, sorted; empty when the
     /// architecture needs no thunks.
     pub pools: Vec<thunk::Pool>,
-    /// Arm mapping symbols for the PLT and the thunk pools
-    /// ([`super::arch::arm::mapping`]), sorted; empty elsewhere.
+    /// Symbols for the code qld generates: Arm mapping symbols for the
+    /// PLT and the thunk pools ([`super::arch::arm::mapping`]), AArch64
+    /// ones for the thunks and the erratum patches, with the patches'
+    /// names ([`super::arch::aarch64_mapping`]). Sorted; empty elsewhere.
     pub mapping_symbols: Vec<super::arch::arm::mapping::Mapping>,
+    /// The block of names `mapping_symbols` point into, which goes at the
+    /// end of `.strtab`.
+    pub mapping_names: Vec<u8>,
     /// Linker relaxation edits ([`super::arch::shrink`]): the bytes deleted
     /// from each code section, which symbol addresses and the writer follow.
     pub relax: Relaxation,
@@ -691,6 +696,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             // is the same in every round ([`thunk::Pool`]).
             let mut pools: Vec<(u32, u64, u64)> = Vec::new();
             let mut taken = 0u64;
+            let mut pool_spacing = thunk::Spacing::new(if pooled { spacing } else { 0 });
             for (member, size) in list.into_iter().zip(sizes) {
                 let (size, member_align) = match size {
                     Some(size) => size,
@@ -700,13 +706,9 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
                     continue;
                 }
                 // A pool before the member that would put more than
-                // `spacing` bytes of content after the last one.
-                if pooled
-                    && spacing != 0
-                    && let Ok(next) = u64::try_from(pools.len().saturating_add(1))
-                    && let Some(boundary) = next.checked_mul(spacing)
-                    && offset.saturating_sub(taken) >= boundary
-                {
+                // `spacing` bytes of content after the last one, and
+                // before one too long to reach across.
+                if pool_spacing.pool_before(offset.saturating_sub(taken), size) {
                     let index = u32::try_from(pools.len()).unwrap_or(u32::MAX);
                     let bytes = thunks.size_of(output_id, index);
                     let start = if bytes == 0 {
@@ -857,12 +859,14 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
 
     let (section_symbols, shstrtab) = add_trailers(input, &mut out_sections)?;
 
-    // Arm marks the code it generates itself with mapping symbols, which
-    // are locals of `.symtab` and share one block of `.strtab`. Only how
-    // many there are matters here; their addresses come with step 4.
+    // Arm and AArch64 mark the code qld generates itself with mapping
+    // symbols, which are locals of `.symtab` and share one block of
+    // `.strtab`. Only how many there are matters here; their addresses
+    // come with step 4.
     let mapping_count = arm_mapping_symbols(input, thunks, &out_sections, false).len();
     if mapping_count != 0 {
-        reserve_mapping_symbols(&mut out_sections, kind, mapping_count);
+        let names = mapping_names(input, thunks).len();
+        reserve_mapping_symbols(&mut out_sections, kind, mapping_count, names);
     }
 
     // 3. Segment plan (before addresses: the header size depends on it).
@@ -1141,10 +1145,13 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     } else {
         (Vec::new(), Vec::new())
     };
-    let mapping_symbols = if mapping_count == 0 {
-        Vec::new()
+    let (mapping_symbols, mapping_names) = if mapping_count == 0 {
+        (Vec::new(), Vec::new())
     } else {
-        arm_mapping_symbols(input, thunks, &out_sections, true)
+        (
+            arm_mapping_symbols(input, thunks, &out_sections, true),
+            mapping_names(input, thunks),
+        )
     };
     let end = align_up(dot, kind.word_size())?;
     place_empty_until(NONE, dot, &mut output_places);
@@ -1447,6 +1454,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         thunks: placed_thunks,
         pools,
         mapping_symbols,
+        mapping_names,
         relax: Relaxation::default(),
         output_places,
         section_addr,
@@ -1477,18 +1485,21 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
 /// `(index, content offset, offset)` for each of its thunk pools.
 type Sized<'a> = (Vec<Placed>, u64, u64, Vec<(u32, u64, u64)>);
 
-/// The Arm mapping symbols for the PLT and the thunk pools
-/// ([`super::arch::arm::mapping`]), with their addresses when `addressed`
-/// and zeros while layout is only counting them. Empty on every other
-/// architecture, when no `.symtab` is written, and under `-x`, which drops
-/// every local symbol.
+/// The symbols for the code qld generates: the Arm mapping symbols for the
+/// PLT and the thunk pools ([`super::arch::arm::mapping`]) and the AArch64
+/// symbols for the thunks and the erratum patches
+/// ([`super::arch::aarch64_mapping`]), with their addresses when
+/// `addressed` and zeros while layout is only counting them. Empty on
+/// every other architecture, when no `.symtab` is written, and under `-x`,
+/// which drops every local symbol.
 pub(crate) fn arm_mapping_symbols<F: crate::elf::read::ElfFormat>(
     input: &LayoutInput<'_, '_, F>,
     thunks: &Thunks,
     out_sections: &[OutSection<'_>],
     addressed: bool,
 ) -> Vec<super::arch::arm::mapping::Mapping> {
-    if input.synth.arch != Arch::Arm
+    let arch = input.synth.arch;
+    if !matches!(arch, Arch::Arm | Arch::AArch64)
         || input.trailers.symtab == 0
         || input.options.discard == DiscardMode::All
     {
@@ -1509,19 +1520,36 @@ pub(crate) fn arm_mapping_symbols<F: crate::elf::read::ElfFormat>(
         let position = out_sections.iter().position(|s| s.output == output)?;
         at(out_sections.get(position)?.addr, position)
     };
+    if arch == Arch::AArch64 {
+        return super::arch::aarch64_mapping::symbols(thunks, &pool);
+    }
     super::arch::arm::mapping::symbols(plt_at, input.synth.dynamic(), thunks, &pool)
 }
 
+/// The block of names the symbols of [`arm_mapping_symbols`] point into.
+/// Its length does not depend on addresses.
+pub(crate) fn mapping_names<F: crate::elf::read::ElfFormat>(
+    input: &LayoutInput<'_, '_, F>,
+    thunks: &Thunks,
+) -> Vec<u8> {
+    if input.synth.arch == Arch::AArch64 {
+        super::arch::aarch64_mapping::names(thunks)
+    } else {
+        super::arch::arm::mapping::NAMES.to_vec()
+    }
+}
+
 /// Makes room in `.symtab` and `.strtab` for `count` mapping symbols and
-/// the one block of names they share. They are locals, so `sh_info`, the
-/// index of the first global, moves with them.
+/// the one block of `names` bytes their names share. They are locals, so
+/// `sh_info`, the index of the first global, moves with them.
 pub(crate) fn reserve_mapping_symbols(
     out_sections: &mut [OutSection<'_>],
     kind: ElfKind,
     count: usize,
+    names: usize,
 ) {
     let entries = u64::try_from(count).unwrap_or(0);
-    let names = u64::try_from(super::arch::arm::mapping::NAMES.len()).unwrap_or(0);
+    let names = u64::try_from(names).unwrap_or(0);
     for section in out_sections.iter_mut() {
         match section.trailer {
             Trailer::Symtab => {

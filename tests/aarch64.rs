@@ -415,6 +415,121 @@ fn out_of_range_branches_get_thunks() {
     // `far_function_qld` appears once.
     let thunks = ours_words.iter().filter(|w| *w == "900fe010").count();
     assert_eq!(thunks, 2, "expected one thunk per destination:\n{our_text}");
+    // Every thunk is marked as code, as GNU ld and lld mark theirs: the
+    // `bl` at `_start` goes to one.
+    let start = symbol_address(&tools, &dir, &ours, "_start");
+    let words = words_by_address(&tools, &dir, &ours);
+    let thunk = b_target(start, words[&start]);
+    let marks = code_marks(&tools, &dir, &ours);
+    assert!(marks.contains(&thunk), "no $x at the thunk {thunk:#x}");
+    assert!(marks.contains(&(thunk + 12)), "no $x at the second thunk");
+    // `-x` drops every local, these too; `-s` has no table to put them in.
+    qld_ok(&dir, &["-o", "out.x", "-x", "far.o", "-e", "_start"]);
+    assert!(code_marks(&tools, &dir, "out.x").is_empty());
+    qld_ok(&dir, &["-o", "out.s", "-s", "far.o", "-e", "_start"]);
+    assert!(symtab(&tools, &dir, "out.s").is_empty());
+}
+
+/// Thunks go between input sections. One longer than a branch reaches
+/// gets a pool right before it and one right after it, so its branches
+/// within 128 MiB of either end are linked, as lld links them; a branch in
+/// the middle of a longer one has nowhere to go, which is an error that
+/// says so (lld's is "InputSection too large for range extension thunk").
+#[test]
+fn an_input_section_longer_than_a_branch_reaches() {
+    let tools = require!();
+    let dir = scratch("long-section");
+    // A leading section, so the long one does not start its output
+    // section: the pool before it is one layout adds for it.
+    let source = r#"
+	.section .text.first, "ax"
+	.global first_qld
+first_qld:
+	ret
+	.section .text.long, "ax"
+	.global head_qld
+head_qld:
+	bl	far_function_qld
+	ret
+	.zero	0x8100000
+	.global middle_qld
+middle_qld:
+	.ifdef MIDDLE
+	bl	far_function_qld
+	.endif
+	ret
+	.zero	0x8100000
+	.global _start
+_start:
+	bl	far_function_qld
+	ret
+	.global far_function_qld
+	.set far_function_qld, 0x40000000
+"#;
+    // Without the branch in the middle, 258 MiB of one input section link.
+    compile(&tools, &dir, "long", source, &[]);
+    let output = qld(&dir, &["-o", "long", "long.o", "-e", "_start"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let _ = fs::remove_file(dir.join("long.o"));
+    assert!(output.status.success(), "qld failed:\n{stderr}");
+    // Each branch goes to a thunk in the pool next to it.
+    let symbols = run_ok(&dir, &tools.readelf, &["-sW", "long"]);
+    let address = |name: &str| -> u64 {
+        symbols
+            .lines()
+            .find(|l| l.ends_with(&format!(" {name}")))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| u64::from_str_radix(v, 16).ok())
+            .unwrap_or_else(|| panic!("no {name}"))
+    };
+    let (head, start) = (address("head_qld"), address("_start"));
+    let word_at = |at: u64| -> u32 {
+        let (from, to) = (
+            format!("--start-address={at:#x}"),
+            format!("--stop-address={:#x}", at + 4),
+        );
+        let text = run_ok(&dir, &tools.objdump, &["-d", &from, &to, "long"]);
+        text.lines()
+            .filter_map(|line| line.trim_start().split_once(":\t"))
+            .find_map(|(_, rest)| u32::from_str_radix(rest.split('\t').next()?.trim(), 16).ok())
+            .unwrap_or_else(|| panic!("no instruction at {at:#x}"))
+    };
+    let before = b_target(head, word_at(head));
+    let after = b_target(start, word_at(start));
+    assert!(
+        before < head && head - before <= 16,
+        "{before:#x} is not right before {head:#x}"
+    );
+    assert!(
+        after > start && after - start <= 16,
+        "{after:#x} is not right after {start:#x}"
+    );
+    // adrp x16, far_function_qld
+    assert_eq!(word_at(before) & 0x9f00_001f, 0x9000_0010);
+    assert_eq!(word_at(after) & 0x9f00_001f, 0x9000_0010);
+    let _ = fs::remove_file(dir.join("long"));
+
+    compile(&tools, &dir, "middle", source, &["-Wa,--defsym,MIDDLE=1"]);
+    let output = qld(&dir, &["-o", "middle", "middle.o", "-e", "_start"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let _ = fs::remove_file(dir.join("middle.o"));
+    let _ = fs::remove_file(dir.join("middle"));
+    assert!(!output.status.success(), "the link succeeded");
+    assert_eq!(
+        stderr.matches("out of range").count(),
+        1,
+        "only the branch in the middle is out of reach:\n{stderr}"
+    );
+    for expected in [
+        "relocation R_AARCH64_CALL26 out of range",
+        "thunks go between input sections",
+        "the nearest place for one is 0x8100010 bytes away",
+        "this one is 0x10200018 bytes long",
+        "references 'far_function_qld'",
+        "(.text.long+0x8100008)",
+    ] {
+        assert!(stderr.contains(expected), "no `{expected}` in:\n{stderr}");
+    }
 }
 
 /// The four TLS models, in one file each, as GCC emits them.
@@ -1050,6 +1165,63 @@ fn symbol_address(tools: &Tools, dir: &Path, file: &str, name: &str) -> u64 {
         .unwrap_or_else(|| panic!("no {name} in {file}"))
 }
 
+/// The `.symtab` entries of `file`: `(value, size, type, binding, name)`.
+fn symtab(tools: &Tools, dir: &Path, file: &str) -> Vec<(u64, u64, String, String, String)> {
+    let text = run_ok(dir, &tools.readelf, &["-sW", file]);
+    text.lines()
+        .skip_while(|line| !line.starts_with("Symbol table '.symtab'"))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [_, value, size, kind, binding, _, _, name] = fields[..] else {
+                return None;
+            };
+            Some((
+                u64::from_str_radix(value, 16).ok()?,
+                size.parse().ok()?,
+                kind.to_string(),
+                binding.to_string(),
+                name.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// The addresses `linked` marks as code with a `$x` local.
+fn code_marks(tools: &Tools, dir: &Path, linked: &str) -> Vec<u64> {
+    symtab(tools, dir, linked)
+        .into_iter()
+        .filter(|(_, size, kind, binding, name)| {
+            name == "$x" && *size == 0 && kind == "NOTYPE" && binding == "LOCAL"
+        })
+        .map(|(value, ..)| value)
+        .collect()
+}
+
+/// The erratum patches `linked` names with `prefix`: `(address, name)` of
+/// each `STT_FUNC` local of a patch's size, 8 bytes, sorted by address.
+fn named_patches(tools: &Tools, dir: &Path, linked: &str, prefix: &str) -> Vec<(u64, String)> {
+    let mut patches: Vec<(u64, String)> = symtab(tools, dir, linked)
+        .into_iter()
+        .filter(|(_, _, _, _, name)| name.starts_with(prefix))
+        .map(|(value, size, kind, binding, name)| {
+            assert_eq!(
+                (size, kind.as_str(), binding.as_str()),
+                (8, "FUNC", "LOCAL"),
+                "{name} in {linked}"
+            );
+            (value, name)
+        })
+        .collect();
+    patches.sort();
+    patches
+}
+
+/// The address of the patch that replaced the instruction at `site`.
+fn patch_of(tools: &Tools, dir: &Path, linked: &str, site: u64) -> u64 {
+    let words = words_by_address(tools, dir, linked);
+    b_target(site, words[&site])
+}
+
 fn is_b(word: u32) -> bool {
     word >> 26 == 0b00_0101
 }
@@ -1194,12 +1366,48 @@ fn cortex_a53_843419_matches_lld() {
     let moved = words[&b_target(site, words[&site])];
     let target = symbol_address(&tools, &dir, "fixed", "target_qld");
     assert_eq!(u64::from((moved >> 10) & 0xfff), (target & 0xfff) >> 2);
-    // Without the option, nothing moves.
+    // Each patch has lld's name for it, which holds the address of the
+    // instruction it replaces, and a `$x`.
+    let expected_names = |linked: &str| -> Vec<(u64, String)> {
+        let start = symbol_address(&tools, &dir, linked, "_start");
+        let mut names: Vec<(u64, String)> = sites
+            .iter()
+            .map(|&offset| {
+                let site = start + offset;
+                (
+                    patch_of(&tools, &dir, linked, site),
+                    format!("__CortexA53843419_{site:X}"),
+                )
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let prefix = "__CortexA53843419_";
+    let named = named_patches(&tools, &dir, "fixed", prefix);
+    assert_eq!(named, expected_names("fixed"));
+    let marks = code_marks(&tools, &dir, "fixed");
+    for (patch, name) in &named {
+        assert!(marks.contains(patch), "no $x at {name}");
+    }
+    // Without the option, nothing moves and nothing is named.
     qld_ok(&dir, &[&["-o", "plain"][..], &args[1..]].concat());
     assert!(patched_sites(&tools, &dir, "seq.o", "plain").is_empty());
+    assert!(named_patches(&tools, &dir, "plain", prefix).is_empty());
+    assert_eq!(
+        code_marks(&tools, &dir, "plain").len() + named.len(),
+        marks.len()
+    );
     if let Some(lld) = lld() {
         run_ok(&dir, &lld, &[&["-o", "lld"][..], &args[..]].concat());
         assert_eq!(patched_sites(&tools, &dir, "seq.o", "lld"), sites);
+        // lld names its patches the same way.
+        let theirs = named_patches(&tools, &dir, "lld", prefix);
+        assert_eq!(theirs, expected_names("lld"));
+        let their_marks = code_marks(&tools, &dir, "lld");
+        for (patch, name) in &theirs {
+            assert!(their_marks.contains(patch), "lld: no $x at {name}");
+        }
     }
 }
 
@@ -1244,4 +1452,155 @@ _start:
     assert_eq!(sites, [0x4, 0x14, 0x24]);
     assert_eq!(patched_sites(&tools, &dir, "mac.o", &gnu), sites);
     assert_patches_return(&tools, &dir, "mac.o", &ours, &sites);
+    // Each patch has GNU ld's name for it, numbered in order, and a `$x`.
+    let prefix = "__erratum_835769_veneer_";
+    let names = |linked: &str| -> Vec<String> {
+        let named = named_patches(&tools, &dir, linked, prefix);
+        let marks = code_marks(&tools, &dir, linked);
+        for (patch, name) in &named {
+            assert!(marks.contains(patch), "{linked}: no $x at {name}");
+        }
+        named.into_iter().map(|(_, name)| name).collect()
+    };
+    let expected: Vec<String> = (0..sites.len()).map(|n| format!("{prefix}{n}")).collect();
+    assert_eq!(names(&ours), expected);
+    // GNU ld has the same names; it lays its veneers out last first.
+    let mut theirs = names(&gnu);
+    theirs.sort();
+    assert_eq!(theirs, expected);
+    // The names follow the patches, which follow their sites.
+    let start = symbol_address(&tools, &dir, &ours, "_start");
+    let patches: Vec<u64> = sites
+        .iter()
+        .map(|&offset| patch_of(&tools, &dir, &ours, start + offset))
+        .collect();
+    let named: Vec<u64> = named_patches(&tools, &dir, &ours, prefix)
+        .into_iter()
+        .map(|(patch, _)| patch)
+        .collect();
+    assert_eq!(named, patches);
+}
+
+/// What `readelf` says of `file`'s variant-PCS state: whether `.dynamic`
+/// has `DT_AARCH64_VARIANT_PCS`, and the `.dynsym` entries marked
+/// `STO_AARCH64_VARIANT_PCS`, sorted.
+fn variant_pcs(tools: &Tools, dir: &Path, file: &str) -> (bool, Vec<String>) {
+    let text = run_ok(dir, &tools.readelf, &["-dW", "--dyn-syms", file]);
+    let tag = text.contains("(AARCH64_VARIANT_PCS)");
+    let mut marked: Vec<String> = text
+        .lines()
+        .filter(|line| line.contains("[VARIANT_PCS]"))
+        .filter_map(|line| line.split_whitespace().last())
+        .map(|name| name.split('@').next().unwrap_or(name).to_string())
+        .collect();
+    marked.sort();
+    (tag, marked)
+}
+
+/// `STO_AARCH64_VARIANT_PCS` reaches `.dynsym`, and a lazily bound call to
+/// a marked function sets `DT_AARCH64_VARIANT_PCS`, which makes the dynamic
+/// linker bind it at load time: as GNU ld does in every case.
+#[test]
+fn variant_pcs_matches_gnu_ld() {
+    let tools = require!();
+    let dir = scratch("variant-pcs");
+    let library = r#"
+	.text
+	.global vector_qld
+	.variant_pcs vector_qld
+	.type vector_qld, %function
+vector_qld:
+	ret
+	.global plain_qld
+	.type plain_qld, %function
+plain_qld:
+	ret
+	.global unused_vector_qld
+	.variant_pcs unused_vector_qld
+	.type unused_vector_qld, %function
+unused_vector_qld:
+	ret
+"#;
+    // The caller does not mark the function: the library's symbol does.
+    let calls_vector =
+        "\t.text\n\t.global _start\n_start:\n\tbl vector_qld\n\tbl plain_qld\n\tret\n";
+    let calls_plain = "\t.text\n\t.global _start\n_start:\n\tbl plain_qld\n\tret\n";
+    // A marked reference to a function no input defines, called and only
+    // addressed.
+    let marks_reference = r#"
+	.text
+	.global caller_qld
+	.type caller_qld, %function
+	.variant_pcs external_vector_qld
+	.variant_pcs addressed_vector_qld
+caller_qld:
+	bl	external_vector_qld
+	adrp	x0, :got:addressed_vector_qld
+	ldr	x0, [x0, :got_lo12:addressed_vector_qld]
+	ret
+"#;
+    compile(&tools, &dir, "lib", library, &[]);
+    compile(&tools, &dir, "vector", calls_vector, &[]);
+    compile(&tools, &dir, "plain", calls_plain, &[]);
+    compile(&tools, &dir, "reference", marks_reference, &[]);
+    let both = |name: &str, args: &[&str]| -> (bool, Vec<String>) {
+        let (gnu, ours) = (format!("{name}.gnu"), format!("{name}.qld"));
+        run_ok(&dir, &tools.ld, &[&["-o", &gnu][..], args].concat());
+        qld_ok(&dir, &[&["-o", &ours][..], args].concat());
+        let (theirs, ours) = (
+            variant_pcs(&tools, &dir, &gnu),
+            variant_pcs(&tools, &dir, &ours),
+        );
+        assert_eq!(ours, theirs, "{name}: qld and GNU ld differ");
+        ours
+    };
+    let names = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
+    // A library that defines marked functions and calls none: the marks,
+    // and no tag.
+    assert_eq!(
+        both("libvector.so", &["-shared", "lib.o"]),
+        (false, names(&["unused_vector_qld", "vector_qld"]))
+    );
+    // A call through the PLT to a library's marked function.
+    assert_eq!(
+        both("vector", &["vector.o", "libvector.so.gnu"]),
+        (true, names(&["vector_qld"]))
+    );
+    // `-z now` does not change what is recorded.
+    assert_eq!(
+        both("vector-now", &["-z", "now", "vector.o", "libvector.so.gnu"]),
+        (true, names(&["vector_qld"]))
+    );
+    // Only unmarked functions are called.
+    assert_eq!(
+        both("plain", &["plain.o", "libvector.so.gnu"]),
+        (false, Vec::new())
+    );
+    // The mark of a reference counts: the called one sets the tag.
+    assert_eq!(
+        both("libreference.so", &["-shared", "reference.o"]),
+        (
+            true,
+            names(&["addressed_vector_qld", "external_vector_qld"])
+        )
+    );
+    // A marked function its own library calls through the PLT.
+    assert_eq!(
+        both(
+            "libboth.so",
+            &["-shared", "lib.o", "vector.o", "-e", "_start"]
+        ),
+        (true, names(&["unused_vector_qld", "vector_qld"]))
+    );
+    if let Some(lld) = lld() {
+        run_ok(
+            &dir,
+            &lld,
+            &["-o", "vector.lld", "vector.o", "libvector.so.gnu"],
+        );
+        assert_eq!(
+            variant_pcs(&tools, &dir, "vector.lld"),
+            (true, names(&["vector_qld"]))
+        );
+    }
 }

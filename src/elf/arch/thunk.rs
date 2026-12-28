@@ -24,6 +24,14 @@
 //! before. Branches with a much shorter reach than the spacing
 //! (`R_ARM_THM_JUMP19`, `R_ARM_THM_JUMP8`) can still fail to reach one.
 //!
+//! Pools go only between input sections. One as long as the spacing gets a
+//! pool right before it as well as the one after it ([`Spacing`]), so
+//! every branch within reach of either end of it has a pool: any input
+//! section up to twice a branch's reach, which is as far as lld gets with
+//! a thunk section right before or right after the caller's section. A
+//! branch in the middle of a longer section has no pool in reach, and the
+//! writer reports it ([`super::aarch64::thunk_out_of_reach`]).
+//!
 //! A pool's position is fixed in *content* offsets — the offsets the
 //! section would have if no pool took any space — so it does not move as
 //! the pools grow, and layout and planning agree on it round after round.
@@ -75,13 +83,83 @@ pub struct Pool {
 impl Pool {
     /// The pool of output section `output` nearest to `place`, which is
     /// the one its callers use.
+    ///
+    /// Distances are measured in content offsets, which is to say without
+    /// what the pools themselves take, so the choice does not depend on
+    /// what the pools hold: measured in addresses, a caller right after a
+    /// pool and just as near the next one would move its thunk to the
+    /// next one as soon as the first holds it, and back once it is empty
+    /// again, and layout would never settle.
     #[must_use]
     pub fn nearest(pools: &[Self], output: u32, place: u64) -> Option<u32> {
-        pools
-            .iter()
-            .filter(|pool| pool.output == output)
-            .min_by_key(|pool| pool.address.abs_diff(place))
+        let of_output = || pools.iter().filter(|pool| pool.output == output);
+        // No pool lies between `place` and the first pool after it, so
+        // they are as far apart in content as in addresses.
+        let content = match of_output()
+            .filter(|pool| pool.address >= place)
+            .min_by_key(|pool| pool.address)
+        {
+            Some(next) => next
+                .content
+                .saturating_sub(next.address.wrapping_sub(place)),
+            // Past the last pool, which is at the end: nothing is.
+            None => {
+                let last = of_output().max_by_key(|pool| pool.address)?;
+                last.content
+                    .saturating_add(place.wrapping_sub(last.address))
+            }
+        };
+        of_output()
+            .min_by_key(|pool| (pool.content.abs_diff(content), pool.index))
             .map(|pool| pool.index)
+    }
+}
+
+/// Decides, member by member, where the pools of one output section go
+/// besides the one at its end. Default and linker-script layout share it.
+#[derive(Clone, Copy, Debug)]
+pub struct Spacing {
+    /// [`Arch::thunk_pool_spacing`]; 0 when the section gets no pools.
+    spacing: u64,
+    /// How many multiples of `spacing` have their pool.
+    boundaries: u64,
+}
+
+impl Spacing {
+    /// For a section whose pools are `spacing` bytes of content apart.
+    #[must_use]
+    pub fn new(spacing: u64) -> Self {
+        Self {
+            spacing,
+            boundaries: 0,
+        }
+    }
+
+    /// Whether a pool goes before the next member, which is `size` bytes
+    /// long and would start `content` bytes into the section's content
+    /// ([`Pool::content`]).
+    ///
+    /// One does when the content has passed the next multiple of the
+    /// spacing, so no caller is far from a pool. One also does before a
+    /// member as long as the spacing itself: its branches can only use
+    /// the pools on either side of it, so it gets one right before it
+    /// (the one after it follows from the first rule), and every branch
+    /// of an input section up to twice a branch's reach has a pool within
+    /// reach. lld likewise puts a thunk section right before or right
+    /// after an input section no other one is in reach of.
+    pub fn pool_before(&mut self, content: u64, size: u64) -> bool {
+        if self.spacing == 0 {
+            return false;
+        }
+        let crossed = self
+            .boundaries
+            .checked_add(1)
+            .and_then(|next| next.checked_mul(self.spacing))
+            .is_some_and(|boundary| content >= boundary);
+        if crossed {
+            self.boundaries = self.boundaries.saturating_add(1);
+        }
+        crossed || size >= self.spacing
     }
 }
 
@@ -651,11 +729,31 @@ mod tests {
     }
 
     #[test]
+    fn pools_go_at_the_spacing_and_around_long_members() {
+        let mut spacing = Spacing::new(0x100);
+        // Short members: a pool once the content passes each multiple.
+        assert!(!spacing.pool_before(0, 0x80));
+        assert!(!spacing.pool_before(0x80, 0x90));
+        assert!(spacing.pool_before(0x110, 0x10));
+        assert!(!spacing.pool_before(0x120, 0x10));
+        // A long member gets one before it, and the next member one too,
+        // which is the pool after the long one.
+        assert!(spacing.pool_before(0x130, 0x400));
+        assert!(spacing.pool_before(0x530, 0x10));
+        // The multiples the long member passed are caught up one member
+        // at a time, as before.
+        assert!(spacing.pool_before(0x540, 0x10));
+        // No pools at all without a spacing.
+        let mut none = Spacing::new(0);
+        assert!(!none.pool_before(0x1000, 0x1000));
+    }
+
+    #[test]
     fn the_nearest_pool_is_the_one_used() {
         let pool = |index, address| Pool {
             output: 1,
             index,
-            content: 0,
+            content: address - 0x1000,
             address,
         };
         let pools = [pool(0, 0x1000), pool(1, 0x9000)];
@@ -665,12 +763,43 @@ mod tests {
     }
 
     #[test]
+    fn what_a_pool_holds_does_not_change_who_uses_it() {
+        // A section at 0x1000: a pool at its start, 0x20 bytes of code,
+        // a pool, 0x10 bytes of code, and the pool at the end.
+        let pool = |index, content, address| Pool {
+            output: 1,
+            index,
+            content,
+            address,
+        };
+        let empty = [
+            pool(0, 0, 0x1000),
+            pool(1, 0x20, 0x1020),
+            pool(2, 0x30, 0x1030),
+        ];
+        // A caller 4 bytes after the middle pool uses it.
+        assert_eq!(Pool::nearest(&empty, 1, 0x1024), Some(1));
+        // And still does once that pool holds 12 bytes, which puts its
+        // start 16 bytes before the caller and the last pool 12 after.
+        let filled = [
+            pool(0, 0, 0x1000),
+            pool(1, 0x20, 0x1020),
+            pool(2, 0x30, 0x103c),
+        ];
+        assert_eq!(Pool::nearest(&filled, 1, 0x1030), Some(1));
+        // Code before the first pool's contents, and past the last pool.
+        assert_eq!(Pool::nearest(&filled, 1, 0x1004), Some(0));
+        assert_eq!(Pool::nearest(&filled, 1, 0x2000), Some(2));
+    }
+
+    #[test]
     fn patches_follow_the_thunks_of_their_pool() {
         let site = |output, address| Site {
             output,
             address,
             section: SectionId::new(0),
             offset: address,
+            erratum: aarch64_errata::Erratum::E843419,
         };
         let plan = Thunks::build(vec![(1, 0, 0x8000_0000)], &|_, _| 0x100).with_patches(
             vec![site(1, 0x10), site(1, 0x20), site(2, 0x30)],

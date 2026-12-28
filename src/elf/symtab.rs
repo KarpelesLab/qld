@@ -69,11 +69,13 @@ pub struct SymtabPlan {
     pub strtab_size: usize,
     /// Section symbols at the start of the table (`--emit-relocs`).
     pub section_symbols: usize,
-    /// Arm mapping symbols for linker-generated code, after the section
-    /// symbols ([`crate::elf::arch::arm::mapping`]).
+    /// Symbols for linker-generated code, after the section symbols
+    /// ([`crate::elf::layout::Layout::mapping_symbols`]).
     pub mapping_symbols: usize,
     /// String table offset of the block the mapping symbols' names share.
     mapping_names: usize,
+    /// That block ([`crate::elf::layout::Layout::mapping_names`]).
+    mapping_block: Vec<u8>,
     /// The ELF class and byte order entries are written in.
     pub kind: ElfKind,
 }
@@ -379,11 +381,11 @@ impl SymtabPlan {
         self.section_symbols = self.section_symbols.saturating_add(count);
     }
 
-    /// Puts `count` Arm mapping symbols after the section symbols, moving
-    /// every other symbol up, and reserves the block their three names
-    /// share at the end of `.strtab`. Layout sized both tables for them
-    /// ([`crate::elf::layout::Layout::mapping_symbols`]).
-    pub fn add_mapping_symbols(&mut self, count: usize) {
+    /// Puts `count` symbols for linker-generated code after the section
+    /// symbols, moving every other symbol up, and reserves `names`, the
+    /// block their names share, at the end of `.strtab`. Layout sized both
+    /// tables for them ([`crate::elf::layout::Layout::mapping_symbols`]).
+    pub fn add_mapping_symbols(&mut self, count: usize, names: &[u8]) {
         if self.is_empty() || count == 0 {
             return;
         }
@@ -395,9 +397,8 @@ impl SymtabPlan {
         self.count = self.count.saturating_add(count);
         self.mapping_symbols = self.mapping_symbols.saturating_add(count);
         self.mapping_names = self.strtab_size;
-        self.strtab_size = self
-            .strtab_size
-            .saturating_add(crate::elf::arch::arm::mapping::NAMES.len());
+        self.strtab_size = self.strtab_size.saturating_add(names.len());
+        self.mapping_block = names.to_vec();
     }
 
     /// The table index of local symbol `symbol` of `file`, if it is kept.
@@ -588,8 +589,9 @@ fn write_symtab_as<F: ElfFormat>(
             0,
         );
     }
-    // Arm mapping symbols for the PLT and the thunk pools, in one block
-    // after the section symbols; their names share one block of `.strtab`.
+    // Symbols for linker-generated code (mapping symbols for the PLT and
+    // the thunk pools, AArch64 erratum patches), in one block after the
+    // section symbols; their names share one block of `.strtab`.
     let (marks, rest) = split::<F>(rest, plan.mapping_symbols);
     for (entry, mark) in marks
         .chunks_exact_mut(entry_size)
@@ -599,11 +601,11 @@ fn write_symtab_as<F: ElfFormat>(
             entry,
             plan.mapping_names
                 .saturating_add(mark.name.try_into().unwrap_or(0)),
-            (STB_LOCAL << 4) | STT_NOTYPE,
+            (STB_LOCAL << 4) | (mark.kind & 0xf),
             0,
             mark.shndx,
             mark.address,
-            0,
+            mark.size,
         );
     }
     let local_count = plan
@@ -807,13 +809,13 @@ pub fn write_strtab<F: crate::elf::read::ElfFormat>(
 ) {
     /// Globals whose names one task writes.
     const NAMES_PER_TASK: usize = 4096;
-    // The Arm mapping symbols' three names, in the block the plan
-    // reserved after every other name.
+    // The names of the symbols for linker-generated code, in the block
+    // the plan reserved after every other name.
     let mut out = out;
     if plan.mapping_symbols != 0 {
         let at = plan.mapping_names.min(out.len());
         let (head, block) = std::mem::take(&mut out).split_at_mut(at);
-        let marks = crate::elf::arch::arm::mapping::NAMES;
+        let marks = plan.mapping_block.as_slice();
         let len = marks.len().min(block.len());
         if let (Some(block), Some(marks)) = (block.get_mut(..len), marks.get(..len)) {
             block.copy_from_slice(marks);

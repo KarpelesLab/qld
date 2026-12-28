@@ -31,15 +31,35 @@ pub const T: u32 = 3;
 /// Offset of `$d` in [`NAMES`].
 pub const D: u32 = 6;
 
-/// One mapping symbol: a `STT_NOTYPE` local of size 0.
+/// One local symbol for generated code. Arm's are all mapping symbols:
+/// `STT_NOTYPE` and of size 0. AArch64 also names its erratum patches
+/// ([`crate::elf::arch::aarch64_mapping`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mapping {
     /// Header index of the section it marks.
     pub shndx: u16,
     /// The address it marks (never with the Thumb bit set).
     pub address: u64,
-    /// Offset of its name in [`NAMES`].
+    /// Offset of its name in the link's block of names ([`NAMES`] on Arm).
     pub name: u32,
+    /// Its symbol type (`STT_NOTYPE` for a mapping symbol).
+    pub kind: u8,
+    /// Its size (0 for a mapping symbol).
+    pub size: u64,
+}
+
+impl Mapping {
+    /// A mapping symbol: `STT_NOTYPE`, size 0.
+    #[must_use]
+    pub fn mark(shndx: u16, address: u64, name: u32) -> Self {
+        Self {
+            shndx,
+            address,
+            name,
+            kind: crate::elf::read::consts::STT_NOTYPE,
+            size: 0,
+        }
+    }
 }
 
 /// The marks of a `.plt` that starts at offset 0, in a `dynamic` output.
@@ -93,11 +113,7 @@ pub fn symbols(
     let mut out = Vec::new();
     if let Some((address, shndx)) = plt_at {
         for &(offset, name) in plt(dynamic) {
-            out.push(Mapping {
-                shndx,
-                address: address.saturating_add(offset),
-                name,
-            });
+            out.push(Mapping::mark(shndx, address.saturating_add(offset), name));
         }
     }
     for entry in &thunks.entries {
@@ -106,11 +122,7 @@ pub fn symbols(
         };
         let start = base.saturating_add(entry.offset);
         for (offset, name) in thunk(entry.target) {
-            out.push(Mapping {
-                shndx,
-                address: start.saturating_add(offset),
-                name,
-            });
+            out.push(Mapping::mark(shndx, start.saturating_add(offset), name));
         }
     }
     out.sort_unstable();
@@ -155,21 +167,9 @@ mod tests {
         assert_eq!(
             header,
             [
-                Mapping {
-                    shndx: 2,
-                    address: 0x1000,
-                    name: A
-                },
-                Mapping {
-                    shndx: 2,
-                    address: 0x1010,
-                    name: D
-                },
-                Mapping {
-                    shndx: 2,
-                    address: 0x1014,
-                    name: A
-                },
+                Mapping::mark(2, 0x1000, A),
+                Mapping::mark(2, 0x1010, D),
+                Mapping::mark(2, 0x1014, A),
             ]
         );
         let stubs = symbols(Some((0x1000, 2)), false, &table, &|_| None);

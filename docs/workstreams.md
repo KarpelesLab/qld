@@ -732,9 +732,16 @@ the output needs an Amiga emulator and the user asked not to use one.
 - **W38 (scripts):** `-r` `.eh_frame` editing; `.dynstr` tail merging; GNU's
   spare `.dynamic` slots and tag order; version-definition symbols in
   `.symtab`; a built-in `-r` layout for architectures other than x86-64.
-- **W37 (AArch64):** `$x` and `__CortexA53843419_*` symbols for patches;
-  check `DT_AARCH64_VARIANT_PCS`. `src/elf/arch/aarch64_errata.rs` and
-  `thunk.rs` belong to the AArch64 owner.
+- **W37 (AArch64):** done: `$x` for thunks and erratum patches and the
+  patches' names (`src/elf/arch/aarch64_mapping.rs`, through the hooks
+  32-bit Arm's mapping symbols use), a thunk pool on both sides of an
+  input section longer than the pool spacing (`thunk::Spacing`, shared by
+  default and script layout) with a clear error for a branch no pool can
+  serve, and `STO_AARCH64_VARIANT_PCS`/`DT_AARCH64_VARIANT_PCS`
+  (`DynamicPlan::other`, which RISC-V's `STO_RISCV_VARIANT_CC` can
+  share). Left: `.symtab` does not show the variant-PCS mark on imported
+  symbols; the PLT has no `$x`. `src/elf/arch/aarch64_errata.rs`,
+  `aarch64_mapping.rs` and `thunk.rs` belong to the AArch64 owner.
 - **W34 (Mach-O):** relative method lists add a second link attempt when a
   method name has no selector reference; fold it into the selector-stub
   attempt. arm64_32 later.
