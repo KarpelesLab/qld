@@ -1008,10 +1008,11 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   read the DWARF from the original objects; those must still exist then.
   (Darwin assemblers write the offsets between DWARF sections without
   relocations, so concatenated DWARF sections would not be valid.) The
-  entries of one object keep qld's form (`N_FUN` pairs without
-  `N_BNSYM`/`N_ENSYM`, `N_GSYM` with the address) and come in symbol-table
-  order. ld64.lld ignores the STABS of its inputs, so it loses the debug
-  map of a `-r` output.
+  map of a `-r` output has ld64's entries (`N_BNSYM`/`N_ENSYM` around the
+  `N_FUN` pair, `N_GSYM` without an address); an image's own entries keep
+  lld's form, and entries passed through keep the form they came in.
+  ld64.lld ignores the STABS of its inputs, so it loses the debug map of a
+  `-r` output.
 - `-v` with inputs prints the version line, `Library search paths:` and
   `Framework search paths:` (the directories that exist) on standard error
   and then links, as ld64 and ld64.lld do. `-v` alone prints the version

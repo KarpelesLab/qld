@@ -18,15 +18,15 @@ use super::{
     u32_le,
 };
 
-/// Three imports called through stubs, one of them also by address.
+/// Four imports called through stubs, one of them also by address.
 const SOURCE: &str = "\
 int printf(const char *, ...);
 int puts(const char *);
 int putchar(int);
-int strlen(const char *);
+char *getenv(const char *);
 int (*volatile indirect)(const char *) = puts;
 int main(int argc, char **argv) {
-    printf(\"lazy %d\\n\", strlen(argv[0]) > 0);
+    printf(\"lazy %d\\n\", getenv(\"QLD_NO_SUCH_VARIABLE\") == 0);
     puts(\"direct\");
     indirect(\"indirect\");
     return putchar('\\n') == '\\n' ? 0 : 1;
@@ -193,7 +193,7 @@ fn legacy_lazy_binding() {
 
         let slots = lazy_slots(&bytes, arch == "arm64");
         let names: Vec<&str> = slots.keys().map(String::as_str).collect();
-        assert_eq!(names, ["_printf", "_putchar", "_puts", "_strlen"], "{arch}");
+        assert_eq!(names, ["_getenv", "_printf", "_putchar", "_puts"], "{arch}");
         let sections: Vec<String> = section_list(&bytes).into_iter().map(|s| s.1).collect();
         for wanted in ["__stubs", "__stub_helper", "__la_symbol_ptr", "__got"] {
             assert!(sections.iter().any(|s| s == wanted), "{arch}: {sections:?}");

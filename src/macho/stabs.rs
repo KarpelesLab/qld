@@ -15,11 +15,17 @@
 //!   (local) for data;
 //! - `N_SO` with an empty name and `n_sect` = 1 to close the file.
 //!
+//! A relocatable object (`-r`) gets the entries Apple's `ld -r` writes
+//! instead: `N_BNSYM` and `N_ENSYM` (with the size) around the two `N_FUN`
+//! entries, and `N_GSYM` without an address or a section (the symbol of
+//! that name has them).
+//!
 //! Only the compile unit's name and directory are read from the DWARF.
 //!
 //! An object without DWARF that has a debug map of its own (the output of
 //! `-r`, which describes the objects that went into it) passes it through:
-//! its entries follow the code and data they describe, as in ld64.
+//! its entries follow the code and data they describe, as in ld64, and
+//! those of code and data that are not in the output are dropped.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -364,6 +370,9 @@ fn describe(
     out: &mut Vec<Nlist>,
 ) {
     let link = addresses.link;
+    // A relocatable object gets the entries Apple's `ld -r` writes, which
+    // is what Apple's linker reads back.
+    let ld64_form = link.config.is_relocatable();
     let mut source = Some(source);
     for &(_, symbol) in symbols {
         let Ok(entry) = object.file.symbols().get(symbol) else {
@@ -393,15 +402,21 @@ fn describe(
             ));
         }
         let n_sect = section_ordinal(addresses, link.atom_id(file, atom), address);
+        let external = entry.is_external() && !entry.is_private_external();
         if is_code(section.segname, section.sectname, section.flags) {
+            let size = symbol_size(object, symbol);
+            if ld64_form {
+                out.push(stab(N_BNSYM, Vec::new(), n_sect, 0, address));
+            }
             out.push(stab(N_FUN, entry.name.to_vec(), n_sect, 0, address));
-            out.push(stab(N_FUN, Vec::new(), 0, 0, symbol_size(object, symbol)));
+            out.push(stab(N_FUN, Vec::new(), 0, 0, size));
+            if ld64_form {
+                out.push(stab(N_ENSYM, Vec::new(), n_sect, 0, size));
+            }
+        } else if external && ld64_form {
+            out.push(stab(N_GSYM, entry.name.to_vec(), 0, 0, 0));
         } else {
-            let kind = if entry.is_external() && !entry.is_private_external() {
-                N_GSYM
-            } else {
-                N_STSYM
-            };
+            let kind = if external { N_GSYM } else { N_STSYM };
             out.push(stab(kind, entry.name.to_vec(), n_sect, 0, address));
         }
     }
@@ -453,6 +468,10 @@ fn carry(
     // Inside the entries of a function that was dropped: up to its
     // `N_ENSYM` (2) or, without `N_BNSYM`, the size after its `N_FUN` (1).
     let mut dropped = 0u8;
+    // The output section of the last entry with an address.
+    let mut function_sect = 0u8;
+    // The section symbols by name, once an `N_GSYM` asks.
+    let mut names: Option<hashbrown::HashMap<&[u8], (u8, u64)>> = None;
     for symbol in object.file.symbols().iter_all().flatten() {
         if !symbol.is_stab() {
             continue;
@@ -478,12 +497,35 @@ fn carry(
                 out.push(copy(symbol.n_sect, symbol.n_value));
             }
             N_OSO => out.push(copy(symbol.n_sect, symbol.n_value)),
+            N_GSYM if symbol.n_sect == 0 => {
+                // ld64's form: found by name.
+                let named = names.get_or_insert_with(|| {
+                    object
+                        .file
+                        .symbols()
+                        .iter()
+                        .flatten()
+                        .filter(|s| s.n_type & 0x0e == N_SECT)
+                        .map(|s| (s.name, (s.n_sect, s.n_value)))
+                        .collect()
+                });
+                let kept = named.get(symbol.name).is_none_or(|&(n_sect, value)| {
+                    moved(addresses, file, object, n_sect, value).is_some()
+                });
+                if kept {
+                    out.push(copy(0, symbol.n_value));
+                    if let Some(group) = &mut group {
+                        group.1 = true;
+                    }
+                }
+            }
             N_BNSYM | N_STSYM | N_FUN | N_GSYM
                 if symbol.n_sect != 0 && !(n_type == N_FUN && symbol.name.is_empty()) =>
             {
                 match moved(addresses, file, object, symbol.n_sect, symbol.n_value) {
                     Some((n_sect, address)) => {
                         dropped = 0;
+                        function_sect = n_sect;
                         out.push(copy(n_sect, address));
                         if let Some(group) = &mut group {
                             group.1 = true;
@@ -497,7 +539,13 @@ fn carry(
             N_FUN | N_ENSYM => {
                 // The size of the function before it.
                 if dropped == 0 {
-                    out.push(copy(symbol.n_sect, symbol.n_value));
+                    // `N_ENSYM` names its function's section.
+                    let n_sect = if n_type == N_ENSYM && symbol.n_sect != 0 {
+                        function_sect
+                    } else {
+                        symbol.n_sect
+                    };
+                    out.push(copy(n_sect, symbol.n_value));
                 }
                 if n_type == N_ENSYM || dropped == 1 {
                     dropped = 0;

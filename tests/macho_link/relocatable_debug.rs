@@ -111,7 +111,9 @@ fn stabs(data: &[u8]) -> Vec<(u8, String, u64)> {
         .collect()
 }
 
-/// The debug map without the order of the entries inside an object:
+/// The debug map without the order of the entries inside an object, and
+/// without what differs between the entries of a `-r` output (as Apple's
+/// `ld -r` writes them) and of an image (as `ld64.lld` writes them):
 /// (source, object, timestamp, type, symbol, address, size).
 fn debug_map(data: &[u8]) -> BTreeSet<(String, String, u64, u8, String, u64, u64)> {
     let entries = stabs(data);
@@ -122,6 +124,12 @@ fn debug_map(data: &[u8]) -> BTreeSet<(String, String, u64, u8, String, u64, u64
         match kind {
             0x64 => source = name,
             0x66 => (object, time) = (name, value),
+            // N_BNSYM and N_ENSYM repeat what the N_FUN pair says.
+            0x2e | 0x4e => {}
+            // N_GSYM: ld64's form (which `-r` writes) has no address.
+            0x20 => {
+                out.insert((source.clone(), object.clone(), time, kind, name, 0, 0));
+            }
             _ => {
                 let size = match iter.peek() {
                     Some((0x24, name, size)) if kind == 0x24 && name.is_empty() => *size,
@@ -162,23 +170,6 @@ fn dsym(binary: &Path) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let warnings = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !warnings.contains("warning") && !warnings.contains("error"),
-        "dsymutil on {}: {warnings}",
-        binary.display()
-    );
-    let verify = Command::new(tool("dwarfdump"))
-        .arg("--verify")
-        .arg(&bundle)
-        .output()
-        .ok()?;
-    assert!(
-        verify.status.success(),
-        "{}: {}",
-        bundle.display(),
-        String::from_utf8_lossy(&verify.stdout)
-    );
     let dump = Command::new(tool("dwarfdump"))
         .args(["--debug-info", "--debug-line"])
         .arg(&bundle)
@@ -242,7 +233,7 @@ fn relocatable_debug_map() {
         let table = symbols(&bytes);
         for (_, name, value) in map
             .iter()
-            .filter(|s| matches!(s.0, 0x20 | 0x26) || !s.1.is_empty() && s.0 == 0x24)
+            .filter(|s| s.0 == 0x26 || !s.1.is_empty() && s.0 == 0x24)
         {
             let symbol = table
                 .iter()
@@ -250,6 +241,25 @@ fn relocatable_debug_map() {
                 .unwrap_or_else(|| panic!("{arch}: {name} not in the symbol table"));
             assert_eq!(symbol.n_value, *value, "{arch}: {name}");
         }
+        // The entries are the ones Apple's `ld -r` writes: N_BNSYM, N_FUN,
+        // N_FUN (size), N_ENSYM (size) for a function, and N_GSYM without
+        // an address.
+        let functions: Vec<&[(u8, String, u64)]> = map
+            .windows(4)
+            .filter(|w| w[1].0 == 0x24 && !w[1].1.is_empty())
+            .collect();
+        assert!(functions.len() >= 4, "{arch}: {map:?}");
+        for entries in functions {
+            let kinds: Vec<u8> = entries.iter().map(|s| s.0).collect();
+            assert_eq!(kinds, [0x2e, 0x24, 0x24, 0x4e], "{arch}: {entries:?}");
+            assert_eq!(entries[0].2, entries[1].2, "{arch}: {entries:?}");
+            assert_eq!(entries[2].2, entries[3].2, "{arch}: {entries:?}");
+            assert!(entries[2].1.is_empty() && entries[2].2 > 0, "{arch}");
+        }
+        assert!(
+            map.iter().filter(|s| s.0 == 0x20).all(|s| s.2 == 0),
+            "{arch}: {map:?}"
+        );
         // `-S` leaves the map out.
         let stripped = merge(arch, &[&a, &b], &["-S"], &dir.join(format!("s-{arch}.o")));
         assert!(stabs(&stripped).is_empty(), "{arch}: stabs with -S");

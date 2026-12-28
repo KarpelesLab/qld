@@ -45,21 +45,31 @@ fn verbose_prints_version_and_search_paths() {
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some(qld::version_line().as_str()), "{text}");
     let rest: Vec<&str> = lines.collect();
+    // The `-L` and `-F` directories, then the SDK's that exist.
+    assert_eq!(rest.first(), Some(&"Library search paths:"), "{text}");
+    let frameworks_at = rest
+        .iter()
+        .position(|l| *l == "Framework search paths:")
+        .unwrap_or_else(|| panic!("{text}"));
     let sdk = super::syslibroot().join("usr/lib");
-    assert_eq!(
-        rest,
-        [
-            "Library search paths:",
-            &format!("\t{}", libraries.display()),
-            &format!("\t{}", sdk.display()),
-            "Framework search paths:",
-            &format!("\t{}", frameworks.display()),
-        ],
+    assert_eq!(rest[1], format!("\t{}", libraries.display()), "{text}");
+    assert!(
+        rest[2..frameworks_at].contains(&format!("\t{}", sdk.display()).as_str()),
         "{text}"
     );
+    assert_eq!(
+        rest.get(frameworks_at + 1),
+        Some(&format!("\t{}", frameworks.display()).as_str()),
+        "{text}"
+    );
+    for line in &rest {
+        if let Some(directory) = line.strip_prefix('\t') {
+            assert!(std::path::Path::new(directory).is_dir(), "{text}");
+        }
+    }
 
     let Some(lld) = ld64_lld() else {
-        skip("verbose", "ld64.lld missing");
+        eprintln!("verbose: no ld64.lld, not compared");
         return;
     };
     let theirs = Command::new(lld)
