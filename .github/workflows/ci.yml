@@ -589,6 +589,23 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # The Linux release binaries are fullrust builds (static, no libc, and
+  # not the `unix` target family): keep that configuration building, and
+  # check that the result links a program.
+  fullrust:
+    name: fullrust build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: KarpelesLab/fullrust@master
+        with:
+          no-ecosystem: true
+          args: --locked --bin qld
+      - run: |
+          qld=$PWD/target/x86_64-unknown-linux-fullrust/debug/qld
+          "$qld" --version
+          sh tests/projects/packaging.sh "$qld" "$RUNNER_TEMP/packaging"
+
   msrv:
     name: MSRV 1.95
     runs-on: ubuntu-24.04

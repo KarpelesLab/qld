@@ -134,8 +134,10 @@ as pre-releases.
   builds qld, then builds it again with the first build as the linker
   (`gcc -B`), and keeps the second build only if its `.comment` says
   `Linker: qld`, it runs, and it links a working hello world. The release
-  workflow no longer uses it: the fullrust binaries are linked by the
-  fullrust toolchain's linker.
+  workflow does the same for the fullrust binaries in its own steps (the
+  fullrust targets call their linker directly, so the second build names
+  the first as `target.TARGET.linker`), and ships the first build with a
+  warning if the second fails.
 - The shipped binaries have no debug information
   (`CARGO_PROFILE_RELEASE_DEBUG=0`, `CARGO_PROFILE_RELEASE_STRIP=symbols`):
   5 MB instead of 60 MB.

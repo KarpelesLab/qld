@@ -106,8 +106,8 @@ for every benchmark.
 ## Releases and fullrust
 
 - The Linux release binaries are fullrust builds (static, no libc). Open:
-  verify the build in the Release workflow, build it in CI on every push,
-  and link the release binaries with qld itself again (dogfooding).
+  confirm the `fullrust` CI job and that the release binaries are linked by
+  qld itself (the second build in `release.yml`).
 - Test-harness scratch directories: the per-process probe and shim
   directories still use fixed names.
 

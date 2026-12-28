@@ -14,7 +14,8 @@
 # symlinks in the .tar.gz archives and copies in the Windows .zip ones.
 # The Linux binaries are fullrust builds (github.com/KarpelesLab/fullrust):
 # static, with no libc and no interpreter, so they run on any Linux kernel.
-# They cannot dlopen LTO plugins.
+# They cannot dlopen LTO plugins. Each is built twice, the second time with
+# the first as its linker, and that one ships when it works.
 
 name: Release
 
@@ -191,13 +192,62 @@ jobs:
           no-ecosystem: true
           args: --release --locked --bin qld --config profile.release.debug=0 --config profile.release.strip="symbols"
 
+      # Dogfooding: build once more with the first build as the linker (the
+      # fullrust targets call their linker directly, as `rust-lld -flavor
+      # gnu`). The container mounts the checkout at /src. A failure here
+      # never blocks a release: the first build ships instead.
+      - name: Keep the first build as the linker
+        if: ${{ matrix.fullrust }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dogfood-ld
+          cp "target/$TARGET/release/qld" dogfood-ld/qld
+      - name: Build again, linked by qld (fullrust)
+        id: stage2
+        if: ${{ matrix.fullrust }}
+        continue-on-error: true
+        uses: KarpelesLab/fullrust@master
+        with:
+          target: ${{ matrix.target }}
+          no-ecosystem: true
+          args: >-
+            --release --locked --bin qld --target-dir target/dogfood
+            --config profile.release.debug=0 --config profile.release.strip="symbols"
+            --config target.${{ matrix.target }}.linker="/src/dogfood-ld/qld"
+      - name: Choose the binary to ship (fullrust)
+        id: pick
+        if: ${{ matrix.fullrust }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          STAGE2: ${{ steps.stage2.outcome }}
+        run: |
+          set -euo pipefail
+          stage1=target/$TARGET/release/qld
+          stage2=target/dogfood/$TARGET/release/qld
+          binary=$stage1
+          if [ "$STAGE2" != success ] || [ ! -x "$stage2" ]; then
+            echo "::warning title=qld did not link itself::stage 2 of $TARGET failed to build; shipping stage 1"
+          elif ! LC_ALL=C grep -a -q 'Linker: qld [0-9]' "$stage2"; then
+            echo "::warning title=qld did not link itself::stage 2 of $TARGET has no 'Linker: qld' comment; shipping stage 1"
+          elif ! "$stage2" --version; then
+            echo "::warning title=qld did not link itself::stage 2 of $TARGET does not run; shipping stage 1"
+          else
+            echo "shipping stage 2: $TARGET linked by qld"
+            binary=$stage2
+          fi
+          echo "binary=$binary" >> "$GITHUB_OUTPUT"
+
       - name: Package
         id: package
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.plan.outputs.version }}
-          BINARY: ${{ steps.build.outputs.binary || format('target/{0}/release/qld', matrix.target) }}
+          BINARY: ${{ steps.build.outputs.binary || steps.pick.outputs.binary }}
         run: |
           set -euo pipefail
           archive=$(sh packaging/dist.sh "$BINARY" "$TARGET" "$VERSION" dist)
