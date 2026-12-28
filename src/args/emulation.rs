@@ -70,6 +70,22 @@ pub fn lookup(name: &str) -> Option<Target> {
         .map(|(_, target)| *target)
 }
 
+/// The PE emulation a `--oformat` BFD target name selects when no `-m`
+/// names one: `pei-i386` and `pe-i386` are `i386pe`, `pei-x86-64` and
+/// `pe-x86-64` are `i386pep`, and `pei-aarch64-little` and
+/// `pe-aarch64-little` are `arm64pe`. `None` for every other name, which
+/// leaves the target alone.
+#[must_use]
+pub fn pe_for_bfd_name(name: &str) -> Option<Target> {
+    let emulation = match name {
+        "pei-i386" | "pe-i386" => "i386pe",
+        "pei-x86-64" | "pe-x86-64" => "i386pep",
+        "pei-aarch64-little" | "pe-aarch64-little" => "arm64pe",
+        _ => return None,
+    };
+    lookup(emulation)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +109,21 @@ mod tests {
         assert_eq!(lookup("aarch64linux"), Some(Target::AARCH64_LINUX));
         assert_eq!(lookup("i386pep").map(|t| t.format), Some(BinaryFormat::Pe));
         assert_eq!(lookup("elf_x86_64_fbsd"), None);
+    }
+
+    #[test]
+    fn pe_bfd_names_select_their_emulation() {
+        for (name, emulation) in [
+            ("pei-i386", "i386pe"),
+            ("pe-i386", "i386pe"),
+            ("pei-x86-64", "i386pep"),
+            ("pe-x86-64", "i386pep"),
+            ("pei-aarch64-little", "arm64pe"),
+            ("pe-aarch64-little", "arm64pe"),
+        ] {
+            assert_eq!(pe_for_bfd_name(name), lookup(emulation), "{name}");
+        }
+        assert_eq!(pe_for_bfd_name("elf64-x86-64"), None);
+        assert_eq!(pe_for_bfd_name("binary"), None);
     }
 }

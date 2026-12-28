@@ -459,6 +459,15 @@ impl GnuParser {
         } else {
             OutputKind::Executable
         };
+        // `--oformat pe-i386` and its relatives select PE output when no
+        // `-m` chose an emulation; with one, the PE driver checks that the
+        // two agree.
+        if self.options.target.is_none()
+            && let Some(format) = &self.options.output_format
+            && let Some(target) = emulation::pe_for_bfd_name(format.name())
+        {
+            self.options.target = Some(target);
+        }
         Ok(ParseOutcome::Link(Box::new(self.options)))
     }
 
