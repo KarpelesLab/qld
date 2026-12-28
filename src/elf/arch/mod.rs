@@ -600,13 +600,29 @@ impl Arch {
     }
 
     /// Why object `file` cannot be linked with the others, if it cannot
-    /// (RISC-V: a floating-point ABI other than the first object's).
+    /// (RISC-V: a floating-point ABI other than the first object's; m68k:
+    /// an IFUNC symbol, which that ABI has no relocation for).
     #[must_use]
     pub fn incompatible<F: crate::elf::read::ElfFormat>(
         self,
         files: &[super::inputs::ElfInput<'_, F>],
         file: usize,
     ) -> Option<String> {
+        if self == Self::M68k {
+            let this = files.get(file)?;
+            let symbols = this.object.as_ref()?.elf.symbols();
+            let (index, raw) = symbols
+                .iter_raw()
+                .enumerate()
+                .find(|(_, raw)| raw.kind() == crate::elf::read::consts::STT_GNU_IFUNC)?;
+            let name = symbols.name(index, &raw).unwrap_or_default();
+            return Some(format!(
+                "{}: STT_GNU_IFUNC symbol '{}': m68k has no IFUNC (the ABI defines no \
+                 R_68K_IRELATIVE and glibc's m68k port does not resolve one)",
+                this.display(),
+                String::from_utf8_lossy(name)
+            ));
+        }
         if !self.is_riscv() {
             return None;
         }
@@ -645,16 +661,43 @@ impl Arch {
     /// Why this architecture cannot produce the output being linked, if it
     /// cannot.
     #[must_use]
-    pub fn unsupported_output(self, dynamic: bool) -> Option<String> {
-        if self == Self::M68k && dynamic {
-            return Some(
-                "dynamic output for m68k: its PLT and dynamic relocations are not \
-                 implemented (roadmap M4). Static output (-static) works, and so does \
-                 AmigaOS Hunk output."
-                    .to_owned(),
-            );
+    pub fn unsupported_output<F: crate::elf::read::ElfFormat>(
+        self,
+        dynamic: bool,
+        files: &[super::inputs::ElfInput<'_, F>],
+    ) -> Option<String> {
+        if self != Self::M68k || !dynamic {
+            return None;
         }
-        None
+        // GNU ld picks one of four PLT forms from the inputs' `e_flags`;
+        // qld writes the 68020 one only.
+        files.iter().find_map(|file| {
+            let header = file.object.as_ref()?.elf.elf().header();
+            if header.e_machine != crate::elf::read::consts::EM_68K {
+                return None;
+            }
+            let cpu = m68k::unsupported_cpu(header.e_flags)?;
+            Some(format!(
+                "dynamic output for m68k {cpu} objects ({}): only the 68020 form of the \
+                 PLT is implemented. Static output (-static) works.",
+                file.display()
+            ))
+        })
+    }
+
+    /// The symbol whose GOT relocations name the GOT itself rather than an
+    /// entry of it, when the architecture has such relocations: m68k's
+    /// `_GLOBAL_OFFSET_TABLE_` ([`m68k::got_pointer`]). GNU ld's backend
+    /// goes by the name too.
+    #[must_use]
+    pub fn got_pointer_symbol(
+        self,
+        symbols: &crate::symbols::SymbolTable<'_>,
+    ) -> Option<crate::ids::SymbolId> {
+        if self != Self::M68k {
+            return None;
+        }
+        symbols.lookup(&crate::symbols::SymbolName::new(b"_GLOBAL_OFFSET_TABLE_"))
     }
 
     /// The ELF class and byte order of the output.
@@ -1272,24 +1315,26 @@ impl Arch {
     }
 
     /// Where the thread pointer is relative to the start of the TLS block,
-    /// when the ABI fixes it there (PowerPC64: 0x7000 bytes past it)
+    /// when the ABI fixes it there (PowerPC64 and m68k: 0x7000 bytes past it)
     /// rather than past a thread control block.
     #[must_use]
     pub fn tp_past_tls_start(self) -> Option<u64> {
         match self {
             Self::Ppc64 | Self::Ppc64Be => Some(crate::arch::ppc64::TP_OFFSET),
+            Self::M68k => Some(m68k::TP_OFFSET),
             _ => None,
         }
     }
 
     /// How far past the start of a module's TLS block the dynamic thread
-    /// vector points (PowerPC64: 0x8000, RISC-V: 0x800), which biases
+    /// vector points (PowerPC64 and m68k: 0x8000, RISC-V: 0x800), which biases
     /// `@dtprel` values.
     #[must_use]
     pub fn dtv_offset(self) -> u64 {
         match self {
             Self::Ppc64 | Self::Ppc64Be => crate::arch::ppc64::DTV_OFFSET,
             Self::RiscV64 | Self::RiscV32 => crate::arch::riscv::DTP_OFFSET,
+            Self::M68k => m68k::DTV_OFFSET,
             _ => 0,
         }
     }
@@ -1366,12 +1411,19 @@ impl Arch {
     /// Whether a preemptible function that also has a GOT entry is called
     /// through `.plt.got` (jumping through that entry) rather than getting
     /// a PLT slot. PowerPC64 linkers give every called function a slot, and
-    /// so do GNU ld's AArch64 and s390x backends, which have no `.plt.got`.
+    /// so do GNU ld's AArch64, s390x and m68k backends, which have no
+    /// `.plt.got`.
     #[must_use]
     pub fn uses_plt_got(self) -> bool {
         !matches!(
             self,
-            Self::Ppc64 | Self::Ppc64Be | Self::AArch64 | Self::S390x | Self::Arm | Self::ArmBe
+            Self::Ppc64
+                | Self::Ppc64Be
+                | Self::AArch64
+                | Self::S390x
+                | Self::Arm
+                | Self::ArmBe
+                | Self::M68k
         )
     }
 
@@ -1406,7 +1458,8 @@ impl Arch {
             }
             Self::M68k => match kind {
                 DynKind::Relative => m68k::R_68K_RELATIVE,
-                // m68k has no IFUNC and no TLS descriptors in qld.
+                // m68k has neither IFUNC nor TLS descriptors: the psABI
+                // defines no relocation for them.
                 DynKind::Irelative | DynKind::TlsDesc => m68k::R_68K_NONE,
                 DynKind::JumpSlot => m68k::R_68K_JMP_SLOT,
                 DynKind::GlobDat => m68k::R_68K_GLOB_DAT,
@@ -1537,8 +1590,7 @@ impl Arch {
         match self {
             Self::I386 => r_type == crate::elf::read::consts::i386::R_386_PLT32,
             Self::Arm | Self::ArmBe => arm::is_branch(r_type),
-            // Static output only: `R_68K_PLT*` reach the symbol directly.
-            Self::M68k => false,
+            Self::M68k => m68k::is_branch(r_type),
             Self::X86_64 => false, // answered above
             Self::X32 => matches!(r_type, x64::R_X86_64_PLT32 | x64::R_X86_64_PLT32_BND),
             Self::Ppc64 | Self::Ppc64Be => {
@@ -1658,8 +1710,7 @@ impl Arch {
             Self::RiscV64 | Self::RiscV32 | Self::Arm | Self::ArmBe => {
                 Err(ApplyError::BadInstruction)
             }
-            // m68k TLS relaxation is not implemented (no PLT, no dynamic
-            // output): `classify` only accepts local-exec accesses.
+            // GNU ld relaxes no m68k TLS access, and neither does qld.
             Self::M68k => Err(ApplyError::BadInstruction),
             Self::LoongArch64 => loongarch::relax_tls(out, offset, kind, r_type, values),
             Self::Ppc64 => ppc64::relax_tls::<Little>(out, offset, kind, r_type, values),
@@ -1732,10 +1783,10 @@ impl Arch {
     }
 
     /// Alignment of `.plt`, `.plt.sec` and `.plt.got`: GNU ld aligns the
-    /// s390x and Arm `.plt` to 4.
+    /// s390x, Arm and m68k `.plt` to 4.
     #[must_use]
     pub fn plt_align(self) -> u64 {
-        if matches!(self, Self::S390x | Self::Arm | Self::ArmBe) {
+        if matches!(self, Self::S390x | Self::Arm | Self::ArmBe | Self::M68k) {
             4
         } else {
             16
@@ -1799,8 +1850,8 @@ impl Arch {
             Self::Ppc64 | Self::Ppc64Be => 0,
             // The second half of the entry.
             Self::S390x => entry.wrapping_add(crate::arch::s390x::PLT_LAZY_OFFSET),
-            // No dynamic m68k output (see `unsupported_output`).
-            Self::M68k => 0,
+            // The `move.l #offset,-(%sp)` after the jump.
+            Self::M68k => entry.wrapping_add(m68k::PLT_LAZY_OFFSET),
         }
     }
 
@@ -1830,7 +1881,7 @@ impl Arch {
             Self::Ppc64Be => ppc64_elfv1::write_glink_header(out, plt, got_plt),
             // `got_plt` is the GOT pointer on s390x (see `write_plt`).
             Self::S390x => s390x::write_plt_header(out, plt, got_plt),
-            Self::M68k => Err(ApplyError::BadInstruction),
+            Self::M68k => m68k::write_plt_header(out, plt, got_plt),
         }
     }
 
@@ -1877,7 +1928,7 @@ impl Arch {
             Self::Ppc64 => ppc64::write_plt_entry::<Little>(out, entry, plt),
             Self::Ppc64Be => ppc64_elfv1::write_glink_entry(out, entry, plt, u64::from(index)),
             Self::S390x => s390x::write_plt_entry(out, entry, slot, index, plt),
-            Self::M68k => Err(ApplyError::BadInstruction),
+            Self::M68k => m68k::write_plt_entry(out, entry, slot, index, plt),
         }
     }
 
@@ -1943,6 +1994,7 @@ impl Arch {
             Self::Ppc64 => ppc64::write_call_stub::<Little>(out, slot_address, got_base),
             Self::Ppc64Be => ppc64_elfv1::write_call_stub(out, slot_address, got_base),
             Self::S390x => s390x::write_iplt(out, stub, slot_address),
+            // No IFUNC on m68k: there is no `R_68K_IRELATIVE`.
             Self::M68k => Err(ApplyError::BadInstruction),
         }
     }

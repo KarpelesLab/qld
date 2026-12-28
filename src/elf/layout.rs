@@ -1867,6 +1867,10 @@ pub(crate) fn set_links(sections: &mut [OutSection<'_>], synth: &Synth) {
                 Synthetic::Plt | Synthetic::PltSec if synth.arch == super::arch::Arch::S390x => {
                     section.entsize = super::arch::s390x::PLT_ENTRY_SIZE;
                 }
+                // GNU ld gives the m68k `.plt` its 20-byte entries.
+                Synthetic::Plt if synth.arch == super::arch::Arch::M68k => {
+                    section.entsize = super::arch::m68k::PLT_ENTRY_SIZE;
+                }
                 // Arm PLT entries are 12 bytes, which is not the 16 the
                 // other architectures use; lld leaves the entry size out.
                 Synthetic::Plt if synth.arch.is_arm() => section.entsize = 0,

@@ -611,7 +611,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
             arch.emulation()
         )));
     }
-    if let Some(what) = arch.unsupported_output(mode.dynamic) {
+    if let Some(what) = arch.unsupported_output(mode.dynamic, files) {
         return Err(Error::Unimplemented(what));
     }
     let context = reloc::Context {
@@ -620,6 +620,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         copy_relocs: options.copy_relocs,
         arch,
         weak_zero: reloc::Context::weak_zero(arch, mode),
+        got_pointer: arch.got_pointer_symbol(&symbols),
     };
     // Section merging needs neither the scan's results nor anything it
     // changes (symbol flags), and neither stage keeps every thread busy on

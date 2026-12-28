@@ -110,6 +110,9 @@ pub struct Context {
     /// and in a static position-dependent executable GOT loads of them
     /// relax to the constant.
     pub weak_zero: bool,
+    /// The symbol whose GOT relocations name the GOT itself
+    /// ([`Arch::got_pointer_symbol`]): `None` except on m68k.
+    pub got_pointer: Option<crate::ids::SymbolId>,
 }
 
 impl Context {
@@ -251,9 +254,12 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
     if F::WORD_SIZE == 4 && context.weak_zero {
         relax_weak_zero(context, target, &mut classify);
     }
-    let class = context
+    let mut class = context
         .arch
         .classify(rel.r_type, rel.addend, data, rel.offset, classify)?;
+    if context.got_pointer.is_some() && target.global == context.got_pointer {
+        class = super::arch::m68k::got_pointer(class);
+    }
     let mode = context.mode;
     let mut decision = Decision {
         class,

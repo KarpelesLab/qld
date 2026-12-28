@@ -782,6 +782,7 @@ fn relax_pass<'a, F: crate::elf::read::ElfFormat>(
             copy_relocs: input.options.copy_relocs,
             arch,
             weak_zero: Context::weak_zero(arch, input.mode),
+            got_pointer: None,
         },
         relax: input.options.relax,
         tp: layout.tls.map(|tls| tls.tp(arch)),
