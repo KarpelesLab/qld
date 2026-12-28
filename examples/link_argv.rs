@@ -52,6 +52,12 @@ fn link(args: &[std::ffi::OsString], diagnostics: &dyn DiagnosticSink) -> qld::R
                 None => return Ok(()),
             }
         }
+        // `ParseOutcome` is non-exhaustive: requests added later land here.
+        _ => {
+            return Err(qld::Error::Unimplemented(
+                "this command-line request".to_owned(),
+            ));
+        }
     };
     // Parsing does no reporting: warnings such as an unknown `-z` keyword
     // come back in the options, for the caller to emit.

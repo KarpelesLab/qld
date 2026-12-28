@@ -27,7 +27,10 @@ use crate::args::table::{
 use crate::error::{Error, Result};
 
 /// What a command line asked for.
+///
+/// More requests may be added: match with a wildcard arm.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum ParseOutcome {
     /// Perform a link with these options.
     Link(Box<LinkOptions>),

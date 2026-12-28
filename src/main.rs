@@ -185,6 +185,13 @@ fn run_link(
                 None => return Ok(0),
             }
         }
+        // `ParseOutcome` is non-exhaustive; a request added to the library
+        // gets its arm here.
+        _ => {
+            return Err(qld::Error::Unimplemented(
+                "this command-line request".to_owned(),
+            ));
+        }
     };
     // `--color-diagnostics`, `--error-limit`, `--fatal-warnings` and `-w`.
     diagnostics.configure(&options);

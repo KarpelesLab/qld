@@ -118,9 +118,6 @@ fn corpus_command_lines_parse() {
                 common::tools::skip(format!("{}: not implemented yet: {what}", file.name));
             }
             Err(error) => failures.push(format!("{}: parse error: {error}", file.name)),
-            Ok(ParseOutcome::Help | ParseOutcome::Version | ParseOutcome::Print(_)) => {
-                failures.push(format!("{}: parsed as --help/--version", file.name));
-            }
             Ok(ParseOutcome::Link(options)) => {
                 let problems: Vec<String> = file
                     .expectations
@@ -137,6 +134,10 @@ fn corpus_command_lines_parse() {
                 } else {
                     failures.push(format!("{}:\n{}", file.name, problems.join("\n")));
                 }
+            }
+            // Help, version and print requests (the enum is non-exhaustive).
+            Ok(_) => {
+                failures.push(format!("{}: parsed as --help/--version", file.name));
             }
         }
     }
