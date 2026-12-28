@@ -330,37 +330,6 @@ fn align_trim(symbol: u32, addend: i64, loc: u64) -> Option<(u64, Option<u64>)> 
     Some((all_bytes, all_bytes.checked_sub(needed)))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn alignment_padding_is_trimmed_to_the_boundary() {
-        // 16-byte alignment, 12 bytes of padding, reached at a multiple of
-        // 16: all the padding goes.
-        assert_eq!(align_trim(1, 4, 0x1000), Some((12, Some(12))));
-        // Four bytes past it: 12 bytes are needed, none go.
-        assert_eq!(align_trim(1, 4, 0x1004), Some((12, Some(0))));
-        // Eight bytes past it: 8 are needed, 4 go.
-        assert_eq!(align_trim(1, 4, 0x1008), Some((12, Some(4))));
-        // A maximum of 4 bytes: 12 would be needed, so all of it goes.
-        assert_eq!(align_trim(1, 4 | (4 << 8), 0x1004), Some((12, Some(12))));
-        // The old form gives the padding itself.
-        assert_eq!(align_trim(0, 12, 0x1008), Some((12, Some(4))));
-        assert_eq!(align_trim(0, 28, 0x1000), Some((28, Some(28))));
-        assert_eq!(align_trim(0, 0, 0x1000), None);
-    }
-
-    #[test]
-    fn pcaddi_reach_is_twenty_two_signed_bits() {
-        assert!(pcaddi_reaches(0));
-        assert!(pcaddi_reaches((1 << 21) - 4));
-        assert!(!pcaddi_reaches(1 << 21));
-        assert!(pcaddi_reaches(-(1 << 21)));
-        assert!(!pcaddi_reaches(2));
-    }
-}
-
 /// What a partial link (`-r`) must know about an input section to keep its
 /// alignment through a later relaxing link.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -392,4 +361,35 @@ pub fn section_align<F: crate::elf::read::ElfFormat>(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alignment_padding_is_trimmed_to_the_boundary() {
+        // 16-byte alignment, 12 bytes of padding, reached at a multiple of
+        // 16: all the padding goes.
+        assert_eq!(align_trim(1, 4, 0x1000), Some((12, Some(12))));
+        // Four bytes past it: 12 bytes are needed, none go.
+        assert_eq!(align_trim(1, 4, 0x1004), Some((12, Some(0))));
+        // Eight bytes past it: 8 are needed, 4 go.
+        assert_eq!(align_trim(1, 4, 0x1008), Some((12, Some(4))));
+        // A maximum of 4 bytes: 12 would be needed, so all of it goes.
+        assert_eq!(align_trim(1, 4 | (4 << 8), 0x1004), Some((12, Some(12))));
+        // The old form gives the padding itself.
+        assert_eq!(align_trim(0, 12, 0x1008), Some((12, Some(4))));
+        assert_eq!(align_trim(0, 28, 0x1000), Some((28, Some(28))));
+        assert_eq!(align_trim(0, 0, 0x1000), None);
+    }
+
+    #[test]
+    fn pcaddi_reach_is_twenty_two_signed_bits() {
+        assert!(pcaddi_reaches(0));
+        assert!(pcaddi_reaches((1 << 21) - 4));
+        assert!(!pcaddi_reaches(1 << 21));
+        assert!(pcaddi_reaches(-(1 << 21)));
+        assert!(!pcaddi_reaches(2));
+    }
 }
