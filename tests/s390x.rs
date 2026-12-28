@@ -1,7 +1,7 @@
 //! s390x ELF tests (workstream W45).
 //!
-//! s390x is qld's first big-endian target, and GNU ld is the reference
-//! (lld has no s390x port). Every test links the same objects with qld and
+//! s390x is qld's first big-endian target, and GNU ld is the reference.
+//! Every test of whole programs links the same objects with qld and
 //! with `s390x-linux-gnu-ld` and compares what the two produced
 //! *symbolically*: in each function the test's own sources define, every
 //! address an instruction computes — a `brasl` target, a `larl` address, a
@@ -24,6 +24,12 @@
 //! and `qemu-s390x` (`qemu-user-static`) to run. A test prints `SKIPPED:`
 //! and passes when a tool is missing, unless `QLD_REQUIRE_S390X_TOOLS=1`;
 //! running is skipped the same way unless `QLD_REQUIRE_S390X_RUN=1`.
+//!
+//! The object-level tests at the end (`-r`, `--emit-relocs`,
+//! `--gdb-index`, `R_390_PLTOFF*`) link no libc, so they also run with a
+//! clang that has the SystemZ back end in place of the cross gcc, and
+//! with `ld.lld` (`QLD_TEST_LLD`) as the reference when there is no
+//! s390x GNU ld.
 
 mod common;
 
@@ -288,10 +294,10 @@ struct Image {
 }
 
 impl Image {
-    fn load(tools: &Tools, dir: &Path, file: &str) -> Self {
+    fn load(readelf: &Path, dir: &Path, file: &str) -> Self {
         let data = fs::read(dir.join(file)).unwrap();
         let mut sections = Vec::new();
-        for line in run_ok(dir, &tools.readelf, &["-SW", file]).lines() {
+        for line in run_ok(dir, readelf, &["-SW", file]).lines() {
             let Some((_, rest)) = line.split_once(']') else {
                 continue;
             };
@@ -308,7 +314,7 @@ impl Image {
         }
         let mut symbols = Vec::new();
         let mut got_base = None;
-        for line in run_ok(dir, &tools.readelf, &["-sW", file]).lines() {
+        for line in run_ok(dir, readelf, &["-sW", file]).lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
             let [index, value, size, kind, _, _, ndx, name, ..] = fields.as_slice() else {
                 continue;
@@ -332,7 +338,7 @@ impl Image {
         let got_base =
             got_base.unwrap_or_else(|| sections.iter().find(|s| s.3 == ".got").map_or(0, |s| s.0));
         let mut dynrel = BTreeMap::new();
-        for line in run_ok(dir, &tools.readelf, &["-rW", file]).lines() {
+        for line in run_ok(dir, readelf, &["-rW", file]).lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
             let [place, _, kind, rest @ ..] = fields.as_slice() else {
                 continue;
@@ -679,8 +685,8 @@ fn dynamic_tags(tools: &Tools, dir: &Path, file: &str) -> Vec<String> {
 fn compare_functions(tools: &Tools, dir: &Path, file: &str, names: &[&str]) -> Image {
     let gnu_file = format!("gnu/{file}");
     let qld_file = format!("qld/{file}");
-    let gnu = Image::load(tools, dir, &gnu_file);
-    let ours = Image::load(tools, dir, &qld_file);
+    let gnu = Image::load(&tools.readelf, dir, &gnu_file);
+    let ours = Image::load(&tools.readelf, dir, &qld_file);
     for name in names {
         let theirs = gnu.function(tools, dir, &gnu_file, name);
         let mine = ours.function(tools, dir, &qld_file, name);
@@ -1016,7 +1022,7 @@ fn ifunc_matches() {
         image.dynamic_relocations()
     );
     drive_both(tools, &dir, false, "pie", &["-pie", "ifunc.o"]);
-    let image = Image::load(tools, &dir, "qld/pie");
+    let image = Image::load(&tools.readelf, &dir, "qld/pie");
     assert!(
         image
             .dynamic_relocations()
@@ -1099,7 +1105,7 @@ fn hash_table_and_pgste_match() {
             .copied()
             .unwrap_or("");
         assert_eq!(entsize, "08", "{file}: {line}");
-        let image = Image::load(tools, &dir, &file);
+        let image = Image::load(&tools.readelf, &dir, &file);
         let hash = image
             .sections
             .iter()
@@ -1152,4 +1158,703 @@ fn got_loads_relax_to_larl() {
         !text.iter().any(|i| i.starts_with("lgrl")),
         "the GOT load should have been relaxed: {text:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Object-level tests: `-r`, `--emit-relocs`, `--gdb-index`, `R_390_PLTOFF*`.
+//
+// These link no libc, so they need less than the tests above: any
+// compiler that writes s390x objects (the cross gcc, or a clang with the
+// SystemZ back end) and a reference linker (GNU ld, or lld, which has had
+// an s390x port since LLVM 18).
+// ---------------------------------------------------------------------------
+
+/// The tools of the object-level tests.
+struct Cross {
+    cc: PathBuf,
+    /// Target flags `cc` needs (`--target=` for clang).
+    target: Vec<String>,
+    /// The reference linker: GNU ld, or lld.
+    ld: PathBuf,
+    objdump: PathBuf,
+    readelf: PathBuf,
+}
+
+fn probe_cross() -> Result<Cross, String> {
+    use common::tools::find_program;
+    let (cc, target) = match tool("QLD_S390X_CC", &[&format!("{TRIPLE}-gcc")]) {
+        Some(cc) => (cc, Vec::new()),
+        None => (
+            find_program("clang").ok_or("no s390x C compiler")?,
+            vec![format!("--target={TRIPLE}")],
+        ),
+    };
+    let ld = tool(
+        "QLD_S390X_LD",
+        &[&format!("{TRIPLE}-ld.bfd"), &format!("{TRIPLE}-ld")],
+    )
+    .or_else(|| common::tools::tools().lld.clone())
+    .ok_or("no s390x reference linker")?;
+    let objdump = tool("QLD_S390X_OBJDUMP", &[&format!("{TRIPLE}-objdump")])
+        .or_else(|| find_program("llvm-objdump"))
+        .ok_or("no s390x objdump")?;
+    let readelf = tool(
+        "QLD_S390X_READELF",
+        &[&format!("{TRIPLE}-readelf"), "readelf"],
+    )
+    .or_else(|| find_program("llvm-readelf"))
+    .ok_or("no readelf")?;
+    let dir = common::scratch::scratch_dir("s390x-tests", "cross-probe");
+    fs::write(dir.join("t.c"), "int t(void) { return 0; }\n").map_err(|e| e.to_string())?;
+    let mut args: Vec<&str> = target.iter().map(String::as_str).collect();
+    args.extend(["-c", "t.c", "-o", "t.o"]);
+    if !run(&dir, &cc, &args).status.success() {
+        return Err(format!("{} cannot build s390x objects", cc.display()));
+    }
+    let linked = run(&dir, &ld, &["-m", "elf64_s390", "-r", "-o", "r.o", "t.o"]);
+    if !linked.status.success() {
+        return Err(format!("{} cannot link s390x objects", ld.display()));
+    }
+    Ok(Cross {
+        cc,
+        target,
+        ld,
+        objdump,
+        readelf,
+    })
+}
+
+fn cross() -> Option<&'static Cross> {
+    static CROSS: OnceLock<Result<Cross, String>> = OnceLock::new();
+    match CROSS.get_or_init(probe_cross) {
+        Ok(cross) => Some(cross),
+        Err(why) => {
+            assert!(
+                !required("QLD_REQUIRE_S390X_TOOLS"),
+                "QLD_REQUIRE_S390X_TOOLS is set but {why}"
+            );
+            println!("SKIPPED: {why}");
+            None
+        }
+    }
+}
+
+impl Cross {
+    /// Writes `source` as `name` in `dir` and compiles (or assembles) it
+    /// to `<stem>.o`.
+    fn compile(&self, dir: &Path, name: &str, source: &str, extra: &[&str]) {
+        fs::write(dir.join(name), source).unwrap();
+        let object = format!("{}.o", name.rsplit_once('.').map_or(name, |(s, _)| s));
+        let mut args: Vec<&str> = self.target.iter().map(String::as_str).collect();
+        args.extend(["-c", name, "-o", &object]);
+        args.extend_from_slice(extra);
+        run_ok(dir, &self.cc, &args);
+    }
+
+    /// Links `args` with the reference linker into `gnu/<output>` and
+    /// with qld into `qld/<output>`.
+    fn link_both(&self, dir: &Path, output: &str, args: &[&str]) {
+        for (linker, program) in [
+            ("gnu", self.ld.as_path()),
+            ("qld", Path::new(env!("CARGO_BIN_EXE_qld"))),
+        ] {
+            let out = format!("{linker}/{output}");
+            let mut all = vec!["-m", "elf64_s390", "-o", &out];
+            all.extend_from_slice(args);
+            run_ok(dir, program, &all);
+        }
+    }
+
+    fn qld(&self, dir: &Path, args: &[&str]) {
+        let mut all = vec!["-m", "elf64_s390"];
+        all.extend_from_slice(args);
+        run_ok(dir, Path::new(env!("CARGO_BIN_EXE_qld")), &all);
+    }
+
+    /// The relocation records of `file` in the sections `wanted` accepts,
+    /// in file order.
+    fn relocations(&self, dir: &Path, file: &str, wanted: impl Fn(&str) -> bool) -> Vec<Record> {
+        let mut out = Vec::new();
+        let mut section = String::new();
+        for line in run_ok(dir, &self.readelf, &["-rW", file]).lines() {
+            if let Some(rest) = line.strip_prefix("Relocation section '") {
+                section = rest.split('\'').next().unwrap_or("").to_string();
+                continue;
+            }
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [offset, _, kind, rest @ ..] = fields.as_slice() else {
+                continue;
+            };
+            if offset.len() != 16 || !kind.starts_with("R_390_") || !wanted(&section) {
+                continue;
+            }
+            let Some(offset) = hex(offset) else { continue };
+            // "<symbol value> <name> + <addend>", or the addend alone.
+            let (value, symbol, addend) = match rest {
+                [value, name, sign, addend] => {
+                    let addend = hex(addend).unwrap_or(0);
+                    let addend = if *sign == "-" {
+                        addend.wrapping_neg()
+                    } else {
+                        addend
+                    };
+                    (hex(value).unwrap_or(0), (*name).to_string(), addend)
+                }
+                [addend] => (0, String::new(), hex(addend).unwrap_or(0)),
+                _ => continue,
+            };
+            out.push(Record {
+                section: section.clone(),
+                offset,
+                kind: (*kind).to_string(),
+                value,
+                symbol: symbol.split('@').next().unwrap_or("").to_string(),
+                addend,
+            });
+        }
+        out
+    }
+
+    /// The named symbols of `file`: `TYPE BIND VISIBILITY where name`,
+    /// sorted, where a definition's section is not told apart.
+    fn symbols(&self, dir: &Path, file: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in run_ok(dir, &self.readelf, &["-sW", file]).lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [index, _, _, kind, bind, visibility, ndx, name, ..] = fields.as_slice() else {
+                continue;
+            };
+            if !index.ends_with(':') || matches!(*kind, "SECTION" | "FILE" | "Type") {
+                continue;
+            }
+            // Compiler-local labels are a matter of `-X`.
+            if name.starts_with(".L") {
+                continue;
+            }
+            let place = match *ndx {
+                "UND" | "COM" | "ABS" => ndx,
+                _ => "DEF",
+            };
+            out.push(format!("{kind} {bind} {visibility} {place} {name}"));
+        }
+        out.sort();
+        out
+    }
+
+    /// The disassembly of `file`, without the line naming the file.
+    fn disassembly(&self, dir: &Path, file: &str) -> String {
+        run_ok(dir, &self.objdump, &["-d", "--no-show-raw-insn", file])
+            .lines()
+            .filter(|line| !line.contains("file format"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The dynamic relocations of `file` as sorted `TYPE(symbol)`.
+    fn dynamic(&self, dir: &Path, file: &str) -> Vec<String> {
+        let mut all: Vec<String> = self
+            .relocations(dir, file, |section| {
+                matches!(section, ".rela.dyn" | ".rela.plt")
+            })
+            .into_iter()
+            .map(|r| format!("{}({})", r.kind, r.symbol))
+            .collect();
+        all.sort();
+        all
+    }
+}
+
+/// One relocation record, as `readelf -r` prints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Record {
+    section: String,
+    offset: u64,
+    kind: String,
+    /// The symbol's value.
+    value: u64,
+    symbol: String,
+    addend: u64,
+}
+
+macro_rules! require_cross {
+    () => {
+        match cross() {
+            Some(cross) => cross,
+            None => return,
+        }
+    };
+}
+
+/// Position-independent code with every kind of reference a combined
+/// object has to carry over: calls through the PLT, GOT loads, the three
+/// dynamic TLS models, a weak reference, a common symbol, static data and
+/// a function pointer in data.
+const OBJECT_A: &str = r#"
+__thread int tls_a = 5;
+static __thread int tls_s;
+extern __thread int tls_ext;
+int g = 3;
+extern int ext_data;
+static int loc[4] = { 1, 2, 3, 4 };
+int common_qld;
+int ext_fn(int);
+__attribute__((weak)) int weak_fn(int);
+__attribute__((visibility("hidden"))) int hid(int x) { return x + loc[x & 3] + g; }
+__attribute__((noinline)) static int helper(int x) { return x * 3 + common_qld; }
+int a_fn(int x) {
+    tls_s += x;
+    return ext_fn(x) + hid(x) + helper(x) + tls_a + tls_ext + ext_data
+        + (weak_fn ? weak_fn(1) : 0) + tls_s;
+}
+int (*fp)(int) = a_fn;
+"#;
+
+const OBJECT_B: &str = r#"
+__thread int tls_ext = 1;
+int ext_data = 9;
+static int counter;
+__attribute__((noinline)) static int helper(int x) { return x + ++counter; }
+int a_fn(int);
+int ext_fn(int x) { return helper(x) * 2; }
+int b_fn(int x) { return a_fn(x) + ext_fn(x); }
+"#;
+
+const OBJECT_FLAGS: &[&str] = &[
+    "-O1",
+    "-fPIC",
+    "-fcommon",
+    "-fno-stack-protector",
+    "-fno-asynchronous-unwind-tables",
+];
+
+fn compile_objects(cross: &Cross, dir: &Path) {
+    cross.compile(dir, "a.c", OBJECT_A, OBJECT_FLAGS);
+    cross.compile(dir, "b.c", OBJECT_B, OBJECT_FLAGS);
+}
+
+fn code_or_data(section: &str) -> bool {
+    section.starts_with(".rela.text") || section.starts_with(".rela.data")
+}
+
+/// `-r` combines s390x objects as the reference linker does: the same
+/// symbols, and the same relocations at the same places of the code and
+/// the data. A shared library linked from the combined object — qld's or
+/// the reference's — is the one linked from the objects themselves.
+#[test]
+fn relocatable_output_matches() {
+    let cross = require_cross!();
+    let dir = scratch("relocatable");
+    compile_objects(cross, &dir);
+    cross.link_both(&dir, "r.o", &["-r", "a.o", "b.o"]);
+    let records = |file: &str| -> Vec<String> {
+        let mut all: Vec<String> = cross
+            .relocations(&dir, file, code_or_data)
+            .into_iter()
+            .map(|r| {
+                format!(
+                    "{} {:#x} {} {}+{:#x}",
+                    r.section, r.offset, r.kind, r.symbol, r.addend
+                )
+            })
+            .collect();
+        // The inputs' records come in no particular order of offsets.
+        all.sort();
+        all
+    };
+    let ours = records("qld/r.o");
+    assert!(
+        [
+            "R_390_PLT32DBL",
+            "R_390_GOTENT",
+            "R_390_TLS_GDCALL",
+            "R_390_64"
+        ]
+        .iter()
+        .all(|kind| ours.iter().any(|r| r.contains(kind))),
+        "the test objects lost their relocations: {ours:#?}"
+    );
+    assert_eq!(records("gnu/r.o"), ours, "relocations (reference left)");
+    assert_eq!(
+        cross.symbols(&dir, "gnu/r.o"),
+        cross.symbols(&dir, "qld/r.o"),
+        "symbols (reference left)"
+    );
+
+    cross.qld(&dir, &["-shared", "-o", "direct.so", "a.o", "b.o"]);
+    cross.qld(&dir, &["-shared", "-o", "qld/r.so", "qld/r.o"]);
+    cross.qld(&dir, &["-shared", "-o", "gnu/r.so", "gnu/r.o"]);
+    let direct = cross.disassembly(&dir, "direct.so");
+    let relocs = cross.dynamic(&dir, "direct.so");
+    assert!(!relocs.is_empty());
+    for combined in ["qld/r.so", "gnu/r.so"] {
+        assert_eq!(
+            direct,
+            cross.disassembly(&dir, combined),
+            "{combined}: code differs from the direct link (left)"
+        );
+        assert_eq!(relocs, cross.dynamic(&dir, combined), "{combined}");
+    }
+}
+
+/// `--emit-relocs` keeps the relocations of a shared library's code as
+/// the reference linker does, and they describe the linked code: every
+/// PC-relative field holds what its record computes.
+#[test]
+fn emit_relocs_match() {
+    let cross = require_cross!();
+    let dir = scratch("emit-relocs");
+    compile_objects(cross, &dir);
+    cross.link_both(&dir, "lib.so", &["-shared", "--emit-relocs", "a.o", "b.o"]);
+    let text = |file: &str| cross.relocations(&dir, file, |section| section == ".rela.text");
+    // Records against section symbols are named after the output section
+    // by one linker and the input's by another: compare the named ones.
+    let named = |records: &[Record]| -> Vec<String> {
+        let mut all: Vec<String> = records
+            .iter()
+            .filter(|r| !r.symbol.starts_with('.') && !r.symbol.is_empty())
+            .map(|r| format!("{} {}", r.kind, r.symbol))
+            .collect();
+        all.sort();
+        all
+    };
+    let (theirs, ours) = (text("gnu/lib.so"), text("qld/lib.so"));
+    assert_eq!(named(&theirs), named(&ours), "(reference left)");
+
+    let image = Image::load(&cross.readelf, &dir, "qld/lib.so");
+    let mut checked = 0;
+    for record in ours.iter().filter(|r| r.kind == "R_390_PC32DBL") {
+        let field = image.half(record.offset).expect("a field in the image") as i32;
+        let target = record.value.wrapping_add(record.addend);
+        assert_eq!(
+            i64::from(field) * 2,
+            target.wrapping_sub(record.offset) as i64,
+            "{record:?}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no R_390_PC32DBL record: {ours:#?}");
+    // The dynamic relocations are the ones of a link without the option.
+    cross.qld(&dir, &["-shared", "-o", "plain.so", "a.o", "b.o"]);
+    assert_eq!(
+        cross.dynamic(&dir, "plain.so"),
+        cross.dynamic(&dir, "qld/lib.so")
+    );
+    assert_eq!(
+        cross.disassembly(&dir, "plain.so"),
+        cross.disassembly(&dir, "qld/lib.so")
+    );
+}
+
+/// `R_390_PLTOFF16`, `PLTOFF32` and `PLTOFF64`, which no compiler emits:
+/// the GOT-relative address of a symbol's PLT entry, or of the symbol
+/// when it binds locally.
+const PLTOFF_S: &str = r#"
+	.text
+	.globl	caller
+	.type	caller,@function
+caller:
+	larl	%r12,_GLOBAL_OFFSET_TABLE_
+	brasl	%r14,ext_fn@PLT
+	br	%r14
+	.size	caller,.-caller
+	.globl	exported_fn
+	.type	exported_fn,@function
+exported_fn:
+	br	%r14
+	.size	exported_fn,.-exported_fn
+	.globl	hidden_fn
+	.hidden	hidden_fn
+	.type	hidden_fn,@function
+hidden_fn:
+	br	%r14
+	br	%r14
+	.size	hidden_fn,.-hidden_fn
+	.data
+	.balign	8
+	.globl	offsets
+	.type	offsets,@object
+offsets:
+	.reloc	., R_390_PLTOFF64, ext_fn
+	.quad	0
+	.reloc	., R_390_PLTOFF64, exported_fn
+	.quad	0
+	.reloc	., R_390_PLTOFF64, hidden_fn+2
+	.quad	0
+	.reloc	., R_390_PLTOFF32, ext_fn
+	.long	0
+	.reloc	., R_390_PLTOFF16, ext_fn
+	.short	0
+	.short	0
+	.size	offsets,.-offsets
+"#;
+
+/// What the `offsets` table of [`PLTOFF_S`] holds, each entry as the
+/// place `GOT + entry` names.
+fn pltoff_table(image: &Image) -> Vec<String> {
+    let table = image
+        .symbols
+        .iter()
+        .find(|s| s.2 == "offsets")
+        .expect("offsets")
+        .0;
+    let at = |offset: i64| image.symbolize(image.got_base.wrapping_add_signed(offset));
+    let word = |at: u64| image.word(at).expect("a word of offsets");
+    let half = |at: u64| image.half(at).expect("a word of offsets");
+    vec![
+        at(word(table) as i64),
+        at(word(table + 8) as i64),
+        at(word(table + 16) as i64),
+        at(i64::from(half(table + 24) as i32)),
+        at(i64::from((half(table + 28) >> 16) as u16 as i16)),
+    ]
+}
+
+#[test]
+fn pltoff_relocations_match() {
+    let cross = require_cross!();
+    let dir = scratch("pltoff");
+    cross.compile(&dir, "pltoff.s", PLTOFF_S, &[]);
+    cross.compile(
+        &dir,
+        "ext.c",
+        "int ext_fn(int x) { return x + 1; }\n",
+        &["-fPIC"],
+    );
+    cross.link_both(&dir, "libext.so", &["-shared", "ext.o"]);
+
+    // In a shared library an exported function is preemptible, and is
+    // reached through its PLT entry as an undefined one is.
+    cross.link_both(&dir, "lib.so", &["-shared", "pltoff.o"]);
+    let ours = Image::load(&cross.readelf, &dir, "qld/lib.so");
+    let theirs = Image::load(&cross.readelf, &dir, "gnu/lib.so");
+    let ext = "PLT[[R_390_JMP_SLOT(ext_fn)]]".to_string();
+    assert_eq!(
+        pltoff_table(&ours),
+        [
+            ext.clone(),
+            "PLT[[R_390_JMP_SLOT(exported_fn)]]".to_string(),
+            "hidden_fn+0x2".to_string(),
+            ext.clone(),
+            ext.clone(),
+        ]
+    );
+    assert_eq!(pltoff_table(&theirs), pltoff_table(&ours));
+    assert_eq!(theirs.dynamic_relocations(), ours.dynamic_relocations());
+
+    // In an executable only the library's function has a PLT entry.
+    for (output, flags) in [("exe", &[][..]), ("pie", &["-pie"][..])] {
+        let mut args = flags.to_vec();
+        args.extend(["-e", "caller", "pltoff.o"]);
+        for linker in ["gnu", "qld"] {
+            let library = format!("{linker}/libext.so");
+            let mut all = args.clone();
+            all.push(&library);
+            let out = format!("{linker}/{output}");
+            let program = if linker == "qld" {
+                Path::new(env!("CARGO_BIN_EXE_qld"))
+            } else {
+                cross.ld.as_path()
+            };
+            let mut command = vec!["-m", "elf64_s390", "-o", &out];
+            command.extend_from_slice(&all);
+            run_ok(&dir, program, &command);
+        }
+        let ours = Image::load(&cross.readelf, &dir, &format!("qld/{output}"));
+        let theirs = Image::load(&cross.readelf, &dir, &format!("gnu/{output}"));
+        assert_eq!(
+            pltoff_table(&ours),
+            [
+                ext.clone(),
+                "exported_fn".to_string(),
+                "hidden_fn+0x2".to_string(),
+                ext.clone(),
+                ext.clone(),
+            ],
+            "{output}"
+        );
+        assert_eq!(pltoff_table(&theirs), pltoff_table(&ours), "{output}");
+        assert_eq!(
+            theirs.dynamic_relocations(),
+            ours.dynamic_relocations(),
+            "{output}"
+        );
+    }
+}
+
+const INDEX_G: &str = r#"
+struct widget { int v; };
+enum color { RED, GREEN };
+typedef unsigned long ulong_t;
+int global_var = 7;
+__attribute__((used)) static int static_var;
+int add(int, int);
+__attribute__((noinline)) int scale(struct widget *w, enum color c) { return w->v * (int)c; }
+void _start(void) {
+    struct widget w = { 3 };
+    ulong_t z = 3;
+    static_var = scale(&w, GREEN) + add(global_var, (int)z);
+    for (;;) {}
+}
+"#;
+
+const INDEX_H: &str = r#"
+struct point { int x, y; };
+__attribute__((used)) static struct point origin;
+int add(int a, int b) { return a + b + origin.x; }
+"#;
+
+/// The parts of a `.gdb_index` the test looks at.
+struct GdbIndex {
+    version: u32,
+    /// `(offset, length)` of each compilation unit in `.debug_info`.
+    units: Vec<(u64, u64)>,
+    /// `(low, high, unit)`.
+    areas: Vec<(u64, u64, u32)>,
+    /// The units each name is found in.
+    names: BTreeMap<String, Vec<u32>>,
+}
+
+/// Decodes a version 7 or 8 `.gdb_index`, which is little-endian whatever
+/// the target's byte order.
+fn decode_gdb_index(d: &[u8]) -> GdbIndex {
+    let u32_at = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+    let word = |i: usize| u32_at(i * 4) as usize;
+    let (cu_list, types, areas, symtab, pool) = (word(1), word(2), word(3), word(4), word(5));
+    let mut index = GdbIndex {
+        version: u32_at(0),
+        units: Vec::new(),
+        areas: Vec::new(),
+        names: BTreeMap::new(),
+    };
+    for at in (cu_list..types).step_by(16) {
+        index.units.push((u64_at(at), u64_at(at + 8)));
+    }
+    for at in (areas..symtab).step_by(20) {
+        index
+            .areas
+            .push((u64_at(at), u64_at(at + 8), u32_at(at + 16)));
+    }
+    for slot in (symtab..pool).step_by(8) {
+        let (name, vector) = (u32_at(slot) as usize, u32_at(slot + 4) as usize);
+        if name == 0 && vector == 0 {
+            continue;
+        }
+        let bytes = &d[pool + name..];
+        let end = bytes.iter().position(|&b| b == 0).unwrap();
+        let count = u32_at(pool + vector) as usize;
+        // The low 24 bits of an entry are the unit, the rest its kind.
+        let mut units: Vec<u32> = (0..count)
+            .map(|i| u32_at(pool + vector + 4 + i * 4) & 0x00ff_ffff)
+            .collect();
+        units.sort_unstable();
+        units.dedup();
+        index
+            .names
+            .insert(String::from_utf8_lossy(&bytes[..end]).into_owned(), units);
+    }
+    index
+}
+
+/// `--gdb-index` on a big-endian target: the index is little-endian, as
+/// GDB defines it, while the DWARF it is built from is big-endian. Its
+/// units cover `.debug_info`, its address ranges the functions, and its
+/// names come out of the DIEs (when the objects carry no
+/// `.debug_gnu_pubnames`) or out of the pubnames tables.
+#[test]
+fn gdb_index_of_big_endian_debug_info() {
+    use qld::elf::read::{Elf64Be, ElfFile, SectionIndex, Source};
+    let cross = require_cross!();
+    let dir = scratch("gdb-index");
+    let mut indexes = Vec::new();
+    for (output, extra) in [
+        ("scan", &["-gdwarf-5"][..]),
+        ("scan4", &["-gdwarf-4"][..]),
+        ("pubnames", &["-gdwarf-5", "-ggnu-pubnames"][..]),
+    ] {
+        let mut flags = vec!["-O1", "-fno-pic", "-fno-stack-protector"];
+        flags.extend_from_slice(extra);
+        cross.compile(&dir, "g.c", INDEX_G, &flags);
+        cross.compile(&dir, "h.c", INDEX_H, &flags);
+        cross.qld(
+            &dir,
+            &["-e", "_start", "--gdb-index", "-o", output, "g.o", "h.o"],
+        );
+        let path = dir.join(output);
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.get(5), Some(&2), "{output} is not big-endian");
+        let elf = ElfFile::<Elf64Be>::parse(&data, Source::new(&path)).unwrap();
+        let section = |name: &[u8]| {
+            let (_, header) = elf.section_by_name(name)?;
+            elf.section_data(&header).ok()
+        };
+        let index = decode_gdb_index(section(b".gdb_index").expect("no .gdb_index"));
+        assert_eq!(index.version, 8, "{output}");
+
+        // The two units tile `.debug_info`.
+        let info = section(b".debug_info").expect("no .debug_info").len() as u64;
+        assert_eq!(index.units.len(), 2, "{output}");
+        assert_eq!(index.units[0].0, 0, "{output}");
+        assert_eq!(index.units[1].0, index.units[0].1, "{output}");
+        assert_eq!(index.units[1].0 + index.units[1].1, info, "{output}");
+
+        // Every function is in an address range of its unit.
+        let (symtab, _) = elf.section_by_name(b".symtab").unwrap();
+        let functions: Vec<(String, u64, u64)> = elf
+            .symbol_table(symtab)
+            .unwrap()
+            .iter()
+            .filter_map(Result::ok)
+            .filter(|s| s.kind() == 2 && matches!(s.section, SectionIndex::Section(_)))
+            .map(|s| {
+                (
+                    String::from_utf8_lossy(s.name).into_owned(),
+                    s.value,
+                    s.size,
+                )
+            })
+            .collect();
+        for (name, unit) in [("_start", 0), ("scale", 0), ("add", 1)] {
+            let (_, value, size) = functions
+                .iter()
+                .find(|f| f.0 == name)
+                .unwrap_or_else(|| panic!("{output}: no function {name}"));
+            assert!(
+                index
+                    .areas
+                    .iter()
+                    .any(|&(low, high, cu)| cu == unit && low <= *value && value + size <= high),
+                "{output}: {name} at {value:#x}+{size:#x} is in no range of unit {unit}: {:x?}",
+                index.areas
+            );
+        }
+
+        for (name, unit) in [
+            ("_start", 0),
+            ("scale", 0),
+            ("global_var", 0),
+            ("static_var", 0),
+            ("widget", 0),
+            ("color", 0),
+            ("GREEN", 0),
+            ("ulong_t", 0),
+            ("add", 1),
+            ("origin", 1),
+            ("point", 1),
+        ] {
+            assert_eq!(
+                index.names.get(name),
+                Some(&vec![unit]),
+                "{output}: {name} in {:?}",
+                index.names
+            );
+        }
+        indexes.push(index.names);
+    }
+    assert_eq!(indexes[0], indexes[1], "DWARF 5 and DWARF 4 scans");
+    // clang's pubnames tables name what the DIE scan finds; gcc's leave
+    // out some of it, so the names above are all that is asked of them.
+    if !cross.target.is_empty() {
+        assert_eq!(indexes[0], indexes[2], "DIE scan and pubnames");
+    }
 }
