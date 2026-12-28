@@ -687,9 +687,9 @@ the output needs an Amiga emulator and the user asked not to use one.
   until the DWARF line table tracks a column. `Stderr` holds every
   diagnostic until flush.
 
-- **W54 (PE):** an unrecognised orphan section is placed differently from
-  GNU ld (GNU puts `.averylongname` right after `.data`; qld puts it between
-  `.tls` and `.reloc`). Orphan placement in `src/coff/layout.rs`.
+- **W54 (PE):** done: orphan sections follow GNU ld's `place_orphan` (code
+  after `.text`, writable data after `.data`, read-only data after `.rdata`,
+  uninitialized data after `.bss`) and keep their inputs' flags.
 
 - **W53 (options):** `--print-sysroot`/`--print-output-format`: the text
   is computed in `src/args/print.rs` (W60); they still need
@@ -752,10 +752,15 @@ the output needs an Amiga emulator and the user asked not to use one.
   `__init_array_end`, …) keeping their own section index
   (`defined::linker_shndx`, all architectures). LoongArch shrinking can
   now plug into `src/elf/arch/shrink.rs`.
-- **W33 (PE):** a BRANCH26 thunk test past ±128 MB; GNU's automatic DLL image
-  base; `__nm_` symbols in qld-written import libraries; export hints;
-  `--oformat pe-i386` without `-m` still selects ELF; import libraries and
-  `--output-def` bypass the output buffer.
+- **W33 (PE):** done: the BRANCH26 thunk test past ±128 MiB, GNU's automatic
+  DLL image base, `__nm_` symbols and export hints in import libraries,
+  `--oformat pe-i386` selecting PE without `-m`, and import libraries and
+  `--output-def` written through `src/output`
+  (`PeOptions::implib_buffer`/`def_buffer`). Open, for the `src/args` owner:
+  `--enable-auto-image-base`/`--disable-auto-image-base` are still "ignored"
+  entries of the option table, which `PeOptions::from_link_options` reads
+  back from `LinkOptions::ignored`; they want a `PeArgs` field. An
+  `OUTPUT_FORMAT(pei-…)` in a script does not select PE.
 
 - **W25/W27 (Mach-O):** done: dispatch, the `macho-macos` job, SHA-256 in
   `output::hash`, `-r`, literal merging, `-init`, `-alias`,

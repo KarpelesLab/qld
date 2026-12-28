@@ -79,12 +79,9 @@ for every benchmark.
 
 ## PE/COFF leftovers
 
-- Orphan sections are placed differently from GNU ld.
-- A BRANCH26 thunk test past ±128 MB; GNU's automatic DLL image base;
-  `__nm_` symbols in qld-written import libraries; export hints;
-  `--oformat pe-i386` without `-m` still selects ELF; import libraries and
-  `--output-def` bypass the output buffer.
 - ARM64EC/ARM64X are refused.
+- `--enable-auto-image-base` is read back from the ignored-option list; it
+  wants a `PeArgs` field and an entry in the option table (`src/args`).
 
 ## Mach-O leftovers
 

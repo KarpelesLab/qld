@@ -28,6 +28,12 @@ then the basename of `argv[0]`, then `gnu`.
 3. Otherwise, `OUTPUT_FORMAT`/`OUTPUT_ARCH` from a linker script
 4. Otherwise, the host target
 
+`--oformat` with a PE BFD name (`pei-i386`/`pe-i386`, `pei-x86-64`/
+`pe-x86-64`, `pei-aarch64-little`/`pe-aarch64-little`) and no `-m` selects
+the matching PE emulation (`i386pe`, `i386pep`, `arm64pe`). GNU ld would keep
+its default emulation and only change the container; with `-m`, the two
+must agree.
+
 An input whose machine type conflicts with the selected target is an error.
 
 ## Option syntax (GNU flavor)
@@ -456,7 +462,25 @@ Diagnostics, map files and `--print-*` output demangle names unless
 - `.pdata` is always sorted by address.
 - `.drectve` `-defaultlib:`/`-include:` are honoured from command-line objects
   but not from archive members extracted later.
-- `--out-implib` writes the long `dlltool` form of an import library.
+- `--out-implib` writes the long `dlltool` form of an import library. Its
+  members and helper symbols are named after the library file
+  (`_head_libfoo_dll_a`), where GNU ld names them after the DLL; hints and
+  the `__nm_` symbols of data exports are GNU's. `--output-def` writes the
+  entries without GNU's indentation.
+- The import library and the `.def` file are written only once the link
+  can no longer fail on its inputs.
+- Orphan sections go where GNU ld's `place_orphan` puts them. A section with
+  no contents flag at all (GNU ld fails on it: "section below image base")
+  goes last.
+- `--enable-auto-image-base` reproduces GNU ld's hash of the output name
+  (`0x61500000` + 1024 slots of 256 KiB for `i386pe`, `0x1C0000000` + 131072
+  slots of 64 KiB for `i386pep`). Differences:
+  - the `=ADDRESS` form is accepted for every machine (GNU: `i386pe` only),
+    and the resulting base must be a multiple of 64 KiB;
+  - ARM64 uses the `i386pep` rule, unverified against a GNU ld for ARM64;
+  - the hash is computed in 64 bits, as on a 64-bit Unix host; a GNU ld
+    running on Windows (32-bit `long`) differs for output names of roughly
+    100 bytes and more.
 
 ### PE/COFF inputs (MinGW flavor)
 
@@ -561,8 +585,7 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
     sections.
 - **Linking:**
   - archive members for another machine are skipped;
-  - x86 code padding is `nop`;
-  - DLLs use a fixed default image base, not GNU's automatic one.
+  - x86 code padding is `nop`.
 
 ## RISC-V 64
 

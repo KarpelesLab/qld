@@ -1147,7 +1147,10 @@ mod tests {
         ] {
             let rank = orphan_rank(b".mysection", flags);
             assert_eq!(rank, rank_after(after), "{flags:#x}");
-            assert!(rank_of(after) < rank && rank < rank_of(before), "{flags:#x}");
+            assert!(
+                rank_of(after) < rank && rank < rank_of(before),
+                "{flags:#x}"
+            );
         }
         // No contents flag: not allocated, after everything else.
         assert_eq!(orphan_rank(b".mysection", R), RANK_UNALLOCATED);

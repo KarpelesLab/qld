@@ -101,8 +101,8 @@ pub fn write(path: &Path, exports: &Exports, machine: u16, output: &OutputOption
 /// Writes a side output of the link — an import library or a
 /// module-definition file — as a regular, non-executable file.
 fn write_side_output(path: &Path, bytes: &[u8], output: &OutputOptions) -> Result<()> {
-    let size = u64::try_from(bytes.len())
-        .map_err(|_| Error::Limit("side output too large".into()))?;
+    let size =
+        u64::try_from(bytes.len()).map_err(|_| Error::Limit("side output too large".into()))?;
     let mut file = OutputFile::create(
         path,
         size,
@@ -494,12 +494,7 @@ pub fn import_member(machine: u16, import: &Import, head_symbol: &[u8]) -> Resul
 /// (symbol 4, after the ones relocations refer to) when `name_symbol` is
 /// set: an import library member has it, an import synthesized for a DLL
 /// or a short import library does not.
-fn member(
-    machine: u16,
-    import: &Import,
-    head_symbol: &[u8],
-    name_symbol: bool,
-) -> Result<Vec<u8>> {
+fn member(machine: u16, import: &Import, head_symbol: &[u8], name_symbol: bool) -> Result<Vec<u8>> {
     let symbol = &import.symbol;
     let imp = [b"__imp_".as_slice(), symbol].concat();
     let mut sections = boilerplate();
@@ -889,7 +884,12 @@ mod tests {
             buffer.take(),
             Some(build(path, &sample(), IMAGE_FILE_MACHINE_AMD64).unwrap())
         );
-        write_def(Path::new("/nonexistent-directory/s.def"), &sample(), &output).unwrap();
+        write_def(
+            Path::new("/nonexistent-directory/s.def"),
+            &sample(),
+            &output,
+        )
+        .unwrap();
         assert_eq!(buffer.take(), Some(build_def(&sample())));
 
         // A cancelled link writes nothing.

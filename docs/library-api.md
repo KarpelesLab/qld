@@ -30,7 +30,8 @@ design choices don't close it off.
     files by path, ahead of the disk. This covers `-l` search, scripts and
     thin archive members.
   - `link_to_memory` or `OutputBuffer` (`LinkOptions::output_buffer`) return
-    the output image.
+    the output image. A PE link's import library and `.def` file go to
+    `PeOptions::implib_buffer` and `PeOptions::def_buffer` when set.
   - A `CancelToken` (`LinkOptions::cancel`) makes the link return
     `Error::Cancelled`, leaving no output behind.
   - One input list serves every format: the ld64 front end fills

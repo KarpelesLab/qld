@@ -491,16 +491,14 @@ fn auto_image_base_option(options: &LinkOptions, machine: Machine) -> Option<u64
 /// hexadecimal, a leading `0` octal, decimal otherwise, stopping at the
 /// first character that is not a digit, and 0 when there is none.
 fn parse_c_unsigned(text: &str) -> u64 {
-    let (digits, radix) = if let Some(hex) = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-    {
-        (hex, 16)
-    } else if text.starts_with('0') {
-        (text, 8)
-    } else {
-        (text, 10)
-    };
+    let (digits, radix) =
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (hex, 16)
+        } else if text.starts_with('0') {
+            (text, 8)
+        } else {
+            (text, 10)
+        };
     let mut value = 0u64;
     for digit in digits.chars().map_while(|c| c.to_digit(radix)) {
         value = value

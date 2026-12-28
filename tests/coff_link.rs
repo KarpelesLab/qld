@@ -445,14 +445,14 @@ fn orphan_sections_match_gnu_ld() {
             if let Some(name) = line.strip_prefix("Name: ") {
                 let name = name.split_whitespace().next().unwrap_or("").to_owned();
                 list.push((name, String::new(), false));
-            } else if let Some(size) = line.strip_prefix("RawDataSize: ") {
-                if let Some(last) = list.last_mut() {
-                    last.2 = size != "0";
-                }
-            } else if let Some(flags) = line.strip_prefix("Characteristics [ (") {
-                if let Some(last) = list.last_mut() {
-                    last.1 = flags.trim_end_matches(')').to_owned();
-                }
+            } else if let Some(size) = line.strip_prefix("RawDataSize: ")
+                && let Some(last) = list.last_mut()
+            {
+                last.2 = size != "0";
+            } else if let Some(flags) = line.strip_prefix("Characteristics [ (")
+                && let Some(last) = list.last_mut()
+            {
+                last.1 = flags.trim_end_matches(')').to_owned();
             }
         }
         Some(list)
@@ -484,7 +484,10 @@ fn orphan_sections_match_gnu_ld() {
     assert_eq!(flags(".xorph"), "0x60000020");
     assert_eq!(flags(".rorph"), "0x40000040");
     assert_eq!(flags(".borph"), "0xC0000080");
-    assert!(!ours[at(".borph")].2, "an uninitialized orphan has no bytes");
+    assert!(
+        !ours[at(".borph")].2,
+        "an uninitialized orphan has no bytes"
+    );
 
     if run(&mingw("gcc"), &args, &dir).is_none() {
         return;
@@ -547,7 +550,11 @@ fn auto_image_base_matches_gnu_ld() {
             let Some(ours) = image_base(&dir, "answer.dll") else {
                 continue;
             };
-            assert_eq!(ours == fixed, expect_fixed, "{variant} ({bits}-bit): {ours}");
+            assert_eq!(
+                ours == fixed,
+                expect_fixed,
+                "{variant} ({bits}-bit): {ours}"
+            );
             if run(&gcc, &args, &dir).is_none() {
                 continue;
             }
