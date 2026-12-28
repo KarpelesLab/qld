@@ -402,11 +402,14 @@ the program header table does not have the size `SIZEOF_HEADERS`
 estimated; and without `PHDRS`, code gets segments of its own only where
 `-z separate-code` is GNU ld's default (x86). Known differences:
 
-- `_GLOBAL_OFFSET_TABLE_` in a link with no GOT, when an input names it
-  without using it (the assembler adds it to position-independent
-  objects): GNU ld leaves it out of the symbol table; qld defines it
-  where `.got.plt` would be, or as 0 when the script has no `.got.plt`
-  statement.
+- `_GLOBAL_OFFSET_TABLE_` in a link with no GOT. When an input names it
+  without using it (the assembler adds it to every object with a GOT
+  relocation, and the linker may relax them all away), the symbol is left
+  out of the x86 outputs' symbol tables, as by GNU ld. When code does use
+  the GOT base, GNU ld keeps a `.got.plt` of three words for it; qld
+  keeps none in a static link, and the symbol and the code take the place
+  `.got.plt` would have: its statement's in a script, else `.got`'s, else
+  the end of the last writable section with contents.
 
 - **`--verbose`** prints, like GNU ld, the version line, the supported
   emulations and the linker script in use between two lines of `=`, then
@@ -421,10 +424,9 @@ estimated; and without `PHDRS`, code gets segments of its own only where
   link (tested for x86-64), and GNU ld reads it too. Where it differs
   from GNU ld's script, it is because the built-in layout does:
   - `DATA_SEGMENT_RELRO_END (0, .)` follows `.got`, so `.got.plt` is
-    outside the RELRO region unless `-z now` moves it into `.got`; a
-    statement before `DATA_SEGMENT_ALIGN` starts the search for the RELRO
-    region's place at the next page plus the offset in the page, where
-    GNU ld starts at the next page.
+    outside the RELRO region unless `-z now` moves it into `.got`. The
+    place of the RELRO region is GNU ld's (`lang_size_relro_segment`) in
+    the built-in layout as under a script.
   - `_end` follows `.lbss`, `.lrodata` and `.ldata`; `.bss` is not padded
     to a word; `__executable_start` and the array bounds are
     `PROVIDE_HIDDEN` in every output kind; `etext` ends the read-only
@@ -432,13 +434,11 @@ estimated; and without `PHDRS`, code gets segments of its own only where
   - There are no `ONLY_IF_RO`/`ONLY_IF_RW` pairs, no `SEARCH_DIR`, and
     `ENTRY(_start)` only for executables.
   - Known gaps of the round trip, where the script's result is GNU ld's
-    and the built-in layout differs (`ROADMAP.md`): boundary symbols of
-    an *empty* section (`__preinit_array_start` after an aligned `.tbss`,
-    `_edata` when nothing writable has contents) and symbols defined in
-    one (`__TMC_END__` in `crtend.o`'s empty, aligned `.tm_clone_table`)
-    take the aligned address; sections after a `.tbss` that is more
-    aligned than `.tdata` start after that alignment; orphan sections in
-    the RELRO region are not counted when its start is computed.
+    and the built-in layout differs: `_edata` when nothing writable has
+    contents; without RELRO, the data segment starts on a page boundary
+    under the script when that saves a page (`ROADMAP.md`); orphan
+    sections in the RELRO region are not counted when its start is
+    computed.
   - For `-r` the script is the x86-64 section order; other architectures
     print a comment (sections keep the order of first appearance) — also
     i386 and x32 for now, although their `-r` links use that same order.

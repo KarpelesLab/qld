@@ -14,14 +14,11 @@ parts of M4, M5 and M9.
 
 ## M3 leftover
 
-- Built-in layout against GNU ld (found by the `--verbose` round trip,
-  `tests/args_print.rs`; the script engine agrees with GNU ld in each
-  case): a symbol of an empty section with an alignment (`__TMC_END__` in
-  the `.tm_clone_table` of `crtend.o`) gets the unaligned address; a
-  section after a `.tbss` more aligned than `.tdata` starts before that
-  alignment; the search for the RELRO region's place starts one
-  page-offset later than GNU ld's, which the printed script makes up for
-  with a statement before `DATA_SEGMENT_ALIGN`. In `src/elf/layout.rs`.
+- Built-in layout against GNU ld, without RELRO (`-z norelro`, or no
+  RELRO section): GNU ld starts the data segment on the page boundary
+  itself when that saves a page of memory (`lang_size_segment`, which the
+  script engine follows); the built-in layout always keeps the offset in
+  the page. In `src/elf/layout.rs`.
 
 ## M4: More ELF architectures
 

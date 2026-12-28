@@ -1796,17 +1796,19 @@ tz: .zero 8
     compare(&dir, &["-T", "odd.ld", "a.o"]);
 }
 
-/// `_GLOBAL_OFFSET_TABLE_` in a link with no GOT is where `.got.plt` would
-/// be, as in the built-in layout, and not 0.
+/// `_GLOBAL_OFFSET_TABLE_` in an x86 link with no GOT: the assembler adds
+/// an undefined `_GLOBAL_OFFSET_TABLE_` for every GOT relocation, and when
+/// the linker relaxes them all away the symbol is not in the output at
+/// all, as with GNU ld. When code does use the GOT base, the symbol and
+/// the code agree on where `.got.plt` would be, also under a script that
+/// has no statement for it.
 #[test]
 fn global_offset_table_symbol_without_a_got() {
     require_tools!();
     let dir = scratch("no-got");
-    // The assembler adds an undefined `_GLOBAL_OFFSET_TABLE_` for the
-    // GOT-relative reference, which the linker relaxes away.
     assemble(
         &dir,
-        "a",
+        "relaxed",
         r#"
 .text
 .globl _start
@@ -1818,6 +1820,18 @@ ret
 value: .quad 1
 "#,
     );
+    assemble(
+        &dir,
+        "used",
+        r#"
+.text
+.globl _start
+_start: lea _GLOBAL_OFFSET_TABLE_(%rip), %rax
+ret
+.data
+.quad 1
+"#,
+    );
     fs::write(
         dir.join("got.ld"),
         "SECTIONS {\n  . = 0x10000;\n  .text : { *(.text) }\n  . = ALIGN(0x1000);\n  \
@@ -1825,25 +1839,222 @@ value: .quad 1
          .got.plt : { *(.got.plt) }\n  .data : { *(.data) }\n}\n",
     )
     .unwrap();
-    let (ok, stderr) = qld_only(&dir, &["-T", "got.ld", "a.o", "-o", "qld.out"]);
-    assert!(ok, "{stderr}");
-    let summary = summarize(&dir, "qld.out");
-    assert!(
-        !summary.sections.iter().any(|line| line.starts_with(".got")),
-        "{summary:?}"
-    );
-    assert!(
+    fs::write(
+        dir.join("none.ld"),
+        "SECTIONS {\n  . = 0x10000;\n  .text : { *(.text) }\n  . = ALIGN(0x1000);\n  \
+         .data : { *(.data) }\n  /DISCARD/ : { *(.note*) }\n}\n",
+    )
+    .unwrap();
+    let got_symbol = |summary: &Summary| -> Option<String> {
         summary
             .symbols
-            .contains(&"0000000000011100 got_plt".to_owned()),
-        "{summary:?}"
+            .iter()
+            .find_map(|line| line.strip_suffix(" _GLOBAL_OFFSET_TABLE_"))
+            .map(str::to_owned)
+    };
+    let variants: &[&[&str]] = &[
+        &[],
+        &["-pie"],
+        &["-shared"],
+        &["-T", "got.ld"],
+        &["-T", "none.ld"],
+    ];
+    for options in variants {
+        // Relaxed away: no GOT and no symbol, in either linker.
+        let mut args = options.to_vec();
+        args.extend(["relaxed.o", "-o", "qld.out"]);
+        let (ok, stderr) = qld_only(&dir, &args);
+        assert!(ok, "{options:?}: {stderr}");
+        let summary = summarize(&dir, "qld.out");
+        assert!(
+            !summary.sections.iter().any(|line| line.starts_with(".got")),
+            "{options:?}: {summary:?}"
+        );
+        assert_eq!(got_symbol(&summary), None, "{options:?}: {summary:?}");
+        let dynamic = stdout_ok(&dir, "readelf", &["--dyn-syms", "-W", "qld.out"]);
+        assert!(!dynamic.contains("_GLOBAL_OFFSET_TABLE_"), "{dynamic}");
+        if let Some(ld) = comparable_gnu_ld() {
+            let mut args = options.to_vec();
+            args.extend(["relaxed.o", "-o", "gnu.out"]);
+            assert!(run(&dir, &ld, &args).status.success());
+            assert_eq!(got_symbol(&summarize(&dir, "gnu.out")), None, "{options:?}");
+        }
+
+        // Used: the symbol is where the code finds the base.
+        let mut args = options.to_vec();
+        args.extend(["used.o", "-o", "qld.out"]);
+        let (ok, stderr) = qld_only(&dir, &args);
+        assert!(ok, "{options:?}: {stderr}");
+        let summary = summarize(&dir, "qld.out");
+        let value = got_symbol(&summary).unwrap_or_else(|| panic!("{options:?}: {summary:?}"));
+        let value = u64::from_str_radix(&value, 16).unwrap();
+        assert_ne!(value, 0, "{options:?}: {summary:?}");
+        if *options == ["-T", "got.ld"] {
+            assert!(
+                summary.symbols.contains(&format!("{value:016x} got_plt")),
+                "{summary:?}"
+            );
+        }
+        if tool("objdump").is_some() {
+            // lea 0x...(%rip),%rax        # <address> <symbol>
+            let code = stdout_ok(&dir, "objdump", &["-d", "qld.out"]);
+            let target = code
+                .lines()
+                .find(|line| line.contains("lea "))
+                .and_then(|line| line.split('#').nth(1))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|address| u64::from_str_radix(address, 16).ok());
+            assert_eq!(target, Some(value), "{options:?}: {code}");
+        }
+    }
+}
+
+/// The script `--verbose` prints, between its two lines of `=`.
+fn built_in_script(dir: &Path, options: &[&str]) -> String {
+    let mut args = options.to_vec();
+    args.push("--verbose");
+    let text = stdout_ok(dir, qld_path().to_str().unwrap(), &args);
+    let rule = format!("{}\n", "=".repeat(50));
+    let mut parts = text.split(rule.as_str());
+    parts.next().expect("the frame");
+    parts.next().expect("a script").to_owned()
+}
+
+/// Links `name.o` with the built-in layout, with the script `--verbose`
+/// prints for it, and with GNU ld (its own built-in script), and asserts
+/// that sections, segments and symbol values are the same in all three.
+fn built_in_layout_agrees(dir: &Path, name: &str, options: &[&str]) {
+    let object = format!("{name}.o");
+    let mut args = options.to_vec();
+    args.extend([object.as_str(), "-o", "default.out"]);
+    let (ok, stderr) = qld_only(dir, &args);
+    assert!(ok, "{name}: {stderr}");
+    let default = summarize(dir, "default.out");
+
+    let script = format!("{name}.ld");
+    fs::write(dir.join(&script), built_in_script(dir, options)).unwrap();
+    let mut args = options.to_vec();
+    args.extend(["-T", &script, object.as_str(), "-o", "scripted.out"]);
+    let (ok, stderr) = qld_only(dir, &args);
+    assert!(ok, "{name}: {stderr}");
+    let scripted = summarize(dir, "scripted.out");
+    assert_eq!(default.sections, scripted.sections, "{name}: sections");
+    assert_eq!(default.segments, scripted.segments, "{name}: segments");
+    assert_eq!(default.symbols, scripted.symbols, "{name}: symbols");
+
+    let mut args = options.to_vec();
+    args.push(object.as_str());
+    compare(dir, &args);
+}
+
+/// The built-in layout against GNU ld's and against the script engine,
+/// where the three used to differ: a symbol of an empty section with an
+/// alignment, a `.tbss` more aligned than `.tdata`, empty thread-local
+/// sections with an alignment, and the place of the RELRO region.
+#[test]
+fn built_in_layout_like_gnu_ld() {
+    require_tools!();
+    let dir = scratch("built-in-layout");
+    // Every object has a stack note, so that GNU ld writes PT_GNU_STACK
+    // too, and an 8-byte `.bss`, which GNU ld would pad to 8 bytes.
+    let tail = ".bss\n.balign 8\n.zero 8\n.section .note.GNU-stack,\"\",@progbits\n";
+    let head = ".globl _start\n.text\n_start: ret\n";
+
+    // `__TMC_END__` of crtend.o: the section is not in the output and
+    // does not move `.bss`, and its symbol has the aligned address.
+    let source = format!(
+        "{head}.data\n.byte 1\n.section .tm_clone_table,\"aw\",@progbits\n.balign 8\n\
+         .globl __TMC_END__\n__TMC_END__:\n.section .mydata,\"aw\",@progbits\n.byte 2\n{tail}"
     );
-    assert!(
-        summary
-            .symbols
-            .contains(&"0000000000011100 _GLOBAL_OFFSET_TABLE_".to_owned()),
-        "{summary:?}"
+    assemble(&dir, "empty", &source);
+    built_in_layout_agrees(&dir, "empty", &[]);
+    let summary = summarize(&dir, "default.out");
+    let symbol = summary
+        .symbols
+        .iter()
+        .find_map(|line| line.strip_suffix(" __TMC_END__"))
+        .unwrap_or_else(|| panic!("{summary:?}"));
+    assert_eq!(u64::from_str_radix(symbol, 16).unwrap() % 8, 0, "{symbol}");
+
+    // Thread-local sections: `.tbss` takes no room but its alignment
+    // moves what follows; an empty one counts with its alignment when it
+    // is not the first.
+    let tls = |tdata: (u32, u32), tbss: (u32, u32)| {
+        let zero = |size: u32| {
+            if size == 0 {
+                String::new()
+            } else {
+                format!(".zero {size}\n")
+            }
+        };
+        format!(
+            "{head}.section .rodata\n.byte 1\n.section .tdata,\"awT\"\n.balign {}\n{}\
+             .section .tbss,\"awT\",@nobits\n.balign {}\n{}\
+             .section .init_array,\"aw\"\n.quad 0\n.data\n.byte 1\n{tail}",
+            tdata.0,
+            zero(tdata.1),
+            tbss.0,
+            zero(tbss.1)
+        )
+    };
+    let cases = [
+        ("tbss-aligned", (1, 4), (64, 8)),
+        ("tbss-empty", (1, 4), (16, 0)),
+        ("tdata-empty", (64, 0), (1, 8)),
+        ("tdata-aligned", (64, 4), (8, 8)),
+    ];
+    for (name, tdata, tbss) in cases {
+        assemble(&dir, name, &tls(tdata, tbss));
+        for options in [&[][..], &["-z", "noseparate-code"]] {
+            built_in_layout_agrees(&dir, name, options);
+        }
+    }
+
+    // Nothing after the RELRO region: `_edata` and `_end` are on its page
+    // boundary, with the bounds of the empty sections.
+    let source = format!(
+        "{head}.quad __preinit_array_start, __init_array_start, __fini_array_end\n\
+         .quad _edata, __bss_start, _end\n.section .tdata,\"awT\"\n.int 1\n\
+         .section .tbss,\"awT\",@nobits\n.balign 64\n.zero 8\n\
+         .section .note.GNU-stack,\"\",@progbits\n"
     );
+    assemble(&dir, "relro-last", &source);
+    built_in_layout_agrees(&dir, "relro-last", &[]);
+
+    // The RELRO region ends on a page boundary and starts where GNU ld
+    // puts it: laid out from the next page boundary, then moved up.
+    for (rodata, align, size) in [
+        (1, 8, 8),
+        (0x30, 8, 0xfe0),
+        (0xff0, 8, 0xfe0),
+        (0xff0, 8, 0x1010),
+        (0x800, 0x1000, 0x1010),
+        (0x30, 32, 0x2ff8),
+    ] {
+        let name = format!("relro-{rodata:x}-{align:x}-{size:x}");
+        let source = format!(
+            "{head}.section .rodata\n.zero {rodata}\n.section .tdata,\"awT\"\n.zero 4\n\
+             .section .tbss,\"awT\",@nobits\n.balign 16\n.zero 8\n\
+             .section .init_array,\"aw\"\n.quad 0\n\
+             .section .data.rel.ro,\"aw\"\n.balign {align}\n.zero {size}\n.data\n.byte 1\n{tail}"
+        );
+        assemble(&dir, &name, &source);
+        built_in_layout_agrees(&dir, &name, &[]);
+        let summary = summarize(&dir, "default.out");
+        let relro = summary
+            .segments
+            .iter()
+            .find(|line| line.starts_with("GNU_RELRO"))
+            .unwrap_or_else(|| panic!("{summary:?}"));
+        // GNU_RELRO offset vaddr paddr filesz memsz ...
+        let fields: Vec<u64> = relro
+            .split_whitespace()
+            .skip(1)
+            .take(5)
+            .map(|field| u64::from_str_radix(field.trim_start_matches("0x"), 16).unwrap())
+            .collect();
+        assert_eq!((fields[1] + fields[4]) % 0x1000, 0, "{name}: {relro}");
+    }
 }
 
 /// Without `PHDRS`, a script that starts at `SIZEOF_HEADERS` gets the
