@@ -277,8 +277,9 @@ impl Loader<'_> {
     }
 
     /// Applies a script's non-layout commands, and returns the in-memory
-    /// input script holding its input lists, if it has any.
-    fn absorb(&mut self, script: &Script, _path: &Path) -> Result<Option<Vec<u8>>> {
+    /// input script holding its input lists, if it has any. `explicit`
+    /// says whether `-T` named the script.
+    fn absorb(&mut self, script: &Script, explicit: bool) -> Result<Option<Vec<u8>>> {
         let mut inputs = Vec::new();
         for command in &script.commands {
             match &command.kind {
@@ -297,6 +298,13 @@ impl Loader<'_> {
                     big,
                     little,
                 } => {
+                    // GNU ld takes the first `OUTPUT_FORMAT` of the `-T`
+                    // scripts (`lang_add_output_format`), and has opened
+                    // the output by the time it reads a script named as
+                    // an input.
+                    if !explicit || self.output_format.is_some() {
+                        continue;
+                    }
                     let chosen = match self.options.endian {
                         Some(crate::target::Endianness::Big) => big.as_ref().unwrap_or(default),
                         Some(crate::target::Endianness::Little) => {
@@ -387,7 +395,7 @@ pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
                 if !named.is_empty() {
                     moves.push((loader.out.inputs.len(), named));
                 }
-                if let Some(text) = loader.absorb(&script, &found)? {
+                if let Some(text) = loader.absorb(&script, true)? {
                     loader.out.inputs.push(InputSpec {
                         kind: InputKind::Bytes {
                             name: found.to_string_lossy().into_owned(),
@@ -430,7 +438,7 @@ pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
                     loader.out.inputs.push(spec.clone());
                     continue;
                 }
-                if let Some(text) = loader.absorb(&script, path)? {
+                if let Some(text) = loader.absorb(&script, false)? {
                     loader.out.inputs.push(InputSpec {
                         kind: InputKind::Bytes {
                             name: path.to_string_lossy().into_owned(),

@@ -1869,7 +1869,10 @@ fn headers_share_the_first_segment_without_separate_code() {
     // x86-64, against GNU ld: its default, and both settings.
     compare(&dir, &["-T", "headers.ld", "x86.o"]);
     compare(&dir, &["-z", "separate-code", "-T", "headers.ld", "x86.o"]);
-    compare(&dir, &["-z", "noseparate-code", "-T", "headers.ld", "x86.o"]);
+    compare(
+        &dir,
+        &["-z", "noseparate-code", "-T", "headers.ld", "x86.o"],
+    );
     let loads = |file: &str| -> Vec<String> {
         summarize(&dir, file)
             .segments
@@ -1944,7 +1947,11 @@ fn headers_share_the_first_segment_without_separate_code() {
             ],
         );
         assert!(ok, "{target}: {stderr}");
-        assert_eq!(load_count(&summarize(&dir, &output).segments), 2, "{target}");
+        assert_eq!(
+            load_count(&summarize(&dir, &output).segments),
+            2,
+            "{target}"
+        );
     }
 }
 
@@ -1954,4 +1961,72 @@ fn load_count(segments: &[String]) -> usize {
         .iter()
         .filter(|line| line.starts_with("LOAD"))
         .count()
+}
+
+/// The link takes the first `OUTPUT_FORMAT` of the `-T` scripts, as GNU
+/// ld does and as `--print-output-format` reports; a script named as an
+/// input comes too late to choose the format, and `--oformat` overrides
+/// them all.
+#[test]
+fn the_first_output_format_of_the_scripts_counts() {
+    require_tools!();
+    let dir = scratch("output-format");
+    assemble(&dir, "a", "\t.text\n\t.globl _start\n_start:\n\tret\n");
+    fs::write(dir.join("binary.ld"), "OUTPUT_FORMAT(binary)\n").unwrap();
+    fs::write(dir.join("elf.ld"), "OUTPUT_FORMAT(elf64-x86-64)\n").unwrap();
+    fs::write(
+        dir.join("plain.ld"),
+        "SECTIONS { . = 0x10000; .text : { *(.text) } /DISCARD/ : { *(.note*) } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("late.ld"),
+        "OUTPUT_FORMAT(binary)\nPROVIDE(late = 1);\n",
+    )
+    .unwrap();
+    let gnu = gnu_ld();
+    if gnu.is_none() {
+        println!("SKIPPED: GNU ld not found (qld's own results are still checked)");
+    }
+    let cases: &[(&[&str], bool)] = &[
+        (&["-T", "binary.ld", "a.o"], false),
+        (&["-T", "elf.ld", "-T", "binary.ld", "a.o"], true),
+        (&["-T", "binary.ld", "-T", "elf.ld", "a.o"], false),
+        (&["-T", "plain.ld", "-T", "binary.ld", "a.o"], false),
+        (&["a.o", "binary.ld"], true),
+        (&["-T", "plain.ld", "a.o", "binary.ld"], true),
+        (&["-T", "plain.ld", "a.o", "late.ld"], true),
+        (&["a.o", "elf.ld", "-T", "binary.ld"], false),
+        (
+            &["-T", "binary.ld", "--oformat", "elf64-x86-64", "a.o"],
+            true,
+        ),
+    ];
+    for (args, elf) in cases {
+        let mut linkers = vec![("qld.out", qld_path())];
+        if let Some(ld) = &gnu {
+            linkers.push(("gnu.out", ld.clone()));
+        }
+        for (output, linker) in linkers {
+            let mut full = args.to_vec();
+            full.extend(["-o", output]);
+            let result = run(&dir, &linker, &full);
+            assert!(
+                result.status.success(),
+                "{} {}: {}",
+                linker.display(),
+                full.join(" "),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let image = fs::read(dir.join(output)).unwrap();
+            assert_eq!(
+                image.starts_with(b"\x7fELF"),
+                *elf,
+                "{} {}",
+                linker.display(),
+                args.join(" ")
+            );
+            fs::remove_file(dir.join(output)).unwrap();
+        }
+    }
 }
