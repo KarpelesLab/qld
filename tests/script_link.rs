@@ -722,6 +722,89 @@ value: .quad 1
     );
 }
 
+/// Where a section given an address on the command line goes in the
+/// section header table and among the script's statements: first in the
+/// table under the built-in script (with the orphans that follow it), in
+/// its statement's place under a `-T` script, and an orphan with an
+/// address after the script's sections, which it does not move.
+#[test]
+fn command_line_addresses_and_scripts() {
+    require_tools!();
+    let dir = scratch("section-start");
+    assemble(
+        &dir,
+        "prog",
+        ".globl _start\n.text\n_start: ret\n.section .rodata\n.byte 1\n.data\n.byte 2\n\
+         .bss\n.balign 8\n.zero 8\n.section .note.GNU-stack,\"\",@progbits\n",
+    );
+    assemble(
+        &dir,
+        "orphans",
+        ".section .mine,\"aw\"\n.byte 3\n.section .mine2,\"aw\"\n.byte 4\n\
+         .section .myro,\"a\"\n.byte 5\n.section .mybss,\"aw\",@nobits\n.zero 8\n\
+         .section .note.GNU-stack,\"\",@progbits\n",
+    );
+    fs::write(
+        dir.join("plain.ld"),
+        "SECTIONS {\n  . = 0x10000;\n  .text : { *(.text) }\n  .rodata : { *(.rodata) }\n  \
+         .data : { *(.data) }\n  .bss : { *(.bss) }\n  /DISCARD/ : { *(.note*) }\n}\n",
+    )
+    .unwrap();
+    let cases: &[&[&str]] = &[
+        // The script's order.
+        &["-T", "plain.ld", "-Tdata=0x30000", "prog.o"],
+        &["-T", "plain.ld", "-Tdata=0x8000", "-Tbss=0x4000", "prog.o"],
+        &["-T", "plain.ld", "-Tdata=0x30000", "prog.o", "orphans.o"],
+        // An orphan with an address is last and moves nothing.
+        &[
+            "-T",
+            "plain.ld",
+            "--section-start=.mine=0x700000",
+            "prog.o",
+            "orphans.o",
+        ],
+        &["--section-start=.mine=0x700000", "prog.o", "orphans.o"],
+        // The built-in script: the sections named come first, each with
+        // the orphans placed after it.
+        &["-Tdata=0x500000", "prog.o", "orphans.o"],
+        &["-Tbss=0x600000", "-Ttext=0x200000", "prog.o", "orphans.o"],
+    ];
+    let mut compared = true;
+    for args in cases {
+        compared &= compare(&dir, args);
+    }
+    if compared {
+        return;
+    }
+    // Without GNU ld: the order of the section headers.
+    let names = |args: &[&str]| -> Vec<String> {
+        let (ok, stderr) = qld_only(&dir, &[args, &["-o", "qld.out"]].concat());
+        assert!(ok, "{args:?}: {stderr}");
+        summarize(&dir, "qld.out")
+            .sections
+            .iter()
+            .skip(1)
+            .map(|line| line.split(' ').next().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&["-T", "plain.ld", "-Tdata=0x30000", "prog.o"]),
+        [".text", ".rodata", ".data", ".bss"]
+    );
+    assert_eq!(
+        names(&[
+            "-T",
+            "plain.ld",
+            "--section-start=.mine=0x700000",
+            "prog.o",
+            "orphans.o"
+        ])
+        .last()
+        .map(String::as_str),
+        Some(".mine")
+    );
+}
+
 #[test]
 fn binary_inputs_define_start_end_and_size() {
     require_tools!();

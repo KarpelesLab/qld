@@ -489,6 +489,9 @@ struct Placer<'p, 'a> {
     aligns: Vec<u64>,
     /// GNU's `first_orphan_note`.
     first_orphan_note: Option<u32>,
+    /// The sections `--section-start`, `-Ttext`, `-Tdata` and `-Tbss`
+    /// name.
+    addressed: Vec<&'p [u8]>,
 }
 
 impl<'a> Placer<'_, 'a> {
@@ -726,6 +729,12 @@ impl<'a> Placer<'_, 'a> {
         } else {
             Some(Hold::Text)
         };
+        // An orphan given an address on the command line goes after the
+        // script's sections, where its address does not move them (GNU
+        // ld creates its statement when it processes the address option,
+        // at the end of the statement list).
+        let addressed = !self.relocatable && self.addressed.contains(&name);
+        let hold = if addressed { None } else { hold };
         let mut at = match hold {
             None => self.statements.len(),
             Some(hold) => {
@@ -1300,6 +1309,11 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         relocatable,
         aligns,
         first_orphan_note: None,
+        addressed: options
+            .section_starts
+            .iter()
+            .map(|(name, _)| name.as_bytes())
+            .collect(),
     };
     let handling = options.orphan_handling;
     let mut reports = Vec::new();

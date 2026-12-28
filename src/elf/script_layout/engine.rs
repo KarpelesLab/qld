@@ -2633,14 +2633,38 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
     let mut section_regions: Vec<Option<usize>> = Vec::new();
     let mut last_phdrs: Vec<Vec<u8>> = Vec::new();
     // Section header order is statement order, except that sections given
-    // an address on the command line come first: GNU ld creates them
-    // before reading the script.
+    // an address on the command line come first under the built-in
+    // script: GNU ld creates a section when it meets the address option
+    // in its statement list, which is before a script read after the
+    // command line. (With `-T`, it depends on which of the two comes
+    // first on the command line; qld takes the script to.)
     let mut order: Vec<u32> = Vec::new();
-    for (name, _) in &options.section_starts {
-        if let Some(&index) = engine.by_name.get(name.as_bytes())
-            && !order.contains(&index)
-        {
+    if script.addresses_first {
+        let is_orphan = |index: u32| index as usize >= script.outputs.len();
+        for (name, _) in &options.section_starts {
+            let Some(&index) = engine.by_name.get(name.as_bytes()) else {
+                continue;
+            };
+            if order.contains(&index) {
+                continue;
+            }
             order.push(index);
+            // The orphans placed after it are next to it in the table.
+            let after = placed
+                .statements
+                .iter()
+                .skip_while(|s| !matches!(s, Statement::Output(i) if *i == index))
+                .skip(1);
+            for statement in after {
+                match statement {
+                    Statement::Output(orphan) if is_orphan(*orphan) && !is_orphan(index) => {
+                        if !order.contains(orphan) {
+                            order.push(*orphan);
+                        }
+                    }
+                    _ => break,
+                }
+            }
         }
     }
     let early = order.len();

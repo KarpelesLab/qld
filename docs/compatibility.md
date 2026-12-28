@@ -411,6 +411,14 @@ estimated; and without `PHDRS`, code gets segments of its own only where
   `.got.plt` would have: its statement's in a script, else `.got`'s, else
   the end of the last writable section with contents.
 
+- **`-Ttext`, `-Tdata`, `-Tbss` and `--section-start`** with a `-T`
+  script: GNU ld creates the section where the option stands on the
+  command line, so the section is first in the section header table when
+  the option precedes the `-T` and in the script's order when it follows.
+  qld does not keep the order of the two and always takes the script to
+  come first (addresses are the same either way). Under the built-in
+  script the sections named come first, as in GNU ld, and an orphan
+  section given an address goes after the script's sections.
 - **`--verbose`** prints, like GNU ld, the version line, the supported
   emulations and the linker script in use between two lines of `=`, then
   links if there are input files. The built-in script is not GNU ld's

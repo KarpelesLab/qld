@@ -222,6 +222,12 @@ pub struct LayoutScript {
     /// `SECTIONS` command or the built-in default layout). Without, every
     /// section is an orphan.
     pub has_sections: bool,
+    /// Whether the address options (`-Ttext`, `--section-start`) come
+    /// before the `SECTIONS` in GNU ld's statement list: they do when the
+    /// layout is the built-in script, which is read after the command
+    /// line. The sections they name are then first in the section header
+    /// table.
+    pub addresses_first: bool,
     /// `VERSION` nodes found in the scripts.
     pub version: Vec<VersionNode>,
     /// Symbols the scripts assign outside `PROVIDE`, in order.

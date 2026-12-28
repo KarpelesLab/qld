@@ -538,7 +538,9 @@ pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
         for (script, _) in &loader.scripts {
             builder.add(script)?;
         }
-        Some(builder.finish()?)
+        let mut plan = builder.finish()?;
+        plan.addresses_first = !explicit_override;
+        Some(plan)
     };
     let relocatable_default = if relocatable && loader.scripts.is_empty() {
         let default = parse_script(
