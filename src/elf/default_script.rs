@@ -350,61 +350,11 @@ impl<'o> Writer<'o> {
             Region::Relro | Region::Data if self.options.magic != MagicMode::Omagic => {
                 // Only the first of the two starts the data segment.
                 if !self.text.contains("DATA_SEGMENT_ALIGN") {
-                    if region == Region::Relro && self.options.relro && self.paged {
-                        self.relro_start(page);
-                    }
                     self.line(&format!(". = DATA_SEGMENT_ALIGN ({page}, {page});"));
                 }
             }
             _ => {}
         }
-    }
-
-    /// Where the search for the start of the RELRO region begins.
-    ///
-    /// `DATA_SEGMENT_ALIGN` and `DATA_SEGMENT_RELRO_END` lay the RELRO
-    /// sections out from the next page boundary and then move them up so
-    /// that they end on one. The built-in layout does the same from the
-    /// next page boundary plus the offset in the page, where a data
-    /// segment without RELRO starts, so the first boundary they can end on
-    /// may be one page further. This statement moves the location counter
-    /// to the boundary from which `DATA_SEGMENT_ALIGN` arrives at that
-    /// end: the end (the start in the built-in layout plus the size of the
-    /// sections, laid out backwards, rounded up to a page) less their
-    /// size, laid out forwards, in pages.
-    fn relro_start(&mut self, page: &str) {
-        let sections: Vec<&str> = self
-            .rules
-            .iter()
-            .filter(|rule| rule.relro)
-            .map(|rule| rule.name)
-            .collect();
-        // `.tbss` takes no address space.
-        let sized: Vec<&str> = sections
-            .iter()
-            .copied()
-            .filter(|name| *name != ".tbss")
-            .collect();
-        let align = |name: &str| format!("MAX(ALIGNOF({name}), 1)");
-        let any: Vec<String> = sections
-            .iter()
-            .map(|name| format!("SIZEOF({name})"))
-            .collect();
-        let mut backwards = String::from("0");
-        for name in sized.iter().rev() {
-            backwards = format!("ALIGN({backwards} + SIZEOF({name}), {})", align(name));
-        }
-        let mut forwards = String::from("0");
-        for name in &sized {
-            forwards = format!("ALIGN({forwards}, {}) + SIZEOF({name})", align(name));
-        }
-        self.line("/* Start the RELRO sections where they end on a page boundary. */");
-        self.line(&format!(". = ({}) != 0", any.join(" + ")));
-        self.line(&format!(
-            "  ? ALIGN(ALIGN({page}) + (. & ({page} - 1)) + {backwards}, {page})"
-        ));
-        self.line(&format!("    - ALIGN({forwards}, {page})"));
-        self.line("  : .;");
     }
 
     /// One output section statement.

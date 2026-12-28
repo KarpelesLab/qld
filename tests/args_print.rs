@@ -576,18 +576,15 @@ fn verbose_script_round_trips_with_crt_files() {
             segments(&dir, &default),
             "{name}: segments"
         );
-        // `__TMC_END__` is a symbol of the empty `.tm_clone_table`: under
-        // the script it has the address the section would have, aligned,
-        // as in GNU ld; the built-in layout does not align it.
-        let symbols = |file: &str| -> Vec<(String, String)> {
-            symbols(&dir, file)
-                .into_iter()
-                .filter(|(name, _)| name != "__TMC_END__")
-                .collect()
-        };
-        let expected = symbols(&default);
+        // `__TMC_END__` is a symbol of the empty `.tm_clone_table`: it has
+        // the address the section would have, aligned, as in GNU ld.
+        let expected = symbols(&dir, &default);
         assert!(expected.len() > 10, "{name}: {expected:?}");
-        assert_eq!(symbols(&scripted), expected, "{name}: symbols");
+        assert!(
+            expected.iter().any(|(name, _)| name == "__TMC_END__"),
+            "{name}: {expected:?}"
+        );
+        assert_eq!(symbols(&dir, &scripted), expected, "{name}: symbols");
         if *runs {
             for file in [&default, &scripted] {
                 let output = run(&dir, &format!("./{file}"), &[]);

@@ -16,12 +16,17 @@
 //! 4. **Addresses.** From the base address (0x400000), each new `PT_LOAD`
 //!    starts on a page boundary; file offsets equal address minus base, so
 //!    they are congruent modulo the page size. `.tbss` takes no address
-//!    space. Non-allocated sections follow in the file, then the section
-//!    header table.
+//!    space, but its alignment moves the location counter. The RELRO
+//!    sections that lead the writable segment are placed where they end on
+//!    a page boundary, by GNU ld's algorithm ([`relro_start`]).
+//!    Non-allocated sections follow in the file, then the section header
+//!    table.
 //!
 //! Empty output sections are dropped from the output but keep an address
-//! (the location counter where they would have been), which linker-defined
-//! symbols such as `__init_array_start` use.
+//! (the location counter where they would have been, aligned as the
+//! section would have been, without moving it), which linker-defined
+//! symbols such as `__init_array_start` and symbols of their empty input
+//! sections (`__TMC_END__`) use.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -251,6 +256,9 @@ pub struct Layout<'a> {
     /// place each placement output would occupy; `(address, end, NONE)` for
     /// dropped outputs.
     pub output_places: Vec<(u64, u64, u32)>,
+    /// Where `.got.plt` is or would be ([`got_place`]): the GOT base when
+    /// the output has no GOT.
+    pub got_place: u64,
     /// Address of every input section (0 when not in the output).
     pub section_addr: Vec<u64>,
     /// Header index (position + 1 in `sections`) of every input section's
@@ -757,6 +765,9 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     let mut out_sections: Vec<OutSection<'a>> = Vec::new();
     let mut index_of_output = vec![NONE; output_count];
     let mut dropped: Vec<(usize, Vec<Placed>)> = Vec::new();
+    // The alignment of each dropped output, by output index: its symbols
+    // get the address the section would have had, aligned (GNU ld).
+    let mut dropped_align = vec![1u64; output_count];
     let sized = sized.into_iter().collect::<Result<Vec<_>>>()?;
     let mut pools_of: Vec<Vec<(u32, u64, u64)>> = Vec::with_capacity(sized.len());
     let mut sized: Vec<Option<(Vec<Placed>, u64, u64)>> = sized
@@ -786,6 +797,9 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         if size == 0 && !keep_empty {
             // Dropped, but symbols in its (empty) input sections still need
             // an address: the location counter where it would have been.
+            if let Some(slot) = dropped_align.get_mut(output_index) {
+                *slot = align.max(1);
+            }
             dropped.push((output_index, placed));
             continue;
         }
@@ -941,7 +955,40 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         has_relro |= is_relro(section);
     }
     if has_tls {
-        align_tls_start(&mut out_sections, &alloc);
+        // An empty TLS section counts with its alignment, and when it is
+        // the first one it takes the alignment of them all with it, as in
+        // GNU ld (`_bfd_elf_tls_setup` runs before empty sections go).
+        let is_tls = |output: usize| {
+            placement
+                .outputs
+                .get(output)
+                .is_some_and(|o| o.flags & SHF_TLS != 0)
+        };
+        let dropped_tls = dropped
+            .iter()
+            .filter(|(output, _)| is_tls(*output))
+            .filter_map(|(output, _)| dropped_align.get(*output).copied())
+            .max()
+            .unwrap_or(1);
+        let first = order.iter().copied().find(|&output| {
+            is_tls(output)
+                && (index_of_output.get(output).is_some_and(|&i| i != NONE)
+                    || dropped.iter().any(|(o, _)| *o == output))
+        });
+        match first.filter(|output| index_of_output.get(*output) == Some(&NONE)) {
+            Some(output) => {
+                let kept = out_sections
+                    .iter()
+                    .filter(|s| s.flags & SHF_TLS != 0)
+                    .map(|s| s.align)
+                    .max()
+                    .unwrap_or(1);
+                if let Some(slot) = dropped_align.get_mut(output) {
+                    *slot = kept.max(dropped_tls);
+                }
+            }
+            None => align_tls_start(&mut out_sections, &alloc, dropped_tls),
+        }
     }
     let has_synthetic = |kind: Synthetic| {
         out_sections.iter().any(|s| {
@@ -983,8 +1030,8 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
 
     // 4. Addresses. Each new PT_LOAD starts on a page boundary; a writable
     // one starts at the next page plus the current page offset (GNU ld's
-    // DATA_SEGMENT_ALIGN) and moves up so the RELRO region ends on a page
-    // boundary. File offsets are congruent to addresses modulo the page
+    // DATA_SEGMENT_ALIGN), or, when RELRO sections lead it, where they end
+    // on a page boundary ([`relro_start`]). File offsets are congruent to addresses modulo the page
     // size.
     let page = input
         .options
@@ -1022,6 +1069,8 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         memsz: headers,
         align: page,
     }];
+    // The file position after the last section of the current segment.
+    let mut file_position: Option<u64> = None;
     let mut tls: Option<Tls> = None;
     let mut relro: Option<(u64, u64)> = None;
     let mut relro_end: Option<u64> = None;
@@ -1031,7 +1080,8 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     let mut output_places = vec![(0u64, 0u64, NONE); output_count];
     let mut out_iter = order.iter().peekable();
     let mut place_empty_until = |rank_output: u32, dot: u64, places: &mut Vec<(u64, u64, u32)>| {
-        // Give dropped outputs ranked before `rank_output` the current dot.
+        // Give dropped outputs ranked before `rank_output` the current
+        // dot, aligned as the section would have been; dot does not move.
         while let Some(&&next) = out_iter.peek() {
             if u32::try_from(next).ok() == Some(rank_output) {
                 out_iter.next();
@@ -1040,7 +1090,9 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             if let Some(slot) = places.get_mut(next)
                 && slot.2 == NONE
             {
-                *slot = (dot, dot, NONE);
+                let align = dropped_align.get(next).copied().unwrap_or(1);
+                let address = align_up(dot, align).unwrap_or(dot);
+                *slot = (address, address, NONE);
             }
             out_iter.next();
         }
@@ -1051,17 +1103,18 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         if p != previous {
             let mut vaddr = align_up(dot, page)?;
             if p & PF_W != 0 {
-                vaddr = add(vaddr, dot & page.wrapping_sub(1))?;
                 if starts_relro {
                     let (start, end) = relro_start(
                         &out_sections,
                         alloc.get(position..).unwrap_or_default(),
-                        vaddr,
+                        dot,
                         page,
                         &is_relro,
                     )?;
                     vaddr = start;
                     relro_end = Some(end);
+                } else {
+                    vaddr = add(vaddr, dot & page.wrapping_sub(1))?;
                 }
             }
             // The smallest offset at or after the file end that is
@@ -1072,6 +1125,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             dot = vaddr;
             delta = vaddr.wrapping_sub(offset);
             previous = p;
+            file_position = None;
             loads.push(Segment {
                 p_type: PT_LOAD,
                 flags: p,
@@ -1089,6 +1143,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         if !starts_relro && let Some(end) = relro_end.take() {
             // The RELRO region ends on its page boundary.
             dot = dot.max(end);
+            edata = edata.max(end);
             if let Some(region) = &mut relro {
                 region.1 = end;
             }
@@ -1099,6 +1154,20 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         section.offset = address.wrapping_sub(delta);
         let end = add(address, section.size)?;
         let tbss = section.flags & SHF_TLS != 0 && section.sh_type == SHT_NOBITS;
+        // A section without file contents that is not the first of its
+        // segment has the file position as its offset, which its
+        // alignment does not move (BFD; `.tbss` is placed as if it had
+        // contents).
+        if section.sh_type == SHT_NOBITS
+            && !tbss
+            && let Some(position) = file_position
+        {
+            section.offset = position;
+        } else if section.has_file_bytes() {
+            file_position = Some(add(section.offset, section.size)?);
+        } else {
+            file_position.get_or_insert(section.offset);
+        }
         if section.flags & SHF_TLS != 0 {
             let t = tls.get_or_insert(Tls {
                 start: address,
@@ -1132,8 +1201,17 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         if let Some(slot) = output_places.get_mut(section.output as usize) {
             *slot = (address, end, u32::try_from(i).unwrap_or(NONE));
         }
-        if !tbss {
-            dot = end;
+        // `.tbss` takes no address space, but its alignment moves the
+        // location counter, as in GNU ld.
+        dot = if tbss { address } else { end };
+    }
+    if let Some(end) = relro_end.take() {
+        // Nothing follows the RELRO region: the location counter is on its
+        // page boundary all the same (`_edata`, `_end`).
+        dot = dot.max(end);
+        edata = edata.max(end);
+        if let Some(region) = &mut relro {
+            region.1 = end;
         }
     }
     // Where every thunk pool ended up, so that planning can put the next
@@ -1326,20 +1404,23 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     }
     if has_relro {
         let (start, stop) = relro.unwrap_or((0, 0));
-        let offset = segments
-            .iter()
-            .find(|s| {
-                s.p_type == PT_LOAD && s.vaddr <= start && start <= s.vaddr.saturating_add(s.memsz)
-            })
-            .map_or(0, |s| start.wrapping_sub(s.vaddr).wrapping_add(s.offset));
+        let load = segments.iter().find(|s| {
+            s.p_type == PT_LOAD && s.vaddr <= start && start <= s.vaddr.saturating_add(s.memsz)
+        });
+        let offset = load.map_or(0, |s| start.wrapping_sub(s.vaddr).wrapping_add(s.offset));
+        let memsz = stop.saturating_sub(start);
+        // No more file bytes than its `PT_LOAD` has (BFD).
+        let filesz = load.map_or(memsz, |s| {
+            memsz.min(s.vaddr.saturating_add(s.filesz).saturating_sub(start))
+        });
         segments.push(Segment {
             p_type: PT_GNU_RELRO,
             flags: PF_R,
             offset,
             vaddr: start,
             paddr: None,
-            filesz: stop.saturating_sub(start),
-            memsz: stop.saturating_sub(start),
+            filesz,
+            memsz,
             align: 1,
         });
     }
@@ -1448,8 +1529,10 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     }
 
     let bss_start = bss_start.unwrap_or(edata);
+    let got_place = got_place(placement, &output_places, &out_sections);
     Ok(Layout {
         kind,
+        got_place,
         sections: out_sections,
         thunks: placed_thunks,
         pools,
@@ -1709,11 +1792,6 @@ pub(crate) fn add_trailers<F: crate::elf::read::ElfFormat>(
     Ok((section_symbols, shstrtab))
 }
 
-/// Where a writable segment that can start at `start` begins, and where its
-/// leading RELRO sections (`alloc`, in order) end, so that the end is on a
-/// page boundary: as GNU ld's `DATA_SEGMENT_RELRO_END`, the sections are
-/// placed backwards from the first page boundary after their forward
-/// layout, and the following sections start at that boundary.
 /// Gives the first TLS section the alignment of the whole TLS segment, so
 /// that `PT_TLS` starts on a `p_align` boundary, as GNU ld and lld do.
 ///
@@ -1722,7 +1800,10 @@ pub(crate) fn add_trailers<F: crate::elf::read::ElfFormat>(
 /// ([`Tls::tp`]) only agree with that when the segment starts aligned. A
 /// 4-byte `.tdata` followed by an 8-aligned `.tbss` otherwise put every
 /// `@tpoff` 4 bytes off (LLVM's `TimeTraceProfilerInstance`).
-pub(crate) fn align_tls_start(sections: &mut [OutSection<'_>], alloc: &[usize]) {
+///
+/// `dropped` is the alignment of the TLS sections that are not in the
+/// output because they are empty.
+fn align_tls_start(sections: &mut [OutSection<'_>], alloc: &[usize], dropped: u64) {
     fn is_tls(section: &OutSection<'_>) -> bool {
         section.flags & SHF_TLS != 0
     }
@@ -1732,7 +1813,8 @@ pub(crate) fn align_tls_start(sections: &mut [OutSection<'_>], alloc: &[usize]) 
         .filter(|s| is_tls(s))
         .map(|s| s.align)
         .max()
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .max(dropped);
     let first = alloc
         .iter()
         .copied()
@@ -1742,10 +1824,17 @@ pub(crate) fn align_tls_start(sections: &mut [OutSection<'_>], alloc: &[usize]) 
     }
 }
 
+/// Where a writable segment that follows `dot` begins, and where its
+/// leading RELRO sections (`alloc`, in order) end, so that the end is on a
+/// page boundary. This is GNU ld's algorithm for `DATA_SEGMENT_ALIGN` and
+/// `DATA_SEGMENT_RELRO_END` (`lang_size_relro_segment`), which the script
+/// engine follows too: the sections are laid out from the next page
+/// boundary, then placed backwards from the first page boundary after
+/// that layout, and the following sections start at that boundary.
 fn relro_start<F: Fn(&OutSection<'_>) -> bool>(
     sections: &[OutSection<'_>],
     alloc: &[usize],
-    start: u64,
+    dot: u64,
     page: u64,
     is_relro: &F,
 ) -> Result<(u64, u64)> {
@@ -1754,33 +1843,80 @@ fn relro_start<F: Fn(&OutSection<'_>) -> bool>(
         .map_while(|&i| sections.get(i).filter(|s| is_relro(s)))
         .collect();
     let tbss = |s: &OutSection<'_>| s.flags & SHF_TLS != 0 && s.sh_type == SHT_NOBITS;
-    let mut dot = start;
-    for section in &relro {
-        let address = align_up(dot, section.align)?;
-        if !tbss(section) {
-            dot = add(address, section.size)?;
+    // The sections' addresses and the location counter after them, laid
+    // out from `base`. `.tbss` takes no address space, but its alignment
+    // moves the location counter.
+    let forward = |base: u64| -> Result<(Vec<u64>, u64)> {
+        let mut dot = base;
+        let mut addresses = Vec::with_capacity(relro.len());
+        for section in &relro {
+            let address = align_up(dot, section.align)?;
+            addresses.push(address);
+            dot = if tbss(section) {
+                address
+            } else {
+                add(address, section.size)?
+            };
+        }
+        Ok((addresses, dot))
+    };
+    // DATA_SEGMENT_ALIGN: with RELRO, the next page boundary.
+    let base = align_up(dot, page)?;
+    let (addresses, first_end) = forward(base)?;
+    let end = align_up(first_end, page)?;
+    // lang_size_relro_segment_1: backwards from the page boundary, each
+    // section as far up as its alignment allows. A section at the end of
+    // the region (an empty one, or `.tbss`) is not in it.
+    let mut desired = end;
+    for (section, &address) in relro.iter().zip(&addresses).rev() {
+        if address >= first_end {
+            continue;
+        }
+        let section_end = if tbss(section) {
+            address
+        } else {
+            address.wrapping_add(section.size)
+        };
+        let bump = desired.wrapping_sub(section_end);
+        desired = address.wrapping_add(bump) & !section.align.max(1).wrapping_sub(1);
+    }
+    if desired <= base {
+        return Ok((base, end));
+    }
+    // Laid out again from there, alignment may push the end past the
+    // boundary; GNU ld then goes back to the first base.
+    let (_, moved_end) = forward(desired)?;
+    if moved_end > end {
+        return Ok((base, end));
+    }
+    Ok((desired, end))
+}
+
+/// The GOT base of an output without a GOT, which `_GLOBAL_OFFSET_TABLE_`
+/// and the GOT-relative relocations still need: where `.got.plt` would be,
+/// else `.got`, and under a linker script that names neither, the end of
+/// the last writable section with contents (about where GNU ld would put
+/// the `.got.plt` it keeps for such a reference).
+pub(crate) fn got_place(
+    placement: &Placement<'_>,
+    output_places: &[(u64, u64, u32)],
+    sections: &[OutSection<'_>],
+) -> u64 {
+    for name in [b".got.plt".as_slice(), b".got"] {
+        if let Some(place) = placement
+            .outputs
+            .iter()
+            .position(|o| o.name == name)
+            .and_then(|i| output_places.get(i))
+        {
+            return place.0;
         }
     }
-    let mut end = align_up(dot, page)?;
-    // Backwards from the end; one more page if that would start too early.
-    for _ in 0..2 {
-        let mut position = end;
-        for section in relro.iter().rev() {
-            if tbss(section) {
-                continue;
-            }
-            let align = section.align.max(1);
-            position = position
-                .checked_sub(section.size)
-                .map(|p| p & !align.wrapping_sub(1))
-                .ok_or_else(|| Error::Internal("RELRO region below address 0".into()))?;
-        }
-        if position >= start {
-            return Ok((position, end));
-        }
-        end = add(end, page)?;
-    }
-    Ok((start, align_up(dot, page)?))
+    sections
+        .iter()
+        .rev()
+        .find(|s| s.is_alloc() && s.flags & SHF_WRITE != 0 && s.sh_type != SHT_NOBITS)
+        .map_or(0, |s| s.addr.saturating_add(s.size))
 }
 
 /// Sets `sh_link`, `sh_info` and `sh_entsize` of the dynamic linking

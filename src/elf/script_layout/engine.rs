@@ -3058,8 +3058,10 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         .iter()
         .map(|w| Diagnostic::warning(w.clone()))
         .collect();
+    let got_place = crate::elf::layout::got_place(input.placement, &output_places, &out_sections);
     Ok(Layout {
         kind: input.kind(),
+        got_place,
         sections: out_sections,
         thunks: placed_thunks,
         pools,
