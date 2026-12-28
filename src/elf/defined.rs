@@ -176,7 +176,7 @@ pub fn always_defined<F: crate::elf::read::ElfFormat>(
         names.extend_from_slice(ALWAYS_DEFINED);
         if matches!(
             super::arch::Arch::of_files(files),
-            Some(super::arch::Arch::AArch64 | super::arch::Arch::Arm)
+            Some(super::arch::Arch::AArch64 | super::arch::Arch::Arm | super::arch::Arch::ArmBe)
         ) {
             names.extend(AARCH64_EXTRA.iter().map(|&(name, _)| name));
         }
@@ -258,7 +258,7 @@ pub fn register<F: crate::elf::read::ElfFormat>(
     let boundaries = script.is_none()
         && matches!(
             super::arch::Arch::of_files(files),
-            Some(super::arch::Arch::AArch64 | super::arch::Arch::Arm)
+            Some(super::arch::Arch::AArch64 | super::arch::Arch::Arm | super::arch::Arch::ArmBe)
         );
     let extra: &[(&str, Value)] = if boundaries { AARCH64_EXTRA } else { &[] };
     for &(name, value) in FIXED.iter().chain(extra) {

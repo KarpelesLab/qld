@@ -287,7 +287,11 @@ both are kept out of the per-relocation paths.
 i386, RV32, x32 and 32-bit Arm are the architectures on the ELF32 path so
 far; Arm and i386 are the `SHT_REL` ones, with the addend stored in the
 field being patched. Arm, like RISC-V, has its own section writer, and its
-thunk keys carry the caller's instruction state. An
+thunk keys carry the caller's instruction state. Big-endian Arm is the
+same backend as `Arch::ArmBe`, on the ELF32 big-endian path: fields are
+read and patched in the objects' byte order (`arch::arm::Order`), and
+`--be8` byte-swaps the code of each input section once it is relocated,
+by its mapping symbols (`elf::arch::arm::be8`). An
 architecture's GOT entry size is `Arch::got_entry_size`, not the class word:
 x32 is ELF32 with 8-byte GOT entries. The RISC-V
 backend serves both widths: the word size is a parameter of the few

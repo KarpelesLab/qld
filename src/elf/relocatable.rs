@@ -538,7 +538,7 @@ fn merged_attributes<F: ElfFormat>(
             bytes: merged.bytes,
         });
     }
-    if arch == crate::elf::arch::Arch::Arm {
+    if arch.is_arm() {
         let merged = crate::elf::arch::arm::attributes::collect(refs)?;
         return Some(MergedAttributes {
             sh_type: crate::elf::arch::arm::SHT_ARM_ATTRIBUTES,
@@ -559,11 +559,11 @@ fn merged_attributes<F: ElfFormat>(
 /// last as an overflow, and a copy that keeps the old value is a better
 /// answer here than a panic.
 ///
-/// Data fields are written little-endian, as the two architectures that
-/// use `SHT_REL` are little-endian and
+/// Data fields are written little-endian on i386 and little-endian Arm,
+/// and big-endian on big-endian Arm, whose instructions are big-endian in
+/// an object too;
 /// [`Arch::implicit_addend`](crate::elf::arch::Arch::implicit_addend) reads
-/// them that way. A big-endian `SHT_REL` target (Arm BE32, PowerPC 32)
-/// would need both to follow the output's byte order.
+/// them the same way.
 fn adjust_in_place(arch: crate::elf::arch::Arch, rel: &Relocation, delta: i64, data: &mut [u8]) {
     use crate::elf::arch::Arch;
     if delta == 0 {
@@ -574,6 +574,7 @@ fn adjust_in_place(arch: crate::elf::arch::Arch, rel: &Relocation, delta: i64, d
     };
     let old = arch.implicit_addend(rel.r_type, data, rel.offset);
     let new = old.wrapping_add(delta);
+    let order = crate::arch::arm::Order::new(arch == Arch::ArmBe);
     let put = |data: &mut [u8], size: usize| {
         let bytes = new.to_le_bytes();
         if let Some(dest) = at
@@ -582,18 +583,21 @@ fn adjust_in_place(arch: crate::elf::arch::Arch, rel: &Relocation, delta: i64, d
             .filter(|_| size <= 8)
         {
             dest.copy_from_slice(bytes.get(..size).unwrap_or_default());
+            if order == crate::arch::arm::Order::Big {
+                dest.reverse();
+            }
         }
     };
     match arch {
         Arch::I386 => put(data, crate::elf::arch::i386::field_size(rel.r_type)),
-        Arch::Arm => match crate::elf::arch::arm::patch_of(rel.r_type) {
+        Arch::Arm | Arch::ArmBe => match crate::elf::arch::arm::patch_of(rel.r_type) {
             crate::elf::arch::arm::Patch::None => {}
             crate::elf::arch::arm::Patch::Data(size) => put(data, usize::from(size)),
             crate::elf::arch::arm::Patch::Insn(field) => {
-                if let Some(insn) = field.read(data, at)
+                if let Some(insn) = field.read_as(data, at, order)
                     && let Ok(patched) = field.encode(insn, new)
                 {
-                    let _ = field.write(data, at, patched);
+                    let _ = field.write_as(data, at, patched, order);
                 }
             }
         },

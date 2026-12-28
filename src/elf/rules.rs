@@ -634,7 +634,7 @@ impl<'r> RuleSet<'r> {
     #[must_use]
     pub fn default_rules_for(arch: crate::elf::arch::Arch) -> Self {
         Self::new(match arch {
-            crate::elf::arch::Arch::Arm => ARM_RULES,
+            crate::elf::arch::Arch::Arm | crate::elf::arch::Arch::ArmBe => ARM_RULES,
             arch if arch.is_riscv() => RISCV_RULES,
             arch if arch.uses_rel() => REL_RULES,
             _ => DEFAULT_RULES,

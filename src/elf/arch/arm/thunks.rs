@@ -18,7 +18,7 @@ use crate::elf::refs::Def;
 use crate::elf::synth::Owner;
 use crate::symbols::SymbolFlags;
 
-use super::{Branch, is_thunk_branch, pc_bias, thunk_key};
+use super::{Branch, Order, is_thunk_branch, pc_bias, thunk_key};
 
 /// Where a branch goes, before any thunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,9 +109,11 @@ pub fn destination<F: crate::elf::read::ElfFormat>(
     })
 }
 
-/// The thunk key of `branch`, if it needs one, given how it is resolved.
+/// The thunk key of `branch`, if it needs one, given how it is resolved;
+/// `code` is the byte order the output's code is written in
+/// ([`super::be8::code_order`]).
 #[must_use]
-pub fn key_of(branch: &Branch, pic: bool) -> Option<u64> {
+pub fn key_of(branch: &Branch, pic: bool, code: Order) -> Option<u64> {
     let plan = branch.plan();
     if !plan.thunk {
         return None;
@@ -119,7 +121,7 @@ pub fn key_of(branch: &Branch, pic: bool) -> Option<u64> {
     // The thunk `bx`es to the destination, so bit 0 must say which state
     // it is in; it is itself in its callers' state.
     let destination = (branch.destination & !1) | u64::from(plan.thumb_target);
-    Some(thunk_key(destination, branch.thumb_caller(), pic))
+    Some(thunk_key(destination, branch.thumb_caller(), pic, code))
 }
 
 /// Plans the thunks the layout in `layout` needs; `layout` says where the
@@ -131,6 +133,9 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
 ) -> Thunks {
     let refs = &input.refs;
     let pic = input.mode.pic;
+    let arch = input.synth.arch;
+    let order = super::order_of::<F>();
+    let code = super::be8::code_order::<F>(input.options);
     let mut needed: Vec<(u32, u32, u64)> = Vec::new();
     for (file_index, file) in refs.files.iter().enumerate() {
         let Some(object) = &file.object else {
@@ -167,46 +172,40 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
             let Ok(data) = object.section_data(section) else {
                 continue;
             };
-            crate::elf::arch::for_each_relocation!(
-                crate::elf::arch::Arch::Arm,
-                relocations.relocations,
-                data,
-                |rel| {
-                    if !is_thunk_branch(rel.r_type) {
-                        continue;
-                    }
-                    let Some(destination) = destination(
-                        input, layout, file_index, rel.symbol, rel.addend, rel.r_type,
-                    ) else {
-                        continue;
-                    };
-                    let at = usize::try_from(rel.offset).unwrap_or(usize::MAX);
-                    let insn = match super::patch_of(rel.r_type) {
-                        super::Patch::Insn(field) => field.read(data, at).unwrap_or(0),
-                        _ => 0,
-                    };
-                    let place = base.wrapping_add(rel.offset);
-                    let branch = Branch {
-                        r_type: rel.r_type,
-                        insn,
-                        place,
-                        destination: destination.address,
-                        function: destination.function,
-                        via_stub: destination.via_stub,
-                    };
-                    if let Some(key) = key_of(&branch, pic) {
-                        let pool =
-                            crate::elf::arch::thunk::Pool::nearest(&layout.pools, output, place)
-                                .unwrap_or(0);
-                        needed.push((output, pool, key));
-                    }
+            crate::elf::arch::for_each_relocation!(arch, relocations.relocations, data, |rel| {
+                if !is_thunk_branch(rel.r_type) {
+                    continue;
                 }
-            );
+                let Some(destination) = destination(
+                    input, layout, file_index, rel.symbol, rel.addend, rel.r_type,
+                ) else {
+                    continue;
+                };
+                let at = usize::try_from(rel.offset).unwrap_or(usize::MAX);
+                let insn = match super::patch_of(rel.r_type) {
+                    super::Patch::Insn(field) => field.read_as(data, at, order).unwrap_or(0),
+                    _ => 0,
+                };
+                let place = base.wrapping_add(rel.offset);
+                let branch = Branch {
+                    r_type: rel.r_type,
+                    insn,
+                    place,
+                    destination: destination.address,
+                    function: destination.function,
+                    via_stub: destination.via_stub,
+                };
+                if let Some(key) = key_of(&branch, pic, code) {
+                    let pool = crate::elf::arch::thunk::Pool::nearest(&layout.pools, output, place)
+                        .unwrap_or(0);
+                    needed.push((output, pool, key));
+                }
+            });
         }
     }
     if needed.is_empty() {
         return Thunks::default();
     }
     let content = crate::elf::arch::thunk::pool_content(layout);
-    Thunks::build_for(crate::elf::arch::Arch::Arm, needed, &content)
+    Thunks::build_for(arch, needed, &content)
 }

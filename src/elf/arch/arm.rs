@@ -1,4 +1,10 @@
-//! 32-bit Arm (`armelf_linux_eabi`: ARMv7-A, little-endian) relocations.
+//! 32-bit Arm (`armelf_linux_eabi`, `armelfb_linux_eabi`: ARMv7-A)
+//! relocations.
+//!
+//! Both byte orders share this backend: a big-endian object is big-endian
+//! throughout, so every field is read and patched in the object's order
+//! ([`order_of`]), and `--be8` turns the code little-endian at the end
+//! ([`be8`]).
 //!
 //! Arm objects use `SHT_REL`: a relocation's addend is in the field it
 //! patches, which for most relocations is an instruction field
@@ -53,10 +59,12 @@
 
 pub mod apply;
 pub mod attributes;
+pub mod be8;
 pub mod exidx;
 pub mod mapping;
 pub mod thunks;
 
+pub use crate::arch::arm::Order;
 use crate::arch::arm::{self as insn, Field};
 
 use super::{ApplyError, Class, ClassifyContext, ClassifyError, GotKind, Kind, Width};
@@ -336,12 +344,22 @@ pub fn reloc_name(r_type: u32) -> Option<&'static str> {
     })
 }
 
+/// `e_flags`: the code is little-endian in a big-endian file (BE8).
+pub const EF_ARM_BE8: u32 = 0x0080_0000;
+
+/// The byte order of the objects of ELF format `F`, which is the order
+/// their instructions are read and relocated in.
+#[must_use]
+pub fn order_of<F: crate::elf::read::ElfFormat>() -> Order {
+    Order::new(F::KIND.endianness() == crate::target::Endianness::Big)
+}
+
 /// What a relocation patches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Patch {
     /// Nothing.
     None,
-    /// A little-endian data field of this many bytes.
+    /// A data field of this many bytes, in the object's byte order.
     Data(u8),
     /// An instruction field.
     Insn(Field),
@@ -417,18 +435,21 @@ fn group_field(r_type: u32) -> Option<Field> {
 }
 
 /// The addend of `SHT_REL` relocation `r_type` at `offset` in section
-/// `data`: the contents of the field it patches, decoded.
+/// `data`, whose object is in byte order `order`: the contents of the
+/// field it patches, decoded.
 #[must_use]
-pub fn implicit_addend(r_type: u32, data: &[u8], offset: u64) -> i64 {
+pub fn implicit_addend(r_type: u32, data: &[u8], offset: u64, order: Order) -> i64 {
     let Ok(at) = usize::try_from(offset) else {
         return 0;
     };
     match patch_of(r_type) {
         Patch::None => 0,
-        Patch::Data(4) => insn::read32(data, at).map_or(0, |w| i64::from(w as i32)),
-        Patch::Data(2) => insn::read16(data, at).map_or(0, |h| i64::from(h as i16)),
+        Patch::Data(4) => order.read32(data, at).map_or(0, |w| i64::from(w as i32)),
+        Patch::Data(2) => order.read16(data, at).map_or(0, |h| i64::from(h as i16)),
         Patch::Data(_) => data.get(at).map_or(0, |&b| i64::from(b as i8)),
-        Patch::Insn(field) => field.read(data, at).map_or(0, |i| field.decode(i)),
+        Patch::Insn(field) => field
+            .read_as(data, at, order)
+            .map_or(0, |i| field.decode(i)),
     }
 }
 
@@ -668,11 +689,19 @@ impl Branch {
 /// The thunk key of a branch to `destination` (bit 0 set for Thumb) from
 /// code in the Thumb state when `thumb_caller`: thunks are shared by
 /// destination and caller state; `pic` selects the position-independent
-/// form. The key is what [`write_thunk`] decodes.
+/// form, and `code` is the byte order its instructions are written in
+/// (big-endian in a big-endian output that is not BE8). The key is what
+/// [`write_thunk`] decodes.
 #[must_use]
-pub fn thunk_key(destination: u64, thumb_caller: bool, pic: bool) -> u64 {
-    (destination & 0xffff_ffff) | (u64::from(thumb_caller) << 32) | (u64::from(pic) << 33)
+pub fn thunk_key(destination: u64, thumb_caller: bool, pic: bool, code: Order) -> u64 {
+    (destination & 0xffff_ffff)
+        | (u64::from(thumb_caller) << 32)
+        | (u64::from(pic) << 33)
+        | (u64::from(code == Order::Big) << THUNK_BIG_CODE)
 }
+
+/// The bit of a thunk key that says its instructions are big-endian.
+const THUNK_BIG_CODE: u32 = 34;
 
 /// Writes the thunk of key `key` ([`thunk_key`]) at address `address` into
 /// `out` at `at`.
@@ -687,7 +716,16 @@ pub fn write_thunk(out: &mut [u8], at: u64, address: u64, key: u64) -> Result<()
         thumb: key & (1 << 32) != 0,
         pic: key & (1 << 33) != 0,
     };
-    insn::write_thunk(slot, address, key & 0xffff_ffff, kind).map_err(|_| ApplyError::Overflow)
+    insn::write_thunk(slot, address, key & 0xffff_ffff, kind).map_err(|_| ApplyError::Overflow)?;
+    if key & (1 << THUNK_BIG_CODE) != 0 {
+        let size = usize::try_from(insn::THUNK_SIZE).unwrap_or(0);
+        let thunk = slot.get_mut(..size).ok_or(ApplyError::OutOfBounds)?;
+        insn::swap_code(
+            thunk,
+            mapping::thunk(key).map(|(offset, name)| (offset, mapping::content(name))),
+        );
+    }
+    Ok(())
 }
 
 fn put_words(out: &mut [u8], words: &[u32]) -> Result<(), ApplyError> {
@@ -744,20 +782,26 @@ pub struct Prepared {
     pub attributes: Option<attributes::Output>,
     /// The exception index.
     pub exidx: Option<exidx::Table>,
+    /// BE8 output: where the inputs' code is, so that the writer can turn
+    /// it little-endian.
+    pub code: Option<be8::CodeMap>,
 }
 
 /// Builds them. `merge_exidx` drops exception index entries that repeat
 /// the one before, which is only safe when layout will place the code in
-/// the order [`exidx::plan`] assumes.
+/// the order [`exidx::plan`] assumes. `be8` is `--be8`, which matters in a
+/// big-endian link only.
 #[must_use]
 pub fn prepare<F: crate::elf::read::ElfFormat>(
     refs: &crate::elf::refs::Refs<'_, '_, F>,
     placement: &crate::elf::place::Placement<'_>,
     merge_exidx: bool,
+    be8: bool,
 ) -> Prepared {
     Prepared {
         attributes: attributes::collect(refs),
         exidx: exidx::plan(refs, placement, merge_exidx),
+        code: (be8 && order_of::<F>() == Order::Big).then(|| be8::CodeMap::collect(refs)),
     }
 }
 
@@ -844,6 +888,7 @@ mod tests {
         insn::write_thumb32(&mut data, 4, 0xf7ff_fffe);
         insn::write32(&mut data, 8, 0xffff_fffc);
         insn::write32(&mut data, 12, 0x7fff_fff0);
+        let implicit_addend = |r, d: &[u8], o| implicit_addend(r, d, o, Order::Little);
         assert_eq!(implicit_addend(R_ARM_CALL, &data, 0), -8);
         assert_eq!(implicit_addend(R_ARM_THM_CALL, &data, 4), -4);
         assert_eq!(implicit_addend(R_ARM_ABS32, &data, 8), -4);
@@ -891,12 +936,33 @@ mod tests {
 
     #[test]
     fn thunk_keys_carry_the_state() {
-        let key = thunk_key(0x2_0001, true, false);
+        let key = thunk_key(0x2_0001, true, false, Order::Little);
         let mut out = [0u8; 16];
         write_thunk(&mut out, 0, 0x1000, key).unwrap();
         assert_eq!(insn::read16(&out, 8), Some(insn::THUMB_BX_IP));
-        let key = thunk_key(0x2_0000, false, true);
+        let key = thunk_key(0x2_0000, false, true, Order::Little);
         write_thunk(&mut out, 0, 0x1000, key).unwrap();
         assert_eq!(insn::read32(&out, 12), Some(insn::BX_IP));
+        // Big-endian code: the same instructions, most significant byte
+        // first, and the padding untouched.
+        let mut big = [0u8; 16];
+        let key = thunk_key(0x2_0000, false, true, Order::Big);
+        write_thunk(&mut big, 0, 0x1000, key).unwrap();
+        assert_eq!(Order::Big.read32(&big, 12), Some(insn::BX_IP));
+        let little = out;
+        assert!(
+            big.chunks(4)
+                .zip(little.chunks(4))
+                .all(|(b, l)| b.iter().eq(l.iter().rev()))
+        );
+        let key = thunk_key(0x2_0001, true, false, Order::Big);
+        write_thunk(&mut big, 0, 0x1000, key).unwrap();
+        assert_eq!(Order::Big.read16(&big, 8), Some(insn::THUMB_BX_IP));
+        assert_eq!(big[10..], [0; 6]);
+        // Big-endian objects keep their addends most significant byte
+        // first, in data and in instructions.
+        let data = [0xeb, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xfc];
+        assert_eq!(implicit_addend(R_ARM_CALL, &data, 0, Order::Big), -8);
+        assert_eq!(implicit_addend(R_ARM_ABS32, &data, 4, Order::Big), -4);
     }
 }

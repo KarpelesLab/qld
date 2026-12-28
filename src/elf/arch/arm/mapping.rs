@@ -31,6 +31,17 @@ pub const T: u32 = 3;
 /// Offset of `$d` in [`NAMES`].
 pub const D: u32 = 6;
 
+/// What the mapping symbol named at offset `name` of [`NAMES`] starts.
+#[must_use]
+pub fn content(name: u32) -> crate::arch::arm::Content {
+    use crate::arch::arm::Content;
+    match name {
+        A => Content::Arm,
+        T => Content::Thumb,
+        _ => Content::Data,
+    }
+}
+
 /// One local symbol for generated code. Arm's are all mapping symbols:
 /// `STT_NOTYPE` and of size 0. AArch64 also names its erratum patches
 /// ([`crate::elf::arch::aarch64_mapping`]).
@@ -133,7 +144,7 @@ pub fn symbols(
 mod tests {
     use super::*;
     use crate::elf::arch::Arch;
-    use crate::elf::arch::arm::thunk_key;
+    use crate::elf::arch::arm::{Order, thunk_key};
 
     fn thunks(keys: &[u64]) -> Thunks {
         let needed = keys.iter().map(|&key| (0u32, 0u32, key)).collect();
@@ -150,13 +161,13 @@ mod tests {
 
     #[test]
     fn a_thunk_is_marked_with_its_state_and_its_padding() {
-        let marks: Vec<_> = thunk(thunk_key(0x2_0000, false, false)).collect();
+        let marks: Vec<_> = thunk(thunk_key(0x2_0000, false, false, Order::Little)).collect();
         assert_eq!(marks, [(0, A), (12, D)]);
-        let marks: Vec<_> = thunk(thunk_key(0x2_0000, false, true)).collect();
+        let marks: Vec<_> = thunk(thunk_key(0x2_0000, false, true, Order::Little)).collect();
         assert_eq!(marks, [(0, A)]);
-        let marks: Vec<_> = thunk(thunk_key(0x2_0001, true, false)).collect();
+        let marks: Vec<_> = thunk(thunk_key(0x2_0001, true, false, Order::Little)).collect();
         assert_eq!(marks, [(0, T), (10, D)]);
-        let marks: Vec<_> = thunk(thunk_key(0x2_0001, true, true)).collect();
+        let marks: Vec<_> = thunk(thunk_key(0x2_0001, true, true, Order::Little)).collect();
         assert_eq!(marks, [(0, T), (12, D)]);
     }
 
@@ -179,8 +190,8 @@ mod tests {
     #[test]
     fn counting_and_writing_agree() {
         let table = thunks(&[
-            thunk_key(0x2_0000, false, false),
-            thunk_key(0x2_0001, true, true),
+            thunk_key(0x2_0000, false, false, Order::Little),
+            thunk_key(0x2_0001, true, true, Order::Little),
         ]);
         let counted = symbols(Some((0, 0)), true, &table, &|_| Some((0, 0)));
         let written = symbols(Some((0x1000, 2)), true, &table, &|_| Some((0x8000, 1)));

@@ -756,7 +756,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         nonempty
     });
     narrow.run(|| synth.plan_entries(&refs, &scan, mode));
-    if context.arch == super::arch::Arch::Arm {
+    if context.arch.is_arm() {
         // Entries that repeat the one before are dropped only when the
         // order the exception index is planned in is the one layout will
         // place the code in.
@@ -765,6 +765,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
             &refs,
             &placement,
             default_order && options.merge_exidx_entries,
+            options.be8,
         )));
     }
     // DT_RELR is for position-independent output; GNU ld ignores the

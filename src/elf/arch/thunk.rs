@@ -603,7 +603,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     }
     // Arm thunks also interwork, so their planning knows the instruction
     // set of both ends.
-    if arch == Arch::Arm {
+    if arch.is_arm() {
         return super::arm::thunks::plan(input, layout);
     }
     let refs = &input.refs;

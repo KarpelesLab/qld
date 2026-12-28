@@ -29,7 +29,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use crate::arch::arm::{EXIDX_CANTUNWIND, Field, read32, write32};
+use crate::arch::arm::{EXIDX_CANTUNWIND, Field, Order};
 use crate::elf::place::Placement;
 use crate::elf::read::consts::{SHF_ALLOC, SHF_EXECINSTR};
 use crate::elf::refs::Refs;
@@ -92,6 +92,8 @@ pub struct Table {
     pub sentinel: SectionId,
     /// The table's size, the pieces plus the sentinel.
     pub size: u64,
+    /// The byte order of its words: the inputs'.
+    pub order: Order,
 }
 
 /// Where layout will place an input section: its output section's rank,
@@ -111,7 +113,7 @@ fn order_key(placement: &Placement<'_>, id: SectionId) -> Option<OrderKey> {
 /// the entry before covers them too (lld's `isDuplicateArmExidxSec`).
 /// `None` for the synthesized `EXIDX_CANTUNWIND` of a section without
 /// unwind information.
-fn is_duplicate(previous: u32, section: Option<&[u8]>) -> bool {
+fn is_duplicate(previous: u32, section: Option<&[u8]>, order: Order) -> bool {
     // A reference to `.ARM.extab` describes one function only.
     if previous & 0x8000_0000 == 0 && previous != EXIDX_CANTUNWIND {
         return false;
@@ -121,7 +123,7 @@ fn is_duplicate(previous: u32, section: Option<&[u8]>) -> bool {
     };
     let mut at = 4usize;
     while at < data.len() {
-        let Some(word) = read32(data, at) else {
+        let Some(word) = order.read32(data, at) else {
             return false;
         };
         if word != previous || (word & 0x8000_0000 == 0 && word != EXIDX_CANTUNWIND) {
@@ -134,13 +136,13 @@ fn is_duplicate(previous: u32, section: Option<&[u8]>) -> bool {
 
 /// The last unwind word of `data`, which decides whether the next section
 /// repeats it.
-fn last_unwind(data: Option<&[u8]>) -> u32 {
+fn last_unwind(data: Option<&[u8]>, order: Order) -> u32 {
     let Some(data) = data else {
         return EXIDX_CANTUNWIND;
     };
     data.len()
         .checked_sub(4)
-        .and_then(|at| read32(data, at))
+        .and_then(|at| order.read32(data, at))
         .unwrap_or(EXIDX_CANTUNWIND)
 }
 
@@ -203,6 +205,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
         let section = object.section(index)?;
         object.elf.section_data(&section.header).ok()
     };
+    let order = super::order_of::<F>();
     let mut pieces: Vec<Piece> = Vec::with_capacity(executable.len());
     let mut size = 0u64;
     let mut previous: Option<u32> = None;
@@ -223,11 +226,11 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
         };
         if merge
             && let Some(previous) = previous
-            && is_duplicate(previous, contents)
+            && is_duplicate(previous, contents, order)
         {
             continue;
         }
-        previous = Some(last_unwind(contents));
+        previous = Some(last_unwind(contents, order));
         size = size.saturating_add(piece.size());
         pieces.push(piece);
     }
@@ -237,16 +240,17 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
         sentinel,
         // The sentinel entry.
         size: size.saturating_add(ENTRY_SIZE),
+        order,
     })
 }
 
 /// Writes a `PREL31` reference to `target` at `at` in `out`, whose
 /// address is `place`.
-fn put_prel31(out: &mut [u8], at: usize, place: u64, target: u64) -> Option<()> {
-    let insn = read32(out, at)?;
+fn put_prel31(out: &mut [u8], at: usize, place: u64, target: u64, order: Order) -> Option<()> {
+    let insn = order.read32(out, at)?;
     let value = i64::from(target.wrapping_sub(place) as u32 as i32);
     let encoded = Field::Prel31.encode(insn, value).ok()?;
-    write32(out, at, encoded)
+    order.write32(out, at, encoded)
 }
 
 /// Writes the exception index at address `base` into `out`.
@@ -263,6 +267,7 @@ pub fn write<'d>(
     contents: &dyn Fn(SectionId) -> Option<&'d [u8]>,
     relocate: &mut dyn FnMut(SectionId, u64, &mut [u8]),
 ) {
+    let order = table.order;
     // In address order: the planned order, unless the layout moved
     // sections apart from it.
     let mut pieces: Vec<(u64, usize, Piece)> = table
@@ -289,9 +294,9 @@ pub fn write<'d>(
                 offset = offset.saturating_add(size);
             }
             Piece::CantUnwind { .. } => {
-                let _ = write32(out, at, 0);
-                let _ = put_prel31(out, at, place, text_address);
-                let _ = write32(out, at.saturating_add(4), EXIDX_CANTUNWIND);
+                let _ = order.write32(out, at, 0);
+                let _ = put_prel31(out, at, place, text_address, order);
+                let _ = order.write32(out, at.saturating_add(4), EXIDX_CANTUNWIND);
                 offset = offset.saturating_add(ENTRY_SIZE);
             }
         }
@@ -303,9 +308,9 @@ pub fn write<'d>(
     let end = address(table.sentinel)
         .unwrap_or(0)
         .wrapping_add(size_of(table.sentinel));
-    let _ = write32(out, at, 0);
-    let _ = put_prel31(out, at, place, end);
-    let _ = write32(out, at.saturating_add(4), EXIDX_CANTUNWIND);
+    let _ = order.write32(out, at, 0);
+    let _ = put_prel31(out, at, place, end, order);
+    let _ = order.write32(out, at.saturating_add(4), EXIDX_CANTUNWIND);
 }
 
 #[cfg(test)]
@@ -314,7 +319,7 @@ mod tests {
 
     fn entry(unwind: u32) -> Vec<u8> {
         let mut bytes = vec![0u8; 8];
-        write32(&mut bytes, 4, unwind);
+        Order::Big.write32(&mut bytes, 4, unwind);
         bytes
     }
 
@@ -323,19 +328,23 @@ mod tests {
         let cantunwind = entry(EXIDX_CANTUNWIND);
         let inline = entry(0x8001_9b40);
         let extab = entry(0x0000_0010);
-        assert!(is_duplicate(EXIDX_CANTUNWIND, Some(&cantunwind)));
-        assert!(is_duplicate(EXIDX_CANTUNWIND, None));
-        assert!(!is_duplicate(0x8001_9b40, Some(&cantunwind)));
-        assert!(is_duplicate(0x8001_9b40, Some(&inline)));
+        assert!(is_duplicate(
+            EXIDX_CANTUNWIND,
+            Some(&cantunwind),
+            Order::Big
+        ));
+        assert!(is_duplicate(EXIDX_CANTUNWIND, None, Order::Big));
+        assert!(!is_duplicate(0x8001_9b40, Some(&cantunwind), Order::Big));
+        assert!(is_duplicate(0x8001_9b40, Some(&inline), Order::Big));
         // A reference into `.ARM.extab` covers one function only.
-        assert!(!is_duplicate(0x10, Some(&extab)));
-        assert!(!is_duplicate(0x8001_9b40, Some(&extab)));
+        assert!(!is_duplicate(0x10, Some(&extab), Order::Big));
+        assert!(!is_duplicate(0x8001_9b40, Some(&extab), Order::Big));
         // Two entries, the second different.
         let mut two = inline.clone();
         two.extend_from_slice(&cantunwind);
-        assert!(!is_duplicate(0x8001_9b40, Some(&two)));
-        assert_eq!(last_unwind(Some(&two)), EXIDX_CANTUNWIND);
-        assert_eq!(last_unwind(None), EXIDX_CANTUNWIND);
+        assert!(!is_duplicate(0x8001_9b40, Some(&two), Order::Big));
+        assert_eq!(last_unwind(Some(&two), Order::Big), EXIDX_CANTUNWIND);
+        assert_eq!(last_unwind(None, Order::Big), EXIDX_CANTUNWIND);
     }
 
     #[test]
@@ -352,6 +361,7 @@ mod tests {
             ],
             sentinel: SectionId::new(2),
             size: 24,
+            order: Order::Little,
         };
         let mut out = vec![0u8; 24];
         // Section 2 is placed before section 1.
@@ -372,16 +382,16 @@ mod tests {
             &mut |_, _, _| {},
         );
         let target = |at: usize| {
-            let word = read32(&out, at).unwrap();
+            let word = Order::Little.read32(&out, at).unwrap();
             0x1_0000u64
                 .wrapping_add(at as u64)
                 .wrapping_add(Field::Prel31.decode(word) as u64)
         };
         assert_eq!(target(0), 0x1000);
-        assert_eq!(read32(&out, 4), Some(EXIDX_CANTUNWIND));
+        assert_eq!(Order::Little.read32(&out, 4), Some(EXIDX_CANTUNWIND));
         assert_eq!(target(8), 0x2000);
         // The sentinel covers the end of the last section.
         assert_eq!(target(16), 0x1040);
-        assert_eq!(read32(&out, 20), Some(EXIDX_CANTUNWIND));
+        assert_eq!(Order::Little.read32(&out, 20), Some(EXIDX_CANTUNWIND));
     }
 }

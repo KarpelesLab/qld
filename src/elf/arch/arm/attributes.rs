@@ -25,7 +25,7 @@ use crate::elf::inputs::ElfInput;
 use crate::elf::refs::Refs;
 use crate::ids::SectionId;
 
-use super::SHT_ARM_ATTRIBUTES;
+use super::{Order, SHT_ARM_ATTRIBUTES};
 
 /// `Tag_File`: attributes of the whole file.
 const TAG_FILE: u8 = 1;
@@ -171,7 +171,7 @@ fn is_text(tag: u64) -> bool {
 /// # Errors
 ///
 /// A description of the first malformation found.
-fn parse(data: &[u8]) -> Result<Attributes, &'static str> {
+fn parse(data: &[u8], order: Order) -> Result<Attributes, &'static str> {
     let mut out = Vec::new();
     match data.first() {
         None => return Ok(out),
@@ -183,7 +183,7 @@ fn parse(data: &[u8]) -> Result<Attributes, &'static str> {
         let length = data
             .get(at..)
             .and_then(|r| r.first_chunk::<4>())
-            .map(|w| u32::from_le_bytes(*w) as usize)
+            .map(|w| order.word(*w) as usize)
             .ok_or("truncated attributes subsection")?;
         let end = at
             .checked_add(length)
@@ -203,7 +203,7 @@ fn parse(data: &[u8]) -> Result<Attributes, &'static str> {
             let size = body
                 .get(inner.saturating_add(1)..)
                 .and_then(|r| r.first_chunk::<4>())
-                .map(|w| u32::from_le_bytes(*w) as usize)
+                .map(|w| order.word(*w) as usize)
                 .ok_or("truncated attributes")?;
             let stop = inner
                 .checked_add(size)
@@ -259,7 +259,7 @@ pub fn hard_float<F: crate::elf::read::ElfFormat>(files: &[ElfInput<'_, F>]) -> 
             let Ok(data) = object.elf.section_data(&section.header) else {
                 continue;
             };
-            if let Ok(attrs) = parse(data)
+            if let Ok(attrs) = parse(data, super::order_of::<F>())
                 && int(&attrs, ABI_VFP_ARGS) == VFP_ARGS_VFP
             {
                 return true;
@@ -353,7 +353,7 @@ fn set(out: &mut Attributes, tag: u64, value: Value) {
 }
 
 /// Encodes merged attributes as a `.ARM.attributes` section.
-fn encode(attrs: &Attributes) -> Vec<u8> {
+fn encode(attrs: &Attributes, order: Order) -> Vec<u8> {
     let mut body = Vec::new();
     // The ABI asks for `Tag_conformance` first; everything else follows in
     // tag order, as GNU ld writes it.
@@ -379,10 +379,10 @@ fn encode(attrs: &Attributes) -> Vec<u8> {
         .saturating_add(b"aeabi\0".len())
         .saturating_add(5)
         .saturating_add(body.len());
-    out.extend_from_slice(&(subsection as u32).to_le_bytes());
+    out.extend_from_slice(&order.put_word(subsection as u32));
     out.extend_from_slice(b"aeabi\0");
     out.push(TAG_FILE);
-    out.extend_from_slice(&(body.len().saturating_add(5) as u32).to_le_bytes());
+    out.extend_from_slice(&order.put_word(body.len().saturating_add(5) as u32));
     out.extend_from_slice(&body);
     out
 }
@@ -410,7 +410,7 @@ pub fn collect<F: crate::elf::read::ElfFormat>(refs: &Refs<'_, '_, F>) -> Option
             }
             let data = object.elf.section_data(&section.header).unwrap_or_default();
             let name = file.display();
-            let attrs = match parse(data) {
+            let attrs = match parse(data, super::order_of::<F>()) {
                 Ok(attrs) => attrs,
                 Err(problem) => {
                     result
@@ -430,7 +430,7 @@ pub fn collect<F: crate::elf::read::ElfFormat>(refs: &Refs<'_, '_, F>) -> Option
     }
     let merged = merged?;
     result.hard_float = int(&merged, ABI_VFP_ARGS) == VFP_ARGS_VFP;
-    result.bytes = encode(&merged);
+    result.bytes = encode(&merged, super::order_of::<F>());
     Some(result)
 }
 
@@ -441,22 +441,22 @@ mod tests {
     /// A section holding `attrs` (tag, value) pairs as integers.
     fn section(attrs: &[(u64, u64)]) -> Vec<u8> {
         let list: Attributes = attrs.iter().map(|&(t, v)| (t, Value::Int(v))).collect();
-        encode(&list)
+        encode(&list, Order::Little)
     }
 
     #[test]
     fn parses_what_it_encodes() {
         let data = section(&[(CPU_ARCH, 10), (ABI_VFP_ARGS, 1), (34, 1)]);
         assert_eq!(data.first(), Some(&b'A'));
-        let attrs = parse(&data).unwrap();
+        let attrs = parse(&data, Order::Little).unwrap();
         assert_eq!(int(&attrs, CPU_ARCH), 10);
         assert_eq!(int(&attrs, ABI_VFP_ARGS), 1);
         assert_eq!(
-            parse(b"X").unwrap_err(),
+            parse(b"X", Order::Little).unwrap_err(),
             "unknown attributes format version"
         );
-        assert!(parse(&[]).unwrap().is_empty());
-        assert!(parse(b"A\x04\0\0\0").is_err());
+        assert!(parse(&[], Order::Little).unwrap().is_empty());
+        assert!(parse(b"A\x04\0\0\0", Order::Little).is_err());
     }
 
     #[test]
@@ -466,18 +466,18 @@ mod tests {
             (CONFORMANCE, Value::Text(b"2.09".to_vec())),
             (CPU_NAME, Value::Text(b"Cortex-A9".to_vec())),
         ];
-        let data = encode(&attrs);
+        let data = encode(&attrs, Order::Little);
         // 'A', the subsection length, "aeabi\0", `Tag_File` and its size.
         assert_eq!(data.get(16), Some(&(CONFORMANCE as u8)));
-        let back = parse(&data).unwrap();
+        let back = parse(&data, Order::Little).unwrap();
         assert_eq!(back.first().map(|(tag, _)| *tag), Some(CONFORMANCE));
         assert_eq!(back.len(), 3);
     }
 
     fn merge(a: &[(u64, u64)], b: &[(u64, u64)]) -> (Attributes, Output) {
-        let mut out = parse(&section(a)).unwrap();
+        let mut out = parse(&section(a), Order::Little).unwrap();
         let mut result = Output::default();
-        let second = parse(&section(b)).unwrap();
+        let second = parse(&section(b), Order::Little).unwrap();
         merge_into(&mut out, &second, "b.o", &mut result);
         (out, result)
     }

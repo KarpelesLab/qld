@@ -1300,6 +1300,9 @@ pub struct LinkOptions {
     /// Arm `--merge-exidx-entries` (default) / `--no-merge-exidx-entries`:
     /// drop `.ARM.exidx` entries that repeat the one before.
     pub merge_exidx_entries: bool,
+    /// Arm `--be8`: a big-endian output has its code in little-endian
+    /// byte order (ARMv6 and later's BE8); data stays big-endian.
+    pub be8: bool,
     /// RISC-V `--relax-gp`: relax absolute accesses within 2 KiB of
     /// `__global_pointer$` to `gp`-relative ones (off by default, as in
     /// lld).
@@ -1489,6 +1492,7 @@ impl LinkOptions {
             section_header: true,
             relax: true,
             merge_exidx_entries: true,
+            be8: false,
             gnu_tls_tag: true,
             gnu2_tls_tag: true,
             relax_gp: false,
@@ -1606,6 +1610,7 @@ impl LinkOptions {
             magic: Default::default(),
             relax: Default::default(),
             merge_exidx_entries: Default::default(),
+            be8: Default::default(),
             relax_gp: Default::default(),
             image_base: Default::default(),
             section_starts: Default::default(),

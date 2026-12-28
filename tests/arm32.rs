@@ -17,6 +17,11 @@
 //! A32 and Thumb, and are freestanding: nothing here needs an Arm sysroot
 //! or can run the output (the `arm-*` fixtures do, under qemu, in CI).
 //!
+//! The tests that compare with lld run three times: little-endian, and
+//! big-endian (`armeb`) both as BE32, where code and data are big-endian,
+//! and as BE8 (`--be8`), where the code is little-endian again
+//! ([`ByteOrder`]).
+//!
 //! Tools: `clang` with the Arm target, `ld.lld`, `llvm-objdump`,
 //! `llvm-readelf`, from `PATH` or from `QLD_ARM_CC`, `QLD_LLD`,
 //! `QLD_LLVM_OBJDUMP`. A test prints `SKIPPED:` and passes when one is
@@ -24,6 +29,7 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,8 +108,77 @@ macro_rules! require {
     };
 }
 
+/// The byte order a test compiles and links for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ByteOrder {
+    /// `armelf_linux_eabi`.
+    Little,
+    /// `armelfb_linux_eabi`: big-endian data and code.
+    Be32,
+    /// `armelfb_linux_eabi` with `--be8`: big-endian data, little-endian
+    /// code.
+    Be8,
+}
+
+thread_local! {
+    /// The byte order of the test running on this thread.
+    static BYTE_ORDER: Cell<ByteOrder> = const { Cell::new(ByteOrder::Little) };
+}
+
+fn byte_order() -> ByteOrder {
+    BYTE_ORDER.with(Cell::get)
+}
+
+/// Runs `test` for byte order `order`.
+fn with_byte_order(order: ByteOrder, test: fn()) {
+    BYTE_ORDER.with(|cell| cell.set(order));
+    test();
+}
+
+/// Declares the tests that run once per byte order: `name` little-endian,
+/// `be32::name` and `be8::name` big-endian.
+macro_rules! byte_order_tests {
+    ($($name:ident => $body:ident,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                $body();
+            }
+        )*
+        mod be32 {
+            $(
+                #[test]
+                fn $name() {
+                    super::with_byte_order(super::ByteOrder::Be32, super::$body);
+                }
+            )*
+        }
+        mod be8 {
+            $(
+                #[test]
+                fn $name() {
+                    super::with_byte_order(super::ByteOrder::Be8, super::$body);
+                }
+            )*
+        }
+    };
+}
+
 fn scratch(name: &str) -> PathBuf {
-    common::scratch::scratch_dir("arm32-tests", name)
+    let name = match byte_order() {
+        ByteOrder::Little => name.to_string(),
+        ByteOrder::Be32 => format!("{name}-be32"),
+        ByteOrder::Be8 => format!("{name}-be8"),
+    };
+    common::scratch::scratch_dir("arm32-tests", &name)
+}
+
+/// `target`, an `armv7a-*` triple, for the byte order under test.
+fn triple(target: &str) -> String {
+    match byte_order() {
+        ByteOrder::Little => target.to_string(),
+        _ => target.replacen("armv7a-", "armebv7a-", 1),
+    }
 }
 
 fn run(dir: &Path, program: &Path, args: &[&str]) -> Output {
@@ -133,8 +208,9 @@ fn run_ok(dir: &Path, program: &Path, args: &[&str]) -> String {
 fn compile(tools: &Tools, dir: &Path, name: &str, source: &str, object: &str, extra: &[&str]) {
     fs::write(dir.join(name), source).unwrap();
     let cxx = name.ends_with(".cpp");
+    let target = triple("--target=armv7a-linux-gnueabihf");
     let mut args = vec![
-        "--target=armv7a-linux-gnueabihf",
+        target.as_str(),
         "-O1",
         "-ffreestanding",
         "-fno-stack-protector",
@@ -150,15 +226,23 @@ fn compile(tools: &Tools, dir: &Path, name: &str, source: &str, object: &str, ex
     run_ok(dir, &tools.cc, &args);
 }
 
-/// Links with lld and qld into `<name>.lld` and `<name>.qld`.
+/// Links with lld and qld into `<name>.lld` and `<name>.qld`, as BE8
+/// when that is the byte order under test.
 fn link_both(tools: &Tools, dir: &Path, name: &str, args: &[&str]) -> (String, String) {
     let lld = format!("{name}.lld");
     let ours = format!("{name}.qld");
+    let be8: &[&str] = if byte_order() == ByteOrder::Be8 {
+        &["--be8"]
+    } else {
+        &[]
+    };
     let mut lld_args: Vec<&str> = vec!["--threads=2"];
+    lld_args.extend_from_slice(be8);
     lld_args.extend_from_slice(args);
     lld_args.extend_from_slice(&["-o", &lld]);
     run_ok(dir, &tools.lld, &lld_args);
     let mut our_args: Vec<&str> = vec!["--threads=2"];
+    our_args.extend_from_slice(be8);
     our_args.extend_from_slice(args);
     our_args.extend_from_slice(&["-o", &ours]);
     run_ok(dir, Path::new(env!("CARGO_BIN_EXE_qld")), &our_args);
@@ -183,6 +267,9 @@ fn imm(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
+/// `e_flags`: little-endian code in a big-endian file.
+const EF_ARM_BE8: u32 = 0x0080_0000;
+
 struct Section {
     name: String,
     addr: u64,
@@ -194,6 +281,11 @@ struct Section {
 /// What the symbolizer knows about one output.
 struct Image {
     data: Vec<u8>,
+    /// The file is big-endian (`EI_DATA`), so its data words are.
+    big: bool,
+    /// Its code is big-endian too: a big-endian file that is not BE8
+    /// (`EF_ARM_BE8`).
+    big_code: bool,
     sections: Vec<Section>,
     tls: bool,
     /// Defined symbols as `(value, size, name)`, without the Thumb bit.
@@ -320,8 +412,21 @@ impl Image {
             };
             dynrel.entry(place).or_insert(format!("{kind} {what}"));
         }
+        let big = data.get(5) == Some(&2);
+        let flags = data
+            .get(36..40)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, |b| {
+                if big {
+                    u32::from_be_bytes(b)
+                } else {
+                    u32::from_le_bytes(b)
+                }
+            });
         let mut image = Self {
             data,
+            big,
+            big_code: big && flags & EF_ARM_BE8 == 0,
             sections,
             tls,
             thumb,
@@ -357,7 +462,11 @@ impl Image {
 
     /// The `.got.plt` slot the PLT entry at `at` jumps through.
     fn plt_slot(&self, at: u64) -> Option<u64> {
-        let (a, b, c) = (self.word(at)?, self.word(at + 4)?, self.word(at + 8)?);
+        let (a, b, c) = (
+            self.code_word(at)?,
+            self.code_word(at + 4)?,
+            self.code_word(at + 8)?,
+        );
         if a & 0xffff_ff00 != 0xe28f_c600
             || b & 0xffff_ff00 != 0xe28c_ca00
             || c & 0xffff_f000 != 0xe5bc_f000
@@ -378,14 +487,15 @@ impl Image {
         if !self.thunks.contains(&at) && self.function_at(at).is_some() {
             return None;
         }
-        if let Some(word) = self.word(at) {
+        if let Some(word) = self.code_word(at) {
             // A32 `b <label>`.
             if word & 0xff00_0000 == 0xea00_0000 {
                 let offset = ((word & 0x00ff_ffff) << 8) as i32 >> 6;
                 return Some(at.wrapping_add(8).wrapping_add(offset as u64) & 0xffff_ffff);
             }
+        }
+        if let (Some(hi), Some(lo)) = (self.half(at), self.half(at + 2)) {
             // Thumb `b.w <label>`.
-            let (hi, lo) = (word & 0xffff, word >> 16);
             if hi & 0xf800 == 0xf000 && lo & 0xd000 == 0x9000 {
                 let s = (hi >> 10) & 1;
                 let i1 = !((lo >> 13) ^ s) & 1;
@@ -408,21 +518,22 @@ impl Image {
         let thumb_imm16 = |hi: u32, lo: u32| {
             ((hi & 0xf) << 12) | ((hi & 0x400) << 1) | ((lo & 0x7000) >> 4) | (lo & 0xff)
         };
-        let (a, b) = (self.word(at)?, self.word(at + 4)?);
+        let (a, b) = (self.code_word(at)?, self.code_word(at + 4)?);
         // A32 `movw ip` / `movt ip`.
         if a & 0xfff0_f000 == 0xe300_c000 && b & 0xfff0_f000 == 0xe340_c000 {
             let value = u64::from(arm_imm16(a) | (arm_imm16(b) << 16));
-            return match self.word(at + 8)? {
+            return match self.code_word(at + 8)? {
                 0xe12f_ff1c => Some(value),
                 // `add ip, ip, pc` reads the PC as the thunk plus 16.
-                0xe08c_c00f if self.word(at + 12) == Some(0xe12f_ff1c) => {
+                0xe08c_c00f if self.code_word(at + 12) == Some(0xe12f_ff1c) => {
                     Some(value.wrapping_add(at + 16) & 0xffff_ffff)
                 }
                 _ => None,
             };
         }
         // Thumb `movw ip` / `movt ip`, two halfwords each.
-        let (h0, h1, h2, h3) = (a & 0xffff, a >> 16, b & 0xffff, b >> 16);
+        let (h0, h1) = (self.half(at)?, self.half(at + 2)?);
+        let (h2, h3) = (self.half(at + 4)?, self.half(at + 6)?);
         if h0 & 0xfbf0 == 0xf240 && h2 & 0xfbf0 == 0xf2c0 && (h1 & 0x0f00) == 0x0c00 {
             let value = u64::from(thumb_imm16(h0, h1) | (thumb_imm16(h2, h3) << 16));
             let (next, after) = (self.half(at + 8)?, self.half(at + 10).unwrap_or(0));
@@ -451,14 +562,34 @@ impl Image {
         self.data.get(at..at + len)
     }
 
+    /// The data word at `address`.
     fn word(&self, address: u64) -> Option<u32> {
-        let bytes = self.bytes_at(address, 4)?;
-        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+        let bytes = self.bytes_at(address, 4)?.try_into().ok()?;
+        Some(if self.big {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        })
     }
 
+    /// The A32 instruction at `address`.
+    fn code_word(&self, address: u64) -> Option<u32> {
+        let bytes = self.bytes_at(address, 4)?.try_into().ok()?;
+        Some(if self.big_code {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        })
+    }
+
+    /// The Thumb halfword at `address`.
     fn half(&self, address: u64) -> Option<u32> {
-        let bytes = self.bytes_at(address, 2)?;
-        Some(u32::from(u16::from_le_bytes(bytes.try_into().ok()?)))
+        let bytes = self.bytes_at(address, 2)?.try_into().ok()?;
+        Some(u32::from(if self.big_code {
+            u16::from_be_bytes(bytes)
+        } else {
+            u16::from_le_bytes(bytes)
+        }))
     }
 
     /// The name of the code at `address`: a PLT entry, a thunk resolved to
@@ -886,6 +1017,11 @@ fn prel31(word: u32) -> u64 {
 fn metadata(tools: &Tools, dir: &Path, file: &str) -> String {
     let image = Image::load(tools, dir, file);
     let mut out = Vec::new();
+    out.push(format!(
+        "byte order: {} data, {} code",
+        if image.big { "big" } else { "little" },
+        if image.big_code { "big" } else { "little" }
+    ));
     let mut relocs: Vec<String> = dyn_relocs(tools, dir, file)
         .into_iter()
         .map(|(place, kind, rest)| {
@@ -1098,8 +1234,7 @@ _start:
 	.size _start, .-_start
 "#;
 
-#[test]
-fn interworking_and_thunks_match_lld() {
+fn interworking_and_thunks_match_lld_in() {
     let tools = require!();
     let dir = scratch("interworking");
     compile(tools, &dir, "main.c", MAIN_C, "main.o", &["-mthumb"]);
@@ -1202,8 +1337,7 @@ fn marks_in(tools: &Tools, dir: &Path, file: &str, section: u64, end: u64) -> Ve
 /// `$a` at the first entry — the marks GNU ld 2.42 puts on the same PLT —
 /// and, for every thunk, its instruction set at its start with `$d` for
 /// the zeros after its instructions.
-#[test]
-fn mapping_symbols_mark_linker_generated_code() {
+fn mapping_symbols_mark_linker_generated_code_in() {
     let tools = require!();
     let dir = scratch("mapping-symbols");
     compile(tools, &dir, "mapping.s", MAPPING_S, "mapping.o", &[]);
@@ -1321,8 +1455,7 @@ fn branch_target(tools: &Tools, dir: &Path, file: &str, at: u64) -> u64 {
 /// within a branch of it, so layout spreads pools through a larger one.
 /// The Thumb `bl` here reaches ±16 MiB and `.text` is 18 MiB, so before
 /// this the link failed with "relocation out of range".
-#[test]
-fn thunk_pools_are_spread_through_a_large_text() {
+fn thunk_pools_are_spread_through_a_large_text_in() {
     let tools = require!();
     let dir = scratch("thunk-pools");
     compile(tools, &dir, "big.s", &big_text(18), "big.o", &[]);
@@ -1425,11 +1558,31 @@ const GROUP_DEFS_S: &str = r#"
 "#;
 
 /// The GNU cross assembler and linker, which write and link what clang's
-/// assembler cannot. `None` when they are not installed.
+/// assembler cannot: the Linux ones, or the bare-metal ones, which share
+/// their Arm backend. `None` when neither is installed.
 fn gnu_arm() -> Option<(PathBuf, PathBuf)> {
-    let assembler = tool("QLD_ARM_GNU_AS", "arm-linux-gnueabihf-as")?;
-    let linker = tool("QLD_ARM_GNU_LD", "arm-linux-gnueabihf-ld.bfd")?;
+    let assembler =
+        tool("QLD_ARM_GNU_AS", "arm-linux-gnueabihf-as").or_else(|| in_path("arm-none-eabi-as"))?;
+    let linker = tool("QLD_ARM_GNU_LD", "arm-linux-gnueabihf-ld.bfd")
+        .or_else(|| in_path("arm-none-eabi-ld.bfd"))
+        .or_else(|| in_path("arm-none-eabi-ld"))?;
     Some((assembler, linker))
+}
+
+/// [`gnu_arm`], or `None` after printing `SKIPPED:` (a failure when
+/// `QLD_REQUIRE_ARM_GNU_TOOLS` is set).
+fn require_gnu_arm() -> Option<(PathBuf, PathBuf)> {
+    let found = gnu_arm();
+    if found.is_none() {
+        let required = std::env::var_os("QLD_REQUIRE_ARM_GNU_TOOLS")
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        assert!(
+            !required,
+            "QLD_REQUIRE_ARM_GNU_TOOLS is set but no GNU Arm tools"
+        );
+        println!("SKIPPED: no arm-linux-gnueabihf-as or arm-none-eabi-as");
+    }
+    found
 }
 
 /// The bytes of `section` in `file`, as `llvm-readelf -x` prints them.
@@ -1459,14 +1612,7 @@ fn section_bytes(tools: &Tools, dir: &Path, file: &str, section: &str) -> Vec<u8
 #[test]
 fn group_relocations_match_gnu_ld() {
     let tools = require!();
-    let Some((assembler, linker)) = gnu_arm() else {
-        let required = std::env::var_os("QLD_REQUIRE_ARM_GNU_TOOLS")
-            .is_some_and(|v| !v.is_empty() && v != "0");
-        assert!(
-            !required,
-            "QLD_REQUIRE_ARM_GNU_TOOLS is set but no GNU Arm tools"
-        );
-        println!("SKIPPED: no arm-linux-gnueabihf-as");
+    let Some((assembler, linker)) = require_gnu_arm() else {
         return;
     };
     let dir = scratch("group-relocations");
@@ -1511,6 +1657,145 @@ fn group_relocations_match_gnu_ld() {
     );
 }
 
+/// A32 and Thumb code with literal pools and data in between, and data
+/// that refers to code: everything BE8 has to tell apart.
+const BE8_S: &str = r#"
+	.syntax unified
+	.text
+	.arm
+	.globl _start
+	.type _start, %function
+_start:
+	bl tfunc
+	ldr r0, =value
+	ldr r1, lit
+	bx lr
+lit:	.word value
+	.ltorg
+	.thumb
+	.thumb_func
+	.globl tfunc
+	.type tfunc, %function
+tfunc:
+	bl _start
+	ldr r0, =0x12345678
+	b.w tfunc
+	bx lr
+	.byte 1, 2, 3
+	.ltorg
+	.data
+value:	.word _start
+	.short 0x1234
+"#;
+
+/// Big-endian output against GNU ld, byte for byte: BE32, where the
+/// instructions stay big-endian as the assembler wrote them, and BE8,
+/// where the mapping symbols say which bytes are A32 words and which are
+/// Thumb halfwords to turn little-endian, and which are data to leave.
+#[test]
+fn big_endian_output_matches_gnu_ld() {
+    let tools = require!();
+    let Some((assembler, linker)) = require_gnu_arm() else {
+        return;
+    };
+    let dir = scratch("be8-gnu");
+    fs::write(dir.join("be8.s"), BE8_S).unwrap();
+    run_ok(
+        dir.as_path(),
+        &assembler,
+        &["-EB", "-march=armv7-a", "-o", "be8.o", "be8.s"],
+    );
+    run_ok(
+        dir.as_path(),
+        &assembler,
+        &["-EL", "-march=armv7-a", "-o", "le.o", "be8.s"],
+    );
+    let qld = Path::new(env!("CARGO_BIN_EXE_qld"));
+    let common = ["-e", "_start", "-Ttext=0x10000", "-Tdata=0x20000", "be8.o"];
+    for (name, extra, be8) in [("be32", &[][..], false), ("be8", &["--be8"][..], true)] {
+        let gnu_out = format!("{name}.gnu");
+        let our_out = format!("{name}.qld");
+        let mut gnu_args = vec!["-EB"];
+        gnu_args.extend_from_slice(extra);
+        gnu_args.extend_from_slice(&common);
+        gnu_args.extend_from_slice(&["-o", &gnu_out]);
+        run_ok(dir.as_path(), &linker, &gnu_args);
+        let mut our_args = vec!["-m", "armelfb_linux_eabi", "--threads=2"];
+        our_args.extend_from_slice(extra);
+        our_args.extend_from_slice(&common);
+        our_args.extend_from_slice(&["-o", &our_out]);
+        run_ok(dir.as_path(), qld, &our_args);
+        for section in [".text", ".data"] {
+            let gnu = section_bytes(tools, &dir, &gnu_out, section);
+            let ours = section_bytes(tools, &dir, &our_out, section);
+            assert!(!gnu.is_empty());
+            assert_eq!(
+                ours, gnu,
+                "{name} {section}\nqld {ours:02x?}\ngnu {gnu:02x?}"
+            );
+        }
+        for file in [&gnu_out, &our_out] {
+            let image = Image::load(tools, &dir, file);
+            assert!(image.big, "{file}");
+            assert_eq!(image.big_code, !be8, "{file}");
+        }
+    }
+    // BE8 is a big-endian layout: GNU ld reports "BE8 images only valid
+    // in big-endian mode" for little-endian objects (and still exits
+    // with success); qld refuses the link.
+    let args = ["--be8", "-e", "_start", "le.o", "-o", "le.out"];
+    let complaint = run(dir.as_path(), &linker, &args);
+    let complaint = String::from_utf8_lossy(&complaint.stderr);
+    assert!(complaint.contains("big-endian"), "{complaint}");
+    let refused = run(dir.as_path(), qld, &args);
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("big-endian"), "{message}");
+}
+
+/// A relocatable link of big-endian objects keeps their byte order, with
+/// the addends `-r` adjusts still where a final link reads them: linking
+/// qld's `-r` output gives what linking the objects themselves gives.
+fn relocatable_output_links_the_same_in() {
+    let tools = require!();
+    let dir = scratch("relocatable");
+    compile(tools, &dir, "main.c", MAIN_C, "main.o", &["-mthumb"]);
+    compile(tools, &dir, "arm.c", ARM_C, "arm.o", &["-marm"]);
+    compile(tools, &dir, "thumb.c", THUMB_C, "thumb.o", &["-mthumb"]);
+    run_ok(
+        dir.as_path(),
+        Path::new(env!("CARGO_BIN_EXE_qld")),
+        &["-r", "main.o", "arm.o", "thumb.o", "-o", "all.o"],
+    );
+    let be8: &[&str] = if byte_order() == ByteOrder::Be8 {
+        &["--be8"]
+    } else {
+        &[]
+    };
+    for (inputs, output) in [
+        (&["main.o", "arm.o", "thumb.o"][..], "separate.lld"),
+        (&["all.o"][..], "combined.lld"),
+    ] {
+        let mut args = vec![
+            "--threads=2",
+            "-static",
+            "-e",
+            "_start",
+            "far.o",
+            "fardef.o",
+        ];
+        args.extend_from_slice(be8);
+        args.extend_from_slice(inputs);
+        args.extend_from_slice(&["-o", output]);
+        if !dir.join("far.o").exists() {
+            compile(tools, &dir, "far.s", FAR_S, "far.o", &[]);
+            compile(tools, &dir, "fardef.s", FARDEF_S, "fardef.o", &[]);
+        }
+        run_ok(dir.as_path(), &tools.lld, &args);
+    }
+    assert_same(tools, &dir, "separate.lld", "combined.lld");
+}
+
 const LIB_C: &str = r#"
 __thread int lib_tls = 1;
 static __thread int lib_tls_local = 2;
@@ -1548,8 +1833,7 @@ void _start(void) {
 }
 "#;
 
-#[test]
-fn dynamic_links_match_lld() {
+fn dynamic_links_match_lld_in() {
     let tools = require!();
     let dir = scratch("dynamic");
     compile(tools, &dir, "lib.c", LIB_C, "lib.o", &["-fPIC", "-mthumb"]);
@@ -1608,8 +1892,7 @@ int use_ld(int i) { return ld_var[i] + sink(ld_var[0]); }
 int use_gd(void) { return gd_var; }
 "#;
 
-#[test]
-fn tls_models_match_lld() {
+fn tls_models_match_lld_in() {
     let tools = require!();
     let dir = scratch("tls");
     compile(tools, &dir, "tls.c", TLS_C, "tls-pic.o", &["-fPIC"]);
@@ -1700,8 +1983,7 @@ _start:
 	.size four, .-four
 "#;
 
-#[test]
-fn exception_tables_match_lld() {
+fn exception_tables_match_lld_in() {
     let tools = require!();
     let dir = scratch("exceptions");
     compile(tools, &dir, "throw.cpp", THROW_CPP, "throw.o", &["-fPIC"]);
@@ -1747,8 +2029,7 @@ void _start(void) {
 }
 "#;
 
-#[test]
-fn ifunc_links_match_lld() {
+fn ifunc_links_match_lld_in() {
     let tools = require!();
     let dir = scratch("ifunc");
     compile(tools, &dir, "ifunc.c", IFUNC_C, "ifunc.o", &[]);
@@ -1813,8 +2094,7 @@ data:
 	.word 0
 "#;
 
-#[test]
-fn absolute_addressing_matches_lld() {
+fn absolute_addressing_matches_lld_in() {
     let tools = require!();
     let dir = scratch("absolute");
     compile(tools, &dir, "absolute.s", ABSOLUTE_S, "absolute.o", &[]);
@@ -1900,8 +2180,7 @@ data_relocs:
 	.set tiny_value, 0x12
 "#;
 
-#[test]
-fn every_relocation_kind_matches_lld() {
+fn every_relocation_kind_matches_lld_in() {
     let tools = require!();
     let dir = scratch("relocs");
     compile(tools, &dir, "relocs.s", RELOCS_S, "relocs.o", &[]);
@@ -1997,8 +2276,7 @@ fn build_attributes_are_merged() {
     assert!(header.contains("0x5000400"), "{header}");
 }
 
-#[test]
-fn gc_sections_matches_lld() {
+fn gc_sections_matches_lld_in() {
     let tools = require!();
     let dir = scratch("gc");
     compile(
@@ -2044,4 +2322,18 @@ fn gc_sections_matches_lld() {
         ],
     );
     assert_same(tools, &dir, &lld, &ours);
+}
+
+byte_order_tests! {
+    interworking_and_thunks_match_lld => interworking_and_thunks_match_lld_in,
+    mapping_symbols_mark_linker_generated_code => mapping_symbols_mark_linker_generated_code_in,
+    thunk_pools_are_spread_through_a_large_text => thunk_pools_are_spread_through_a_large_text_in,
+    dynamic_links_match_lld => dynamic_links_match_lld_in,
+    tls_models_match_lld => tls_models_match_lld_in,
+    exception_tables_match_lld => exception_tables_match_lld_in,
+    ifunc_links_match_lld => ifunc_links_match_lld_in,
+    absolute_addressing_matches_lld => absolute_addressing_matches_lld_in,
+    every_relocation_kind_matches_lld => every_relocation_kind_matches_lld_in,
+    gc_sections_matches_lld => gc_sections_matches_lld_in,
+    relocatable_output_links_the_same => relocatable_output_links_the_same_in,
 }

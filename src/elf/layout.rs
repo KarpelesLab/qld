@@ -963,7 +963,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             .any(|s| s.sh_type == SHT_RISCV_ATTRIBUTES);
     // s390x `--s390-pgste`: an empty `PT_S390_PGSTE` segment.
     let has_pgste = input.synth.arch == Arch::S390x && input.options.s390_pgste;
-    let has_exidx = input.synth.arch == Arch::Arm
+    let has_exidx = input.synth.arch.is_arm()
         && out_sections
             .iter()
             .any(|s| s.sh_type == super::arch::arm::SHT_ARM_EXIDX);
@@ -1499,7 +1499,7 @@ pub(crate) fn arm_mapping_symbols<F: crate::elf::read::ElfFormat>(
     addressed: bool,
 ) -> Vec<super::arch::arm::mapping::Mapping> {
     let arch = input.synth.arch;
-    if !matches!(arch, Arch::Arm | Arch::AArch64)
+    if !(arch.is_arm() || matches!(arch, Arch::AArch64))
         || input.trailers.symtab == 0
         || input.options.discard == DiscardMode::All
     {
@@ -1869,7 +1869,7 @@ pub(crate) fn set_links(sections: &mut [OutSection<'_>], synth: &Synth) {
                 }
                 // Arm PLT entries are 12 bytes, which is not the 16 the
                 // other architectures use; lld leaves the entry size out.
-                Synthetic::Plt if synth.arch == super::arch::Arch::Arm => section.entsize = 0,
+                Synthetic::Plt if synth.arch.is_arm() => section.entsize = 0,
                 Synthetic::Plt | Synthetic::PltSec => section.entsize = 16,
                 Synthetic::PltGot => section.entsize = if synth.ibt { 16 } else { 8 },
                 _ => {}
@@ -1878,7 +1878,7 @@ pub(crate) fn set_links(sections: &mut [OutSection<'_>], synth: &Synth) {
     }
     // Arm: `.ARM.exidx` keeps `SHF_LINK_ORDER` and points at the code it
     // describes, as GNU ld writes it.
-    if synth.arch == super::arch::Arch::Arm {
+    if synth.arch.is_arm() {
         let text = sections
             .iter()
             .position(|s| s.flags & SHF_EXECINSTR != 0)
@@ -1997,7 +1997,7 @@ pub(crate) fn member_size<F: crate::elf::read::ElfFormat>(
                     section.header.sh_addralign,
                 ));
             }
-            if input.synth.arch == Arch::Arm {
+            if input.synth.arch.is_arm() {
                 return Ok(super::arch::arm::apply::member_size(
                     input.synth.arm.as_deref(),
                     id,

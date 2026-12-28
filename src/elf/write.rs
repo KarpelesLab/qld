@@ -605,7 +605,12 @@ fn write_headers_as<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [
         e_entry: input.entry,
         e_phoff: phoff,
         e_shoff: layout.shoff,
-        e_flags: input.context.arch.output_flags(input.addresses.refs.files),
+        e_flags: input.context.arch.output_flags(input.addresses.refs.files)
+            | if input.context.arch.is_arm() {
+                arch::arm::be8::output_flags::<F>(input.options)
+            } else {
+                0
+            },
         e_ehsize: 0,
         e_phentsize: 0,
         e_shentsize: 0,
@@ -746,7 +751,18 @@ fn write_synthetic_as<F: ElfFormat>(
         }
         Synthetic::Got => write_got::<F>(input, out),
         Synthetic::GotPlt => write_got_plt::<F>(input, out),
-        Synthetic::Plt => write_plt(input, out)?,
+        Synthetic::Plt => {
+            write_plt(input, out)?;
+            // Arm's PLT is written little-endian; a big-endian output
+            // needs its data, and without `--be8` its code, turned.
+            if input.context.arch.is_arm() {
+                arch::arm::be8::finish_plt::<F>(
+                    out,
+                    input.addresses.synth.dynamic(),
+                    input.options,
+                );
+            }
+        }
         Synthetic::PltSec => {
             let arch = synth.arch;
             let (base, ..) = addresses
@@ -1699,7 +1715,7 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
     }
     // Arm branches interwork and go through thunks, and its exception
     // index and attributes are rebuilt.
-    if input.context.arch == Arch::Arm {
+    if input.context.arch.is_arm() {
         let section = super::arch::arm::apply::SectionWrite {
             id,
             file: file_index,

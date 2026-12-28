@@ -35,7 +35,7 @@ use crate::error::{Error, Result};
 use crate::ids::SectionId;
 use crate::symbols::SymbolFlags;
 
-use super::super::{ApplyError, Arch, GotKind, Kind, Width};
+use super::super::{ApplyError, GotKind, Kind, Width};
 use super::{Branch, SHT_ARM_ATTRIBUTES, SHT_ARM_EXIDX};
 
 /// One input section being written.
@@ -61,6 +61,31 @@ pub struct SectionWrite<'s> {
 /// Relocation section parse errors; relocation problems are reported to
 /// the diagnostic sink instead.
 pub fn write_section<F: crate::elf::read::ElfFormat>(
+    input: &WriteInput<'_, '_, '_, F>,
+    section: SectionWrite<'_>,
+    out: &mut [u8],
+) -> Result<()> {
+    let (file, index) = (section.file, section.index);
+    let replaced = is_replaced(section.section.header.sh_type);
+    relocate_section(input, section, out)?;
+    // BE8: the section was linked big-endian, as its object has it; its
+    // code becomes little-endian now that every field is patched.
+    if !replaced
+        && let Some(code) = input
+            .addresses
+            .synth
+            .arm
+            .as_deref()
+            .and_then(|arm| arm.code.as_ref())
+    {
+        code.swap_section(file, index, out);
+    }
+    Ok(())
+}
+
+/// Copies one Arm input section into `out` and applies its relocations,
+/// in the byte order of its object.
+fn relocate_section<F: crate::elf::read::ElfFormat>(
     input: &WriteInput<'_, '_, '_, F>,
     section: SectionWrite<'_>,
     out: &mut [u8],
@@ -130,7 +155,8 @@ pub fn write_section<F: crate::elf::read::ElfFormat>(
         alloc,
         tombstone,
     };
-    super::super::for_each_relocation!(Arch::Arm, relocations, writer.section.data, |rel| {
+    let arch = input.context.arch;
+    super::super::for_each_relocation!(arch, relocations, writer.section.data, |rel| {
         writer.relocate(&rel, out);
     });
     Ok(())
@@ -210,7 +236,8 @@ fn relocate_exidx<F: crate::elf::read::ElfFormat>(
         return;
     };
     let data = object.elf.section_data(&section.header).unwrap_or_default();
-    super::super::for_each_relocation!(Arch::Arm, relocations, data, |rel| {
+    let arch = input.context.arch;
+    super::super::for_each_relocation!(arch, relocations, data, |rel| {
         if rel.r_type != super::R_ARM_PREL31 {
             continue;
         }
@@ -224,7 +251,12 @@ fn relocate_exidx<F: crate::elf::read::ElfFormat>(
         let value = s
             .wrapping_add_signed(a)
             .wrapping_sub(place.wrapping_add(rel.offset));
-        let _ = super::super::write_value(dest, at as u64, Width::Arm(Field::Prel31), value);
+        let _ = super::super::write_value_as::<F::Endian>(
+            dest,
+            at as u64,
+            Width::Arm(Field::Prel31),
+            value,
+        );
     });
 }
 
@@ -259,7 +291,7 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
     }
 
     fn report_apply(&self, rel: &Relocation, error: ApplyError) {
-        let type_name = Arch::Arm.reloc_label(rel.r_type);
+        let type_name = self.input.context.arch.reloc_label(rel.r_type);
         let name = write::symbol_name(&self.addresses().refs, self.section.file, rel.symbol);
         let message = match error {
             ApplyError::Overflow => {
@@ -276,7 +308,8 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
     }
 
     fn put(&self, out: &mut [u8], rel: &Relocation, width: Width, value: u64) {
-        if let Err(error) = super::super::write_value(out, rel.offset, width, value) {
+        if let Err(error) = super::super::write_value_as::<F::Endian>(out, rel.offset, width, value)
+        {
             self.report_apply(rel, error);
         }
     }
@@ -366,7 +399,7 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             return;
         }
         let tls = addresses.layout.tls.unwrap_or_default();
-        let tp = tls.tp(Arch::Arm);
+        let tp = tls.tp(context.arch);
         let slot = |kind: GotKind| addresses.got_entry_address(owner, kind);
         let place_for_field = match class.width {
             Width::Arm(field) if field.from_aligned_place() => place & !3,
@@ -435,7 +468,8 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             return;
         };
         let at = usize::try_from(rel.offset).unwrap_or(usize::MAX);
-        let Some(insn) = field.read(out, at) else {
+        let order = super::order_of::<F>();
+        let Some(insn) = field.read_as(out, at, order) else {
             self.report_apply(rel, ApplyError::OutOfBounds);
             return;
         };
@@ -447,7 +481,7 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             } else {
                 (insn & 0xf000_0000) | insn::NOP
             };
-            if field.write(out, at, nop).is_none() {
+            if field.write_as(out, at, nop, order).is_none() {
                 self.report_apply(rel, ApplyError::OutOfBounds);
             }
             return;
@@ -493,7 +527,7 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             (false, true) => {
                 match insn::arm_blx(i64::from(destination.wrapping_sub(source) as u32 as i32)) {
                     Ok(word) => {
-                        if field.write(out, at, word).is_none() {
+                        if field.write_as(out, at, word, order).is_none() {
                             self.report_apply(rel, ApplyError::OutOfBounds);
                         }
                         return;
@@ -522,7 +556,7 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
         let value = i64::from(value as u32 as i32);
         match field.encode(insn, value) {
             Ok(word) => {
-                if field.write(out, at, word).is_none() {
+                if field.write_as(out, at, word, order).is_none() {
                     self.report_apply(rel, ApplyError::OutOfBounds);
                 }
             }
@@ -533,7 +567,11 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
     /// The address of the thunk `branch` goes through.
     fn thunk_address(&self, branch: &Branch) -> Option<u64> {
         let layout = self.addresses().layout;
-        let key = super::thunks::key_of(branch, self.input.context.mode.pic)?;
+        let key = super::thunks::key_of(
+            branch,
+            self.input.context.mode.pic,
+            super::be8::code_order::<F>(self.input.options),
+        )?;
         let shndx = layout
             .section_shndx
             .get(self.section.id.index())

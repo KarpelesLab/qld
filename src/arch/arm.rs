@@ -137,23 +137,36 @@ impl Field {
         )
     }
 
-    /// Reads the field's instruction at `at` in `data` (a 32-bit Thumb
-    /// instruction as [`read_thumb32`] does).
+    /// Reads the field's little-endian instruction at `at` in `data` (a
+    /// 32-bit Thumb instruction as [`read_thumb32`] does).
     #[must_use]
     pub fn read(self, data: &[u8], at: usize) -> Option<u32> {
-        match self.bytes() {
-            2 => read16(data, at).map(u32::from),
-            _ if self.is_thumb32() => read_thumb32(data, at),
-            _ => read32(data, at),
-        }
+        self.read_as(data, at, Order::Little)
     }
 
     /// Writes `insn` back as [`Field::read`] read it.
     pub fn write(self, data: &mut [u8], at: usize, insn: u32) -> Option<()> {
+        self.write_as(data, at, insn, Order::Little)
+    }
+
+    /// Reads the field's instruction at `at` in `data`, stored in byte
+    /// order `order` (a 32-bit Thumb instruction is two halfwords in that
+    /// order, the first at the lower address either way).
+    #[must_use]
+    pub fn read_as(self, data: &[u8], at: usize, order: Order) -> Option<u32> {
         match self.bytes() {
-            2 => write16(data, at, insn as u16),
-            _ if self.is_thumb32() => write_thumb32(data, at, insn),
-            _ => write32(data, at, insn),
+            2 => order.read16(data, at).map(u32::from),
+            _ if self.is_thumb32() => order.read_thumb32(data, at),
+            _ => order.read32(data, at),
+        }
+    }
+
+    /// Writes `insn` back as [`Field::read_as`] read it.
+    pub fn write_as(self, data: &mut [u8], at: usize, insn: u32, order: Order) -> Option<()> {
+        match self.bytes() {
+            2 => order.write16(data, at, insn as u16),
+            _ if self.is_thumb32() => order.write_thumb32(data, at, insn),
+            _ => order.write32(data, at, insn),
         }
     }
 
@@ -472,6 +485,165 @@ pub fn is_thumb_blx(insn: u32) -> bool {
 #[must_use]
 pub fn thumb_set_blx(insn: u32, blx: bool) -> u32 {
     if blx { insn & !0x1000 } else { insn | 0x1000 }
+}
+
+/// The byte order instructions and data are stored in.
+///
+/// Arm objects are little-endian or big-endian throughout: a big-endian
+/// object holds its A32 words and Thumb halfwords most significant byte
+/// first, like its data. A BE8 output (`--be8`) is linked that way and
+/// has its code swapped to little-endian at the end ([`swap_code`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Order {
+    /// Least significant byte first.
+    #[default]
+    Little,
+    /// Most significant byte first.
+    Big,
+}
+
+impl Order {
+    /// The byte order for a big-endian object when `big`.
+    #[must_use]
+    pub fn new(big: bool) -> Self {
+        if big { Self::Big } else { Self::Little }
+    }
+
+    /// Decodes a 32-bit word.
+    #[must_use]
+    pub fn word(self, bytes: [u8; 4]) -> u32 {
+        match self {
+            Self::Little => u32::from_le_bytes(bytes),
+            Self::Big => u32::from_be_bytes(bytes),
+        }
+    }
+
+    /// Encodes a 32-bit word.
+    #[must_use]
+    pub fn put_word(self, word: u32) -> [u8; 4] {
+        match self {
+            Self::Little => word.to_le_bytes(),
+            Self::Big => word.to_be_bytes(),
+        }
+    }
+
+    /// Reads a 16-bit halfword.
+    #[must_use]
+    pub fn read16(self, data: &[u8], at: usize) -> Option<u16> {
+        let half = read16(data, at)?;
+        Some(match self {
+            Self::Little => half,
+            Self::Big => half.swap_bytes(),
+        })
+    }
+
+    /// Writes a 16-bit halfword.
+    pub fn write16(self, data: &mut [u8], at: usize, half: u16) -> Option<()> {
+        match self {
+            Self::Little => write16(data, at, half),
+            Self::Big => write16(data, at, half.swap_bytes()),
+        }
+    }
+
+    /// Reads a 32-bit word (an A32 instruction or data).
+    #[must_use]
+    pub fn read32(self, data: &[u8], at: usize) -> Option<u32> {
+        let word = read32(data, at)?;
+        Some(match self {
+            Self::Little => word,
+            Self::Big => word.swap_bytes(),
+        })
+    }
+
+    /// Writes a 32-bit word.
+    pub fn write32(self, data: &mut [u8], at: usize, word: u32) -> Option<()> {
+        match self {
+            Self::Little => write32(data, at, word),
+            Self::Big => write32(data, at, word.swap_bytes()),
+        }
+    }
+
+    /// Reads a 32-bit Thumb instruction: the first halfword in the upper
+    /// half.
+    #[must_use]
+    pub fn read_thumb32(self, data: &[u8], at: usize) -> Option<u32> {
+        let hi = self.read16(data, at)?;
+        let lo = self.read16(data, at.checked_add(2)?)?;
+        Some((u32::from(hi) << 16) | u32::from(lo))
+    }
+
+    /// Writes a 32-bit Thumb instruction as [`Order::read_thumb32`] reads
+    /// it.
+    pub fn write_thumb32(self, data: &mut [u8], at: usize, insn: u32) -> Option<()> {
+        let second = at.checked_add(2)?;
+        if data.len() < second.checked_add(2)? {
+            return None;
+        }
+        self.write16(data, at, (insn >> 16) as u16)?;
+        self.write16(data, second, insn as u16)
+    }
+}
+
+/// What a run of bytes in a code section holds, as its mapping symbol
+/// says: `$a`, `$t` or `$d`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Content {
+    /// A32 instructions: 4-byte words.
+    Arm,
+    /// Thumb instructions: 2-byte halfwords.
+    Thumb,
+    /// Data, which keeps the output's byte order.
+    Data,
+}
+
+impl Content {
+    /// The content mapping symbol `name` starts (`$a`, `$t`, `$d`, or one
+    /// of them followed by `.` and anything), if it is one.
+    #[must_use]
+    pub fn of_mapping_symbol(name: &[u8]) -> Option<Self> {
+        let content = match name.get(..2)? {
+            b"$a" => Self::Arm,
+            b"$t" => Self::Thumb,
+            b"$d" => Self::Data,
+            _ => return None,
+        };
+        matches!(name.get(2), None | Some(b'.')).then_some(content)
+    }
+}
+
+/// Reverses the byte order of the instructions in `out`, a section or a
+/// piece of one, leaving data alone: `marks` are its mapping symbols as
+/// `(offset, content)`, sorted by offset, each one covering the bytes up
+/// to the next (the last up to the end). Bytes before the first mark are
+/// data, as in GNU ld. A trailing piece shorter than an instruction is
+/// left as it is.
+///
+/// This is what turns big-endian code into BE8's little-endian code, and
+/// little-endian linker-generated code into big-endian.
+pub fn swap_code(out: &mut [u8], marks: impl IntoIterator<Item = (u64, Content)>) {
+    let len = out.len();
+    let clamp = |offset: u64| usize::try_from(offset).map_or(len, |o| o.min(len));
+    let mut marks = marks.into_iter().peekable();
+    while let Some((start, content)) = marks.next() {
+        let start = clamp(start);
+        let end = marks.peek().map_or(len, |&(next, _)| clamp(next));
+        let Some(run) = out.get_mut(start..end.max(start)) else {
+            continue;
+        };
+        match content {
+            Content::Arm => run
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .for_each(|w| w.reverse()),
+            Content::Thumb => run
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .for_each(|h| h.reverse()),
+            Content::Data => {}
+        }
+    }
 }
 
 /// Reads a 16-bit halfword.
@@ -798,6 +970,61 @@ mod tests {
         assert_eq!(
             Field::LdrsGroup { group: 0 }.encode(0xe1df_80b0, 0x1ab),
             Err(Overflow)
+        );
+    }
+
+    #[test]
+    fn big_endian_instructions_round_trip() {
+        let mut data = [0u8; 8];
+        Order::Big.write32(&mut data, 0, 0xe12f_ff1e).unwrap();
+        assert_eq!(data[..4], [0xe1, 0x2f, 0xff, 0x1e]);
+        assert_eq!(Order::Big.read32(&data, 0), Some(0xe12f_ff1e));
+        // A 32-bit Thumb instruction is two big-endian halfwords, the
+        // first one first.
+        Field::ThumbBranch24
+            .write_as(&mut data, 4, 0xf000_e818, Order::Big)
+            .unwrap();
+        assert_eq!(data[4..], [0xf0, 0x00, 0xe8, 0x18]);
+        assert_eq!(
+            Field::ThumbBranch24.read_as(&data, 4, Order::Big),
+            Some(0xf000_e818)
+        );
+        assert_eq!(Field::ThumbBranch24.read(&data, 4), Some(0x00f0_18e8));
+        assert_eq!(Order::Big.read16(&data, 7), None);
+        assert_eq!(Order::Big.write_thumb32(&mut data, 6, 0), None);
+    }
+
+    #[test]
+    fn swap_code_follows_the_mapping_symbols() {
+        assert_eq!(Content::of_mapping_symbol(b"$a"), Some(Content::Arm));
+        assert_eq!(Content::of_mapping_symbol(b"$t.12"), Some(Content::Thumb));
+        assert_eq!(
+            Content::of_mapping_symbol(b"$d.realdata"),
+            Some(Content::Data)
+        );
+        assert_eq!(Content::of_mapping_symbol(b"$ab"), None);
+        assert_eq!(Content::of_mapping_symbol(b"$x"), None);
+        assert_eq!(Content::of_mapping_symbol(b"$"), None);
+        let mut out: Vec<u8> = (0u8..19).collect();
+        swap_code(
+            &mut out,
+            [
+                (2, Content::Arm),
+                (10, Content::Data),
+                (12, Content::Thumb),
+                (16, Content::Arm),
+                (400, Content::Thumb),
+            ],
+        );
+        assert_eq!(
+            out,
+            [
+                0, 1, // before the first mark: data
+                5, 4, 3, 2, 9, 8, 7, 6, // $a
+                10, 11, // $d
+                13, 12, 15, 14, // $t
+                16, 17, 18, // $a, too short for a word
+            ]
         );
     }
 

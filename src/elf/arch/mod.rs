@@ -75,6 +75,11 @@ pub enum Arch {
     RiscV32,
     /// 32-bit Arm (ARMv7-A, little-endian, EABI).
     Arm,
+    /// 32-bit Arm, big-endian (`armelfb_linux_eabi`): the same backend
+    /// ([`arm`]) with instructions and data read and written most
+    /// significant byte first; `--be8` turns the code little-endian at the
+    /// end ([`arm::be8`]).
+    ArmBe,
     /// Motorola 68000 (ELF32 big-endian), for AmigaOS Hunk output
     /// ([`crate::hunk`]).
     M68k,
@@ -503,10 +508,10 @@ impl Arch {
             Architecture::LoongArch64 => Some(Self::LoongArch64),
             Architecture::X86 => Some(Self::I386),
             Architecture::X86_64X32 => Some(Self::X32),
-            // Only little-endian Arm: BE8 output is not implemented.
-            Architecture::Arm if target.endian == crate::target::Endianness::Little => {
-                Some(Self::Arm)
-            }
+            Architecture::Arm => Some(match target.endian {
+                crate::target::Endianness::Little => Self::Arm,
+                crate::target::Endianness::Big => Self::ArmBe,
+            }),
             Architecture::PowerPc64 => Some(match target.endian {
                 crate::target::Endianness::Little => Self::Ppc64,
                 crate::target::Endianness::Big => Self::Ppc64Be,
@@ -560,6 +565,7 @@ impl Arch {
             // An ELF32 x86-64 object is x32.
             Self::X86_64 if word_size == 4 => Self::X32,
             Self::Ppc64 if kind.endianness() == crate::target::Endianness::Big => Self::Ppc64Be,
+            Self::Arm if kind.endianness() == crate::target::Endianness::Big => Self::ArmBe,
             _ => self,
         }
     }
@@ -570,6 +576,14 @@ impl Arch {
     #[inline]
     pub fn is_riscv(self) -> bool {
         matches!(self, Self::RiscV64 | Self::RiscV32)
+    }
+
+    /// Whether this is 32-bit Arm, of either byte order: both share one
+    /// backend ([`arm`]).
+    #[must_use]
+    #[inline]
+    pub fn is_arm(self) -> bool {
+        matches!(self, Self::Arm | Self::ArmBe)
     }
 
     /// Why object `file` cannot be linked with the others, if it cannot
@@ -648,7 +662,7 @@ impl Arch {
             Self::I386 | Self::X32 | Self::RiscV32 | Self::Arm => {
                 crate::elf::read::ElfKind::Elf32Le
             }
-            Self::M68k => crate::elf::read::ElfKind::Elf32Be,
+            Self::ArmBe | Self::M68k => crate::elf::read::ElfKind::Elf32Be,
             Self::S390x | Self::Ppc64Be => crate::elf::read::ElfKind::Elf64Be,
             Self::X86_64 | Self::AArch64 | Self::RiscV64 | Self::LoongArch64 | Self::Ppc64 => {
                 crate::elf::read::ElfKind::Elf64Le
@@ -664,7 +678,8 @@ impl Arch {
     pub fn implicit_addend(self, r_type: u32, data: &[u8], offset: u64) -> i64 {
         match self {
             Self::I386 => i386::implicit_addend(r_type, data, offset),
-            Self::Arm => arm::implicit_addend(r_type, data, offset),
+            Self::Arm => arm::implicit_addend(r_type, data, offset, arm::Order::Little),
+            Self::ArmBe => arm::implicit_addend(r_type, data, offset, arm::Order::Big),
             _ => 0,
         }
     }
@@ -673,7 +688,7 @@ impl Arch {
     /// the words they relocate (i386), rather than `SHT_RELA`.
     #[must_use]
     pub fn uses_rel(self) -> bool {
-        matches!(self, Self::I386 | Self::Arm)
+        matches!(self, Self::I386 | Self::Arm | Self::ArmBe)
     }
 
     /// Whether a field of `width` holds a whole address, so a dynamic
@@ -682,7 +697,7 @@ impl Arch {
     #[inline]
     pub fn is_word(self, width: Width) -> bool {
         match self {
-            Self::I386 | Self::Arm | Self::M68k => {
+            Self::I386 | Self::Arm | Self::ArmBe | Self::M68k => {
                 matches!(width, Width::Any32 | Width::U32 | Width::I32)
             }
             // `R_X86_64_32`, GNU ld's pointer relocation for x32.
@@ -720,7 +735,7 @@ impl Arch {
     pub fn machine(self) -> u16 {
         match self {
             Self::I386 => crate::elf::read::consts::EM_386,
-            Self::Arm => crate::elf::read::consts::EM_ARM,
+            Self::Arm | Self::ArmBe => crate::elf::read::consts::EM_ARM,
             Self::M68k => crate::elf::read::consts::EM_68K,
             Self::X86_64 | Self::X32 => EM_X86_64,
             Self::AArch64 => EM_AARCH64,
@@ -737,6 +752,7 @@ impl Arch {
         match self {
             Self::I386 => "elf_i386",
             Self::Arm => "armelf_linux_eabi",
+            Self::ArmBe => "armelfb_linux_eabi",
             Self::M68k => "m68kelf",
             Self::X86_64 => "elf_x86_64",
             Self::X32 => "elf32_x86_64",
@@ -756,7 +772,7 @@ impl Arch {
         match self {
             Self::LoongArch64 => loongarch::reloc_name(r_type),
             Self::S390x => s390x::reloc_name(r_type),
-            Self::Arm => arm::reloc_name(r_type),
+            Self::Arm | Self::ArmBe => arm::reloc_name(r_type),
             Self::M68k => m68k::reloc_name(r_type),
             _ => reloc_name(self.machine(), r_type),
         }
@@ -787,7 +803,8 @@ impl Arch {
             | Self::X32
             | Self::RiscV64
             | Self::RiscV32
-            | Self::Arm => 0x1000,
+            | Self::Arm
+            | Self::ArmBe => 0x1000,
             // GNU ld's `m68kelf` (binutils `MAXPAGESIZE`).
             Self::M68k => 0x2000,
             Self::AArch64 | Self::Ppc64 | Self::Ppc64Be => 0x1_0000,
@@ -803,7 +820,7 @@ impl Arch {
         match self {
             Self::I386 => 0x0804_8000,
             Self::X86_64 | Self::X32 | Self::AArch64 => super::layout::DEFAULT_BASE,
-            Self::RiscV64 | Self::RiscV32 | Self::Arm => 0x1_0000,
+            Self::RiscV64 | Self::RiscV32 | Self::Arm | Self::ArmBe => 0x1_0000,
             Self::LoongArch64 => 0x1_2000_0000,
             // The first 256 MiB segment boundary.
             Self::Ppc64 | Self::Ppc64Be => 0x1000_0000,
@@ -820,7 +837,7 @@ impl Arch {
     #[must_use]
     pub fn got_plt_reserved(self) -> u64 {
         match self {
-            Self::I386 | Self::S390x | Self::Arm | Self::M68k => 3,
+            Self::I386 | Self::S390x | Self::Arm | Self::ArmBe | Self::M68k => 3,
             Self::X86_64 | Self::X32 | Self::AArch64 => 3,
             Self::RiscV64 | Self::RiscV32 | Self::LoongArch64 | Self::Ppc64 | Self::Ppc64Be => 2,
         }
@@ -840,7 +857,7 @@ impl Arch {
         if self == Self::Ppc64Be {
             return ppc64_elfv1::ABI_VERSION;
         }
-        if self == Self::Arm {
+        if self.is_arm() {
             return arm::output_flags(arm::attributes::hard_float(files));
         }
         if self.is_riscv() {
@@ -906,7 +923,7 @@ impl Arch {
     #[must_use]
     pub fn page_delta(self, target: u64, place: u64, r_type: u32) -> u64 {
         match self {
-            Self::I386 | Self::S390x | Self::Arm | Self::M68k => {
+            Self::I386 | Self::S390x | Self::Arm | Self::ArmBe | Self::M68k => {
                 crate::arch::aarch64::page(target).wrapping_sub(crate::arch::aarch64::page(place))
             }
             Self::LoongArch64 => loongarch::page_delta(target, place, r_type),
@@ -938,7 +955,9 @@ impl Arch {
         place: u64,
     ) -> Result<(), ApplyError> {
         match self {
-            Self::I386 | Self::S390x | Self::Arm | Self::M68k => Err(ApplyError::BadInstruction),
+            Self::I386 | Self::S390x | Self::Arm | Self::ArmBe | Self::M68k => {
+                Err(ApplyError::BadInstruction)
+            }
             Self::LoongArch64 => loongarch::relax(out, offset, r_type, target, place),
             Self::X86_64
             | Self::X32
@@ -976,10 +995,15 @@ impl Arch {
     ///
     /// # Errors
     ///
-    /// [`crate::error::Error::Unimplemented`]; nothing is rejected here at
-    /// the moment.
+    /// [`crate::error::Error::Option`] for `--be8` in a little-endian Arm
+    /// link, which GNU ld refuses too ("BE8 images only valid in
+    /// big-endian mode").
     pub fn check_options(self, options: &LinkOptions) -> crate::error::Result<()> {
-        let _ = options;
+        if options.be8 && self == Self::Arm {
+            return Err(crate::error::Error::Option(
+                "--be8: BE8 images are only valid in big-endian mode".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -989,7 +1013,12 @@ impl Arch {
     pub fn needs_thunks(self) -> bool {
         matches!(
             self,
-            Self::AArch64 | Self::Ppc64 | Self::Ppc64Be | Self::Arm | Self::LoongArch64
+            Self::AArch64
+                | Self::Ppc64
+                | Self::Ppc64Be
+                | Self::Arm
+                | Self::ArmBe
+                | Self::LoongArch64
         )
     }
 
@@ -1004,7 +1033,7 @@ impl Arch {
             // `b`/`bl` reach ±128 MiB.
             Self::AArch64 => 64 << 20,
             // Thumb-2 `b.w`/`bl` reach ±16 MiB.
-            Self::Arm => 8 << 20,
+            Self::Arm | Self::ArmBe => 8 << 20,
             // `bl` reaches ±32 MiB.
             Self::Ppc64 => 16 << 20,
             // `b`/`bl` reach ±128 MiB.
@@ -1018,7 +1047,7 @@ impl Arch {
     pub fn thunk_size(self) -> u64 {
         match self {
             Self::Ppc64 | Self::Ppc64Be => crate::arch::ppc64::THUNK_SIZE,
-            Self::Arm => crate::arch::arm::THUNK_SIZE,
+            Self::Arm | Self::ArmBe => crate::arch::arm::THUNK_SIZE,
             Self::LoongArch64 => crate::arch::loongarch::THUNK_SIZE,
             _ => crate::arch::aarch64::THUNK_SIZE,
         }
@@ -1042,7 +1071,7 @@ impl Arch {
                 .map_err(|_| ApplyError::Overflow),
             Self::Ppc64Be => crate::arch::ppc64::write_thunk::<Big>(out, at, address, key)
                 .map_err(|_| ApplyError::Overflow),
-            Self::Arm => arm::write_thunk(out, at, address, key),
+            Self::Arm | Self::ArmBe => arm::write_thunk(out, at, address, key),
             Self::LoongArch64 => crate::arch::loongarch::write_thunk(out, at, address, key)
                 .map_err(|_| ApplyError::Overflow),
             _ => crate::arch::aarch64::write_thunk(out, at, address, key)
@@ -1057,7 +1086,7 @@ impl Arch {
         use crate::elf::read::consts::aarch64 as a64;
         match self {
             Self::I386 | Self::S390x | Self::M68k => false,
-            Self::Arm => arm::is_thunk_branch(r_type),
+            Self::Arm | Self::ArmBe => arm::is_thunk_branch(r_type),
             Self::X86_64 | Self::X32 | Self::RiscV64 | Self::RiscV32 => false,
             Self::LoongArch64 => loongarch::is_thunk_branch(r_type),
             Self::AArch64 => matches!(r_type, a64::R_AARCH64_CALL26 | a64::R_AARCH64_JUMP26),
@@ -1114,7 +1143,7 @@ impl Arch {
     #[must_use]
     pub fn branch_thunk(self, branch: Branch) -> Option<u64> {
         match self {
-            Self::I386 | Self::S390x | Self::Arm | Self::M68k => None,
+            Self::I386 | Self::S390x | Self::Arm | Self::ArmBe | Self::M68k => None,
             // Arm branches are planned by `arm::thunks`, which knows the
             // instruction set of both ends.
             Self::X86_64 | Self::X32 | Self::RiscV64 | Self::RiscV32 => None,
@@ -1159,7 +1188,7 @@ impl Arch {
     pub fn default_interpreter(self) -> &'static str {
         match self {
             Self::I386 => "/lib/ld-linux.so.2",
-            Self::Arm => arm::INTERPRETER,
+            Self::Arm | Self::ArmBe => arm::INTERPRETER,
             Self::X86_64 => "/lib64/ld-linux-x86-64.so.2",
             Self::X32 => "/libx32/ld-linux-x32.so.2",
             Self::AArch64 => "/lib/ld-linux-aarch64.so.1",
@@ -1187,6 +1216,7 @@ impl Arch {
                 | Self::Ppc64
                 | Self::Ppc64Be
                 | Self::Arm
+                | Self::ArmBe
         )
     }
 
@@ -1204,7 +1234,7 @@ impl Arch {
             | Self::Ppc64
             | Self::Ppc64Be => 0,
             Self::AArch64 => 16,
-            Self::Arm => 8,
+            Self::Arm | Self::ArmBe => 8,
         }
     }
 
@@ -1277,6 +1307,7 @@ impl Arch {
             | Self::LoongArch64
             | Self::S390x
             | Self::Arm
+            | Self::ArmBe
             | Self::M68k
             | Self::Ppc64Be => false,
             Self::Ppc64 => true,
@@ -1300,7 +1331,7 @@ impl Arch {
     pub fn uses_plt_got(self) -> bool {
         !matches!(
             self,
-            Self::Ppc64 | Self::Ppc64Be | Self::AArch64 | Self::S390x | Self::Arm
+            Self::Ppc64 | Self::Ppc64Be | Self::AArch64 | Self::S390x | Self::Arm | Self::ArmBe
         )
     }
 
@@ -1345,7 +1376,7 @@ impl Arch {
                 DynKind::DtpOff => m68k::R_68K_TLS_DTPREL32,
                 DynKind::TpOff => m68k::R_68K_TLS_TPREL32,
             },
-            Self::Arm => match kind {
+            Self::Arm | Self::ArmBe => match kind {
                 DynKind::Relative => arm::R_ARM_RELATIVE,
                 DynKind::Irelative => arm::R_ARM_IRELATIVE,
                 DynKind::JumpSlot => arm::R_ARM_JUMP_SLOT,
@@ -1461,7 +1492,7 @@ impl Arch {
         }
         match self {
             Self::I386 => r_type == crate::elf::read::consts::i386::R_386_PLT32,
-            Self::Arm => arm::is_branch(r_type),
+            Self::Arm | Self::ArmBe => arm::is_branch(r_type),
             // Static output only: `R_68K_PLT*` reach the symbol directly.
             Self::M68k => false,
             Self::X86_64 => false, // answered above
@@ -1496,7 +1527,7 @@ impl Arch {
     ) -> Result<Class, ClassifyError> {
         match self {
             Self::I386 => i386::classify(r_type, addend, data, offset, context),
-            Self::Arm => arm::classify(r_type, context),
+            Self::Arm | Self::ArmBe => arm::classify(r_type, context),
             Self::M68k => m68k::classify(r_type, context),
             Self::X86_64 => x86_64::classify(r_type, addend, data, offset, context),
             Self::X32 => x86_64::classify_x32(r_type, addend, data, offset, context),
@@ -1534,6 +1565,7 @@ impl Arch {
             | Self::Ppc64Be
             | Self::S390x
             | Self::Arm
+            | Self::ArmBe
             | Self::M68k => Err(ApplyError::BadInstruction),
         }
     }
@@ -1579,7 +1611,9 @@ impl Arch {
             Self::X32 => x86_64::relax_tls_x32(out, offset, kind, values),
             Self::AArch64 => aarch64::relax_tls(out, offset, kind, r_type, values),
             // RISC-V and Arm sections are written by their own writers.
-            Self::RiscV64 | Self::RiscV32 | Self::Arm => Err(ApplyError::BadInstruction),
+            Self::RiscV64 | Self::RiscV32 | Self::Arm | Self::ArmBe => {
+                Err(ApplyError::BadInstruction)
+            }
             // m68k TLS relaxation is not implemented (no PLT, no dynamic
             // output): `classify` only accepts local-exec accesses.
             Self::M68k => Err(ApplyError::BadInstruction),
@@ -1595,7 +1629,7 @@ impl Arch {
     pub fn plt_header_size(self, flags: PltFlags) -> u64 {
         match self {
             Self::I386 => 16,
-            Self::Arm => arm::PLT_HEADER_SIZE,
+            Self::Arm | Self::ArmBe => arm::PLT_HEADER_SIZE,
             Self::X86_64 | Self::X32 => 16,
             Self::AArch64 => {
                 let _ = flags;
@@ -1614,7 +1648,7 @@ impl Arch {
     pub fn plt_entry_size(self, flags: PltFlags) -> u64 {
         match self {
             Self::I386 => i386::PLT_ENTRY_SIZE,
-            Self::Arm => arm::PLT_ENTRY_SIZE,
+            Self::Arm | Self::ArmBe => arm::PLT_ENTRY_SIZE,
             Self::X86_64 | Self::X32 => 16,
             Self::AArch64 => aarch64::plt_entry_size(flags),
             Self::RiscV64 | Self::RiscV32 => riscv::PLT_ENTRY_SIZE,
@@ -1636,7 +1670,7 @@ impl Arch {
                     i386::PLT_GOT_ENTRY_SIZE
                 }
             }
-            Self::Arm => arm::PLT_ENTRY_SIZE,
+            Self::Arm | Self::ArmBe => arm::PLT_ENTRY_SIZE,
             Self::X86_64 | Self::X32 if flags.landing_pad => 16,
             Self::X86_64 | Self::X32 => 8,
             Self::AArch64 => aarch64::plt_entry_size(aarch64::plt_got_flags(flags)),
@@ -1654,7 +1688,7 @@ impl Arch {
     /// s390x and Arm `.plt` to 4.
     #[must_use]
     pub fn plt_align(self) -> u64 {
-        if matches!(self, Self::S390x | Self::Arm) {
+        if matches!(self, Self::S390x | Self::Arm | Self::ArmBe) {
             4
         } else {
             16
@@ -1667,7 +1701,7 @@ impl Arch {
     pub fn iplt_align(self) -> u64 {
         match self {
             Self::I386 => 8,
-            Self::S390x | Self::Arm => 4,
+            Self::S390x | Self::Arm | Self::ArmBe => 4,
             _ => 16,
         }
     }
@@ -1677,7 +1711,7 @@ impl Arch {
     pub fn iplt_entry_size(self, flags: PltFlags) -> u64 {
         match self {
             Self::I386 => i386::IPLT_ENTRY_SIZE,
-            Self::Arm => arm::PLT_ENTRY_SIZE,
+            Self::Arm | Self::ArmBe => arm::PLT_ENTRY_SIZE,
             Self::X86_64 | Self::X32 => 16,
             Self::AArch64 => aarch64::plt_entry_size(flags),
             Self::RiscV64 | Self::RiscV32 => riscv::PLT_ENTRY_SIZE,
@@ -1708,7 +1742,12 @@ impl Arch {
             Self::X86_64 | Self::X32 => entry.wrapping_add(6),
             // The header pushes and jumps; entries do not. On LoongArch the
             // header finds the index from the entry's return address.
-            Self::AArch64 | Self::RiscV64 | Self::RiscV32 | Self::LoongArch64 | Self::Arm => plt,
+            Self::AArch64
+            | Self::RiscV64
+            | Self::RiscV32
+            | Self::LoongArch64
+            | Self::Arm
+            | Self::ArmBe => plt,
             // The dynamic linker points every slot at its lazy entry.
             Self::Ppc64 | Self::Ppc64Be => 0,
             // The second half of the entry.
@@ -1733,7 +1772,7 @@ impl Arch {
     ) -> Result<(), ApplyError> {
         match self {
             Self::I386 => i386::write_plt_header(out, got_plt, flags.pic),
-            Self::Arm => arm::write_plt_header(out, plt, got_plt),
+            Self::Arm | Self::ArmBe => arm::write_plt_header(out, plt, got_plt),
             Self::X86_64 | Self::X32 => x86_64::write_plt_header(out, plt, got_plt),
             Self::AArch64 => aarch64::write_plt_header(out, plt, got_plt, flags),
             Self::RiscV64 | Self::RiscV32 => {
@@ -1779,7 +1818,7 @@ impl Arch {
                     flags.landing_pad,
                 )
             }
-            Self::Arm => arm::write_plt_entry(out, entry, slot),
+            Self::Arm | Self::ArmBe => arm::write_plt_entry(out, entry, slot),
             Self::X86_64 | Self::X32 => {
                 x86_64::write_plt_entry(out, entry, slot, index, plt, flags.landing_pad)
             }
@@ -1813,7 +1852,7 @@ impl Arch {
     ) -> Result<(), ApplyError> {
         match self {
             Self::I386 => i386::write_plt_jump(out, slot, got_base, flags.pic, flags.landing_pad),
-            Self::Arm => arm::write_plt_entry(out, entry, slot),
+            Self::Arm | Self::ArmBe => arm::write_plt_entry(out, entry, slot),
             Self::X86_64 | Self::X32 => x86_64::write_plt_jump(out, entry, slot, flags.landing_pad),
             Self::AArch64 => {
                 aarch64::write_plt_entry(out, entry, slot, aarch64::plt_got_flags(flags))
@@ -1845,7 +1884,7 @@ impl Arch {
     ) -> Result<(), ApplyError> {
         match self {
             Self::I386 => i386::write_iplt(out, slot_address, got_base, flags.pic),
-            Self::Arm => arm::write_plt_entry(out, stub, slot_address),
+            Self::Arm | Self::ArmBe => arm::write_plt_entry(out, stub, slot_address),
             Self::X86_64 | Self::X32 => x86_64::write_iplt(out, stub, slot_address),
             // GNU ld writes IFUNC stubs as ordinary PLT entries, landing
             // pad and authentication included.
@@ -1876,7 +1915,7 @@ impl Arch {
         r_type: u32,
     ) -> Result<bool, ApplyError> {
         match self {
-            Self::I386 | Self::S390x | Self::Arm | Self::M68k => Ok(false),
+            Self::I386 | Self::S390x | Self::Arm | Self::ArmBe | Self::M68k => Ok(false),
             // Arm undefined weak branches are written by `arm::apply`.
             Self::X86_64 | Self::X32 | Self::RiscV64 | Self::RiscV32 => Ok(false),
             Self::LoongArch64 => loongarch::undefined_weak_branch(out, offset, r_type),
@@ -1893,7 +1932,7 @@ impl Arch {
             Self::I386 => x86_64::write_nops(out),
             // GNU ld fills gaps in Arm code with zeros: no one instruction
             // is a `nop` in both A32 and Thumb.
-            Self::Arm => out.fill(0),
+            Self::Arm | Self::ArmBe => out.fill(0),
             // GNU ld's `m68kelf` sets no `NOP` fill, so gaps in m68k code
             // are zeros; vlink pads the same way.
             Self::M68k => out.fill(0),
@@ -2000,7 +2039,7 @@ pub fn write_value_as<E: crate::elf::read::Endian>(
         Width::LoongArch(field) => loongarch::write_field(out, offset, field, value)?,
         Width::Ppc(field) => write_ppc64::<E>(out, offset, field, signed)?,
         Width::S390(field) => s390x::write_field(out, offset, field, value)?,
-        Width::Arm(field) => write_arm(out, offset, field, signed)?,
+        Width::Arm(field) => write_arm::<E>(out, offset, field, signed)?,
     }
     Ok(())
 }
@@ -2008,18 +2047,23 @@ pub fn write_value_as<E: crate::elf::read::Endian>(
 /// Writes Arm field `field` at `offset`. Out of line, so that
 /// [`write_value`] stays small for the other architectures.
 #[inline(never)]
-fn write_arm(
+fn write_arm<E: crate::elf::read::Endian>(
     out: &mut [u8],
     offset: u64,
     field: crate::arch::arm::Field,
     value: i64,
 ) -> Result<(), ApplyError> {
+    let order = crate::arch::arm::Order::new(E::ENDIANNESS == crate::target::Endianness::Big);
     let at = usize::try_from(offset).map_err(|_| ApplyError::OutOfBounds)?;
-    let insn = field.read(out, at).ok_or(ApplyError::OutOfBounds)?;
+    let insn = field
+        .read_as(out, at, order)
+        .ok_or(ApplyError::OutOfBounds)?;
     let encoded = field
         .encode(insn, value)
         .map_err(|_| ApplyError::Overflow)?;
-    field.write(out, at, encoded).ok_or(ApplyError::OutOfBounds)
+    field
+        .write_as(out, at, encoded, order)
+        .ok_or(ApplyError::OutOfBounds)
 }
 
 /// Writes PowerPC64 field `field` at `offset`. Out of line, so that

@@ -22,7 +22,7 @@ then the basename of `argv[0]`, then `gnu`.
 
 1. `-m <emulation>`, if given (`elf_x86_64`, `elf_i386`, `elf32_x86_64`,
    `aarch64linux`, `aarch64elf`, `elf64lriscv`, `elf32lriscv`,
-   `armelf_linux_eabi`, `elf64lppc`, `elf64ppc`, `elf64loongarch`, `elf64_s390`,
+   `armelf_linux_eabi`, `armelfb_linux_eabi`, `elf64lppc`, `elf64ppc`, `elf64loongarch`, `elf64_s390`,
    `i386pep`, `i386pe`, `arm64pe`, …)
 2. Otherwise, the machine type of the first object file input (as lld does)
 3. Otherwise, `OUTPUT_FORMAT`/`OUTPUT_ARCH` from a linker script
@@ -741,9 +741,20 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   section longer than a branch's reach still fails, as do the short Thumb
   branches (`R_ARM_THM_JUMP19`, `THM_JUMP8`) when the nearest pool is
   further than they reach. A `-T` layout places pools the same way.
-- BE8 is refused. `--target1-rel`, `--target2=`,
-  `--be8`, `--fix-cortex-a8`, `--long-plt` and `--pic-veneer` are not
-  supported.
+- Big-endian Arm (`armelfb_linux_eabi`, or big-endian objects) is linked
+  as BE32 — code and data big-endian, as the objects have them — and with
+  `--be8` as BE8: the code is turned little-endian after relocation,
+  following the mapping symbols, and `e_flags` gets `EF_ARM_BE8`, as in GNU
+  ld and lld. Bytes before a section's first mapping symbol are left as
+  data, as in GNU ld. The PLT and the thunks follow the same rule.
+- `--be8` in a little-endian link is an error. GNU ld prints "BE8 images
+  only valid in big-endian mode" and still exits with success; lld sets
+  `EF_ARM_BE8` on a little-endian file.
+- `-EB` does not turn `-m armelf_linux_eabi` into its big-endian twin, as
+  it does in GNU ld: name `armelfb_linux_eabi`, or give no `-m` and let the
+  first object decide.
+- `--target1-rel`, `--target2=`, `--fix-cortex-a8`, `--long-plt` and
+  `--pic-veneer` are not supported.
 - Group relocations, `THM_PC8`, `THM_JUMP6` and the 12-bit GOT and TLS
   forms are linked; a checked group form reports an overflow when a residual
   is left. GNU TLS descriptors (`-mtls-dialect=gnu2`) are still reported as

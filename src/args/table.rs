@@ -187,6 +187,8 @@ pub(crate) enum Action {
     RelaxGp(bool),
     /// `--merge-exidx-entries` / `--no-merge-exidx-entries`.
     MergeExidx(bool),
+    /// Arm `--be8`.
+    Be8,
     ImageBase,
     SectionStart,
     SectionStartNamed(&'static str),
@@ -1466,7 +1468,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     uns("split-stack-adjust-size", V, NOT_PLANNED),
     ign("rosegment-gap", V),
     // ---- Architecture-specific ----
-    uns("be8", F, M4_ARM),
+    imp(
+        "be8",
+        F,
+        A::Be8,
+        "",
+        "Arm: big-endian output with little-endian code (BE8)",
+    ),
     uns("fix-cortex-a8", F, M4_ARM),
     uns("fix-arm1176", F, M4_ARM),
     uns("pic-veneer", F, M4_ARM),
