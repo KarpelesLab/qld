@@ -18,7 +18,7 @@
 //!    they are congruent modulo the page size. `.tbss` takes no address
 //!    space, but its alignment moves the location counter. The RELRO
 //!    sections that lead the writable segment are placed where they end on
-//!    a page boundary, by GNU ld's algorithm ([`relro_start`]).
+//!    a page boundary, by GNU ld's algorithm (`relro_start`).
 //!    Non-allocated sections follow in the file, then the section header
 //!    table.
 //!
@@ -256,7 +256,7 @@ pub struct Layout<'a> {
     /// place each placement output would occupy; `(address, end, NONE)` for
     /// dropped outputs.
     pub output_places: Vec<(u64, u64, u32)>,
-    /// Where `.got.plt` is or would be ([`got_place`]): the GOT base when
+    /// Where `.got.plt` is or would be (`got_place`): the GOT base when
     /// the output has no GOT.
     pub got_place: u64,
     /// Address of every input section (0 when not in the output).
@@ -1031,7 +1031,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     // 4. Addresses. Each new PT_LOAD starts on a page boundary; a writable
     // one starts at the next page plus the current page offset (GNU ld's
     // DATA_SEGMENT_ALIGN), or, when RELRO sections lead it, where they end
-    // on a page boundary ([`relro_start`]). File offsets are congruent to addresses modulo the page
+    // on a page boundary (`relro_start`). File offsets are congruent to addresses modulo the page
     // size.
     let page = input
         .options
@@ -1113,6 +1113,10 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
                     )?;
                     vaddr = start;
                     relro_end = Some(end);
+                } else if previous & PF_X != 0 && separate != SeparateCode::None {
+                    // With separate code, GNU ld's script aligns the
+                    // location counter to a page after the code, so the
+                    // data segment starts on the boundary itself.
                 } else {
                     vaddr = add(vaddr, dot & page.wrapping_sub(1))?;
                 }

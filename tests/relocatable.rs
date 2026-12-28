@@ -1629,6 +1629,8 @@ fn verbose_prints_the_relocatable_script() {
             _ if emulation.starts_with("elf") => host_gnu.as_ref(),
             _ => None,
         };
+        // Older GNU ld orders `.interp` and the notes differently.
+        let gnu = gnu.filter(|ld| common::fixture::binutils_version(ld) >= Some((2, 46)));
         if let Some(theirs) = gnu.and_then(|ld| script(ld, emulation)) {
             assert_eq!(ours, names(&theirs), "{emulation}");
             compared += 1;

@@ -2059,6 +2059,17 @@ fn built_in_layout_like_gnu_ld() {
         .unwrap_or_else(|| panic!("{summary:?}"));
     assert_eq!(u64::from_str_radix(symbol, 16).unwrap() % 8, 0, "{symbol}");
 
+    // The same without a property note, so with no read-only data at all:
+    // with separate code the data segment starts on a page boundary.
+    stdout_ok(
+        &dir,
+        "as",
+        &["--64", "-mx86-used-note=no", "-o", "bare.o", "empty.s"],
+    );
+    for options in [&[][..], &["-z", "noseparate-code"]] {
+        built_in_layout_agrees(&dir, "bare", options);
+    }
+
     // Thread-local sections: `.tbss` takes no room but its alignment
     // moves what follows; an empty one counts with its alignment when it
     // is not the first.
