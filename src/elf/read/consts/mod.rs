@@ -30,6 +30,7 @@ macro_rules! relocation_types {
 
 pub mod aarch64;
 pub mod i386;
+pub mod loongarch;
 pub mod ppc64;
 pub mod riscv;
 pub mod x86_64;
@@ -44,6 +45,7 @@ pub fn reloc_name(e_machine: u16, r_type: u32) -> Option<&'static str> {
         EM_RISCV => riscv::reloc_name(r_type),
         EM_386 | EM_IAMCU => i386::reloc_name(r_type),
         EM_PPC64 => ppc64::reloc_name(r_type),
+        EM_LOONGARCH => loongarch::reloc_name(r_type),
         _ => None,
     }
 }
@@ -747,6 +749,7 @@ mod tests {
         assert_eq!(reloc_name(EM_AARCH64, 0x11b), Some("R_AARCH64_CALL26"));
         assert_eq!(reloc_name(EM_RISCV, 19), Some("R_RISCV_CALL_PLT"));
         assert_eq!(reloc_name(EM_386, 43), Some("R_386_GOT32X"));
+        assert_eq!(reloc_name(EM_LOONGARCH, 110), Some("R_LARCH_CALL36"));
         assert_eq!(reloc_name(EM_X86_64, 9999), None);
         assert_eq!(reloc_name(EM_MIPS, 1), None);
     }
