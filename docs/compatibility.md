@@ -34,6 +34,14 @@ the matching PE emulation (`i386pe`, `i386pep`, `arm64pe`). GNU ld would keep
 its default emulation and only change the container; with `-m`, the two
 must agree.
 
+The first `OUTPUT_FORMAT` of the `-T` scripts does the same when it names a
+PE format and neither `-m` nor `--oformat` chose the output. The command
+line parser reads the `-T` scripts for this (through the file reader of
+`parse_gnu_with`; a script it cannot find, read or parse is left for the
+link to report). A script that holds only `OUTPUT_FORMAT` and
+`OUTPUT_ARCH` is then dropped from the inputs; any other script reaches
+the PE driver, which refuses linker scripts.
+
 An input whose machine type conflicts with the selected target is an error.
 
 ## Option syntax (GNU flavor)
@@ -385,7 +393,19 @@ Errors are reported GNU-style as `file:line:column: message`.
 
 Layout from scripts follows GNU ld's algorithms, including orphan placement
 and the address fixpoint ("address assignment did not converge after 12
-passes" when it cannot settle). Known differences:
+passes" when it cannot settle). Among them: `NEXT_SECTION` is the first
+output section after the statement that names it; the first thread-local
+section takes the alignment of `PT_TLS`; a section given an address keeps
+no more alignment than the address has; the layout is done again when
+the program header table does not have the size `SIZEOF_HEADERS`
+estimated; and without `PHDRS`, code gets segments of its own only where
+`-z separate-code` is GNU ld's default (x86). Known differences:
+
+- `_GLOBAL_OFFSET_TABLE_` in a link with no GOT, when an input names it
+  without using it (the assembler adds it to position-independent
+  objects): GNU ld leaves it out of the symbol table; qld defines it
+  where `.got.plt` would be, or as 0 when the script has no `.got.plt`
+  statement.
 
 - **`--verbose`** prints, like GNU ld, the version line, the supported
   emulations and the linker script in use between two lines of `=`, then
@@ -410,12 +430,14 @@ passes" when it cannot settle). Known differences:
     data without `-z separate-code`.
   - There are no `ONLY_IF_RO`/`ONLY_IF_RW` pairs, no `SEARCH_DIR`, and
     `ENTRY(_start)` only for executables.
-  - Known gaps of the round trip: the three script-engine differences
-    listed in `ROADMAP.md`; boundary symbols of an *empty* section
-    (`__preinit_array_start` after an aligned `.tbss`, `_edata` when
-    nothing writable has contents) take the script's value, which is GNU
-    ld's; orphan sections in the RELRO region are not counted when its
-    start is computed.
+  - Known gaps of the round trip, where the script's result is GNU ld's
+    and the built-in layout differs (`ROADMAP.md`): boundary symbols of
+    an *empty* section (`__preinit_array_start` after an aligned `.tbss`,
+    `_edata` when nothing writable has contents) and symbols defined in
+    one (`__TMC_END__` in `crtend.o`'s empty, aligned `.tm_clone_table`)
+    take the aligned address; sections after a `.tbss` that is more
+    aligned than `.tdata` start after that alignment; orphan sections in
+    the RELRO region are not counted when its start is computed.
   - For `-r` the script is the x86-64 section order; other architectures
     print a comment (sections keep the order of first appearance) — also
     i386 and x32 for now, although their `-r` links use that same order.
@@ -428,8 +450,9 @@ passes" when it cannot settle). Known differences:
   `OUTPUT_FORMAT` of the `-T` scripts (`-EB`/`-EL` choosing among its
   three names), else the emulation's BFD name, then links if there are
   inputs. GNU ld applies `-EB`/`-EL` only if they precede the `-T`; qld
-  applies them wherever they are. The link itself still takes the *last*
-  `OUTPUT_FORMAT` (`src/elf/script_layout/load.rs`).
+  applies them wherever they are. The link takes the same format: the
+  first `OUTPUT_FORMAT` of the `-T` scripts, and never that of a script
+  named as an input, which GNU ld reads after it opened the output.
 - **`--print-sysroot`** prints the last `--sysroot=DIR` and exits where
   GNU ld does, at the option; nothing is printed without one, as by a GNU
   ld configured without a sysroot.

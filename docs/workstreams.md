@@ -777,11 +777,12 @@ the output needs an Amiga emulator and the user asked not to use one.
   DLL image base, `__nm_` symbols and export hints in import libraries,
   `--oformat pe-i386` selecting PE without `-m`, and import libraries and
   `--output-def` written through `src/output`
-  (`PeOptions::implib_buffer`/`def_buffer`). Open, for the `src/args` owner:
-  `--enable-auto-image-base`/`--disable-auto-image-base` are still "ignored"
-  entries of the option table, which `PeOptions::from_link_options` reads
-  back from `LinkOptions::ignored`; they want a `PeArgs` field. An
-  `OUTPUT_FORMAT(pei-…)` in a script does not select PE.
+  (`PeOptions::implib_buffer`/`def_buffer`), `PeArgs::auto_image_base` for
+  `--enable-auto-image-base`/`--disable-auto-image-base`, and
+  `OUTPUT_FORMAT(pei-…)` in a `-T` script selecting PE (the parser reads
+  the scripts, `args::print::script_format`). Open, for the PE owner:
+  `src/coff/inputs.rs` refuses every linker script, so the parser drops
+  one that holds only the output format.
 
 - **W25/W27 (Mach-O):** done: dispatch, the `macho-macos` job, SHA-256 in
   `output::hash`, `-r`, literal merging, `-init`, `-alias`,
@@ -813,7 +814,9 @@ that cross workstream boundaries. The integrator does these between merges.
 | W3 | `Error` variant for script errors with line and column | done: `Error::Script` |
 | W3 | Layout-side script semantics: `DATA_SEGMENT_*` relro adjustment, `PROVIDE` only-if-referenced, `NEXT_SECTION`, section-relative symbols from `.` | done (W19) |
 | W1 | Let `ParseOutcome` grow print-and-exit variants (`--print-sysroot`, `--print-output-format`); `main.rs` must handle them | done: `ParseOutcome::Print(Box<PrintRequest>)`, one arm in `main.rs`; also `--verbose` |
-| W19/W38 | Script engine: an empty aligned orphan moves the location counter; the first TLS section lacks the `PT_TLS` alignment; `_GLOBAL_OFFSET_TABLE_` is 0 without a GOT (the built-in layout and GNU ld agree against it) | open: found by the `--verbose` round trip |
+| W19/W38 | Script engine: an empty aligned orphan moves the location counter; the first TLS section lacks the `PT_TLS` alignment; `_GLOBAL_OFFSET_TABLE_` is 0 without a GOT | done (`NEXT_SECTION` by statement position, `_bfd_elf_tls_setup`, the place of an absent output) |
+| W19/W38 | Built-in layout against GNU ld and the script engine: the address of a symbol in an empty aligned section (`__TMC_END__`), sections after a `.tbss` more aligned than `.tdata`, where the RELRO search starts — `src/elf/layout.rs` | open: found by the `--verbose` round trip |
+| W19/W38 | `src/elf/script_layout/defaults.rs` is the x86-64 script; `src/elf/default_script.rs` now writes the built-in layout of every architecture and could replace it for `INSERT`, `-Ttext` and implicit scripts | open |
 | W1 | `target.rs`: more operating systems (FreeBSD, …) and architectures (MIPS, PowerPC32, …) for their `-m` emulations | open, when needed |
 | W6 | Split `merge_sections` into a parse-time split step and a post-GC dedup/offset step, so the relocation scan can map references to pieces (see architecture stage 4 and 8) | done: `split_section` + `merge_split_sections` |
 | W8 | `Location` label so duplicate symbols print `>>> defined at` | done: `Diagnostic::detail` |

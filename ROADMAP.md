@@ -14,13 +14,14 @@ parts of M4, M5 and M9.
 
 ## M3 leftover
 
-- Script engine against the built-in layout (found by the `--verbose`
-  round trip, `tests/args_print.rs`; GNU ld agrees with the built-in
-  layout in each case): an empty orphan section with an alignment moves
-  the location counter (`.tm_clone_table` of `crtbegin.o` pushes `.bss`
-  up); the first TLS section does not get the alignment of `PT_TLS`;
-  `_GLOBAL_OFFSET_TABLE_` is 0 when there is no GOT. In
-  `src/elf/script_layout/`.
+- Built-in layout against GNU ld (found by the `--verbose` round trip,
+  `tests/args_print.rs`; the script engine agrees with GNU ld in each
+  case): a symbol of an empty section with an alignment (`__TMC_END__` in
+  the `.tm_clone_table` of `crtend.o`) gets the unaligned address; a
+  section after a `.tbss` more aligned than `.tdata` starts before that
+  alignment; the search for the RELRO region's place starts one
+  page-offset later than GNU ld's, which the printed script makes up for
+  with a statement before `DATA_SEGMENT_ALIGN`. In `src/elf/layout.rs`.
 
 ## M4: More ELF architectures
 
@@ -92,8 +93,8 @@ for every benchmark.
 ## PE/COFF leftovers
 
 - ARM64EC/ARM64X are refused.
-- `--enable-auto-image-base` is read back from the ignored-option list; it
-  wants a `PeArgs` field and an entry in the option table (`src/args`).
+- Linker scripts: the PE driver refuses a `-T` script that holds more than
+  `OUTPUT_FORMAT`/`OUTPUT_ARCH` (`src/coff/inputs.rs`).
 
 ## Mach-O leftovers
 
