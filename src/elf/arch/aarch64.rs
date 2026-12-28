@@ -32,6 +32,8 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use rayon::prelude::*;
+
 use crate::arch::aarch64::{self as insn, Field, MovwCheck, NOP, page, read_insn, write_insn};
 use crate::elf::read::Relocation;
 use crate::elf::read::consts::aarch64::*;
@@ -821,6 +823,89 @@ pub fn plt_dynamic_tags(arch: super::Arch, flags: PltFlags) -> impl Iterator<Ite
     .into_iter()
     .filter(move |&(on, _)| on && aarch64)
     .map(|(_, tag)| tag)
+}
+
+/// The error for a branch (relocation `label` against `symbol`) that needs
+/// a range-extension thunk when the nearest one is `distance` bytes away,
+/// which is out of reach too. Thunk pools go between input sections
+/// ([`super::thunk`]), so this happens only in the middle of an input
+/// section of more than a branch's reach, `section_size` bytes long; GNU
+/// ld and lld cannot link such a branch either.
+#[must_use]
+pub fn thunk_out_of_reach(label: &str, symbol: &str, distance: u64, section_size: usize) -> String {
+    format!(
+        "relocation {label} out of range: the branch needs a range-extension thunk, and the \
+         nearest place for one is {distance:#x} bytes away, beyond the 128 MiB a branch reaches; \
+         thunks go between input sections, and this one is {section_size:#x} bytes long; \
+         references '{symbol}'"
+    )
+}
+
+/// `DT_AARCH64_VARIANT_PCS`: a `.plt` relocation is against a symbol
+/// marked [`STO_AARCH64_VARIANT_PCS`], which the dynamic linker must bind
+/// before the first call.
+pub const DT_AARCH64_VARIANT_PCS: i64 = 0x7000_0005;
+/// `STO_AARCH64_VARIANT_PCS` in `st_other`: the function may not follow
+/// the base procedure call standard (a vector or SVE function, say), so
+/// the lazy binding trampoline, which preserves only what that standard
+/// passes arguments in, must not run in a call to it.
+pub const STO_AARCH64_VARIANT_PCS: u8 = 0x80;
+
+/// The architecture's `st_other` bits of each `.dynsym` entry in `entries`
+/// (`None` for an entry that is not a symbol): [`STO_AARCH64_VARIANT_PCS`]
+/// for a symbol any input marks with it, whether it defines the symbol or
+/// only refers to it, as GNU ld merges the mark. Empty when the output is
+/// not AArch64 or no entry is marked.
+#[must_use]
+pub fn variant_pcs_marks<F: crate::elf::read::ElfFormat>(
+    refs: &crate::elf::refs::Refs<'_, '_, F>,
+    arch: super::Arch,
+    entries: &[Option<crate::ids::SymbolId>],
+) -> Vec<u8> {
+    if arch != super::Arch::AArch64 || entries.is_empty() {
+        return Vec::new();
+    }
+    let mut marked: Vec<crate::ids::SymbolId> = refs
+        .files
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(file, input)| {
+            let object = input.object.as_ref();
+            let symbols = object.map(|object| {
+                let globals = object.elf.symbols().iter_raw().skip(object.first_global);
+                let ids = refs.resolution.symbol_ids(crate::ids::FileId::new(file));
+                globals.zip(ids)
+            });
+            symbols
+                .into_iter()
+                .flatten()
+                .filter(|(raw, _)| raw.st_other & STO_AARCH64_VARIANT_PCS != 0)
+                .map(|(_, &id)| id)
+        })
+        .collect();
+    marked.sort_unstable();
+    marked.dedup();
+    let marks: Vec<u8> = entries
+        .iter()
+        .map(|entry| {
+            let Some(id) = *entry else {
+                return 0;
+            };
+            // A shared library's definition carries the mark in its own
+            // symbol table.
+            let marked = marked.binary_search(&id).is_ok()
+                || refs
+                    .global_target(id, true)
+                    .raw
+                    .is_some_and(|raw| raw.st_other & STO_AARCH64_VARIANT_PCS != 0);
+            if marked { STO_AARCH64_VARIANT_PCS } else { 0 }
+        })
+        .collect();
+    if marks.iter().all(|&mark| mark == 0) {
+        Vec::new()
+    } else {
+        marks
+    }
 }
 
 /// Writes a `.plt`, `.plt.got` or IFUNC entry at address `entry` that jumps

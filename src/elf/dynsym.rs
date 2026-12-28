@@ -125,6 +125,9 @@ pub struct DynamicPlan {
     index: Vec<u32>,
     /// `.dynstr` offset of each entry's name.
     pub names: Vec<u32>,
+    /// The architecture's `st_other` bits of each entry (AArch64's
+    /// `STO_AARCH64_VARIANT_PCS`); empty when no entry has any.
+    pub other: Vec<u8>,
     /// `.gnu.version` of each entry, including the null entry; empty when
     /// the output has no versions.
     pub versym: Vec<u16>,
@@ -151,6 +154,16 @@ impl DynamicPlan {
     #[must_use]
     pub fn index_of(&self, id: SymbolId) -> u32 {
         self.index.get(id.index()).copied().unwrap_or(0)
+    }
+
+    /// The architecture's `st_other` bits of `id`'s entry, or 0.
+    #[must_use]
+    pub fn other_of(&self, id: SymbolId) -> u8 {
+        (self.index_of(id) as usize)
+            .checked_sub(1)
+            .and_then(|position| self.other.get(position))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The number of `.dynsym` entries, the null entry included.
@@ -1010,6 +1023,16 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
 
     plan.dynstr = dynstr.data;
 
+    let entry_ids: Vec<Option<SymbolId>> = plan
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            Entry::Symbol(id) => Some(*id),
+            Entry::Version(_) => None,
+        })
+        .collect();
+    plan.other = crate::elf::arch::aarch64::variant_pcs_marks(refs, input.synth.arch, &entry_ids);
+
     plan.dynamic = dynamic_entries(
         input,
         &plan,
@@ -1281,6 +1304,17 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
         };
         entries.push((DT_PLTREL, Value(pltrel as u64)));
         entries.push((DT_JMPREL, Address(Synthetic::RelaPlt)));
+        // A lazily bound call to a function with a variant calling
+        // convention: the dynamic linker binds those at load time.
+        let variant = crate::elf::arch::aarch64::STO_AARCH64_VARIANT_PCS;
+        if synth.plt.iter().any(
+            |owner| matches!(owner, super::synth::Owner::Global(id) if plan.other_of(id) & variant != 0),
+        ) {
+            entries.push((
+                crate::elf::arch::aarch64::DT_AARCH64_VARIANT_PCS,
+                Value(0),
+            ));
+        }
         if let Some(offset) = synth.arch.glink_offset() {
             entries.push((
                 crate::elf::read::consts::ppc64::DT_PPC64_GLINK,
@@ -1463,7 +1497,10 @@ pub fn write_dynsym<F: ElfFormat>(
     rest.par_chunks_exact_mut(entry_size)
         .zip(plan.entries.par_iter())
         .zip(plan.names.par_iter())
-        .for_each(|((slot, &entry), &name)| {
+        .enumerate()
+        .for_each(|(position, ((slot, &entry), &name))| {
+            // The architecture's own `st_other` bits, beside the visibility.
+            let marks = plan.other.get(position).copied().unwrap_or(0);
             let id = match entry {
                 Entry::Version(_) => {
                     put_sym::<F>(
@@ -1514,7 +1551,7 @@ pub fn write_dynsym<F: ElfFormat>(
                     slot,
                     name,
                     (binding << 4) | kind,
-                    STV_DEFAULT | arch_other,
+                    STV_DEFAULT | arch_other | marks,
                     SHN_UNDEF,
                     if canonical { value } else { 0 },
                     0,
@@ -1578,7 +1615,7 @@ pub fn write_dynsym<F: ElfFormat>(
                 slot,
                 name,
                 (binding << 4) | kind,
-                visibility | arch_other,
+                visibility | arch_other | marks,
                 shndx,
                 value,
                 size,
