@@ -88,8 +88,7 @@ for every benchmark.
 
 ## Mach-O leftovers
 
-- Relative method lists add a second link attempt when a method name has no
-  selector reference. arm64_32.
+- arm64_32.
 
 ## Releases and fullrust
 

@@ -226,7 +226,7 @@ fn link_arch(
     // libraries with LC_LINKER_OPTION; link again with them.
     // Selector stubs (`_objc_msgSend$sel`) left undefined, and selector
     // references relative method lists need, are generated in an extra
-    // object; link again with it.
+    // object; link again with it. One attempt finds both.
     // Bitcode inputs are compiled by LTO first; its objects follow the
     // command line.
     let lto = super::lto::prepare(options, arch, diagnostics)?;
@@ -254,12 +254,13 @@ fn link_arch(
                     input.push_onto(options);
                 }
             }
-            Attempt::Selectors(more) => {
-                selectors.extend(more);
+            Attempt::Selectors {
+                stubs,
+                selrefs: more,
+            } => {
+                selectors.extend(stubs);
                 selectors.sort();
                 selectors.dedup();
-            }
-            Attempt::SelRefs(more) => {
                 selrefs.extend(more);
                 selrefs.sort();
                 selrefs.dedup();
@@ -271,11 +272,33 @@ fn link_arch(
     ))
 }
 
+/// Loads the relocations of the live objects.
+fn load_relocations(
+    files: &mut [inputs::MachInput<'_>],
+    resolution: &crate::symbols::Resolution,
+) -> Result<()> {
+    files
+        .par_iter_mut()
+        .enumerate()
+        .try_for_each(|(index, file)| {
+            if resolution.is_live(crate::ids::FileId::new(index))
+                && let Some(object) = file.object.as_deref_mut()
+            {
+                object.load_relocations()?;
+            }
+            Ok(())
+        })
+}
+
 enum Attempt {
     Done(Vec<u8>),
     MoreInputs(Vec<inputs::DarwinInput>),
-    Selectors(Vec<Vec<u8>>),
-    SelRefs(Vec<Vec<u8>>),
+    /// Generate these selector stubs, and selector references for these
+    /// method names.
+    Selectors {
+        stubs: Vec<Vec<u8>>,
+        selrefs: Vec<Vec<u8>>,
+    },
 }
 
 /// One link attempt for `arch`.
@@ -312,7 +335,32 @@ fn link_arch_once(
             .map(<[u8]>::to_vec)
             .collect();
         if !stubs.is_empty() {
-            return Ok(Attempt::Selectors(stubs));
+            // Relative method lists may need selector references too: find
+            // them now, so that one more attempt has both. Whatever this
+            // attempt would report, the next one reports.
+            let selrefs = if config.relative_method_lists {
+                load_relocations(&mut files, &resolution)
+                    .and_then(|()| {
+                        Link::new(
+                            &config,
+                            options,
+                            files,
+                            symbols,
+                            resolution,
+                            &collected.dylibs,
+                            &internal,
+                            &crate::diag::Collect::new(),
+                        )
+                    })
+                    .and_then(|link| super::objc::missing_selrefs(&link))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|name| requested_selrefs.binary_search(name).is_err())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            return Ok(Attempt::Selectors { stubs, selrefs });
         }
     }
     let duplicates = report_duplicates(
@@ -324,17 +372,7 @@ fn link_arch_once(
     if duplicates > 0 && !options.noinhibit_exec {
         return Err(Error::Reported { errors: duplicates });
     }
-    files
-        .par_iter_mut()
-        .enumerate()
-        .try_for_each(|(index, file)| {
-            if resolution.is_live(crate::ids::FileId::new(index))
-                && let Some(object) = file.object.as_deref_mut()
-            {
-                object.load_relocations()?;
-            }
-            Ok::<(), Error>(())
-        })?;
+    load_relocations(&mut files, &resolution)?;
 
     let mut link = Link::new(
         &config,
@@ -352,7 +390,10 @@ fn link_arch_once(
             .filter(|name| requested_selrefs.binary_search(name).is_err())
             .collect();
         if !missing.is_empty() {
-            return Ok(Attempt::SelRefs(missing));
+            return Ok(Attempt::Selectors {
+                stubs: Vec::new(),
+                selrefs: missing,
+            });
         }
     }
     link.mark_live(options)?;

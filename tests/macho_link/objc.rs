@@ -299,3 +299,116 @@ fn relative_method_lists_and_category_merging() {
         }
     }
 }
+
+/// Counts how often the link reads one input: once per link attempt.
+#[derive(Debug)]
+struct CountReads {
+    path: std::path::PathBuf,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl qld::input::source::InputProvider for CountReads {
+    fn read(&self, path: &Path) -> Option<std::sync::Arc<[u8]>> {
+        if path == self.path {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        None
+    }
+
+    fn contains(&self, _: &Path) -> bool {
+        false
+    }
+}
+
+/// Links `args` and returns how many times `object` was read.
+fn reads_of(object: &Path, args: &[String]) -> usize {
+    let mut argv = vec![std::ffi::OsString::from("ld64.qld")];
+    argv.extend(args.iter().map(std::ffi::OsString::from));
+    let qld::args::ParseOutcome::Link(mut options) = qld::args::parse_darwin(&argv).unwrap() else {
+        panic!("not a link");
+    };
+    let counter = std::sync::Arc::new(CountReads {
+        path: object.to_path_buf(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    options.input_provider = Some(counter.clone());
+    qld::macho::link_to_bytes(&options, &qld::diag::Collect::new()).unwrap();
+    counter.reads.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A link that needs selector stubs and, for its relative method lists,
+/// selector references no input has, generates both after one attempt:
+/// it reads its inputs twice, not three times.
+#[test]
+fn selector_stubs_and_references_take_one_more_attempt() {
+    let arch = "arm64";
+    if !clang_for(arch) {
+        skip(
+            "selector_stubs_attempts",
+            "clang cannot target arm64-apple-macos",
+        );
+        return;
+    }
+    let dir = scratch("selector_attempts");
+    let objc = compile("selector_attempts", "objc.m", arch, &[]);
+    let hello = compile("selector_attempts", "hello.c", arch, &[]);
+    // `+initialize` is never sent in `objc.m`, so nothing refers to its
+    // selector; this calls a selector stub, which upstream clang does not
+    // emit for Objective-C sources.
+    let source = dir.join("stub_call.c");
+    std::fs::write(
+        &source,
+        "int answer_stub(void *) __asm__(\"_objc_msgSend$answer\");\n\
+         int call_answer(void *receiver) { return answer_stub(receiver); }\n",
+    )
+    .unwrap();
+    let stub_call = dir.join("stub_call.o");
+    assert!(super::tool_works(
+        "clang",
+        &[
+            "--target=arm64-apple-macos13",
+            "-O1",
+            "-c",
+            source.to_str().unwrap(),
+            "-o",
+            stub_call.to_str().unwrap(),
+        ]
+    ));
+
+    let mut plain = base_args(arch);
+    plain.extend(strings(&[
+        hello.to_str().unwrap(),
+        "-lSystem",
+        "-o",
+        "unused",
+    ]));
+    let once = reads_of(&hello, &plain);
+    assert!(once > 0, "the provider is not asked for the inputs");
+
+    let mut args = base_args(arch);
+    args.extend(strings(&[
+        objc.to_str().unwrap(),
+        stub_call.to_str().unwrap(),
+        "-lobjc",
+        "-lSystem",
+        "-objc_relative_method_lists",
+        // Plain pointers, which `relative_methods` can follow.
+        "-no_fixup_chains",
+    ]));
+    let exe = dir.join("both");
+    let bytes = link(&args, &exe);
+    let names: BTreeSet<String> = symbols(&bytes).into_iter().map(|s| s.name).collect();
+    assert!(names.contains("_objc_msgSend$answer"), "{names:?}");
+    let methods = relative_methods(&bytes);
+    assert!(
+        methods.iter().any(|m| m.contains("initialize")),
+        "{methods:?}"
+    );
+    args.extend(strings(&["-o", "unused"]));
+    assert_eq!(
+        reads_of(&objc, &args),
+        2 * once,
+        "link attempts (reads of the object per attempt: {once})"
+    );
+}

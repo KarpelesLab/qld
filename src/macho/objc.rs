@@ -11,7 +11,8 @@
 //!   `__objc_selrefs`, the type and implementation offsets to the type
 //!   string and the function. Names without a selector reference get one
 //!   from the generated object of [`objc_stubs`](super::objc_stubs)
-//!   ([`missing_selrefs`], one extra link attempt).
+//!   ([`missing_selrefs`]; the link attempt that generates selector stubs
+//!   finds them too, so both cost one extra attempt).
 //! - **Category merging** (`-objc_category_merging`, off by default as in
 //!   lld): the categories of a class defined in the image are merged into
 //!   the class (its `class_ro_t` and the metaclass's get combined method,

@@ -361,6 +361,14 @@ impl<'a> Link<'a> {
                 *def = boundary;
                 continue;
             }
+            // A selector stub is generated and the link done again
+            // ([`super::objc_stubs`]); until then it is not an error.
+            if name
+                .strip_prefix(super::objc_stubs::PREFIX)
+                .is_some_and(|selector| !selector.is_empty())
+            {
+                continue;
+            }
             let allowed = darwin
                 .dynamic_lookup_symbols
                 .iter()
