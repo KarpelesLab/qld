@@ -11,7 +11,7 @@
 //!   so they never depend on thread scheduling; see the [`table`] module for
 //!   how and what it costs.
 //! - Per-symbol state in struct-of-arrays vectors indexed by
-//!   [`SymbolId`](crate::SymbolId): the current best [`Definition`], and
+//!   [`SymbolId`](crate::ids::SymbolId): the current best [`Definition`], and
 //!   atomic [`SymbolFlags`] (needs GOT/PLT/copy relocation/TLS,
 //!   address-taken, exported, referenced) that any thread can set lock-free.
 //! - The [`Resolver`] trait, through which a format backend says which

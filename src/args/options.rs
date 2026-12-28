@@ -196,6 +196,7 @@ pub enum ExecStack {
 
 /// `--call-graph-profile-sort=`: the algorithm that orders sections by call
 /// graph profile.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CallGraphSort {
     /// `none`: no ordering by profile.
@@ -254,6 +255,7 @@ pub struct X86Features {
 }
 
 /// AArch64 branch protection and erratum options.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Aarch64Features {
     /// `-z force-bti`: BTI landing pads in the PLT, and the output marked
@@ -680,6 +682,7 @@ pub enum AutoImageBase {
 
 /// The PE options whose default depends on the emulation, and whether the
 /// command line set each of them.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PeExplicit {
     /// `--large-address-aware` or `--disable-large-address-aware`.
@@ -759,6 +762,7 @@ impl Default for PeArgs {
 ///
 /// The `qld` binary uses it for `--fork`: the child process that runs the
 /// link tells its parent to exit with success, then cleans up on its own.
+#[doc(hidden)]
 #[derive(Clone)]
 pub struct OutputCompleteHook {
     callback: std::sync::Arc<dyn Fn() + Send + Sync>,
@@ -767,6 +771,7 @@ pub struct OutputCompleteHook {
 
 impl OutputCompleteHook {
     /// Wraps `callback`.
+    #[must_use]
     pub fn new(callback: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             callback: std::sync::Arc::new(callback),
@@ -807,9 +812,9 @@ impl std::fmt::Debug for OutputCompleteHook {
 /// as soon as it is complete, so a link that fails later (writing a map
 /// file, say) can leave one behind; a cancelled link never does.
 ///
-/// The ELF driver supports it, including `-r` and raw formats
-/// (`--oformat binary`); the PE and Mach-O drivers do not yet and still
-/// write the output file.
+/// The ELF (including `-r` and raw formats such as `--oformat binary`), PE
+/// and Mach-O drivers support it; [`link`](crate::link) refuses a buffer
+/// for a format whose driver does not.
 ///
 /// # Example
 ///
@@ -1100,6 +1105,34 @@ impl OutputBacking {
 /// The struct is `#[non_exhaustive]`: qld adds fields as it implements more
 /// options, so build one with [`LinkOptions::new`] and assign the fields you
 /// need.
+///
+/// # Example
+///
+/// The options of `ld -pie --gc-sections -L/usr/lib64 -o hello crt1.o
+/// hello.o -lc`:
+///
+/// ```
+/// use qld::{InputAttrs, InputKind, LinkOptions, OutputKind};
+///
+/// let mut options = LinkOptions::new();
+/// options.kind = OutputKind::Pie;
+/// options.gc_sections = true;
+/// options.search_paths.push("/usr/lib64".into());
+/// options.output = Some("hello".into());
+/// options.push_input(InputKind::File("crt1.o".into()), InputAttrs::default());
+/// options.push_input(InputKind::File("hello.o".into()), InputAttrs::default());
+/// options.push_input(InputKind::Library("c".into()), InputAttrs::default());
+///
+/// assert!(options.is_pic());
+/// assert!(options.is_dynamic());
+/// assert_eq!(options.output_path(), std::path::Path::new("hello"));
+/// // GNU ld's defaults are on, and nothing touches the process:
+/// assert!(options.relro);
+/// assert!(options.map_output.is_none());
+/// ```
+///
+/// A link needs a [`DiagnosticSink`](crate::DiagnosticSink) as well; see
+/// [`link`](crate::link).
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct LinkOptions {
@@ -1427,15 +1460,18 @@ pub struct LinkOptions {
     /// Exit the process when an LTO plugin reports a fatal error, as GNU ld
     /// does. The `qld` binary sets this; library callers get an error
     /// instead, and accept that a plugin may not expect to be called again.
+    #[doc(hidden)]
     pub exit_on_plugin_fatal: bool,
     /// `--fork` (the default) / `--no-fork`: whether the `qld` binary runs
     /// the link in a child process and returns as soon as the output is
     /// complete, leaving the child to free memory and unmap the inputs.
     /// Only the binary reads it (on Unix); the library never forks.
+    #[doc(hidden)]
     pub fork: bool,
     /// Called once when a successful link's output is complete; see
     /// [`OutputCompleteHook`]. `None` by default. The `qld` binary sets it
     /// in the child process of `--fork` to let its parent exit early.
+    #[doc(hidden)]
     pub on_output_complete: Option<OutputCompleteHook>,
     /// Files that exist only in memory, looked up by path before the file
     /// system: inputs named by path, `-l` libraries found in the search
@@ -1747,6 +1783,7 @@ impl LinkOptions {
     /// Link drivers call this once the output of a successful link is
     /// complete, and [`crate::link`] calls it before returning `Ok` for
     /// drivers that did not.
+    #[doc(hidden)]
     pub fn output_complete(&self) {
         if let Some(hook) = &self.on_output_complete {
             hook.call();
@@ -1828,6 +1865,7 @@ impl LinkOptions {
 
 /// If `path` starts with `=` or `$SYSROOT`, returns the rest of it (which
 /// normally starts with a separator).
+#[doc(hidden)]
 #[must_use]
 pub fn sysroot_relative(path: &Path) -> Option<&std::ffi::OsStr> {
     let bytes = path.as_os_str().as_encoded_bytes();

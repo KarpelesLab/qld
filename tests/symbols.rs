@@ -15,13 +15,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
+use qld::Result;
+use qld::ids::{FileId, SymbolId};
 use qld::symbols::elf_reference::ElfReferenceRules;
 use qld::symbols::{
     DefinitionKind, GroupClaims, InputPosition, InternJob, Resolution, ResolveFile, RoundFile,
     RoundHook, SymbolFlags, SymbolName, SymbolTable, SymbolUse, resolve_symbols,
     resolve_symbols_with,
 };
-use qld::{FileId, Result, SymbolId};
 use rayon::prelude::*;
 
 // ----- helpers ---------------------------------------------------------------

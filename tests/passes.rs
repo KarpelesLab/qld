@@ -10,13 +10,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
+use qld::ids::{SectionId, SymbolId};
 use qld::passes::{
     BitSet, Csr, CsrBuilder, GraphBuilder, IcfInput, IcfMode, IcfReloc, IcfSection, IcfTarget,
     MergeError, MergeGroup, MergeInput, MergeKind, MergeSection, MergedSections, PieceRef,
     ReferenceTree, SectionGraph, SplitSection, collect_garbage, fold_identical, merge_sections,
     merge_split_sections, split_section, why_live,
 };
-use qld::{SectionId, SymbolId};
 use rayon::prelude::*;
 
 /// splitmix64: small, seedable, good enough for test data.

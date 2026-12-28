@@ -341,6 +341,7 @@ impl ScriptReader for IncludesThrough<'_> {
 /// at all when there is none, as a GNU ld configured without a sysroot.
 ///
 /// Like GNU ld's `get_sysroot`, only the `--sysroot=DIR` spelling counts.
+#[doc(hidden)]
 #[must_use]
 pub fn sysroot_text(args: &[Vec<u8>]) -> Vec<u8> {
     let Some(sysroot) = args

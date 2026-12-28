@@ -28,7 +28,7 @@
 //!
 //! Each pass takes the data the backend built and gives back a decision; the
 //! backend applies it. The passes know nothing about ELF, COFF or Mach-O:
-//! sections are dense [`SectionId`](crate::SectionId)s, numbered in input
+//! sections are dense [`SectionId`](crate::ids::SectionId)s, numbered in input
 //! order, and per-section lists are flat [`Csr`] tables the backend can fill
 //! in parallel.
 //!

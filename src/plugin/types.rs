@@ -242,7 +242,7 @@ pub struct InputFile {
     /// Size of the object in bytes.
     pub size: u64,
     /// Any value that identifies the file to the caller, such as its
-    /// [`FileId`](crate::FileId) index. It is returned in [`ClaimedFile`] and
+    /// [`FileId`](crate::ids::FileId) index. It is returned in [`ClaimedFile`] and
     /// [`SectionRef`], and is never interpreted.
     pub handle: u64,
     /// `false` when the linker is only looking at an archive member to learn

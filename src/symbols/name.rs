@@ -149,7 +149,7 @@ impl fmt::Display for DisplayName<'_, '_> {
 /// Every tie in symbol resolution (two weak definitions, two archive members
 /// that can satisfy the same reference) is broken by this value: the lower
 /// position wins. It orders by command-line input first, then by member
-/// within an archive, so it is *not* the same as [`FileId`](crate::FileId)
+/// within an archive, so it is *not* the same as [`FileId`](crate::ids::FileId)
 /// order, which reflects when a file was loaded.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct InputPosition(u64);

@@ -31,7 +31,7 @@
 //! arithmetic on offsets, and every malformed structure becomes
 //! [`crate::Error::Malformed`].
 //!
-//! [`FileId`]: crate::FileId
+//! [`FileId`]: crate::ids::FileId
 
 #![deny(clippy::arithmetic_side_effects)]
 
