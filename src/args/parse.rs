@@ -60,6 +60,60 @@ pub enum ParseOutcome {
 /// Warnings found while parsing, such as unknown `-z` keywords, are returned
 /// in [`LinkOptions::warnings`] for the caller to report.
 ///
+/// # Example
+///
+/// What the `qld` binary does with its arguments, in outline:
+///
+/// ```no_run
+/// use qld::diag::{Diagnostic, DiagnosticSink, Stderr};
+/// use qld::ParseOutcome;
+///
+/// let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+/// let diagnostics = Stderr::new(qld::PROGRAM_NAME);
+/// match qld::parse_gnu(&args)? {
+///     ParseOutcome::Link(options) => {
+///         diagnostics.configure(&options);
+///         for warning in &options.warnings {
+///             diagnostics.emit(Diagnostic::warning(warning.as_str()));
+///         }
+///         qld::link(&options, &diagnostics)?;
+///     }
+///     ParseOutcome::Help => print!("{}", qld::args::usage()),
+///     ParseOutcome::Version => println!("{}", qld::version_line()),
+///     ParseOutcome::Print(request) => {
+///         use std::io::Write as _;
+///         std::io::stdout().write_all(&request.text()?)?;
+///         if let Some(options) = request.into_link() {
+///             qld::link(&options, &diagnostics)?;
+///         }
+///     }
+///     // `ParseOutcome` is non-exhaustive.
+///     _ => {}
+/// }
+/// # Ok::<(), qld::Error>(())
+/// ```
+///
+/// The outcome can be inspected without linking anything:
+///
+/// ```
+/// use qld::{OutputKind, ParseOutcome};
+///
+/// let args = ["ld", "-shared", "-soname", "libfoo.so.1", "-o", "libfoo.so", "foo.o"];
+/// let ParseOutcome::Link(options) = qld::parse_gnu(&args)? else {
+///     unreachable!("a link command line");
+/// };
+/// assert_eq!(options.kind, OutputKind::Shared);
+/// assert_eq!(options.soname.as_deref(), Some("libfoo.so.1"));
+/// assert_eq!(options.output_path(), std::path::Path::new("libfoo.so"));
+///
+/// assert!(matches!(qld::parse_gnu(&["ld", "--version"])?, ParseOutcome::Version));
+/// assert!(matches!(
+///     qld::parse_gnu(&["ld", "--no-such-option"]),
+///     Err(qld::Error::Option(_)),
+/// ));
+/// # Ok::<(), qld::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// Returns [`Error::Option`] for an unknown, unsupported or malformed option,
@@ -90,7 +144,38 @@ fn process_defaults(outcome: ParseOutcome) -> Result<ParseOutcome> {
 ///
 /// The `-T` scripts are read through it too, when neither `-m` nor
 /// `--oformat` chose the output, to see whether an `OUTPUT_FORMAT` selects
-/// PE. This performs no other I/O, so it is suitable for hermetic tests.
+/// PE. This performs no other I/O, so it is suitable for hermetic tests, and
+/// the options it returns describe a hermetic, silent link
+/// ([`LinkOptions::use_process_defaults`] is not applied).
+///
+/// # Example
+///
+/// A response file served from memory:
+///
+/// ```
+/// use std::path::Path;
+///
+/// use qld::args::{FileReader, ParseOutcome, parse_gnu_with};
+///
+/// struct OneFile;
+///
+/// impl FileReader for OneFile {
+///     fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+///         if path == Path::new("link.rsp") {
+///             Ok(b"-o out --gc-sections a.o".to_vec())
+///         } else {
+///             Err(std::io::ErrorKind::NotFound.into())
+///         }
+///     }
+/// }
+///
+/// let ParseOutcome::Link(options) = parse_gnu_with(&["ld", "@link.rsp"], &OneFile)? else {
+///     unreachable!("a link command line");
+/// };
+/// assert!(options.gc_sections);
+/// assert_eq!(options.inputs.len(), 1);
+/// # Ok::<(), qld::Error>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -266,8 +351,7 @@ pub fn usage() -> String {
         "Usage: qld [options] file...\n\
          \n\
          qld is a linker compatible with the GNU ld, gold, lld and mold command lines.\n\
-         This is {version}, a pre-alpha build: linking is not implemented yet.\n\
-         See ROADMAP.md.\n\
+         This is {version}.\n\
          \n\
          Multi-letter options take one or two dashes, except those starting with\n\
          'o', which need two. Options not listed here are either accepted and\n\

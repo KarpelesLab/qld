@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use qld::args::{CancelToken, InputAttrs, InputKind, LinkOptions, OutputBuffer, OutputKind};
 use qld::diag::{Collect, Diagnostic, DiagnosticSink, Severity};
-use qld::input::source::{InputProvider, MemoryFiles};
+use qld::{InputProvider, MemoryFiles};
 
 /// A fresh, empty directory for one test.
 fn scratch(name: &str) -> PathBuf {
@@ -441,4 +441,186 @@ fn output_buffers_and_tokens_compare_by_identity() {
     assert!(!CancelToken::is_cancellation(&qld::Error::Internal(
         "link cancelled".into()
     )));
+}
+
+// ---------------------------------------------------------------------------
+// The shape of the 1.0 surface
+// ---------------------------------------------------------------------------
+
+/// What a caller may assume of the types it holds across threads and keeps
+/// in its own data structures. Removing one of these is a breaking change.
+#[test]
+fn the_public_types_keep_their_auto_and_derived_traits() {
+    fn send_sync<T: Send + Sync>() {}
+    fn clone_debug<T: Clone + std::fmt::Debug>() {}
+    fn value<T: Copy + Eq + std::hash::Hash + std::fmt::Debug>() {}
+
+    send_sync::<LinkOptions>();
+    send_sync::<qld::ParseOutcome>();
+    send_sync::<qld::Error>();
+    send_sync::<qld::ScriptError>();
+    send_sync::<Diagnostic>();
+    send_sync::<Collect>();
+    send_sync::<qld::diag::Stderr>();
+    send_sync::<MemoryFiles>();
+    send_sync::<CancelToken>();
+    send_sync::<OutputBuffer>();
+    send_sync::<qld::TextOutput>();
+    send_sync::<Arc<dyn InputProvider>>();
+    send_sync::<Box<dyn DiagnosticSink>>();
+
+    clone_debug::<LinkOptions>();
+    clone_debug::<qld::ParseOutcome>();
+    clone_debug::<qld::InputSpec>();
+    clone_debug::<InputKind>();
+    clone_debug::<Diagnostic>();
+    clone_debug::<qld::diag::Location>();
+    clone_debug::<qld::diag::SourceLocation>();
+    clone_debug::<MemoryFiles>();
+    clone_debug::<CancelToken>();
+    clone_debug::<OutputBuffer>();
+    clone_debug::<qld::TextOutput>();
+    clone_debug::<qld::ScriptError>();
+
+    value::<qld::Target>();
+    value::<qld::BinaryFormat>();
+    value::<qld::Architecture>();
+    value::<qld::Endianness>();
+    value::<qld::PointerWidth>();
+    value::<qld::OperatingSystem>();
+    value::<Severity>();
+    value::<qld::diag::Relation>();
+    value::<InputAttrs>();
+
+    // `Error` is an error other libraries can box and carry.
+    fn error<T: std::error::Error + Send + Sync + 'static>() {}
+    error::<qld::Error>();
+    error::<qld::ScriptError>();
+}
+
+/// `Diagnostic`, `Location`, `SourceLocation` and `Target` are
+/// `#[non_exhaustive]`: everything a struct literal could say, the
+/// constructors and builder methods say.
+#[test]
+fn non_exhaustive_types_are_built_with_constructors() {
+    use qld::diag::{Location, Relation, SourceLocation};
+    use qld::{Architecture, BinaryFormat, Endianness, OperatingSystem, PointerWidth, Target};
+
+    let location = Location::file("libfoo.a")
+        .member("bar.o")
+        .section(".text")
+        .offset(0x12)
+        .source(SourceLocation::new("/src/bar.c", 7).column(3))
+        .relation(Relation::DefinedAt);
+    assert_eq!(location.file, Path::new("libfoo.a"));
+    assert_eq!(location.member.as_deref(), Some("bar.o"));
+    assert_eq!(location.section.as_deref(), Some(".text"));
+    assert_eq!(location.offset, Some(0x12));
+    assert_eq!(location.relation, Relation::DefinedAt);
+    assert_eq!(location.object(), "libfoo.a(bar.o):(.text+0x12)");
+    assert_eq!(
+        location.source_text().as_deref(),
+        Some("bar.c:7:3 (/src/bar.c:7:3)")
+    );
+    assert_eq!(Location::file("a.o").to_string(), "a.o");
+    assert_eq!(Location::file("a.o").relation, Relation::ReferencedBy);
+
+    let diagnostic = Diagnostic::error("duplicate symbol: foo")
+        .at(location.clone())
+        .detail("defined at a.o:(.text+0x0)")
+        .note("first definition wins with --allow-multiple-definition")
+        .order(4);
+    assert_eq!(diagnostic.severity, Severity::Error);
+    assert_eq!(diagnostic.locations, [location]);
+    assert_eq!(diagnostic.order, 4);
+    assert_eq!(diagnostic.clone(), diagnostic);
+    assert_eq!(
+        diagnostic.render("qld", false),
+        "qld: error: duplicate symbol: foo\n\
+         >>> defined at bar.c:7:3 (/src/bar.c:7:3)\n\
+         >>>            libfoo.a(bar.o):(.text+0x12)\n\
+         >>> defined at a.o:(.text+0x0)\n\
+         >>> note: first definition wins with --allow-multiple-definition\n\n"
+    );
+
+    let target = Target::new(
+        BinaryFormat::Elf,
+        Architecture::X86_64,
+        Endianness::Little,
+        PointerWidth::Bits64,
+        OperatingSystem::Linux,
+    );
+    assert_eq!(target, Target::X86_64_LINUX);
+    let mut x32 = target;
+    x32.arch = Architecture::X86_64X32;
+    x32.pointer_width = PointerWidth::Bits32;
+    assert!(!x32.is_64bit());
+    const BARE_METAL_ARM: Target = Target::new(
+        BinaryFormat::Elf,
+        Architecture::Arm,
+        Endianness::Little,
+        PointerWidth::Bits32,
+        OperatingSystem::None,
+    );
+    assert_eq!(BARE_METAL_ARM.to_string(), "Arm-None-Elf");
+}
+
+/// A sink is one method: `error_count` and `flush` have bodies.
+#[test]
+fn a_sink_needs_only_emit() {
+    #[derive(Default)]
+    struct Messages(std::sync::Mutex<Vec<String>>);
+
+    impl DiagnosticSink for Messages {
+        fn emit(&self, diagnostic: Diagnostic) {
+            self.0.lock().unwrap().push(diagnostic.message);
+        }
+    }
+
+    let mut options = LinkOptions::new();
+    options.kind = OutputKind::StaticExecutable;
+    options.output_buffer = Some(OutputBuffer::new());
+    options.push_input(
+        InputKind::bytes("main.o", objects::main_object()),
+        InputAttrs::default(),
+    );
+    let sink = Messages::default();
+    // The link counts its own errors; it does not ask the sink.
+    let error = qld::link(&options, &sink).unwrap_err();
+    assert!(
+        matches!(error, qld::Error::Reported { errors: 1 }),
+        "{error}"
+    );
+    assert_eq!(sink.error_count(), 0);
+    sink.flush();
+    assert_eq!(sink.0.lock().unwrap().len(), 1);
+}
+
+/// A thread that panics while a `Collect` is being used does not turn
+/// every later use into a panic.
+#[test]
+fn collect_survives_a_panicking_thread() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                panic!("a sink user panics");
+            }
+        }
+    }
+
+    let sink = Arc::new(Collect::new());
+    sink.emit(Diagnostic::warning("before").order(1));
+    let shared = Arc::clone(&sink);
+    let joined = std::thread::spawn(move || {
+        shared.emit(Diagnostic::error("from the thread").order(2));
+        let _guard = PanicOnDrop;
+    })
+    .join();
+    assert!(joined.is_err());
+    sink.emit(Diagnostic::warning("after").order(0));
+    assert_eq!(sink.error_count(), 1);
+    let messages: Vec<String> = sink.take_sorted().into_iter().map(|d| d.message).collect();
+    assert_eq!(messages, ["after", "before", "from the thread"]);
+    assert!(sink.take_sorted().is_empty());
 }

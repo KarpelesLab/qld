@@ -18,9 +18,9 @@ mod objects;
 
 use std::sync::Arc;
 
+use qld::MemoryFiles;
 use qld::args::{InputAttrs, InputKind, LinkOptions, OutputBuffer, OutputKind};
 use qld::diag::Collect;
-use qld::input::MemoryFiles;
 
 fn main() -> qld::Result<()> {
     // Object code from a compiler or JIT in the same process.

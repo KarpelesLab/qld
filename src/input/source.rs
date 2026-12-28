@@ -32,8 +32,14 @@ use std::sync::Arc;
 use super::search::{FileSystem, RealFileSystem};
 use super::table::FileTable;
 
-/// Answers for paths before the file system does; see the
-/// [module documentation](self).
+/// Answers for paths before the file system does, set in
+/// [`LinkOptions::input_provider`](crate::args::LinkOptions::input_provider).
+///
+/// Inputs named by path, `-l` libraries found in the search directories,
+/// `INPUT`/`GROUP` entries of input scripts and thin archive members are
+/// all looked up here first, so a command line can run against objects that
+/// exist only in memory. [`MemoryFiles`] is the implementation most callers
+/// want.
 ///
 /// Paths are compared exactly as the link spells them after sysroot and
 /// search-directory resolution: `-L/lib -lfoo` asks for `/lib/libfoo.so`,
@@ -44,6 +50,33 @@ use super::table::FileTable;
 /// and `Sync`; they should be cheap, since library search asks
 /// [`InputProvider::contains`] for every candidate name in every search
 /// directory.
+///
+/// # Example
+///
+/// A provider that serves one generated object:
+///
+/// ```
+/// use std::path::Path;
+/// use std::sync::Arc;
+///
+/// use qld::InputProvider;
+///
+/// #[derive(Debug)]
+/// struct Generated(Arc<[u8]>);
+///
+/// impl InputProvider for Generated {
+///     fn read(&self, path: &Path) -> Option<Arc<[u8]>> {
+///         (path == Path::new("generated.o")).then(|| Arc::clone(&self.0))
+///     }
+/// }
+///
+/// let provider = Generated(Arc::from(&b"\x7fELF..."[..]));
+/// assert!(provider.contains(Path::new("generated.o")));
+/// assert!(!provider.contains(Path::new("other.o")));
+///
+/// let mut options = qld::LinkOptions::new();
+/// options.input_provider = Some(Arc::new(provider));
+/// ```
 pub trait InputProvider: Send + Sync + fmt::Debug {
     /// The contents of the file at `path`, or `None` to let the file system
     /// answer.
@@ -61,7 +94,7 @@ pub trait InputProvider: Send + Sync + fmt::Debug {
 ///
 /// ```
 /// use std::sync::Arc;
-/// use qld::input::source::{InputProvider, MemoryFiles};
+/// use qld::{InputProvider, MemoryFiles};
 ///
 /// let files = MemoryFiles::new()
 ///     .with("main.o", b"\x7fELF...".to_vec())
@@ -71,6 +104,26 @@ pub trait InputProvider: Send + Sync + fmt::Debug {
 /// let mut options = qld::LinkOptions::new();
 /// options.search_paths.push("/virtual/lib".into());
 /// options.input_provider = Some(Arc::new(files));
+/// ```
+///
+/// A command line run against files that exist only in memory (`no_run`
+/// only because `main.o` here is not a real object):
+///
+/// ```no_run
+/// use std::sync::Arc;
+/// use qld::{MemoryFiles, ParseOutcome};
+///
+/// # let (main_o, libanswer_a) = (Vec::<u8>::new(), Vec::<u8>::new());
+/// let files = MemoryFiles::new()
+///     .with("main.o", main_o)
+///     .with("/virtual/lib/libanswer.a", libanswer_a);
+/// let argv = ["ld", "-static", "-L/virtual/lib", "main.o", "-lanswer"];
+/// if let ParseOutcome::Link(options) = qld::parse_gnu(&argv)? {
+///     let mut options = *options;
+///     options.input_provider = Some(Arc::new(files));
+///     let image = qld::link_to_memory(&options, &qld::diag::Collect::new())?;
+/// }
+/// # Ok::<(), qld::Error>(())
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct MemoryFiles {

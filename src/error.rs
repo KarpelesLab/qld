@@ -9,10 +9,34 @@
 use std::fmt;
 use std::path::PathBuf;
 
-/// Result alias used throughout qld.
+/// Result alias used throughout qld: `Result<T>` is
+/// `std::result::Result<T, qld::Error>`.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// A fatal linker error.
+///
+/// The enum is `#[non_exhaustive]`: a `match` on it needs a wildcard arm,
+/// because later versions add variants. The [`Display`](fmt::Display) text
+/// is what the `qld` binary prints after `qld: error: `.
+///
+/// ```no_run
+/// use qld::diag::Collect;
+///
+/// let options = qld::LinkOptions::new();
+/// let diagnostics = Collect::new();
+/// match qld::link(&options, &diagnostics) {
+///     Ok(()) => {}
+///     // The errors are in the sink; this only says how many there were.
+///     Err(qld::Error::Reported { errors }) => {
+///         eprintln!("link failed with {errors} error(s)");
+///     }
+///     Err(qld::Error::Cancelled) => eprintln!("cancelled"),
+///     Err(qld::Error::Io { path: Some(path), source }) => {
+///         eprintln!("{}: {source}", path.display());
+///     }
+///     Err(error) => eprintln!("qld: error: {error}"),
+/// }
+/// ```
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
@@ -56,9 +80,8 @@ pub enum Error {
         /// How many errors were reported.
         errors: usize,
     },
-    /// A feature that qld intends to support is not implemented yet.
-    ///
-    /// Every use of this must name the roadmap milestone that will remove it.
+    /// A feature that qld intends to support is not implemented yet. The
+    /// message names the feature.
     Unimplemented(String),
     /// The link was cancelled through
     /// [`LinkOptions::cancel`](crate::args::LinkOptions::cancel).
@@ -67,6 +90,13 @@ pub enum Error {
 
 impl Error {
     /// Creates an [`Error::Io`] that names the path involved.
+    ///
+    /// ```
+    /// let source = std::io::Error::from(std::io::ErrorKind::NotFound);
+    /// let error = qld::Error::io("missing.o", source);
+    /// assert!(error.to_string().starts_with("missing.o: "));
+    /// ```
+    #[must_use]
     pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Self::Io {
             path: Some(path.into()),
@@ -75,6 +105,15 @@ impl Error {
     }
 
     /// Creates an [`Error::Malformed`] for a file with no archive member.
+    ///
+    /// ```
+    /// let error = qld::Error::malformed("a.o", 0x40, "section header table");
+    /// assert_eq!(
+    ///     error.to_string(),
+    ///     "a.o: malformed section header table at offset 0x40",
+    /// );
+    /// ```
+    #[must_use]
     pub fn malformed(path: impl Into<PathBuf>, offset: u64, what: impl Into<String>) -> Self {
         Self::Malformed {
             file: path.into(),
@@ -128,6 +167,8 @@ impl std::error::Error for Error {
     }
 }
 
+/// An I/O error with no path: [`Error::Io`] with `path: None`. Prefer
+/// [`Error::io`] where the path is known.
 impl From<std::io::Error> for Error {
     fn from(source: std::io::Error) -> Self {
         Self::Io { path: None, source }
