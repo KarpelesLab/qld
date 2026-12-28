@@ -248,6 +248,15 @@ macro_rules! default_rules {
         default_rules!($dyn, $plt, $iplt, [])
     };
     ($dyn:literal, $plt:literal, $iplt:literal, [$($unwind:expr),* $(,)?]) => {
+        default_rules!($dyn, $plt, $iplt, [$($unwind),*], [])
+    };
+    // `$small` holds the output sections an architecture puts between
+    // `.data1` and `.bss` (RISC-V's small data).
+    (
+        $dyn:literal, $plt:literal, $iplt:literal,
+        [$($unwind:expr),* $(,)?],
+        [$($small:expr),* $(,)?]
+    ) => {
         &[
             hold(
                 synth(
@@ -441,6 +450,7 @@ macro_rules! default_rules {
                 OrphanClass::Data,
             ),
             rule(".data1", &[plain(&[".data1"])]),
+            $($small,)*
             hold(
                 synth(
                     rule(
@@ -543,6 +553,32 @@ pub static ARM_RULES: &[OutputRule] = default_rules!(
     ]
 );
 
+/// The RISC-V layout: the small data and the small zero-initialized data
+/// side by side between `.data1` and `.bss`, as in GNU ld's `elf64lriscv`
+/// script and in lld, so that one `gp` (0x800 past the start of `.sdata`)
+/// reaches both. `.srodata` stays a read-only section of its own, as in
+/// lld; GNU ld's script folds it into `.sdata`.
+pub static RISCV_RULES: &[OutputRule] = default_rules!(
+    ".rela.dyn",
+    ".rela.plt",
+    ".rela.iplt",
+    [],
+    [
+        rule(
+            ".sdata",
+            &[plain(&[".sdata", ".sdata.*", ".gnu.linkonce.s.*"])],
+        ),
+        rule(
+            ".sbss",
+            &[
+                plain(&[".dynsbss"]),
+                plain(&[".sbss", ".sbss.*", ".gnu.linkonce.sb.*"]),
+                plain(&[".scommon"]),
+            ],
+        ),
+    ]
+);
+
 /// A compiled rule set: patterns ready for matching.
 ///
 /// With a linker script, [`RuleSet::script`] holds the layout plan and the
@@ -599,6 +635,7 @@ impl<'r> RuleSet<'r> {
     pub fn default_rules_for(arch: crate::elf::arch::Arch) -> Self {
         Self::new(match arch {
             crate::elf::arch::Arch::Arm => ARM_RULES,
+            arch if arch.is_riscv() => RISCV_RULES,
             arch if arch.uses_rel() => REL_RULES,
             _ => DEFAULT_RULES,
         })
@@ -828,6 +865,26 @@ mod tests {
     }
 
     #[test]
+    fn places_the_riscv_small_data() {
+        let rules = RuleSet::new(RISCV_RULES);
+        assert_eq!(output_of(&rules, ".sdata.x", "a.o"), Some(".sdata"));
+        assert_eq!(output_of(&rules, ".sbss", "a.o"), Some(".sbss"));
+        assert_eq!(output_of(&rules, ".sbss.x", "a.o"), Some(".sbss"));
+        assert_eq!(output_of(&rules, ".srodata.cst8", "a.o"), None);
+        // The two are adjacent, after the data and before `.bss`.
+        let position = |name: &str| RISCV_RULES.iter().position(|r| r.name == name);
+        assert!(position(".data1") < position(".sdata"));
+        assert_eq!(
+            position(".sdata").map(|p| p + 1),
+            position(".sbss"),
+            "`.sbss` follows `.sdata`"
+        );
+        assert!(position(".sbss") < position(".bss"));
+        // Other architectures leave them to the orphan placement.
+        assert_eq!(output_of(&RuleSet::default_rules(), ".sdata", "a.o"), None);
+    }
+
+    #[test]
     fn places_like_gnu_ld() {
         let rules = RuleSet::default_rules();
         assert_eq!(output_of(&rules, ".text", "a.o"), Some(".text"));
@@ -871,7 +928,7 @@ mod tests {
             b"rodata".to_vec(),
             b".gnu.linkonce.t.f".to_vec(),
         ];
-        for rules in [DEFAULT_RULES, REL_RULES, ARM_RULES, SHORT] {
+        for rules in [DEFAULT_RULES, REL_RULES, ARM_RULES, RISCV_RULES, SHORT] {
             for output in rules {
                 for input in output.inputs {
                     for pattern in input.patterns {
@@ -882,7 +939,7 @@ mod tests {
                 }
             }
         }
-        for rules in [DEFAULT_RULES, REL_RULES, ARM_RULES, SHORT] {
+        for rules in [DEFAULT_RULES, REL_RULES, ARM_RULES, RISCV_RULES, SHORT] {
             let set = RuleSet::new(rules);
             for name in &names {
                 for file in [&b"a.o"[..], b"crtbegin.o", b"crtend.o"] {
