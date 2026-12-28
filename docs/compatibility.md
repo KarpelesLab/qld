@@ -276,16 +276,14 @@ succeed. The error message names the missing search path.
   not adjusted (symbols are).
 - **`-r` and section groups:** groups that are not COMDAT are kept, one
   per input, as in GNU ld and lld, and `--gc-sections` keeps or drops a
-  group as a whole (in final links too). Under a `-T` script, GNU ld
-  never lets a group member match a wildcard; qld does that for COMDAT
-  groups only, and a member of another group that the script places
-  leaves its group.
+  group as a whole (in final links too). Under a `-T` script no group
+  member matches a wildcard, as in GNU ld.
 - **`-r` and discarded COMDAT copies:** a reference to a section of a
-  discarded copy is pointed at the kept copy's section of the same name
-  and size (not from `.eh_frame` or `.gcc_except_table`). GNU ld matches
-  the two by the symbols they define instead, so a section that defines
-  none (only `.L` labels) gets `R_*_NONE` there, or loses the relocation
-  in a debug section.
+  discarded copy is pointed at the member of the kept copy that defines
+  the same symbols and has the same size, as GNU ld does (not from
+  `.eh_frame` or `.gcc_except_table`); a section that defines no symbol
+  (only `.L` labels) matches none, and the relocation becomes `R_*_NONE`,
+  or goes in a section that is not allocated.
 - **`-r --compress-debug-sections`** compresses the non-allocated
   `.debug_*` sections as final links do (`zlib`, `zlib-gnu`, `zstd`); the
   headers and the decoded DWARF match GNU ld's.

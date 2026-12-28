@@ -526,6 +526,9 @@ struct Plan<'a> {
     arch_for_addends: Option<crate::elf::arch::Arch>,
     /// The `.eh_frame` sections that lose records, by section ID.
     eh_edits: Vec<EhEdit>,
+    /// The symbols COMDAT group members define ([`member_symbols`]), once
+    /// a relocation to a discarded member asked for them.
+    member_symbols: std::sync::OnceLock<MemberSymbols>,
 }
 
 impl<'a> Plan<'a> {
@@ -542,6 +545,7 @@ impl<'a> Plan<'a> {
             script_outs: &self.script_outs,
             use_rel: self.use_rel,
             eh_edits: &self.eh_edits,
+            member_symbols: &self.member_symbols,
         }
     }
 }
@@ -1463,6 +1467,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     };
 
     // Relocations and referenced locals, per file.
+    let member_symbols = std::sync::OnceLock::new();
     let context = Context {
         refs,
         assign: &assign,
@@ -1471,6 +1476,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         script_outs: &script_outs,
         use_rel,
         eh_edits: &eh_edits,
+        member_symbols: &member_symbols,
     };
     let scanned: Vec<Result<ScanOutput>> = files
         .par_iter()
@@ -1749,6 +1755,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         reloc_size,
         arch_for_addends: use_rel.then_some(arch),
         eh_edits,
+        member_symbols,
     })
 }
 
@@ -1791,6 +1798,8 @@ struct Context<'c, 'r, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::El
     use_rel: bool,
     /// The `.eh_frame` sections that lose records, by section ID.
     eh_edits: &'c [EhEdit],
+    /// The symbols COMDAT group members define ([`member_symbols`]).
+    member_symbols: &'c std::sync::OnceLock<MemberSymbols>,
 }
 
 impl<F: crate::elf::read::ElfFormat> Context<'_, '_, '_, F> {
@@ -1811,8 +1820,10 @@ impl<F: crate::elf::read::ElfFormat> Context<'_, '_, '_, F> {
     }
 
     /// For a section of a discarded COMDAT group copy, the placement of the
-    /// same-named, same-sized member of the kept copy (GNU ld's
-    /// `_bfd_elf_check_kept_section`).
+    /// member of the kept copy that stands for it (GNU ld's
+    /// `_bfd_elf_check_kept_section`): the first member of the same type
+    /// that defines the same symbols ([`member_symbols`]), if it also has
+    /// the same size. Section names are not compared.
     fn kept_copy(&self, file: usize, section: u32) -> Option<(u32, u64)> {
         let object = self.refs.files.get(file)?.object.as_ref()?;
         let input = object.section(section)?;
@@ -1820,13 +1831,76 @@ impl<F: crate::elf::read::ElfFormat> Context<'_, '_, '_, F> {
         let &(kept_file, kept_group) = self.kept.get(group.signature)?;
         let kept_object = self.refs.files.get(kept_file as usize)?.object.as_ref()?;
         let kept_group = kept_object.groups.get(kept_group as usize)?;
-        kept_group.members.iter().find_map(|&member| {
-            let candidate = kept_object.section(member)?;
-            (candidate.name == input.name && candidate.header.sh_size == input.header.sh_size)
-                .then(|| self.placed(kept_file as usize, member))
-                .flatten()
-        })
+        let symbols = self
+            .member_symbols
+            .get_or_init(|| member_symbols(self.refs));
+        let defined = |file: usize, section: u32| -> Option<(u32, u64)> {
+            let list = symbols.get(file)?;
+            let at = list.binary_search_by_key(&section, |entry| entry.0).ok()?;
+            list.get(at).map(|entry| (entry.1, entry.2))
+        };
+        let own = defined(file, section)?;
+        let member = kept_group.members.iter().copied().find(|&member| {
+            kept_object
+                .section(member)
+                .is_some_and(|candidate| candidate.header.sh_type == input.header.sh_type)
+                && defined(kept_file as usize, member) == Some(own)
+        })?;
+        let candidate = kept_object.section(member)?;
+        (candidate.header.sh_size == input.header.sh_size)
+            .then(|| self.placed(kept_file as usize, member))
+            .flatten()
     }
+}
+
+/// For each file, `(section, count, hash)` of the COMDAT group members that
+/// define symbols, sorted by section: how many symbol table entries are in
+/// the section, and a hash of their names, `st_info` and `st_other`,
+/// sorted by name.
+type MemberSymbols = Vec<Vec<(u32, u32, u64)>>;
+
+/// What GNU ld's `bfd_elf_match_symbols_in_sections` compares to tell
+/// which member of a kept COMDAT group stands for a member of a discarded
+/// copy: two sections match when they define the same number of symbols
+/// (at least one; locals and section symbols count) with the same names,
+/// bindings, types and visibilities. Computed once per link, when the
+/// first relocation to a discarded member is met.
+fn member_symbols<F: ElfFormat>(refs: &Refs<'_, '_, F>) -> MemberSymbols {
+    refs.files
+        .par_iter()
+        .map(|file| {
+            let Some(object) = file.object.as_ref().filter(|o| !o.groups.is_empty()) else {
+                return Vec::new();
+            };
+            let symbols = object.elf.symbols();
+            let mut defined: Vec<(u32, &[u8], u8, u8)> = Vec::new();
+            for index in 1..symbols.len() {
+                let Some(raw) = symbols.get_raw(index) else {
+                    break;
+                };
+                let Ok(SectionIndex::Section(section)) = symbols.section(index, &raw) else {
+                    continue;
+                };
+                if object.section(section).is_none_or(|s| s.group == 0) {
+                    continue;
+                }
+                let name = symbols.name(index, &raw).unwrap_or_default();
+                defined.push((section, name, raw.st_info, raw.st_other));
+            }
+            defined.sort_unstable();
+            defined
+                .chunk_by(|a, b| a.0 == b.0)
+                .filter_map(|run| {
+                    let section = run.first()?.0;
+                    let hash = run.iter().fold(0u64, |hash, (_, name, info, other)| {
+                        let hash = crate::output::hash::xxh64(name, hash);
+                        crate::output::hash::xxh64(&[*info, *other], hash)
+                    });
+                    Some((section, u32::try_from(run.len()).unwrap_or(u32::MAX), hash))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Rewrites one relocation of a copied section of `file`.

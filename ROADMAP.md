@@ -79,9 +79,7 @@ for every benchmark.
 - `-r`: a built-in layout for AArch64, RISC-V, PowerPC64, s390x and
   LoongArch (GNU ld's per-emulation `.xr` scripts; the x86 family and
   32-bit Arm have theirs, compared with `ld.bfd` and `arm-none-eabi-ld`);
-  inputs that mix `SHT_REL` and
-  `SHT_RELA`; GNU ld's symbol matching when a reference to a discarded
-  COMDAT copy is pointed at the kept one.
+  inputs that mix `SHT_REL` and `SHT_RELA`.
 - `.dynstr` tail merging; GNU's spare `.dynamic` slots and tag order;
   version-definition symbols in `.symtab`.
 - `.debug_names` built from DIEs for objects with no index.

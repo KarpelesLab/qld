@@ -1623,3 +1623,56 @@ fn verbose_prints_the_relocatable_script() {
         assert!(ours.contains("order in which"), "{emulation}: {ours}");
     }
 }
+
+/// A reference from a debug section to a discarded COMDAT copy goes to
+/// the member of the kept copy that defines the same symbols and has the
+/// same size, whatever the sections are called (GNU ld's
+/// `_bfd_elf_check_kept_section`); when no member does, the relocation
+/// goes.
+#[test]
+fn relocatable_output_matches_kept_sections_by_their_symbols() {
+    let Some(suite) = gnu_suite() else { return };
+    let dir = scratch("kept-by-symbols");
+    // `f` is in sections of different names in the two files; `g` is in
+    // sections of the same name and size, but the second file's defines
+    // one more symbol.
+    let one = "\t.section .text.one,\"axG\",@progbits,grp,comdat\n\t.weak f\nf:\n.Lf1:\tret\n\
+               \t.section .text.other,\"axG\",@progbits,grp,comdat\n\t.weak g\ng:\n.Lg1:\tnop\n\
+               \tret\n\t.section .debug_info,\"\",@progbits\n\t.quad .Lf1\n\t.quad .Lg1\n\
+               \t.section .note.GNU-stack,\"\",@progbits\n";
+    let two = "\t.section .text.two,\"axG\",@progbits,grp,comdat\n\t.weak f\nf:\n.Lf2:\tret\n\
+               \t.section .text.other,\"axG\",@progbits,grp,comdat\n\t.weak g\n\t.globl extra\n\
+               g:\nextra:\n.Lg2:\tnop\n\tret\n\t.section .debug_info,\"\",@progbits\n\
+               \t.quad .Lf2\n\t.quad .Lg2+1\n\t.section .note.GNU-stack,\"\",@progbits\n";
+    if !assemble(&dir, &suite.cc, "one", one, &[]) || !assemble(&dir, &suite.cc, "two", two, &[]) {
+        skip("the C compiler cannot assemble x86-64 sources");
+        return;
+    }
+    // `offset type symbol + addend` of the debug relocations.
+    let relocations = |path: &str| -> Vec<String> {
+        readelf(&dir, &suite, &["-rW"], path)
+            .split("Relocation section '")
+            .find(|table| table.starts_with(".rela.debug_info'"))
+            .unwrap_or_default()
+            .lines()
+            .skip(2)
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                (fields.len() >= 5).then(|| format!("{} {}", fields[0], fields[2..].join(" ")))
+            })
+            .collect()
+    };
+    qld(&dir, &["-r", "one.o", "two.o", "-o", "q.o"]);
+    let ours = relocations("q.o");
+    assert_eq!(
+        ours,
+        [
+            "0000000000000000 R_X86_64_64 0000000000000000 .text.one + 0",
+            "0000000000000008 R_X86_64_64 0000000000000000 .text.other + 0",
+            // The second file's reference to its copy of `f`.
+            "0000000000000010 R_X86_64_64 0000000000000000 .text.one + 0",
+        ]
+    );
+    run_ok(&dir, &suite.ld, &["-r", "one.o", "two.o", "-o", "g.o"]);
+    assert_eq!(ours, relocations("g.o"));
+}
