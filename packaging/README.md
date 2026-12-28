@@ -113,8 +113,8 @@ as pre-releases.
 
 | Target | Runner | Notes |
 | --- | --- | --- |
-| `x86_64-unknown-linux-fullrust` | ubuntu-latest | static, no libc: runs on any Linux; **no LTO** |
-| `aarch64-unknown-linux-fullrust` | ubuntu-latest | as x86_64; cross-compiled, run under qemu-user |
+| `x86_64-unknown-linux-fullrust` | ubuntu-24.04 | static, no libc: runs on any Linux; **no LTO** |
+| `aarch64-unknown-linux-fullrust` | ubuntu-24.04 | as x86_64; cross-compiled, run under qemu-user |
 | `x86_64-apple-darwin` | macos-latest | cross-compiled; run under Rosetta |
 | `aarch64-apple-darwin` | macos-latest | |
 | `universal-apple-darwin` | macos-latest | `lipo` of the two above |

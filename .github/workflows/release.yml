@@ -131,8 +131,8 @@ jobs:
           # one per architecture runs on any Linux; they cannot dlopen LTO
           # plugins. aarch64 is cross-compiled and smoke-tested under
           # qemu-user.
-          - { target: x86_64-unknown-linux-fullrust, os: ubuntu-latest, fullrust: true, smoke: linux }
-          - { target: aarch64-unknown-linux-fullrust, os: ubuntu-latest, fullrust: true, qemu: true, smoke: linux }
+          - { target: x86_64-unknown-linux-fullrust, os: ubuntu-24.04, fullrust: true, smoke: linux }
+          - { target: aarch64-unknown-linux-fullrust, os: ubuntu-24.04, fullrust: true, qemu: true, smoke: linux }
           # macOS: both built on the arm64 runner; x86_64 is cross-compiled
           # (and smoke-tested under Rosetta).
           - { target: aarch64-apple-darwin, os: macos-latest, smoke: macos }

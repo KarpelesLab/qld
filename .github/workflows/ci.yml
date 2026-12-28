@@ -32,7 +32,7 @@ jobs:
 
   fixtures-gnu-ld:
     name: fixtures validated against GNU ld
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       QLD_REQUIRE_TOOLS: "1"
     steps:
@@ -79,7 +79,7 @@ jobs:
 
   amiga-hunk:
     name: AmigaOS Hunk output (vasm + vlink oracle)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.event_name == 'push'
     env:
       # a missing tool fails this job instead of skipping
@@ -120,7 +120,7 @@ jobs:
     name: randomized corruption of every fixture
     # heavy cross-architecture job: master pushes only
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # the in-tree default already runs inside the `test` job; this is the
       # long pass
@@ -134,7 +134,7 @@ jobs:
 
   diagnostics:
     name: diagnostics compared with GNU ld and lld
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -576,7 +576,7 @@ jobs:
 
   lint:
     name: fmt, clippy, docs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -591,7 +591,7 @@ jobs:
 
   msrv:
     name: MSRV 1.95
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95
@@ -600,7 +600,7 @@ jobs:
 
   deny:
     name: licenses and advisories
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
