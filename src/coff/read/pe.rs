@@ -537,6 +537,10 @@ pub struct Export<'a> {
     pub ordinal: u32,
     /// The exported name, if it has one.
     pub name: Option<&'a [u8]>,
+    /// The index of `name` in the name pointer table: the hint an import
+    /// of it carries, which is where the loader starts its search. 0
+    /// without a name, or past what a hint can hold.
+    pub hint: u16,
     /// Where it points.
     pub target: ExportTarget<'a>,
 }
@@ -699,6 +703,7 @@ impl<'a> ExportDirectory<'a> {
             Some(Ok(Export {
                 ordinal: self.ordinal_base.saturating_add(u32::from(table_index)),
                 name: Some(name),
+                hint: u16::try_from(index).unwrap_or(0),
                 target,
             }))
         })
@@ -711,23 +716,26 @@ impl<'a> ExportDirectory<'a> {
     ///
     /// Returns `Error::Malformed` if a name or forwarder is not in the file.
     pub fn all(&self) -> Result<Vec<Export<'a>>> {
-        let mut names: Vec<Option<&'a [u8]>> = vec![None; self.addresses.len()];
+        let mut names: Vec<Option<(&'a [u8], u16)>> = vec![None; self.addresses.len()];
         for index in 0..self.names.len() {
             if let Some((name, table_index)) = self.name(index)?
                 && let Some(slot) = names.get_mut(usize::from(table_index))
                 && slot.is_none()
             {
-                *slot = Some(name);
+                *slot = Some((name, u16::try_from(index).unwrap_or(0)));
             }
         }
         let mut exports = Vec::with_capacity(self.addresses.len());
-        for (index, name) in names.into_iter().enumerate() {
+        for (index, entry) in names.into_iter().enumerate() {
+            let name = entry.map(|(name, _)| name);
+            let hint = entry.map_or(0, |(_, hint)| hint);
             if let Some(target) = self.target(index)? {
                 exports.push(Export {
                     ordinal: self
                         .ordinal_base
                         .saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
                     name,
+                    hint,
                     target,
                 });
             }

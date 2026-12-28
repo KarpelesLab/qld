@@ -14,7 +14,11 @@
 //! - `<id>s<NNNNN>.o`, one per export: the lookup and address table entries
 //!   (`.idata$4`, `.idata$5`, defining `__imp_<name>`), the hint/name in
 //!   `.idata$6`, a back-reference to the head in `.idata$7`, and, for code,
-//!   a `jmp *__imp_<name>` thunk in `.text` defining `<name>`;
+//!   a `jmp *__imp_<name>` thunk in `.text` defining `<name>`. A data
+//!   export imported by name also defines `__nm_<name>` at its hint/name
+//!   entry, as GNU `ld` does; MinGW's auto-import names the DLL's data
+//!   through it. The hint is the export's index in the DLL's name pointer
+//!   table;
 //! - `<id>t.o`: the null terminators of the two thunk tables and the DLL
 //!   name in `.idata$7`, defining `__<id>_iname`.
 
@@ -23,6 +27,7 @@
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::output::{FileMode, OutputFile, OutputOptions};
 
 use super::edata::Exports;
 use super::machine::Machine;
@@ -78,18 +83,37 @@ fn jump_thunk(machine: u16) -> (Vec<u8>, Vec<(u32, u32, u16)>) {
     }
 }
 
-/// Writes the import library for `exports` to `path`.
+/// Writes the import library for `exports` to `path`, through the output
+/// machinery the image itself uses: the file replaces an old one
+/// atomically, a cancelled link leaves nothing behind, and
+/// [`OutputOptions::capture`] receives the bytes instead of a file.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] if the file cannot be written, and
-/// [`Error::Limit`] if the library is too large for the `ar` format.
-pub fn write(path: &Path, exports: &Exports, machine: u16) -> Result<()> {
+/// Returns [`Error::Io`] if the file cannot be written,
+/// [`Error::Limit`] if the library is too large for the `ar` format, and
+/// [`Error::Cancelled`] if the link was cancelled.
+pub fn write(path: &Path, exports: &Exports, machine: u16, output: &OutputOptions) -> Result<()> {
     let bytes = build(path, exports, machine)?;
-    std::fs::write(path, bytes).map_err(|error| Error::Io {
-        path: Some(path.to_path_buf()),
-        source: error,
-    })
+    write_side_output(path, &bytes, output)
+}
+
+/// Writes a side output of the link — an import library or a
+/// module-definition file — as a regular, non-executable file.
+fn write_side_output(path: &Path, bytes: &[u8], output: &OutputOptions) -> Result<()> {
+    let size = u64::try_from(bytes.len())
+        .map_err(|_| Error::Limit("side output too large".into()))?;
+    let mut file = OutputFile::create(
+        path,
+        size,
+        &OutputOptions {
+            mode: FileMode::Regular,
+            ..output.clone()
+        },
+    )?;
+    file.write_at(0, bytes)?;
+    file.finish()?;
+    Ok(())
 }
 
 /// Builds the import library's bytes.
@@ -108,7 +132,14 @@ pub fn build(path: &Path, exports: &Exports, machine: u16) -> Result<Vec<u8>> {
         data: head_member(machine, &head_symbol, &iname_symbol)?,
         defines: vec![head_symbol.clone()],
     });
+    // An import's hint is the export's place in the DLL's name pointer
+    // table, which holds the named exports in this (sorted) order.
+    let mut named = 0u16;
     for (index, export) in exports.entries.iter().enumerate() {
+        let hint = named;
+        if !export.noname {
+            named = named.saturating_add(1);
+        }
         if export.private {
             continue;
         }
@@ -120,16 +151,18 @@ pub fn build(path: &Path, exports: &Exports, machine: u16) -> Result<Vec<u8>> {
                 ImportName::Ordinal(export.ordinal)
             } else {
                 ImportName::Name {
-                    hint: 0,
+                    hint,
                     name: export.name.clone(),
                 }
             },
             data: export.data,
         };
+        let mut defines = import.defines();
+        defines.extend(import.name_symbol());
         members.push(Member {
             name: format!("{}s{index:05}.o", String::from_utf8_lossy(&id)),
-            data: import_member(machine, &import, &head_symbol)?,
-            defines: import.defines(),
+            data: member(machine, &import, &head_symbol, true)?,
+            defines,
         });
     }
     members.push(Member {
@@ -431,6 +464,15 @@ impl Import {
         }
         names
     }
+
+    /// `__nm_<symbol>`, which GNU `ld`'s import libraries define at the
+    /// hint/name entry of a data import: only a data import by name has
+    /// one.
+    #[must_use]
+    pub fn name_symbol(&self) -> Option<Vec<u8>> {
+        (self.data && matches!(self.name, ImportName::Name { .. }))
+            .then(|| [b"__nm_".as_slice(), &self.symbol].concat())
+    }
 }
 
 /// One import: the thunk, the two table entries and the hint/name.
@@ -445,6 +487,19 @@ impl Import {
 ///
 /// Returns [`Error::Limit`] if the member does not fit the COFF format.
 pub fn import_member(machine: u16, import: &Import, head_symbol: &[u8]) -> Result<Vec<u8>> {
+    member(machine, import, head_symbol, false)
+}
+
+/// [`import_member`], with the `__nm_<symbol>` symbol of a data import
+/// (symbol 4, after the ones relocations refer to) when `name_symbol` is
+/// set: an import library member has it, an import synthesized for a DLL
+/// or a short import library does not.
+fn member(
+    machine: u16,
+    import: &Import,
+    head_symbol: &[u8],
+    name_symbol: bool,
+) -> Result<Vec<u8>> {
     let symbol = &import.symbol;
     let imp = [b"__imp_".as_slice(), symbol].concat();
     let mut sections = boilerplate();
@@ -502,6 +557,9 @@ pub fn import_member(machine: u16, import: &Import, head_symbol: &[u8]) -> Resul
     }
     symbols.push(external(&imp, 5));
     symbols.push(external(head_symbol, 0));
+    if name_symbol && let Some(name) = import.name_symbol() {
+        symbols.push(external(&name, idata6_section));
+    }
     object(machine, &sections, &symbols)
 }
 
@@ -645,12 +703,20 @@ fn push_member(out: &mut Vec<u8>, name: &str, data: &[u8]) {
     }
 }
 
-/// Writes a module-definition file describing `exports` (`--output-def`).
+/// Writes a module-definition file describing `exports` (`--output-def`),
+/// as [`write`] writes the import library.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] if the file cannot be written.
-pub fn write_def(path: &Path, exports: &Exports) -> Result<()> {
+/// Returns [`Error::Io`] if the file cannot be written, and
+/// [`Error::Cancelled`] if the link was cancelled.
+pub fn write_def(path: &Path, exports: &Exports, output: &OutputOptions) -> Result<()> {
+    write_side_output(path, &build_def(exports), output)
+}
+
+/// The text of the module-definition file for `exports`.
+#[must_use]
+pub fn build_def(exports: &Exports) -> Vec<u8> {
     let mut text = Vec::new();
     text.extend_from_slice(b"EXPORTS\n");
     for export in &exports.entries {
@@ -664,10 +730,7 @@ pub fn write_def(path: &Path, exports: &Exports) -> Result<()> {
         }
         text.push(b'\n');
     }
-    std::fs::write(path, text).map_err(|error| Error::Io {
-        path: Some(path.to_path_buf()),
-        source: error,
-    })
+    text
 }
 
 /// Whether qld writes import libraries for `machine`: x86-64, i386 and
@@ -744,8 +807,13 @@ mod tests {
             names.contains(&b"__imp_exported_data".to_vec()),
             "{names:?}"
         );
-        // A data export defines no thunk.
+        // A data export defines no thunk, and has GNU ld's `__nm_` symbol.
         assert!(!names.contains(&b"exported_data".to_vec()), "{names:?}");
+        assert!(names.contains(&b"__nm_exported_data".to_vec()), "{names:?}");
+        assert!(
+            !names.contains(&b"__nm_exported_function".to_vec()),
+            "{names:?}"
+        );
         assert!(
             names.contains(&b"_head_libsample_dll_a".to_vec()),
             "{names:?}"
@@ -762,6 +830,78 @@ mod tests {
             let file = CoffFile::parse(data, Source::new(path)).unwrap();
             assert!(matches!(file, CoffFile::Object(_)));
         }
+    }
+
+    /// Hints count the named exports in name order, as the DLL's name
+    /// pointer table does; a private export keeps its slot.
+    #[test]
+    fn hints_are_name_table_indices() {
+        let mut exports = sample();
+        let entry = |name: &[u8], noname: bool, private: bool| Export {
+            name: name.to_vec(),
+            symbol: Some(name.to_vec()),
+            forwarder: None,
+            ordinal: 0,
+            noname,
+            data: false,
+            private,
+        };
+        exports.entries = vec![
+            entry(b"a_private", false, true),
+            entry(b"b_by_ordinal", true, false),
+            entry(b"c_named", false, false),
+            entry(b"d_named", false, false),
+        ];
+        for (index, export) in exports.entries.iter_mut().enumerate() {
+            export.ordinal = u16::try_from(index + 1).unwrap();
+        }
+        let path = Path::new("libh.a");
+        let bytes = build(path, &exports, IMAGE_FILE_MACHINE_AMD64).unwrap();
+        let archive = Archive::parse(path, &bytes).unwrap();
+        let mut hints = Vec::new();
+        for member in archive.members().map(Result::unwrap) {
+            let data = member.bytes().unwrap();
+            for name in [b"c_named".as_slice(), b"d_named"] {
+                let entry = [name, b"\0"].concat();
+                if let Some(at) = data.windows(entry.len()).position(|w| w == entry)
+                    && member.display_name().contains("s0000")
+                    && at >= 2
+                {
+                    hints.push((name, u16::from_le_bytes([data[at - 2], data[at - 1]])));
+                    break;
+                }
+            }
+        }
+        assert_eq!(hints, [(b"c_named".as_slice(), 1), (b"d_named", 2)]);
+    }
+
+    /// A captured side output goes to the buffer, byte for byte.
+    #[test]
+    fn side_outputs_can_be_captured() {
+        let path = Path::new("/nonexistent-directory/libsample.dll.a");
+        let buffer = crate::args::OutputBuffer::new();
+        let output = OutputOptions {
+            capture: Some(buffer.clone()),
+            ..OutputOptions::default()
+        };
+        write(path, &sample(), IMAGE_FILE_MACHINE_AMD64, &output).unwrap();
+        assert_eq!(
+            buffer.take(),
+            Some(build(path, &sample(), IMAGE_FILE_MACHINE_AMD64).unwrap())
+        );
+        write_def(Path::new("/nonexistent-directory/s.def"), &sample(), &output).unwrap();
+        assert_eq!(buffer.take(), Some(build_def(&sample())));
+
+        // A cancelled link writes nothing.
+        let cancel = crate::args::CancelToken::new();
+        cancel.cancel();
+        let cancelled = OutputOptions {
+            cancel: Some(cancel),
+            ..output
+        };
+        let error = write_def(Path::new("s.def"), &sample(), &cancelled).unwrap_err();
+        assert!(matches!(error, Error::Cancelled), "{error:?}");
+        assert!(!buffer.is_filled());
     }
 
     #[test]

@@ -180,8 +180,10 @@ impl Groups {
                 position,
                 Import {
                     symbol: machine.decorate(name),
+                    // The hint is the name's place in the DLL's own name
+                    // table, as GNU ld takes it.
                     name: ImportName::Name {
-                        hint: 0,
+                        hint: export.hint,
                         name: name.to_vec(),
                     },
                     // An export whose address is in a data section gets no

@@ -129,6 +129,15 @@ pub struct PeOptions {
     pub out_implib: Option<PathBuf>,
     /// `--output-def`: write a `.def` file for the exports.
     pub output_def: Option<PathBuf>,
+    /// Receives the import library instead of the file
+    /// [`out_implib`](Self::out_implib) names, which is then only a name
+    /// (the library's member and symbol names derive from it). `None`
+    /// writes the file, also when the image itself goes to
+    /// [`LinkOptions::output_buffer`].
+    pub implib_buffer: Option<crate::args::OutputBuffer>,
+    /// Receives the module-definition file instead of the file
+    /// [`output_def`](Self::output_def) names.
+    pub def_buffer: Option<crate::args::OutputBuffer>,
     /// A `.def` file naming exports and the output name.
     pub def_file: Option<PathBuf>,
     /// `--export-all-symbols`.
@@ -228,6 +237,8 @@ impl PeOptions {
             insert_timestamp: false,
             out_implib: None,
             output_def: None,
+            implib_buffer: None,
+            def_buffer: None,
             def_file: None,
             export_all_symbols: false,
             exclude_all_symbols: false,
@@ -322,6 +333,8 @@ impl PeOptions {
             insert_timestamp: pe.insert_timestamp,
             out_implib: pe.out_implib.clone(),
             output_def: pe.output_def.clone(),
+            implib_buffer: None,
+            def_buffer: None,
             def_file: pe.def_file.clone(),
             export_all_symbols: pe.export_all_symbols || (dll && options.export_dynamic),
             exclude_all_symbols: pe.exclude_all_symbols,

@@ -833,6 +833,202 @@ fn dll_with_import_library() {
     }
 }
 
+/// A DLL whose exports sort differently from their source order, with a
+/// data export among them.
+const HINTS_LIBRARY: &str = r#"
+__declspec(dllexport) int zeta(void) { return 1; }
+__declspec(dllexport) int alpha(void) { return 2; }
+__declspec(dllexport) int Beta = 3;
+__declspec(dllexport) int _under(void) { return 4; }
+__declspec(dllexport) int mid(void) { return 5; }
+"#;
+
+const HINTS_CLIENT: &str = r#"
+int zeta(void);
+int mid(void);
+extern __declspec(dllimport) int Beta;
+int main(void) { return zeta() + mid() + Beta - 9; }
+"#;
+
+/// The `(hint, name)` pairs of the imports from `dll`, read from
+/// `objdump -p`, whose import listing shows the hints.
+fn import_hints(dir: &Path, file: &str, dll: &str) -> Option<Vec<(String, String)>> {
+    let output = run(&mingw("objdump"), &["-p", file], dir)?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let marker = format!("DLL Name: {dll}");
+    Some(
+        text.lines()
+            .skip_while(|line| !line.contains(&marker))
+            .skip(2)
+            .take_while(|line| !line.trim().is_empty())
+            .filter_map(|line| {
+                let mut words = line.split_whitespace().skip(2);
+                Some((words.next()?.to_owned(), words.next()?.to_owned()))
+            })
+            .collect(),
+    )
+}
+
+/// The `__nm_` symbols an import library defines.
+fn nm_symbols(dir: &Path, file: &str) -> Option<Vec<String>> {
+    let output = run("llvm-nm", &["--defined-only", "--extern-only", file], dir)?;
+    let mut names: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(2))
+        .filter(|name| name.starts_with("__nm_"))
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+/// Import hints are the export's index in the DLL's name table — in the
+/// import library qld writes and when linking the DLL directly — and a
+/// data export gets GNU `ld`'s `__nm_` symbol. The import library and the
+/// `.def` file go through the output machinery: a buffer receives them.
+///
+/// RUN ON WINDOWS: `client-qld.exe` and `client-direct.exe` should exit 0.
+#[test]
+fn import_hints_and_nm_symbols_match_gnu_ld() {
+    if tool(&mingw("gcc")).is_none() {
+        skip(&format!("{} not found", mingw("gcc")));
+        return;
+    }
+    let dir = scratch("import-hints");
+    let Some(library) = compile(&dir, "library", HINTS_LIBRARY, &[]) else {
+        return;
+    };
+    let Some(argv) = link_argv(
+        &dir,
+        &["-shared", library.as_str(), "-o", "hints.dll", "-fno-lto"],
+    ) else {
+        return;
+    };
+    let options = options_from(&argv, &dir.join("hints.dll"));
+    let mut pe = PeOptions::from_link_options(&options);
+    pe.out_implib = Some(dir.join("libhints.dll.a"));
+    pe.output_def = Some(dir.join("hints.def"));
+    if let Err(error) = qld_link(&options, &pe) {
+        panic!("qld failed to link the DLL:\n{error}");
+    }
+    let implib = std::fs::read(dir.join("libhints.dll.a")).unwrap();
+    let def = std::fs::read(dir.join("hints.def")).unwrap();
+
+    // The same link into buffers: nothing is written, and the buffers
+    // hold what the files held.
+    let image = qld::args::OutputBuffer::new();
+    let mut buffered = options.clone();
+    buffered.output = Some(dir.join("buffered.dll"));
+    buffered.output_buffer = Some(image.clone());
+    let mut buffered_pe = PeOptions::from_link_options(&buffered);
+    // The library's member names come from its file name, so keep it.
+    let unwritten = dir.join("unwritten");
+    buffered_pe.out_implib = Some(unwritten.join("libhints.dll.a"));
+    buffered_pe.output_def = Some(unwritten.join("hints.def"));
+    buffered_pe.implib_buffer = Some(qld::args::OutputBuffer::new());
+    buffered_pe.def_buffer = Some(qld::args::OutputBuffer::new());
+    buffered_pe.implib_dll_name = Some(b"hints.dll".to_vec());
+    if let Err(error) = qld_link(&buffered, &buffered_pe) {
+        panic!("qld failed to link the DLL into buffers:\n{error}");
+    }
+    assert!(image.is_filled());
+    assert!(!dir.join("buffered.dll").exists() && !unwritten.exists());
+    assert_eq!(
+        buffered_pe.implib_buffer.as_ref().and_then(|b| b.take()),
+        Some(implib)
+    );
+    assert_eq!(
+        buffered_pe.def_buffer.as_ref().and_then(|b| b.take()),
+        Some(def)
+    );
+
+    // A link that fails writes neither side output.
+    let mut failing = options.clone();
+    failing.output = Some(dir.join("failing.dll"));
+    failing.push_input(
+        InputKind::File(dir.join("no-such-object.o")),
+        InputAttrs::default(),
+    );
+    let mut failing_pe = PeOptions::from_link_options(&failing);
+    failing_pe.out_implib = Some(dir.join("libfailing.dll.a"));
+    failing_pe.output_def = Some(dir.join("failing.def"));
+    assert!(qld_link(&failing, &failing_pe).is_err());
+    assert!(!dir.join("libfailing.dll.a").exists() && !dir.join("failing.def").exists());
+
+    let Some(ours) = nm_symbols(&dir, "libhints.dll.a") else {
+        return;
+    };
+    assert_eq!(ours, ["__nm_Beta"], "only the data export has one");
+
+    // Clients: through qld's import library, and against the DLL itself.
+    let Some(client) = compile(&dir, "client", HINTS_CLIENT, &[]) else {
+        return;
+    };
+    let expected: Vec<(String, String)> = [("0000", "Beta"), ("0003", "mid"), ("0004", "zeta")]
+        .iter()
+        .map(|(hint, name)| ((*hint).to_owned(), (*name).to_owned()))
+        .collect();
+    for (output, input) in [
+        ("client-qld.exe", "libhints.dll.a"),
+        ("client-direct.exe", "hints.dll"),
+    ] {
+        let Some(argv) = link_argv(&dir, &[client.as_str(), "-o", output, "-fno-lto"]) else {
+            return;
+        };
+        let mut options = options_from(&argv, &dir.join(output));
+        options.push_input(InputKind::File(dir.join(input)), InputAttrs::default());
+        let pe = PeOptions::from_link_options(&options);
+        if let Err(error) = qld_link(&options, &pe) {
+            panic!("qld failed to link {output}:\n{error}");
+        }
+        let Some(hints) = import_hints(&dir, output, "hints.dll") else {
+            return;
+        };
+        assert_eq!(hints, expected, "{output}");
+    }
+
+    // GNU ld reads the hints out of qld's library, and writes the same
+    // ones and the same `__nm_` symbols into its own.
+    let implib = dir.join("libhints.dll.a");
+    let args = [
+        client.as_str(),
+        implib.to_str().unwrap(),
+        "-o",
+        "client-gnu.exe",
+        "-fno-lto",
+    ];
+    if run(&mingw("gcc"), &args, &dir).is_some()
+        && let Some(hints) = import_hints(&dir, "client-gnu.exe", "hints.dll")
+    {
+        assert_eq!(hints, expected, "GNU ld with qld's import library");
+    }
+    let args = [
+        "-shared",
+        library.as_str(),
+        "-o",
+        "gnu/hints.dll",
+        "-fno-lto",
+        "-Wl,--out-implib,libhints-gnu.dll.a",
+    ];
+    std::fs::create_dir_all(dir.join("gnu")).unwrap();
+    if run(&mingw("gcc"), &args, &dir).is_none() {
+        return;
+    }
+    assert_eq!(nm_symbols(&dir, "libhints-gnu.dll.a"), Some(ours));
+    let args = [
+        client.as_str(),
+        "libhints-gnu.dll.a",
+        "-o",
+        "client-gnu-own.exe",
+        "-fno-lto",
+    ];
+    if run(&mingw("gcc"), &args, &dir).is_some()
+        && let Some(hints) = import_hints(&dir, "client-gnu-own.exe", "hints.dll")
+    {
+        assert_eq!(hints, expected, "GNU ld with its own import library");
+    }
+}
+
 /// The same DLL and client, driven entirely by qld's command line: the
 /// options come from `gcc -shared`'s own link line plus `--out-implib` and
 /// `--output-def`, and no [`PeOptions`] is built by hand.

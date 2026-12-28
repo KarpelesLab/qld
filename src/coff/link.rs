@@ -254,12 +254,6 @@ fn link_once<'a>(
         diagnostics,
     );
     let export_size = exports.size();
-    if let Some(path) = &pe.out_implib {
-        implib::write(path, &exports, pe.machine)?;
-    }
-    if let Some(path) = &pe.output_def {
-        implib::write_def(path, &exports)?;
-    }
 
     // Lay out, relocate, then lay out again with the real `.reloc` and
     // pseudo-relocation sizes, and with the ARM64 range-extension thunks the
@@ -429,6 +423,22 @@ fn link_once<'a>(
         let mut directories = write::section_directories(&plan);
         write::symbol_directories(&addresses, pe.target(), &mut directories);
         write::load_config_size(&plan, pe, subsystem, &contents, &mut directories);
+        // The import library and the `.def` file are written once the
+        // link can no longer fail on its inputs, through the same output
+        // machinery as the image: a cancelled link leaves neither, and a
+        // caller's buffer receives them instead of a file.
+        let side_output = |capture: &Option<crate::args::OutputBuffer>| {
+            crate::output::OutputOptions {
+                capture: capture.clone(),
+                ..crate::output::OutputOptions::for_link(options)
+            }
+        };
+        if let Some(path) = &pe.out_implib {
+            implib::write(path, &exports, pe.machine, &side_output(&pe.implib_buffer))?;
+        }
+        if let Some(path) = &pe.output_def {
+            implib::write_def(path, &exports, &side_output(&pe.def_buffer))?;
+        }
         write::write(
             &WriteInput {
                 addresses: &addresses,
