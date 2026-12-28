@@ -353,7 +353,11 @@ section (every `thunk_pool_spacing` bytes, on both sides of an input
 section longer than that, and at the end), so a pool's place does not move
 as the pools grow, and it can grow `.symtab` and `.strtab` for symbols a
 backend generates (32-bit Arm's mapping symbols; AArch64's `$x` for thunks
-and Cortex-A53 erratum patches, and the patches' names).
+and Cortex-A53 erratum patches, and the patches' names). AArch64, Arm,
+PowerPC64 and LoongArch64 share the pools (`src/elf/arch/thunk.rs`). On
+LoongArch the thunk fixpoint runs inside each pass of the
+shrinking-relaxation fixpoint (`src/elf/arch/shrink.rs`), so thunks are
+planned from the addresses that pass's deletions give.
 
 ### Stages that run side by side
 

@@ -178,7 +178,16 @@ comparing.
 | `x32::compared_with_lld` | lld 22 | before 22, lld used `R_X86_64_64` as x32's symbolic relocation and rejected `R_X86_64_32` data words in a PIE ("recompile with -fPIC") |
 
 The lld 21 minimum is read from lld's sources; the LoongArch tests are run
-in CI only against lld 22. The aarch64 lld comparison runs only where
+in CI only against lld 22. What those comparisons cover is also checked on
+qld's output alone, with any lld: `loongarch::relaxation_deletes_what_it_frees`,
+`tls_sequences_and_tail_calls_shrink` and
+`relocatable_output_keeps_and_synthesizes_alignment` decode the linked
+code and the `-r` relocations. The LoongArch thunk tests
+(`out_of_range_branches_get_thunks`, `thunks_under_a_linker_script`,
+`thunks_reach_the_plt`, `an_input_section_longer_than_a_branch_reaches`)
+have no reference linker to compare with, since lld and GNU ld reject
+such links: they follow every branch through its thunk to the symbol it
+names. The aarch64 lld comparison runs only where
 `ld.lld` is in `PATH` (or `QLD_TEST_LLD` names one), which is not the case
 on the CI runners.
 

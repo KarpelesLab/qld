@@ -61,7 +61,7 @@ survive GC.
 | ARM | `armelf_linux_eabi` | M4 | interworking, veneers, `.ARM.exidx` |
 | x32 | `elf32_x86_64` | M4 | ILP32 on x86-64 |
 | PowerPC64 | `elf64lppc`, `elf64ppc` | M4 | TOC, ELFv1 OPD, long-branch stubs |
-| LoongArch64 | `elf64loongarch` | M4 | relaxation |
+| LoongArch64 | `elf64loongarch` | M4 | relaxation with section shrinking, `R_LARCH_B26` range thunks |
 | PowerPC64 BE | `elf64ppc` | M4 | big-endian ELFv1, static output |
 | s390x | `elf64_s390` | M4 | big-endian 64-bit |
 

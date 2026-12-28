@@ -715,9 +715,19 @@ the output needs an Amiga emulator and the user asked not to use one.
 - **W44 (RV32):** 
   `tests/riscv32.rs` duplicates ~600 lines of the RV64 symbolizer.
 
-- **W32/W52 (LoongArch64):** open: move the `R_LARCH_*` constants to
-  `src/elf/read/consts/`; remove
-  the per-relocation lookahead cost on x86-64/AArch64 (in progress).
+- **W32/W52 (LoongArch64):** done: `R_LARCH_B26` range-extension thunks
+  (`pcaddu18i $t0` + `jirl`, in the shared pools of
+  `src/elf/arch/thunk.rs`, planned inside each relaxation pass; lld and
+  GNU ld have none, so the tests follow the branches of qld's output),
+  the `R_LARCH_*` constants in `src/elf/read/consts/loongarch.rs`, and
+  tests of shrinking relaxation and `-r` `R_LARCH_ALIGN` synthesis that
+  need no particular lld (both were complete; the `-r` comparison with
+  lld read no relocations and now does). The writer's relocation loop
+  tests for relaxation edits only in the copy architectures with
+  lookahead get (`for_each_relocation!`'s `annotated`): x86-64 and
+  AArch64 carry nothing of it, with byte-identical output. Left: a thunk
+  for a branch to a linker-defined symbol (ROADMAP.md); thunks have no
+  symbols, as on AArch64.
 - **W40 (ELF32/big-endian):** next architectures, smallest first: x32 (the
   x86-64 PLT and 8-byte GOT with 4-byte `RELATIVE`, its own TLS forms), RV32
   (RV64 code with a word-size parameter), s390x (testable in CI with qemu),
@@ -746,8 +756,7 @@ the output needs an Amiga emulator and the user asked not to use one.
 - **W34 (Mach-O):** relative method lists add a second link attempt when a
   method name has no selector reference; fold it into the selector-stub
   attempt. arm64_32 later.
-- **W30 (RISC-V):** remove the +1.7% x86-64 instruction cost (in progress);
-  reuse the previous layout between relaxation passes. Done: `.sbss`
+- **W30 (RISC-V):** reuse the previous layout between relaxation passes. Done: `.sbss`
   next to `.sdata` (`rules::RISCV_RULES`), `PT_RISCV_ATTRIBUTES` under
   scripts, `DT_RISCV_VARIANT_CC`, and end symbols (`__rela_iplt_end`,
   `__init_array_end`, …) keeping their own section index

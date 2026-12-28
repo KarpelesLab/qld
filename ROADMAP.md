@@ -33,11 +33,11 @@ parts of M4, M5 and M9.
   splitting for `--gc-sections`, taking an IFUNC's address,
   `.gnu.attributes` merging, `.toc` folded into `.got`, the save/restore
   routines.
-- **LoongArch64:** B26 thunks; check that shrinking relaxation
-  (`R_LARCH_ALIGN`, deleting `nop`s) and ALIGN synthesis in `-r` are
-  complete; move the `R_LARCH_*` constants to `src/elf/read/consts/`.
 - **m68k:** range thunks, dynamic output, TLS beyond local-exec, IFUNC.
 - `-l` should skip libraries for another machine in every case GNU ld does.
+- A range-extension thunk for a branch to a linker-defined symbol
+  (`--defsym`, a script assignment), on every architecture with thunks:
+  layout plans them before such symbols have values.
 
 **Exit criteria:** For each architecture, the fixture suite passes under
 `qemu-user`, and a Debian or Alpine userland package set builds with qld as
@@ -58,8 +58,7 @@ its linker.
   at 8 threads or on one thread; wild leads on every large link. What is
   left, in order: kernel time (page faults and `mprotect` calls), the write
   at its backing's floor, slimmer `ObjectInput`/`InputSection`,
-  single-threaded relocation work, the per-relocation lookahead cost the
-  LoongArch and RISC-V hooks added on x86-64/AArch64.
+  single-threaded relocation work.
 
 **Exit criteria:** On the benchmark suite, qld's wall-clock time is at or
 below mold's and wild's on x86-64, on both 8-core and 64-core machines, with

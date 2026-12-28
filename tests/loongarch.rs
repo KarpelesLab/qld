@@ -16,7 +16,10 @@
 //! instruction for instruction. Objects built with linker relaxation are
 //! compared with lld's relaxed output the same way, `nop`s included: qld
 //! deletes the bytes its rewrites free and trims `R_LARCH_ALIGN` padding as
-//! lld does (see `src/elf/arch/loongarch/relax.rs`).
+//! lld does (see `src/elf/arch/loongarch/relax.rs`). Those comparisons
+//! need lld 21 or 22 (`docs/testing.md`), so the last part of this file
+//! checks the same things on qld's output alone, and the range-extension
+//! thunks, which lld and GNU ld do not have for LoongArch.
 //!
 //! Tests that need libc and qemu are fixtures (`tests/fixtures/loongarch64-*`).
 //!

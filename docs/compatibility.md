@@ -710,8 +710,8 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   lld's output; `.debug_names` follows the output's byte order. Both work
   for big-endian output.
 - Still open: section ordering with `-r`, `-r` with `--gdb-index` or
-  `--debug-names`, GNU's built-in `-r` layout for architectures other than
-  x86-64, and `R_LARCH_ALIGN` synthesis in LoongArch `-r`.
+  `--debug-names`, and GNU's built-in `-r` layout for architectures other
+  than x86-64.
 
 ## x86 family (i386, x32, x86-64)
 
@@ -888,8 +888,23 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   `(2^n − 4) − needed`, or dropped entirely past its max-bytes limit.
 - `-r` synthesizes `R_LARCH_ALIGN` before each input section that follows
   relaxable code, so a later relaxing link keeps the alignment, as lld does.
-- There are no B26 range-extension thunks, as in lld; a branch out of range
-  is an error.
+- **Range-extension thunks.** A `b`/`bl` (`R_LARCH_B26`) whose target is
+  more than 128 MiB away goes through a thunk, `pcaddu18i $t0, …; jirl
+  $zero, $t0, …`, which reaches ±128 GiB. lld (through 23) and GNU ld
+  have no LoongArch thunks and report `relocation R_LARCH_B26 out of
+  range` (GNU ld: `relocation truncated to fit`); mold inserts the same
+  two instructions. The pools are the AArch64 ones (above): every 64 MiB
+  of an output section, at its end, and right before an input section of
+  64 MiB or more; a branch in the middle of an input section longer than
+  256 MiB is still an error, which says so. Thunks clobber `$t0`, as the
+  PLT header does, and have no symbols. Conditional branches
+  (`R_LARCH_B16`/`B21`) get none, and neither does a target beyond a
+  thunk's reach or one that is not word-aligned: those stay errors.
+  Compilers reach farther with `-mcmodel=medium`, whose `pcaddu18i` +
+  `jirl` calls never need a thunk and are relaxed to `bl` when in reach.
+- A branch to a linker-defined symbol (`--defsym`, a script assignment)
+  that is out of reach gets no thunk, on any architecture: layout does
+  not know such a symbol's value when it plans them.
 - lld 22 reserves an unused initial-exec GOT entry for each thread-local
   symbol in the extreme code model; lld 23 and qld do not. The comparison
   tests tolerate lld's extra entries but never qld's.
