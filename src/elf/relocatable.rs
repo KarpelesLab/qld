@@ -63,13 +63,15 @@ use hashbrown::hash_map::Entry;
 use rayon::prelude::*;
 
 use crate::args::{DiscardMode, LinkOptions, StripMode};
+use crate::debug::section::{OutputCompression, compress_section};
 use crate::elf::read::consts::STT_FILE;
 use crate::elf::read::consts::{
-    ELFOSABI_GNU, ET_REL, SHF_ALLOC, SHF_EXECINSTR, SHF_GROUP, SHF_INFO_LINK, SHF_LINK_ORDER,
-    SHF_MERGE, SHF_STRINGS, SHF_TLS, SHF_WRITE, SHN_ABS, SHN_COMMON, SHN_LORESERVE, SHN_UNDEF,
-    SHN_XINDEX, SHT_GROUP, SHT_LLVM_ADDRSIG, SHT_NOBITS, SHT_NOTE, SHT_NULL, SHT_PROGBITS, SHT_REL,
-    SHT_RELA, SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_GLOBAL, STB_LOCAL, STB_WEAK,
-    STT_NOTYPE, STT_OBJECT, STT_SECTION, STV_DEFAULT, STV_HIDDEN, STV_INTERNAL, STV_PROTECTED,
+    ELFOSABI_GNU, ET_REL, SHF_ALLOC, SHF_COMPRESSED, SHF_EXECINSTR, SHF_GROUP, SHF_INFO_LINK,
+    SHF_LINK_ORDER, SHF_MERGE, SHF_STRINGS, SHF_TLS, SHF_WRITE, SHN_ABS, SHN_COMMON, SHN_LORESERVE,
+    SHN_UNDEF, SHN_XINDEX, SHT_GROUP, SHT_LLVM_ADDRSIG, SHT_NOBITS, SHT_NOTE, SHT_NULL,
+    SHT_PROGBITS, SHT_REL, SHT_RELA, SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_GLOBAL,
+    STB_LOCAL, STB_WEAK, STT_NOTYPE, STT_OBJECT, STT_SECTION, STV_DEFAULT, STV_HIDDEN,
+    STV_INTERNAL, STV_PROTECTED,
 };
 use crate::elf::read::{
     ElfFormat, Endian, RawRecord, RawSymbol, Relocation, Relocations, SectionHeader, SectionIndex,
@@ -324,6 +326,13 @@ struct OutSection<'a> {
     group_members: Vec<u32>,
     /// For group sections, the input section indices of the members.
     group_inputs: Vec<u32>,
+    /// What goes before `name` in the section name: `.z` for a section
+    /// compressed in the `zlib-gnu` form (`name` then lacks its dot).
+    name_prefix: &'static [u8],
+    /// The section's file contents when `--compress-debug-sections`
+    /// compressed it; `size` stays the uncompressed size, which the member
+    /// offsets and relocations refer to.
+    compressed: Option<Vec<u8>>,
     /// The linker script output this section is, by index in
     /// [`RelocatableScript::outputs`].
     script: Option<u32>,
@@ -353,6 +362,8 @@ impl<'a> OutSection<'a> {
             rela_name_offset: 0,
             group_members: Vec::new(),
             group_inputs: Vec::new(),
+            name_prefix: b"",
+            compressed: None,
             script: None,
         }
     }
@@ -375,6 +386,14 @@ impl<'a> OutSection<'a> {
 
     fn has_file_bytes(&self) -> bool {
         self.sh_type != SHT_NOBITS
+    }
+
+    /// The bytes the section takes in the file (`sh_size`).
+    fn stored_size(&self) -> u64 {
+        match &self.compressed {
+            Some(bytes) => bytes.len() as u64,
+            None => self.size,
+        }
     }
 }
 
@@ -496,6 +515,23 @@ struct Plan<'a> {
     reloc_size: u64,
     /// The architecture, for `SHT_REL` in-place addends.
     arch_for_addends: Option<crate::elf::arch::Arch>,
+}
+
+impl<'a> Plan<'a> {
+    /// What relocation rewriting needs, once the plan is made.
+    fn context<'c, 'r, F: ElfFormat>(
+        &'c self,
+        refs: &'c Refs<'r, 'a, F>,
+    ) -> Context<'c, 'r, 'a, F> {
+        Context {
+            refs,
+            assign: &self.assign,
+            offsets: &self.offsets,
+            kept: &self.kept,
+            script_outs: &self.script_outs,
+            use_rel: self.use_rel,
+        }
+    }
 }
 
 /// The merged build attributes of a link: the section type they live in,
@@ -1232,6 +1268,53 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         out.relocs = total;
     }
 
+    // `--compress-debug-sections`: the debug sections are rendered and
+    // compressed now, since the file offsets depend on their sizes. As in
+    // final links (and GNU ld), a section stays as it is when compression
+    // does not make it smaller.
+    let level = if input.options.optimize >= 2 {
+        crate::debug::compress::deflate::Level::DEFAULT
+    } else {
+        crate::debug::compress::deflate::Level::FASTEST
+    };
+    if let Some(compression) =
+        OutputCompression::from_option(input.options.compress_debug_sections, level)
+    {
+        let addend_arch = use_rel.then_some(arch);
+        let compressed: Vec<Result<Option<Vec<u8>>>> = outs
+            .par_iter()
+            .map(|out| {
+                if out.kind != OutKind::Content
+                    || out.flags & SHF_ALLOC != 0
+                    || !out.has_file_bytes()
+                    || out.size == 0
+                    || !out.name.starts_with(b".debug")
+                {
+                    return Ok(None);
+                }
+                let bytes = render_content(input, &context, attributes.as_ref(), addend_arch, out)?;
+                let packed = compress_section::<F>(&bytes, compression, out.align);
+                Ok((packed.len() < bytes.len()).then_some(packed))
+            })
+            .collect();
+        for (out, compressed) in outs.iter_mut().zip(compressed) {
+            let Some(bytes) = compressed? else {
+                continue;
+            };
+            out.compressed = Some(bytes);
+            if compression.is_gabi() {
+                out.flags |= SHF_COMPRESSED;
+                // The alignment of the compression header; the section's
+                // own is in the header.
+                out.align = F::WORD_SIZE as u64;
+            } else {
+                out.name_prefix = b".z";
+                out.name = out.name.get(1..).unwrap_or(out.name);
+                out.align = 1;
+            }
+        }
+    }
+
     // Local symbols.
     let discard = if input.options.strip == StripMode::All {
         DiscardMode::All
@@ -1348,10 +1431,10 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         Ok(offset)
     };
     for out in &mut outs {
-        out.name_offset = put_name(&[out.name])?;
+        out.name_offset = put_name(&[out.name_prefix, out.name])?;
         if out.relocs > 0 {
             let prefix: &[u8] = if use_rel { b".rel" } else { b".rela" };
-            out.rela_name_offset = put_name(&[prefix, out.name])?;
+            out.rela_name_offset = put_name(&[prefix, out.name_prefix, out.name])?;
         }
     }
     let symtab_name = put_name(&[b".symtab"])?;
@@ -1372,7 +1455,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         if out.has_file_bytes() {
             offset = align_to(offset, out.align.min(MAX_FILE_ALIGN))?;
             out.offset = offset;
-            offset = add(offset, out.size)?;
+            offset = add(offset, out.stored_size())?;
         } else {
             out.offset = offset;
         }
@@ -2063,6 +2146,8 @@ enum Chunk {
     Group(u32),
     Property,
     Member(u32, u32),
+    /// The compressed contents of an output section.
+    Compressed(u32),
     /// Padding between the members of an executable section: NOPs, as
     /// GNU ld pads code (disassemblers such as objtool decode through it).
     Nops,
@@ -2105,6 +2190,7 @@ fn write_file<'a, F: crate::elf::read::ElfFormat>(
                 let mut covered: Vec<(u64, u64)> = Vec::new();
                 if let Some(script) = script
                     && out.has_file_bytes()
+                    && out.compressed.is_none()
                 {
                     for (data_index, (offset, bytes)) in script.data.iter().enumerate() {
                         let len = bytes.len() as u64;
@@ -2117,9 +2203,15 @@ fn write_file<'a, F: crate::elf::read::ElfFormat>(
                         }
                     }
                 }
+                if out.compressed.is_some() {
+                    chunks.push((
+                        ChunkRange::new(out.offset, out.stored_size()),
+                        Chunk::Compressed(out_u32),
+                    ));
+                }
                 for (member_index, member) in out.members.iter().enumerate() {
                     let member_u32 = index_u32(member_index)?;
-                    if out.has_file_bytes() {
+                    if out.has_file_bytes() && out.compressed.is_none() {
                         let section = input
                             .refs
                             .files
@@ -2277,28 +2369,24 @@ fn write_chunk<'a, F: crate::elf::read::ElfFormat>(
             else {
                 return Ok(());
             };
-            let Some(section) = object.section(member.section) else {
-                return Ok(());
-            };
-            let mut data = object.section_data(section)?;
-            if let Some(merged) = &plan.attributes
-                && section.header.sh_type == merged.sh_type
+            let context = plan.context(&input.refs);
+            write_member(
+                &context,
+                plan.attributes.as_ref(),
+                plan.arch_for_addends,
+                object,
+                member,
+                out,
+            )
+        }
+        Chunk::Compressed(out_index) => {
+            if let Some(bytes) = plan
+                .outs
+                .get(out_index as usize)
+                .and_then(|o| o.compressed.as_ref())
+                && let Some(dest) = out.get_mut(..bytes.len())
             {
-                let id = input.refs.sections.id(member.file as usize, member.section);
-                data = if id == Some(merged.first) {
-                    &merged.bytes
-                } else {
-                    &[]
-                };
-            }
-            let Some(dest) = out.get_mut(..data.len()) else {
-                return Ok(());
-            };
-            dest.copy_from_slice(data);
-            // `SHT_REL` output: the addend lives in the field, so a
-            // redirected section reference moves it there.
-            if let Some(arch) = plan.arch_for_addends {
-                adjust_member(input, plan, member, section, dest, arch)?;
+                dest.copy_from_slice(bytes);
             }
             Ok(())
         }
@@ -2351,34 +2439,111 @@ fn write_chunk<'a, F: crate::elf::read::ElfFormat>(
     }
 }
 
+/// Writes the contents of `member` (a section of `object`) to `out`,
+/// which starts at the member's place in its output section.
+fn write_member<'a, F: ElfFormat>(
+    context: &Context<'_, '_, 'a, F>,
+    attributes: Option<&MergedAttributes>,
+    addend_arch: Option<crate::elf::arch::Arch>,
+    object: &ObjectInput<'a, F>,
+    member: &Member,
+    out: &mut [u8],
+) -> Result<()> {
+    let Some(section) = object.section(member.section) else {
+        return Ok(());
+    };
+    if section.is_nobits() {
+        return Ok(());
+    }
+    let mut data = object.section_data(section)?;
+    if let Some(merged) = attributes
+        && section.header.sh_type == merged.sh_type
+    {
+        let id = context
+            .refs
+            .sections
+            .id(member.file as usize, member.section);
+        data = if id == Some(merged.first) {
+            &merged.bytes
+        } else {
+            &[]
+        };
+    }
+    let Some(dest) = out.get_mut(..data.len()) else {
+        return Ok(());
+    };
+    dest.copy_from_slice(data);
+    // `SHT_REL` output: the addend lives in the field, so a redirected
+    // section reference moves it there.
+    if let Some(arch) = addend_arch {
+        adjust_member(context, member, object, section, dest, arch)?;
+    }
+    Ok(())
+}
+
+/// The whole contents of a content output section, as the file would hold
+/// them uncompressed: members at their offsets and a linker script's data,
+/// with zeros between them.
+fn render_content<'a, F: ElfFormat>(
+    input: &RelocatableInput<'_, 'a, F>,
+    context: &Context<'_, '_, 'a, F>,
+    attributes: Option<&MergedAttributes>,
+    addend_arch: Option<crate::elf::arch::Arch>,
+    out: &OutSection<'a>,
+) -> Result<Vec<u8>> {
+    let size = usize::try_from(out.size)
+        .map_err(|_| Error::Limit("debug section larger than memory".into()))?;
+    let mut bytes = vec![0u8; size];
+    if let Some(script) = out
+        .script
+        .and_then(|i| input.script?.outputs.get(i as usize))
+    {
+        for (offset, data) in &script.data {
+            if let Some(dest) = usize::try_from(*offset)
+                .ok()
+                .and_then(|at| bytes.get_mut(at..at.checked_add(data.len())?))
+            {
+                dest.copy_from_slice(data);
+            }
+        }
+    }
+    for member in &out.members {
+        let Some(object) = context
+            .refs
+            .files
+            .get(member.file as usize)
+            .and_then(|f| f.object.as_ref())
+        else {
+            continue;
+        };
+        let Some(dest) = usize::try_from(member.offset)
+            .ok()
+            .and_then(|at| bytes.get_mut(at..))
+        else {
+            continue;
+        };
+        write_member(context, attributes, addend_arch, object, member, dest)?;
+    }
+    Ok(bytes)
+}
+
 /// Moves the addends of one member's `SHT_REL` relocations into the fields
 /// they patch, for the references [`rewrite`] redirects to an output
 /// section's symbol. `data` is the member's copy in the output.
 fn adjust_member<'a, F: ElfFormat>(
-    input: &RelocatableInput<'_, 'a, F>,
-    plan: &Plan<'a>,
+    context: &Context<'_, '_, 'a, F>,
     member: &Member,
+    object: &ObjectInput<'a, F>,
     section: &InputSection<'a>,
     data: &mut [u8],
     arch: crate::elf::arch::Arch,
 ) -> Result<()> {
     let file = member.file as usize;
-    let Some(object) = input.refs.files.get(file).and_then(|f| f.object.as_ref()) else {
+    let Some(relocations) = relocations_of(object, section, context.use_rel)? else {
         return Ok(());
-    };
-    let Some(relocations) = relocations_of(object, section, plan.use_rel)? else {
-        return Ok(());
-    };
-    let context = Context {
-        refs: &input.refs,
-        assign: &plan.assign,
-        offsets: &plan.offsets,
-        kept: &plan.kept,
-        script_outs: &plan.script_outs,
-        use_rel: plan.use_rel,
     };
     for rel in (0..relocations.len()).filter_map(|i| relocations.get(i)) {
-        if let Rewritten::Keep { addend, .. } = rewrite(&context, file, object, &rel, section)? {
+        if let Rewritten::Keep { addend, .. } = rewrite(context, file, object, &rel, section)? {
             adjust_in_place(arch, &rel, addend, data);
         }
     }
@@ -2554,7 +2719,7 @@ fn write_section_headers<'a, F: crate::elf::read::ElfFormat>(
             out_section.sh_type,
             out_section.flags,
             out_section.offset,
-            out_section.size,
+            out_section.stored_size(),
             link,
             info,
             out_section.align,

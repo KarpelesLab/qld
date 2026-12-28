@@ -1096,3 +1096,92 @@ fn relocatable_output_keeps_rela_inputs_on_a_rel_architecture() {
     let message = String::from_utf8_lossy(&mixed.stderr);
     assert!(message.contains("SHT_RELA relocations"), "{message}");
 }
+
+/// `--compress-debug-sections` with `-r`: the non-allocated `.debug_*`
+/// sections are compressed whole (`SHF_COMPRESSED`, or renamed `.zdebug_*`
+/// for `zlib-gnu`) while their relocation sections keep referring to the
+/// uncompressed offsets. The section headers and the DWARF that readelf
+/// decodes are GNU ld's, and reading the object back gives the
+/// uncompressed link byte for byte.
+#[test]
+fn relocatable_output_compresses_debug_sections() {
+    let Some(suite) = gnu_suite() else { return };
+    let dir = scratch("compress");
+    fs::write(
+        dir.join("z1.c"),
+        "int g1; static int s1 = 3;\n\
+         int f1(int x) { return x + s1 + g1; }\n\
+         inline int inl(int v) { return v * 2; }\n\
+         int use1(int v) { return inl(v); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("z2.c"),
+        "extern int g1; int f1(int);\n\
+         inline int inl(int v) { return v * 2; }\n\
+         int main(void) { return f1(g1) + inl(3); }\n",
+    )
+    .unwrap();
+    for source in ["z1", "z2"] {
+        let (c, o) = (format!("{source}.c"), format!("{source}.o"));
+        run_ok(&dir, &suite.cc, &["-g", "-O1", "-c", "-o", &o, &c]);
+    }
+    qld(&dir, &["-r", "-o", "plain.o", "z1.o", "z2.o"]);
+    let plain = fs::read(dir.join("plain.o")).unwrap();
+    let debug_sections = |path: &str| -> Vec<String> {
+        section_list(&dir, &suite, path)
+            .into_iter()
+            .filter(|s| {
+                ["info ", "line ", "str ", "abbrev "]
+                    .iter()
+                    .any(|n| s.contains(&format!("debug_{n}")))
+            })
+            .collect()
+    };
+    for method in ["zlib", "zlib-gabi", "zlib-gnu", "zstd"] {
+        let option = format!("--compress-debug-sections={method}");
+        let ours = format!("q-{method}.o");
+        qld(&dir, &["-r", &option, "-o", &ours, "z1.o", "z2.o"]);
+        let sections = debug_sections(&ours);
+        assert_eq!(sections.len(), 6, "{method}: {sections:?}");
+        for section in &sections {
+            let compressed = if method == "zlib-gnu" {
+                section.starts_with(".zdebug_")
+            } else {
+                section.ends_with('C')
+            };
+            // The relocation sections stay as they are.
+            assert_eq!(compressed, !section.contains("REL"), "{method}: {section}");
+        }
+        assert!(
+            fs::read(dir.join(&ours)).unwrap().len() < plain.len(),
+            "{method}: no smaller"
+        );
+
+        // qld reads it back into the uncompressed link.
+        qld(&dir, &["-r", "-o", "back.o", &ours]);
+        assert!(fs::read(dir.join("back.o")).unwrap() == plain, "{method}");
+
+        // GNU ld agrees on the headers and on the DWARF, and links it.
+        let theirs = format!("g-{method}.o");
+        let gnu = run(
+            &dir,
+            &suite.ld,
+            &["-r", &option, "-o", &theirs, "z1.o", "z2.o"],
+        );
+        if !gnu.status.success() {
+            skip(format!("GNU ld has no {method} compression"));
+            continue;
+        }
+        assert_eq!(sections, debug_sections(&theirs), "{method}");
+        for dump in ["--debug-dump=info", "--debug-dump=line"] {
+            let text = readelf(&dir, &suite, &[dump], &ours);
+            assert!(
+                text.contains("DW_AT_name") || text.contains("z1.c"),
+                "{text}"
+            );
+            assert_eq!(text, readelf(&dir, &suite, &[dump], &theirs), "{method}");
+        }
+        run_ok(&dir, &suite.ld, &["-e", "main", "-o", "out", &ours]);
+    }
+}

@@ -326,11 +326,6 @@ fn check_supported(options: &LinkOptions) -> Result<()> {
     {
         return unimplemented(&format!("--oformat {}", format.name()), "M4");
     }
-    if options.kind == OutputKind::Relocatable
-        && options.compress_debug_sections != crate::args::DebugCompression::None
-    {
-        return unimplemented("--compress-debug-sections with -r", "M5");
-    }
     if options.kind == OutputKind::Relocatable {
         if options.gdb_index {
             return Err(Error::Option(
