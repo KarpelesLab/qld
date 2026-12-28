@@ -36,7 +36,6 @@ parts of M4, M5 and M9.
 - **LoongArch64:** B26 thunks; check that shrinking relaxation
   (`R_LARCH_ALIGN`, deleting `nop`s) and ALIGN synthesis in `-r` are
   complete; move the `R_LARCH_*` constants to `src/elf/read/consts/`.
-- **s390x:** `-r`, `--gdb-index`, `R_390_PLTOFF*`.
 - **m68k:** range thunks, dynamic output, TLS beyond local-exec, IFUNC.
 - `-l` should skip libraries for another machine in every case GNU ld does.
 
