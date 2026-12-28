@@ -772,10 +772,15 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
     either).
 - `--target1-rel`, `--target2=`, `--fix-cortex-a8`, `--long-plt` and
   `--pic-veneer` are not supported.
-- Group relocations, `THM_PC8`, `THM_JUMP6` and the 12-bit GOT and TLS
-  forms are linked; a checked group form reports an overflow when a residual
-  is left. RWPI `SBREL` is refused, as GNU ld refuses it
-  too ("dangerous relocation: unsupported relocation").
+- Group relocations (the `ALU`, `LDR`, `LDRS` and `LDC` forms, groups 0 to
+  2), `THM_PC8`, `THM_JUMP6` and the 12-bit GOT and TLS forms are linked; a
+  checked group form reports an overflow when a residual is left. The
+  static-base group relocations (`R_ARM_ALU_SB_G0_NC` … `R_ARM_LDC_SB_G2`)
+  take the address of the symbol's output section as the base, as GNU ld
+  does (0 for an absolute or undefined weak symbol), and are an error
+  against a shared object's symbol. RWPI `SBREL32` and the `MOVW_BREL`
+  family are refused; GNU ld refuses `SBREL32` too ("dangerous relocation:
+  unsupported relocation").
 
 ## AmigaOS Hunk and m68k
 

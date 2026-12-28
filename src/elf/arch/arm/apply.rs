@@ -454,6 +454,25 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             // Arm has no local-dynamic relaxation: `__tls_get_addr` returns
             // the start of the module's block, whatever the output is.
             Kind::DtpOff => sa.wrapping_sub(tls.start),
+            // The static-base group relocations: the symbol's offset in
+            // its output section.
+            Kind::PageOff if super::is_static_base(rel.r_type) => {
+                match self.static_base(&target, s) {
+                    Some(base) => sa.wrapping_sub(base),
+                    None => {
+                        let name = write::symbol_name(refs, section.file, rel.symbol);
+                        self.report(
+                            rel,
+                            format!(
+                                "relocation {} needs a symbol defined in a section; \
+                                 references '{name}'",
+                                context.arch.reloc_label(rel.r_type)
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
             _ => {
                 self.report_apply(rel, ApplyError::BadInstruction);
                 return;
@@ -569,6 +588,35 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
                 }
             }
             Err(_) => self.report_apply(rel, ApplyError::Overflow),
+        }
+    }
+
+    /// `B(S)` of a static-base relocation against `target`, whose address
+    /// is `s`: the address of the output section that defines the symbol,
+    /// as in GNU ld, and 0 for an absolute or undefined weak symbol.
+    /// `None` when the symbol is defined by a shared object.
+    fn static_base(&self, target: &Target, s: u64) -> Option<u64> {
+        let addresses = self.addresses();
+        let layout = addresses.layout;
+        match target.def {
+            // An undefined weak symbol is 0, whatever it is relative to.
+            Def::Absolute(_) | Def::Undefined { weak: true } => Some(0),
+            Def::Section { file, section, .. } => {
+                let id = addresses.refs.sections.id(file, section)?;
+                let shndx = layout.section_shndx.get(id.index()).copied()?;
+                let position = usize::try_from(shndx.checked_sub(1)?).ok()?;
+                layout.sections.get(position).map(|out| out.addr)
+            }
+            Def::Undefined { .. } | Def::Shared(_) => None,
+            // A common or linker-defined symbol: the allocated section
+            // its address is in.
+            _ => layout
+                .sections
+                .iter()
+                .filter(|out| out.flags & SHF_ALLOC != 0 && out.addr <= s)
+                .filter(|out| s.wrapping_sub(out.addr) < out.size.max(1))
+                .map(|out| out.addr)
+                .next_back(),
         }
     }
 

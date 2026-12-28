@@ -30,10 +30,11 @@
 //!   PIE or shared object) and `bx`s to it.
 //! - **Undefined weak** branch targets without a PLT entry become `nop`s,
 //!   as in GNU ld.
-//! - **Group relocations** (`ALU_PC_G0` … `LDRS_PC_G2`) build an address
+//! - **Group relocations** (`ALU_PC_G0` … `LDC_SB_G2`) build an address
 //!   one instruction at a time, each taking the most significant eight
-//!   bits of what is left ([`crate::arch::arm::group_residual`]). Only the
-//!   GNU assembler writes them.
+//!   bits of what is left ([`crate::arch::arm::group_residual`]): from the
+//!   PC, or from a static base register ([`is_static_base`]). Only the GNU
+//!   assembler writes them.
 //!
 //! Input mapping symbols (`$a`, `$t`, `$d`) are kept as they are, and the
 //! code qld writes itself — the PLT and the thunk pools — gets its own
@@ -181,6 +182,40 @@ pub const R_ARM_LDRS_PC_G0: u32 = 64;
 pub const R_ARM_LDRS_PC_G1: u32 = 65;
 /// A32 `ldrd`/`ldrh`/`ldrsb` from the PC, after two groups.
 pub const R_ARM_LDRS_PC_G2: u32 = 66;
+/// A32 `ldc` from the PC, group 0.
+pub const R_ARM_LDC_PC_G0: u32 = 67;
+/// A32 `ldc` from the PC, after one group.
+pub const R_ARM_LDC_PC_G1: u32 = 68;
+/// A32 `ldc` from the PC, after two groups.
+pub const R_ARM_LDC_PC_G2: u32 = 69;
+/// A32 `add`/`sub` from the static base, group 0, unchecked.
+pub const R_ARM_ALU_SB_G0_NC: u32 = 70;
+/// A32 `add`/`sub` from the static base, group 0.
+pub const R_ARM_ALU_SB_G0: u32 = 71;
+/// A32 `add`/`sub` from the static base, group 1, unchecked.
+pub const R_ARM_ALU_SB_G1_NC: u32 = 72;
+/// A32 `add`/`sub` from the static base, group 1.
+pub const R_ARM_ALU_SB_G1: u32 = 73;
+/// A32 `add`/`sub` from the static base, group 2.
+pub const R_ARM_ALU_SB_G2: u32 = 74;
+/// A32 `ldr`/`str` from the static base, group 0.
+pub const R_ARM_LDR_SB_G0: u32 = 75;
+/// A32 `ldr`/`str` from the static base, after one group.
+pub const R_ARM_LDR_SB_G1: u32 = 76;
+/// A32 `ldr`/`str` from the static base, after two groups.
+pub const R_ARM_LDR_SB_G2: u32 = 77;
+/// A32 `ldrd`/`ldrh`/`ldrsb` from the static base, group 0.
+pub const R_ARM_LDRS_SB_G0: u32 = 78;
+/// A32 `ldrd`/`ldrh`/`ldrsb` from the static base, after one group.
+pub const R_ARM_LDRS_SB_G1: u32 = 79;
+/// A32 `ldrd`/`ldrh`/`ldrsb` from the static base, after two groups.
+pub const R_ARM_LDRS_SB_G2: u32 = 80;
+/// A32 `ldc` from the static base, group 0.
+pub const R_ARM_LDC_SB_G0: u32 = 81;
+/// A32 `ldc` from the static base, after one group.
+pub const R_ARM_LDC_SB_G1: u32 = 82;
+/// A32 `ldc` from the static base, after two groups.
+pub const R_ARM_LDC_SB_G2: u32 = 83;
 /// A TLS descriptor's GOT entry (GNU descriptors).
 pub const R_ARM_TLS_GOTDESC: u32 = 90;
 /// A32 call to a TLS descriptor's resolver.
@@ -317,9 +352,23 @@ pub fn reloc_name(r_type: u32) -> Option<&'static str> {
         R_ARM_LDRS_PC_G0 => "R_ARM_LDRS_PC_G0",
         R_ARM_LDRS_PC_G1 => "R_ARM_LDRS_PC_G1",
         R_ARM_LDRS_PC_G2 => "R_ARM_LDRS_PC_G2",
-        67 => "R_ARM_LDC_PC_G0",
-        68 => "R_ARM_LDC_PC_G1",
-        69 => "R_ARM_LDC_PC_G2",
+        R_ARM_LDC_PC_G0 => "R_ARM_LDC_PC_G0",
+        R_ARM_LDC_PC_G1 => "R_ARM_LDC_PC_G1",
+        R_ARM_LDC_PC_G2 => "R_ARM_LDC_PC_G2",
+        R_ARM_ALU_SB_G0_NC => "R_ARM_ALU_SB_G0_NC",
+        R_ARM_ALU_SB_G0 => "R_ARM_ALU_SB_G0",
+        R_ARM_ALU_SB_G1_NC => "R_ARM_ALU_SB_G1_NC",
+        R_ARM_ALU_SB_G1 => "R_ARM_ALU_SB_G1",
+        R_ARM_ALU_SB_G2 => "R_ARM_ALU_SB_G2",
+        R_ARM_LDR_SB_G0 => "R_ARM_LDR_SB_G0",
+        R_ARM_LDR_SB_G1 => "R_ARM_LDR_SB_G1",
+        R_ARM_LDR_SB_G2 => "R_ARM_LDR_SB_G2",
+        R_ARM_LDRS_SB_G0 => "R_ARM_LDRS_SB_G0",
+        R_ARM_LDRS_SB_G1 => "R_ARM_LDRS_SB_G1",
+        R_ARM_LDRS_SB_G2 => "R_ARM_LDRS_SB_G2",
+        R_ARM_LDC_SB_G0 => "R_ARM_LDC_SB_G0",
+        R_ARM_LDC_SB_G1 => "R_ARM_LDC_SB_G1",
+        R_ARM_LDC_SB_G2 => "R_ARM_LDC_SB_G2",
         R_ARM_TLS_GOTDESC => "R_ARM_TLS_GOTDESC",
         R_ARM_TLS_CALL => "R_ARM_TLS_CALL",
         R_ARM_TLS_DESCSEQ => "R_ARM_TLS_DESCSEQ",
@@ -407,23 +456,23 @@ pub fn patch_of(r_type: u32) -> Patch {
 #[must_use]
 fn group_field(r_type: u32) -> Option<Field> {
     Some(match r_type {
-        R_ARM_ALU_PC_G0_NC => Field::AluGroup {
+        R_ARM_ALU_PC_G0_NC | R_ARM_ALU_SB_G0_NC => Field::AluGroup {
             group: 0,
             checked: false,
         },
-        R_ARM_ALU_PC_G0 => Field::AluGroup {
+        R_ARM_ALU_PC_G0 | R_ARM_ALU_SB_G0 => Field::AluGroup {
             group: 0,
             checked: true,
         },
-        R_ARM_ALU_PC_G1_NC => Field::AluGroup {
+        R_ARM_ALU_PC_G1_NC | R_ARM_ALU_SB_G1_NC => Field::AluGroup {
             group: 1,
             checked: false,
         },
-        R_ARM_ALU_PC_G1 => Field::AluGroup {
+        R_ARM_ALU_PC_G1 | R_ARM_ALU_SB_G1 => Field::AluGroup {
             group: 1,
             checked: true,
         },
-        R_ARM_ALU_PC_G2 => Field::AluGroup {
+        R_ARM_ALU_PC_G2 | R_ARM_ALU_SB_G2 => Field::AluGroup {
             group: 2,
             checked: true,
         },
@@ -431,11 +480,15 @@ fn group_field(r_type: u32) -> Option<Field> {
         // what group 0 of an `ldr` is.
         R_ARM_LDR_PC_G0 | R_ARM_GOT_BREL12 | R_ARM_GOTOFF12 | R_ARM_TLS_LDO12 | R_ARM_TLS_LE12
         | R_ARM_TLS_IE12GP => Field::LdrGroup { group: 0 },
-        R_ARM_LDR_PC_G1 => Field::LdrGroup { group: 1 },
-        R_ARM_LDR_PC_G2 => Field::LdrGroup { group: 2 },
-        R_ARM_LDRS_PC_G0 => Field::LdrsGroup { group: 0 },
-        R_ARM_LDRS_PC_G1 => Field::LdrsGroup { group: 1 },
-        R_ARM_LDRS_PC_G2 => Field::LdrsGroup { group: 2 },
+        R_ARM_LDR_SB_G0 => Field::LdrGroup { group: 0 },
+        R_ARM_LDR_PC_G1 | R_ARM_LDR_SB_G1 => Field::LdrGroup { group: 1 },
+        R_ARM_LDR_PC_G2 | R_ARM_LDR_SB_G2 => Field::LdrGroup { group: 2 },
+        R_ARM_LDRS_PC_G0 | R_ARM_LDRS_SB_G0 => Field::LdrsGroup { group: 0 },
+        R_ARM_LDRS_PC_G1 | R_ARM_LDRS_SB_G1 => Field::LdrsGroup { group: 1 },
+        R_ARM_LDRS_PC_G2 | R_ARM_LDRS_SB_G2 => Field::LdrsGroup { group: 2 },
+        R_ARM_LDC_PC_G0 | R_ARM_LDC_SB_G0 => Field::LdcGroup { group: 0 },
+        R_ARM_LDC_PC_G1 | R_ARM_LDC_SB_G1 => Field::LdcGroup { group: 1 },
+        R_ARM_LDC_PC_G2 | R_ARM_LDC_SB_G2 => Field::LdcGroup { group: 2 },
         _ => return None,
     })
 }
@@ -523,8 +576,18 @@ pub fn classify(r_type: u32, context: ClassifyContext) -> Result<Class, Classify
         // each taking the next eight bits ([`insn::group_residual`]).
         R_ARM_LDR_PC_G0 | R_ARM_LDR_PC_G1 | R_ARM_LDR_PC_G2 | R_ARM_LDRS_PC_G0
         | R_ARM_LDRS_PC_G1 | R_ARM_LDRS_PC_G2 | R_ARM_ALU_PC_G0 | R_ARM_ALU_PC_G0_NC
-        | R_ARM_ALU_PC_G1 | R_ARM_ALU_PC_G1_NC | R_ARM_ALU_PC_G2 => field(
+        | R_ARM_ALU_PC_G1 | R_ARM_ALU_PC_G1_NC | R_ARM_ALU_PC_G2 | R_ARM_LDC_PC_G0
+        | R_ARM_LDC_PC_G1 | R_ARM_LDC_PC_G2 => field(
             K::Pc,
+            group_field(r_type).ok_or(ClassifyError::Unsupported)?,
+        ),
+        // The static-base group relocations: `S + A - B(S)`, the
+        // symbol's offset in its output section ([`is_static_base`]),
+        // which the writer computes. A difference of two addresses of
+        // the output needs nothing at run time, which is what
+        // [`Kind::PageOff`] tells the scan.
+        R_ARM_ALU_SB_G0_NC..=R_ARM_LDC_SB_G2 => field(
+            K::PageOff,
             group_field(r_type).ok_or(ClassifyError::Unsupported)?,
         ),
         R_ARM_BASE_PREL => class(K::GotBasePc, W::Any32),
@@ -585,6 +648,19 @@ pub fn is_branch(r_type: u32) -> bool {
             | R_ARM_THM_JUMP19
             | R_ARM_PREL31
     )
+}
+
+/// Whether relocation `r_type` is one of the static-base group
+/// relocations (`R_ARM_ALU_SB_G0_NC` … `R_ARM_LDC_SB_G2`).
+///
+/// The ABI defines them as `S + A - B(S)`, with `B(S)` the addressing
+/// origin of the segment that defines `S`, for code that addresses its
+/// data from a static base register. GNU ld takes the address of the
+/// symbol's output section for `B(S)` (0 for an absolute symbol), and
+/// qld does the same.
+#[must_use]
+pub fn is_static_base(r_type: u32) -> bool {
+    (R_ARM_ALU_SB_G0_NC..=R_ARM_LDC_SB_G2).contains(&r_type)
 }
 
 /// Whether relocation `r_type` belongs to a GNU TLS descriptor access
@@ -958,9 +1034,37 @@ mod tests {
             c(R_ARM_THM_GOT_BREL12).width,
             Width::Arm(Field::ThumbLdrLiteral)
         );
-        // RWPI is not linked: GNU ld reports "dangerous relocation" for
-        // these too.
-        for r_type in [9, 39, 35, 36, 37, 70, 75, 84] {
+        // The static-base groups patch the same fields as the PC ones,
+        // and need nothing at run time.
+        for (sb, pc) in [
+            (R_ARM_ALU_SB_G0_NC, R_ARM_ALU_PC_G0_NC),
+            (R_ARM_ALU_SB_G0, R_ARM_ALU_PC_G0),
+            (R_ARM_ALU_SB_G1_NC, R_ARM_ALU_PC_G1_NC),
+            (R_ARM_ALU_SB_G1, R_ARM_ALU_PC_G1),
+            (R_ARM_ALU_SB_G2, R_ARM_ALU_PC_G2),
+            (R_ARM_LDR_SB_G0, R_ARM_LDR_PC_G0),
+            (R_ARM_LDR_SB_G1, R_ARM_LDR_PC_G1),
+            (R_ARM_LDR_SB_G2, R_ARM_LDR_PC_G2),
+            (R_ARM_LDRS_SB_G0, R_ARM_LDRS_PC_G0),
+            (R_ARM_LDRS_SB_G1, R_ARM_LDRS_PC_G1),
+            (R_ARM_LDRS_SB_G2, R_ARM_LDRS_PC_G2),
+            (R_ARM_LDC_SB_G0, R_ARM_LDC_PC_G0),
+            (R_ARM_LDC_SB_G1, R_ARM_LDC_PC_G1),
+            (R_ARM_LDC_SB_G2, R_ARM_LDC_PC_G2),
+        ] {
+            assert!(is_static_base(sb) && !is_static_base(pc));
+            assert_eq!(c(sb).width, c(pc).width, "{sb}");
+            assert_eq!(c(sb).kind, Kind::PageOff);
+            assert_eq!(c(pc).kind, Kind::Pc);
+            assert!(reloc_name(sb).is_some_and(|name| name.contains("_SB_G")));
+        }
+        assert_eq!(
+            c(R_ARM_LDC_PC_G1).width,
+            Width::Arm(Field::LdcGroup { group: 1 })
+        );
+        // The other RWPI forms are not linked: GNU ld reports "dangerous
+        // relocation" for `SBREL32`.
+        for r_type in [9, 39, 35, 36, 37, 84] {
             assert!(classify(r_type, context()).is_err(), "{r_type}");
         }
     }

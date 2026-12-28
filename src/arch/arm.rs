@@ -200,6 +200,13 @@ pub enum Field {
         /// How many groups the instructions before it took.
         group: u8,
     },
+    /// A32 `ldc`/`stc` (coprocessor and VFP loads) taking what is left
+    /// after `group` groups (`LDC_PC_G0` … `LDC_SB_G2`): an 8-bit word
+    /// offset, 0 to 1020, and a sign.
+    LdcGroup {
+        /// How many groups the instructions before it took.
+        group: u8,
+    },
     /// A32 `add`/`sub` taking group `group` of the value as a rotated
     /// 8-bit immediate (`ALU_PC_G0` … `ALU_PC_G2`); `checked` forms leave
     /// nothing behind ([`group_residual`]).
@@ -350,6 +357,14 @@ impl Field {
                     imm.wrapping_neg()
                 }
             }
+            Self::LdcGroup { .. } => {
+                let imm = i64::from((insn & 0xff) << 2);
+                if insn & 0x0080_0000 != 0 {
+                    imm
+                } else {
+                    imm.wrapping_neg()
+                }
+            }
             // The ABI forms the signed addend of an unsigned field as
             // `((imm8:00 + 4) & 0x3ff) - 4`, so that `imm8 = 0xff` can
             // encode the PC bias of -4.
@@ -444,6 +459,15 @@ impl Field {
                 }
                 let up = if negative { 0 } else { 0x0080_0000 };
                 Ok((insn & 0xff7f_f0f0) | up | ((imm & 0xf0) << 4) | (imm & 0xf))
+            }
+            Self::LdcGroup { group } => {
+                let (magnitude, negative) = split_sign(value)?;
+                let imm = group_residual(magnitude, group);
+                if imm > 0x3fc || imm & 3 != 0 {
+                    return Err(Overflow);
+                }
+                let up = if negative { 0 } else { 0x0080_0000 };
+                Ok((insn & 0xff7f_ff00) | up | (imm >> 2))
             }
             Self::ThumbPc8 => {
                 if !(0..=1020).contains(&value) || value % 4 != 0 {
@@ -1076,6 +1100,29 @@ mod tests {
         assert_eq!(alu(1, true).encode(0xe289_9000, 0xabc9), Ok(0xe289_90c9));
         // A group relocation with nothing left to place writes a zero.
         assert_eq!(alu(1, true).encode(0xe289_9000, 0xab00), Ok(0xe289_9000));
+        // ldc p5, c0, [rN, #:sb_g0:]: a word offset; and after one group.
+        assert_eq!(
+            Field::LdcGroup { group: 0 }.encode(0xed99_0500, 0x3f8),
+            Ok(0xed99_05fe)
+        );
+        assert_eq!(
+            Field::LdcGroup { group: 1 }.encode(0xed96_0500, 0x103fc),
+            Ok(0xed96_05ff)
+        );
+        assert_eq!(Field::LdcGroup { group: 0 }.decode(0xed99_05fe), 0x3f8);
+        assert_eq!(Field::LdcGroup { group: 0 }.decode(0xed19_05fe), -0x3f8);
+        assert_eq!(
+            Field::LdcGroup { group: 0 }.encode(0xed99_0500, -0x10),
+            Ok(0xed19_0504)
+        );
+        assert_eq!(
+            Field::LdcGroup { group: 0 }.encode(0xed99_0500, 0x3fa),
+            Err(Overflow)
+        );
+        assert_eq!(
+            Field::LdcGroup { group: 0 }.encode(0xed99_0500, 0x400),
+            Err(Overflow)
+        );
         // The residual of a 12-bit or 8-bit field must fit it.
         assert_eq!(
             Field::LdrGroup { group: 0 }.encode(0xe59f_7000, 0x1abc),

@@ -1657,6 +1657,140 @@ fn group_relocations_match_gnu_ld() {
     );
 }
 
+/// The static-base group relocations (`#:sb_g0_nc:` and friends), which
+/// build a symbol's offset from the start of its output section — in
+/// `.data`, in `.bss`, in a section of its own, and an absolute symbol,
+/// whose base is 0, like an undefined weak one's — and the `ldc` forms of
+/// the PC-relative ones.
+const STATIC_BASE_S: &str = r#"
+	.syntax unified
+	.text
+	.arm
+	.globl _start
+_start:
+	add r0, r9, #:sb_g0_nc:(sym_a)
+	add r0, r0, #:sb_g1_nc:(sym_a)
+	ldr r1, [r0, #:sb_g2:(sym_a)]
+	add r2, r0, #:sb_g2:(sym_a)
+	add r2, r9, #:sb_g0_nc:(sym_c)
+	ldrh r3, [r2, #:sb_g1:(sym_c)]
+	add r4, r9, #:sb_g0:(sym_d)
+	ldr r5, [r9, #:sb_g0:(sym_e)]
+	ldrh r5, [r9, #:sb_g0:(sym_f)]
+	ldc p5, c0, [r9, #:sb_g0:(sym_g)]
+	add r6, r9, #:sb_g0_nc:(sym_h)
+	ldc p5, c0, [r6, #:sb_g1:(sym_h)]
+	add r6, r9, #:sb_g0_nc:(bsym)
+	add r6, r6, #:sb_g1:(bsym)
+	add r7, r9, #:sb_g0_nc:(asym)
+	add r7, r7, #:sb_g1:(asym)
+	add r8, r9, #:sb_g0:(other)
+	ldr r1, [r9, #:sb_g1:(sym_c)]
+	ldc p5, c0, [pc, #:pc_g0:(near)]
+	add r0, pc, #:pc_g0_nc:(far)
+	ldc p5, c0, [r0, #:pc_g1:(far)]
+	add r0, r9, #:sb_g0:(nowhere)
+	bx lr
+	.weak nowhere
+	.space 0x100
+near:	.word 0
+	.space 0x10000
+far:	.word 0
+"#;
+
+/// The symbols of [`STATIC_BASE_S`], at offsets that split exactly.
+const STATIC_BASE_DEFS_S: &str = r#"
+	.data
+	.space 0xd3
+	.globl sym_f
+sym_f:	.space 0x3f8 - 0xd3
+	.globl sym_g
+sym_g:	.space 4
+	.globl sym_d
+sym_d:	.space 0xabc - 0x3fc
+	.globl sym_e
+sym_e:	.space 0xabcd - 0xabc
+	.globl sym_c
+sym_c:	.space 0x103fc - 0xabcd
+	.globl sym_h
+sym_h:	.space 0x1f3f7 - 0x103fc
+	.globl sym_a
+sym_a:	.byte 1
+	.globl asym
+	.set asym, 0x1230
+	.section .other,"aw"
+	.space 0x340
+	.globl other
+other:	.word 5
+	.bss
+	.space 0x1234
+	.globl bsym
+bsym:	.space 4
+"#;
+
+/// GNU ld is the oracle again: lld links none of these.
+fn static_base_group_relocations_match_gnu_ld_in() {
+    let tools = require!();
+    let Some((assembler, linker)) = require_gnu_arm() else {
+        return;
+    };
+    let dir = scratch("static-base");
+    let order = byte_order();
+    let endian = if order == ByteOrder::Little {
+        "-EL"
+    } else {
+        "-EB"
+    };
+    for (name, source, object) in [
+        ("sb.s", STATIC_BASE_S, "sb.o"),
+        ("sbdefs.s", STATIC_BASE_DEFS_S, "sbdefs.o"),
+    ] {
+        fs::write(dir.join(name), source).unwrap();
+        run_ok(
+            dir.as_path(),
+            &assembler,
+            &[endian, "-march=armv7-a", "-mfpu=vfp", "-o", object, name],
+        );
+    }
+    let be8: &[&str] = if order == ByteOrder::Be8 {
+        &["--be8"]
+    } else {
+        &[]
+    };
+    let args = [
+        "-e",
+        "_start",
+        "-Ttext=0x10000",
+        "-Tdata=0x40000",
+        "sb.o",
+        "sbdefs.o",
+    ];
+    let mut gnu_args = vec![endian];
+    gnu_args.extend_from_slice(be8);
+    gnu_args.extend_from_slice(&args);
+    gnu_args.extend_from_slice(&["-o", "sb.gnu"]);
+    run_ok(dir.as_path(), &linker, &gnu_args);
+    let mut our_args = vec!["--threads=2"];
+    our_args.extend_from_slice(be8);
+    our_args.extend_from_slice(&args);
+    our_args.extend_from_slice(&["-o", "sb.qld"]);
+    run_ok(
+        dir.as_path(),
+        Path::new(env!("CARGO_BIN_EXE_qld")),
+        &our_args,
+    );
+    let gnu = section_bytes(tools, &dir, "sb.gnu", ".text");
+    let ours = section_bytes(tools, &dir, "sb.qld", ".text");
+    assert!(gnu.len() > 0x5c);
+    assert_eq!(
+        ours,
+        gnu,
+        "\nqld {:02x?}\ngnu {:02x?}",
+        &ours[..ours.len().min(0x5c)],
+        &gnu[..gnu.len().min(0x5c)]
+    );
+}
+
 /// A32 and Thumb code with literal pools and data in between, and data
 /// that refers to code: everything BE8 has to tell apart.
 const BE8_S: &str = r#"
@@ -2596,4 +2730,5 @@ byte_order_tests! {
     gc_sections_matches_lld => gc_sections_matches_lld_in,
     relocatable_output_links_the_same => relocatable_output_links_the_same_in,
     tls_descriptors_match_gnu_ld => tls_descriptors_match_gnu_ld_in,
+    static_base_group_relocations_match_gnu_ld => static_base_group_relocations_match_gnu_ld_in,
 }
