@@ -1845,3 +1845,113 @@ value: .quad 1
         "{summary:?}"
     );
 }
+
+/// Without `PHDRS`, a script that starts at `SIZEOF_HEADERS` gets the
+/// headers in the first `PT_LOAD`. Only GNU ld's x86 targets default to
+/// `-z separate-code`, which gives the headers a segment of their own (one
+/// page below the code in load addresses when both share a page);
+/// elsewhere the first segment holds the headers and the code, at the
+/// address the script gave.
+#[test]
+fn headers_share_the_first_segment_without_separate_code() {
+    require_tools!();
+    let dir = scratch("header-segment");
+    let source = "\t.text\n\t.globl _start\n_start:\n\tret\n\t.section .rodata\n\t.long 1\n\
+                  \t.data\n\t.long 2\n\t.bss\n\t.zero 4\n";
+    assemble(&dir, "x86", source);
+    fs::write(
+        dir.join("headers.ld"),
+        "SECTIONS {\n  . = 0x10000 + SIZEOF_HEADERS;\n  .text : { *(.text) }\n  \
+         .rodata : { *(.rodata) }\n  .data : { *(.data) }\n  .bss : { *(.bss) }\n  \
+         /DISCARD/ : { *(.note*) *(.riscv.attributes) }\n}\n",
+    )
+    .unwrap();
+    // x86-64, against GNU ld: its default, and both settings.
+    compare(&dir, &["-T", "headers.ld", "x86.o"]);
+    compare(&dir, &["-z", "separate-code", "-T", "headers.ld", "x86.o"]);
+    compare(&dir, &["-z", "noseparate-code", "-T", "headers.ld", "x86.o"]);
+    let loads = |file: &str| -> Vec<String> {
+        summarize(&dir, file)
+            .segments
+            .into_iter()
+            .filter(|line| line.starts_with("LOAD"))
+            .collect()
+    };
+    let (ok, stderr) = qld_only(
+        &dir,
+        &[
+            "-z",
+            "noseparate-code",
+            "-T",
+            "headers.ld",
+            "x86.o",
+            "-o",
+            "x86.out",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let expected = loads("x86.out");
+    assert_eq!(expected.len(), 1, "{expected:?}");
+    assert!(
+        expected[0].starts_with("LOAD 0x000000 0x0000000000010000 0x0000000000010000 "),
+        "{expected:?}"
+    );
+
+    // Targets whose default is `-z noseparate-code` get that layout with
+    // no option (objects from clang, when it has the target).
+    let Some(clang) = tool("clang") else {
+        println!("SKIPPED: clang not found (RISC-V and AArch64 objects)");
+        return;
+    };
+    fs::write(dir.join("other.s"), source).unwrap();
+    for target in ["riscv64-linux-gnu", "aarch64-linux-gnu"] {
+        let object = format!("{target}.o");
+        let built = run(
+            &dir,
+            &clang,
+            &[
+                &format!("--target={target}"),
+                "-c",
+                "other.s",
+                "-o",
+                &object,
+            ],
+        );
+        if !built.status.success() {
+            println!("SKIPPED: clang has no {target} target");
+            continue;
+        }
+        let output = format!("{target}.out");
+        let (ok, stderr) = qld_only(&dir, &["-T", "headers.ld", &object, "-o", &output]);
+        assert!(ok, "{target}: {stderr}");
+        let loads = loads(&output);
+        assert_eq!(loads.len(), 1, "{target}: {loads:?}");
+        assert!(
+            loads[0].starts_with("LOAD 0x000000 0x0000000000010000 0x0000000000010000 "),
+            "{target}: {loads:?}"
+        );
+        // And `-z separate-code` is still there to ask for.
+        let (ok, stderr) = qld_only(
+            &dir,
+            &[
+                "-z",
+                "separate-code",
+                "-T",
+                "headers.ld",
+                &object,
+                "-o",
+                &output,
+            ],
+        );
+        assert!(ok, "{target}: {stderr}");
+        assert_eq!(load_count(&summarize(&dir, &output).segments), 2, "{target}");
+    }
+}
+
+/// The number of `PT_LOAD` lines.
+fn load_count(segments: &[String]) -> usize {
+    segments
+        .iter()
+        .filter(|line| line.starts_with("LOAD"))
+        .count()
+}

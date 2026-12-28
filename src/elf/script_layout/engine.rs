@@ -59,6 +59,13 @@ use super::plan::{Item, LayoutScript, OutputStmt, OverlayRole, Statement};
 /// Most address assignment passes before giving up.
 const MAX_PASSES: u32 = 12;
 
+/// How many times GNU ld lays out for a program header table of another
+/// size than the one the addresses were computed with
+/// (`ldelf_map_segments`), and how many of those it does for a table that
+/// shrank as well as for one that grew.
+const HEADER_TRIES: u32 = 10;
+const HEADER_TRIES_ANY_CHANGE: u32 = 4;
+
 /// The final value of a linker script symbol.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptSymbol {
@@ -217,8 +224,8 @@ struct Engine<'e, 'l, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::Elf
     dataseg: DataSeg,
     fill_patterns: Vec<Vec<u8>>,
     headers_size: u64,
-    /// Whether `headers_size` is GNU ld's first estimate, which the caller
-    /// corrects by laying out again when the headers outgrow it.
+    /// Whether the caller lays out again when the program headers outgrow
+    /// `headers_size` (GNU ld's estimate, or the size of an earlier try).
     headers_estimated: bool,
     max_page: u64,
     common_page: u64,
@@ -2001,20 +2008,26 @@ fn layout_round<'a, F: crate::elf::read::ElfFormat>(
     placed: &ScriptPlacement,
     thunks: &Thunks,
 ) -> Result<Layout<'a>> {
-    let layout = layout_with(input, script, placed, None, thunks)?;
-    // GNU ld lays out again when the program headers outgrow the space
-    // SIZEOF_HEADERS estimated (`ldelf_map_segments`); the first layout
-    // then does not fail for lack of room.
+    let mut layout = layout_with(input, script, placed, None, true, thunks)?;
+    if script.phdrs.is_some() || !engine_used_sizeof_headers(script, placed) {
+        return Ok(layout);
+    }
+    // GNU ld lays out again when the program headers do not have the size
+    // SIZEOF_HEADERS estimated (`ldelf_map_segments`): the first few times
+    // for any difference, after that only when they outgrow it, in which
+    // case a layout does not fail for lack of room.
     let kind = input.kind();
-    let needed = kind.ehdr_size().saturating_add(
-        kind.phdr_size()
-            .saturating_mul(u64::try_from(layout.segments.len()).unwrap_or(u64::MAX)),
-    );
-    if script.phdrs.is_none()
-        && engine_used_sizeof_headers(script, placed)
-        && layout.headers_reserved < needed
-    {
-        return layout_with(input, script, placed, Some(needed), thunks);
+    for attempt in 1..HEADER_TRIES {
+        let needed = kind.ehdr_size().saturating_add(
+            kind.phdr_size()
+                .saturating_mul(u64::try_from(layout.segments.len()).unwrap_or(u64::MAX)),
+        );
+        let any_change = attempt <= HEADER_TRIES_ANY_CHANGE;
+        if layout.headers_reserved == needed || (layout.headers_reserved > needed && !any_change) {
+            break;
+        }
+        let may_retry = attempt.saturating_add(1) < HEADER_TRIES;
+        layout = layout_with(input, script, placed, Some(needed), may_retry, thunks)?;
     }
     Ok(layout)
 }
@@ -2024,6 +2037,7 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
     script: &LayoutScript,
     placed: &ScriptPlacement,
     headers_override: Option<u64>,
+    may_retry: bool,
     thunks: &Thunks,
 ) -> Result<Layout<'a>> {
     let placement = input.placement;
@@ -2282,7 +2296,7 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         dataseg: DataSeg::default(),
         fill_patterns: Vec::new(),
         headers_size,
-        headers_estimated: headers_override.is_none(),
+        headers_estimated: may_retry,
         max_page,
         common_page,
         relro: relro_effective,
@@ -2863,6 +2877,7 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         regions: &section_regions,
         load_phdrs: engine_used_sizeof_headers(script, placed),
         kind: input.kind(),
+        separate_code: input.synth.arch.separate_code_by_default(),
         reserved_headers: engine.headers_size.max(input.kind().ehdr_size()),
         defer_room_error: engine.headers_estimated
             && phdr_specs.is_none()

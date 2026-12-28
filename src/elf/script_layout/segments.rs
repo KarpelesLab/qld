@@ -52,6 +52,9 @@ pub struct SegmentInput<'s> {
     pub options: &'s LinkOptions,
     /// The ELF class and byte order of the output.
     pub kind: ElfKind,
+    /// Whether code gets segments of its own when no `-z separate-code`
+    /// or `-z noseparate-code` says so: GNU ld's default for the target.
+    pub separate_code: bool,
     /// `PHDRS`, evaluated, when the script has them.
     pub phdrs: Option<&'s [PhdrSpec]>,
     /// For each section (by position), its `:phdr` names after
@@ -180,8 +183,10 @@ fn needs_new_segment(
 fn default_maps(input: &SegmentInput<'_>, sections: &[OutSection<'_>], phdr_size: u64) -> Vec<Map> {
     let options = input.options;
     let paged = options.magic == MagicMode::Normal;
-    let separate =
-        paged && options.separate_code.unwrap_or(SeparateCode::Code) != SeparateCode::None;
+    let separate = paged
+        && options
+            .separate_code
+            .map_or(input.separate_code, |mode| mode != SeparateCode::None);
     let max_page = options
         .max_page_size
         .filter(|p| p.is_power_of_two())
