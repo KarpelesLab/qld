@@ -387,6 +387,19 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
         iplt_address(self.synth, self.layout, owner)
     }
 
+    /// The address of an IFUNC as data sees it: its PLT stub
+    /// ([`Addresses::iplt_address`]), except in the PowerPC64 ELFv1 ABI,
+    /// where a function's address is that of a function descriptor, which
+    /// the IFUNC's PLT entry is once `R_PPC64_JMP_IREL` has filled it.
+    #[must_use]
+    pub fn ifunc_address(&self, owner: Owner) -> Option<u64> {
+        let stub = self.iplt_address(owner)?;
+        if self.synth.arch == super::arch::Arch::Ppc64Be {
+            return plt_slot_address(self.synth, self.layout, owner);
+        }
+        Some(stub)
+    }
+
     /// The address code jumps to for `owner`'s PLT entry: `.plt.sec` with
     /// IBT, `.plt` without, or `.plt.got`.
     #[must_use]
@@ -418,11 +431,7 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
     /// static executable, IFUNC entry `index`).
     #[must_use]
     pub fn igot_address(&self, index: usize) -> Option<u64> {
-        let (base, ..) = self.layout.synthetic(Synthetic::GotPlt)?;
-        let slot = u64::try_from(index)
-            .ok()?
-            .checked_add(self.synth.got_plt_reserved)?;
-        base.checked_add(slot.checked_mul(self.synth.arch.got_entry_size())?)
+        got_plt_slot(self.synth, self.layout, u64::try_from(index).ok()?)
     }
 
     /// The GOT base (`_GLOBAL_OFFSET_TABLE_`; on PowerPC64 the TOC pointer
@@ -516,12 +525,18 @@ pub fn plt_slot_address(synth: &Synth, layout: &Layout<'_>, owner: Owner) -> Opt
     } else {
         u64::try_from(synth.iplt.index(owner)?).ok()?
     };
+    got_plt_slot(synth, layout, index)
+}
+
+/// The address of `.got.plt` slot `index`, after the reserved words. A
+/// slot is one word, or the three of a function descriptor in the
+/// PowerPC64 ELFv1 ABI ([`super::arch::Arch::got_plt_slot_words`]).
+fn got_plt_slot(synth: &Synth, layout: &Layout<'_>, index: u64) -> Option<u64> {
     let (base, ..) = layout.synthetic(Synthetic::GotPlt)?;
-    base.checked_add(
-        index
-            .checked_add(synth.got_plt_reserved)?
-            .checked_mul(synth.arch.got_entry_size())?,
-    )
+    let word = index
+        .checked_mul(synth.arch.got_plt_slot_words())?
+        .checked_add(synth.got_plt_reserved)?;
+    base.checked_add(word.checked_mul(synth.arch.got_entry_size())?)
 }
 
 /// The address of lazy `.plt` entry `index`, after the header.
@@ -532,6 +547,6 @@ pub fn lazy_plt_address(synth: &Synth, layout: &Layout<'_>, index: u64) -> Optio
     let (base, ..) = layout.synthetic(Synthetic::Plt)?;
     base.checked_add(
         arch.plt_header_size(flags)
-            .checked_add(index.checked_mul(arch.plt_entry_size(flags))?)?,
+            .checked_add(arch.plt_entries_size(index, flags))?,
     )
 }

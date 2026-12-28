@@ -172,6 +172,10 @@ relocation_types! {
 
 /// `DT_PPC64_GLINK`: 32 bytes before the first lazy `.glink` entry.
 pub const DT_PPC64_GLINK: i64 = 0x7000_0000;
+/// `DT_PPC64_OPD`: the address of `.opd`, the ELFv1 function descriptors.
+pub const DT_PPC64_OPD: i64 = 0x7000_0001;
+/// `DT_PPC64_OPDSZ`: the size of `.opd`.
+pub const DT_PPC64_OPDSZ: i64 = 0x7000_0002;
 /// `DT_PPC64_OPT`: optimizations the dynamic linker may rely on.
 pub const DT_PPC64_OPT: i64 = 0x7000_0003;
 /// `PPC64_OPT_MULTI_TOC` in `DT_PPC64_OPT`: calls through the PLT may come

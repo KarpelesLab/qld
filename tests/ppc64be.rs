@@ -181,9 +181,27 @@ mod elf {
 
     pub struct Section {
         pub name: String,
+        pub kind: u32,
         pub addr: u64,
         pub offset: u64,
         pub size: u64,
+        pub link: u32,
+    }
+
+    /// One `Elf64_Rela`, with its symbol's name.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Rela {
+        pub offset: u64,
+        pub kind: u32,
+        pub symbol: String,
+        pub addend: u64,
+    }
+
+    /// One `.dynsym` entry.
+    pub struct DynSymbol {
+        pub name: String,
+        pub value: u64,
+        pub shndx: u16,
     }
 
     pub struct Symbol {
@@ -243,9 +261,11 @@ mod elf {
                 .iter()
                 .map(|s| Section {
                     name: name_at(&shstr, u32be(s, 0) as usize),
+                    kind: u32be(s, 4),
                     addr: u64be(s, 16),
                     offset: u64be(s, 24),
                     size: u64be(s, 32),
+                    link: u32be(s, 40),
                 })
                 .collect();
             let mut symbols = BTreeMap::new();
@@ -287,10 +307,70 @@ mod elf {
         }
 
         pub fn section(&self, name: &str) -> &Section {
-            self.sections
-                .iter()
-                .find(|s| s.name == name)
+            self.find_section(name)
                 .unwrap_or_else(|| panic!("no section {name}"))
+        }
+
+        pub fn find_section(&self, name: &str) -> Option<&Section> {
+            self.sections.iter().find(|s| s.name == name)
+        }
+
+        fn contents(&self, section: &Section) -> &[u8] {
+            &self.data[section.offset as usize..(section.offset + section.size) as usize]
+        }
+
+        /// The dynamic symbols, the null one included.
+        pub fn dynsym(&self) -> Vec<DynSymbol> {
+            let Some(table) = self.sections.iter().find(|s| s.kind == 11) else {
+                return Vec::new();
+            };
+            let strtab = self.contents(&self.sections[table.link as usize]);
+            self.contents(table)
+                .as_chunks::<24>()
+                .0
+                .iter()
+                .map(|entry| DynSymbol {
+                    name: name_at(strtab, u32be(entry, 0) as usize),
+                    shndx: u16be(entry, 6),
+                    value: u64be(entry, 8),
+                })
+                .collect()
+        }
+
+        /// The relocations of section `name` (none when it is absent),
+        /// against the dynamic symbols.
+        pub fn relocs(&self, name: &str) -> Vec<Rela> {
+            let Some(section) = self.find_section(name) else {
+                return Vec::new();
+            };
+            let symbols = self.dynsym();
+            self.contents(section)
+                .as_chunks::<24>()
+                .0
+                .iter()
+                .map(|entry| {
+                    let info = u64be(entry, 8);
+                    Rela {
+                        offset: u64be(entry, 0),
+                        kind: info as u32,
+                        symbol: symbols
+                            .get((info >> 32) as usize)
+                            .map_or_else(String::new, |s| s.name.clone()),
+                        addend: u64be(entry, 16),
+                    }
+                })
+                .collect()
+        }
+
+        /// The value of the first `.dynamic` entry with `tag`.
+        pub fn dynamic(&self, tag: u64) -> Option<u64> {
+            let section = self.find_section(".dynamic")?;
+            self.contents(section)
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .find(|entry| u64be(*entry, 0) == tag)
+                .map(|entry| u64be(entry, 8))
         }
 
         /// The bytes at virtual address `addr`, when some section covers it.
@@ -623,23 +703,708 @@ fn calls_match_gnu_ld() {
     }
 }
 
-/// A dynamic ELFv1 output is refused rather than written wrong: the ABI's
-/// PLT is an array of function descriptors qld does not build yet.
+const R_PPC64_JMP_SLOT: u32 = 21;
+const R_PPC64_RELATIVE: u32 = 22;
+const R_PPC64_ADDR64: u32 = 38;
+const R_PPC64_DTPMOD64: u32 = 68;
+const R_PPC64_JMP_IREL: u32 = 247;
+const DT_PLTRELSZ: u64 = 2;
+const DT_PLTGOT: u64 = 3;
+const DT_JMPREL: u64 = 23;
+const DT_PPC64_GLINK: u64 = 0x7000_0000;
+const DT_PPC64_OPD: u64 = 0x7000_0001;
+const DT_PPC64_OPDSZ: u64 = 0x7000_0002;
+/// `ld r2, 40(r1)`: the TOC restore after a call through a PLT stub.
+const LD_R2_40_R1: u32 = 0xe841_0028;
+
+/// The PLT entry (a function descriptor in `.got.plt`, the ABI's `.plt`)
+/// the PLT call stub at `stub` jumps through: the stub saves the caller's
+/// TOC pointer, loads the entry point and the callee's TOC pointer out of
+/// the descriptor, and jumps. Both shapes qld writes are decoded.
+fn stub_slot(image: &elf::Elf, stub: u64) -> u64 {
+    let toc = toc_base(image);
+    let word = |index: u64| image.insn(stub + index * 4);
+    let low = |insn: u32| i64::from(insn as u16 as i16);
+    assert_eq!(word(0), 0xf841_0028, "{stub:#x}: std r2, 40(r1)");
+    assert_eq!(word(1) >> 16, 0x3d62, "{stub:#x}: addis r11, r2, ha");
+    assert_eq!(word(2) >> 16, 0xe98b, "{stub:#x}: ld r12, lo(r11)");
+    let slot = toc
+        .wrapping_add_signed(low(word(1)) << 16)
+        .wrapping_add_signed(low(word(2)));
+    if word(3) >> 16 == 0x396b {
+        // The second word is out of reach of the same `addis`.
+        assert_eq!(low(word(3)), low(word(2)), "{stub:#x}: addi r11, r11, lo");
+        assert_eq!(word(4), 0x7d89_03a6, "{stub:#x}: mtctr r12");
+        assert_eq!(word(5), 0xe84b_0008, "{stub:#x}: ld r2, 8(r11)");
+        assert_eq!(word(6), 0x4e80_0420, "{stub:#x}: bctr");
+    } else {
+        assert_eq!(word(3), 0x7d89_03a6, "{stub:#x}: mtctr r12");
+        assert_eq!(word(4), 0x7d82_6278, "{stub:#x}: xor r2, r12, r12");
+        assert_eq!(word(5), 0x7d6b_1214, "{stub:#x}: add r11, r11, r2");
+        assert_eq!(word(6) >> 16, 0xe84b, "{stub:#x}: ld r2, lo+8(r11)");
+        assert_eq!(
+            low(word(6)),
+            low(word(2)) + 8,
+            "{stub:#x}: the TOC pointer is the descriptor's second word"
+        );
+        assert_eq!(word(7), 0x4e80_0420, "{stub:#x}: bctr");
+    }
+    slot
+}
+
+/// The `bl`s of the function whose descriptor is `name`, up to its `blr`:
+/// `(address, target)`.
+fn calls_of(image: &elf::Elf, name: &str) -> Vec<(u64, u64)> {
+    let entry = image.word(image.symbols[name].value);
+    let mut calls = Vec::new();
+    for addr in (entry..entry + 0x200).step_by(4) {
+        let insn = image.insn(addr);
+        if insn == 0x4e80_0020 {
+            break; // blr
+        }
+        if insn >> 26 == 18 && insn & 1 == 1 {
+            calls.push((addr, branch_target(image, addr)));
+        }
+    }
+    calls
+}
+
+/// What the dynamic linker needs to bind the PLT lazily, as glibc's
+/// `elf_machine_runtime_setup` reads it: `DT_PLTGOT` is the PLT, whose
+/// first three doublewords are its own, then one descriptor per
+/// `R_PPC64_JMP_SLOT`; `DT_PPC64_GLINK` is 32 bytes before the lazy entry
+/// of PLT index 0, and lazy entry `i` loads `i` into `r0` and branches to
+/// the resolver stub, which finds the PLT through the doubleword at the
+/// start of `.glink`. Returns the PLT slot of each bound symbol.
+fn check_lazy_binding(image: &elf::Elf) -> BTreeMap<String, u64> {
+    let plt = image.section(".got.plt");
+    let glink = image.section(".plt");
+    assert_eq!(image.dynamic(DT_PLTGOT), Some(plt.addr), "DT_PLTGOT");
+    let slots = image.relocs(".rela.plt");
+    assert_eq!(
+        image.dynamic(DT_JMPREL),
+        Some(image.section(".rela.plt").addr)
+    );
+    assert_eq!(
+        image.dynamic(DT_PLTRELSZ),
+        Some(slots.len() as u64 * 24),
+        "DT_PLTRELSZ counts the JMP_SLOT relocations"
+    );
+    // __glink_PLTresolve: the PLT's distance from the label the `bcl`
+    // leaves in the link register, then the code.
+    assert_eq!(
+        image.word(glink.addr),
+        plt.addr.wrapping_sub(glink.addr + 16),
+        "the first .glink doubleword locates the PLT"
+    );
+    let resolver = [
+        0x7d88_02a6u32, // mflr r12
+        0x429f_0005,    // bcl 20, 31, 1f
+        0x7d68_02a6,    // 1: mflr r11
+        0xe84b_fff0,    // ld r2, -16(r11)
+        0x7d88_03a6,    // mtlr r12
+        0x7d62_5a14,    // add r11, r2, r11
+        0xe98b_0000,    // ld r12, 0(r11)
+        0xe84b_0008,    // ld r2, 8(r11)
+        0x7d89_03a6,    // mtctr r12
+        0xe96b_0010,    // ld r11, 16(r11)
+        0x4e80_0420,    // bctr
+    ];
+    for (index, expected) in resolver.iter().enumerate() {
+        assert_eq!(
+            image.insn(glink.addr + 8 + index as u64 * 4),
+            *expected,
+            "__glink_PLTresolve instruction {index}"
+        );
+    }
+    let first = image
+        .dynamic(DT_PPC64_GLINK)
+        .expect("a lazily bound output has DT_PPC64_GLINK")
+        + 32;
+    assert_eq!(first, glink.addr + 52, "the lazy entries follow the stub");
+    let mut entry = first;
+    let mut bound = BTreeMap::new();
+    for (index, slot) in slots.iter().enumerate() {
+        assert_eq!(slot.kind, R_PPC64_JMP_SLOT, "{}", slot.symbol);
+        assert_eq!(
+            slot.offset,
+            plt.addr + 24 * (index as u64 + 1),
+            "{}: PLT entry {index} follows the three reserved doublewords",
+            slot.symbol
+        );
+        assert_eq!(slot.addend, 0);
+        // glibc's `GLINK_ENTRY_WORDS`: two instructions, three from
+        // index 0x8000 on.
+        let branch = if index < 0x8000 {
+            assert_eq!(
+                image.insn(entry),
+                0x3800_0000 | index as u32,
+                "li r0, {index}"
+            );
+            entry + 4
+        } else {
+            assert_eq!(
+                image.insn(entry),
+                0x3c00_0000 | (index as u32 >> 16),
+                "lis r0"
+            );
+            assert_eq!(
+                image.insn(entry + 4),
+                0x6000_0000 | (index as u32 & 0xffff),
+                "ori r0, r0"
+            );
+            entry + 8
+        };
+        assert_eq!(
+            branch_target(image, branch),
+            glink.addr + 8,
+            "lazy entry {index} branches to __glink_PLTresolve"
+        );
+        assert_eq!(image.insn(branch) & 1, 0, "b, not bl");
+        entry = branch + 4;
+        bound.insert(slot.symbol.clone(), slot.offset);
+    }
+    assert_eq!(entry, glink.addr + glink.size, ".glink holds nothing else");
+    assert_eq!(
+        plt.size,
+        24 * (slots.len() as u64 + 1),
+        "the PLT is the reserved descriptor and one per JMP_SLOT"
+    );
+    assert!(
+        image
+            .at(plt.addr, plt.size as usize)
+            .iter()
+            .all(|b| *b == 0),
+        "the dynamic linker fills the PLT"
+    );
+    bound
+}
+
+const SHARED: &str = r#"
+extern int ext1_qld(int);
+extern int ext2_qld(int);
+int shared_data_qld = 7;
+__attribute__((noinline)) int helper_qld(int x) { return x + shared_data_qld; }
+int api_qld(int x) { return helper_qld(ext1_qld(x)) + ext2_qld(x); }
+int (*pointer_qld)(int) = helper_qld;
+"#;
+
+/// A shared object: calls to preemptible functions, the library's own
+/// included, go through PLT call stubs that load a function descriptor the
+/// dynamic linker fills, and restore the TOC pointer afterwards.
 #[test]
-fn dynamic_output_is_refused() {
+fn shared_objects_call_through_the_plt() {
     let tools = require!();
-    let dir = scratch("dynamic");
-    compile(tools, &dir, "lib.c", LIBRARY, &["-O2", "-fPIC"]);
-    let output = qld(
+    let dir = scratch("shared");
+    compile(tools, &dir, "lib.c", SHARED, &["-O2", "-fPIC"]);
+    qld_ok(
         &dir,
         &["-m", "elf64ppc", "-shared", "-o", "lib.so", "lib.o"],
     );
-    assert!(!output.status.success(), "a shared ELFv1 output must fail");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("ELFv1"),
-        "the diagnostic must name the ABI, got:\n{stderr}"
+    let image = elf::Elf::read(&dir.join("lib.so"));
+    let bound = check_lazy_binding(&image);
+    assert_eq!(
+        bound.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["ext1_qld", "ext2_qld", "helper_qld"],
+        "one PLT entry per called preemptible function"
     );
+    let stubs = image.section(".plt.sec");
+    let by_slot: BTreeMap<u64, &str> = bound.iter().map(|(n, s)| (*s, n.as_str())).collect();
+    let mut called: Vec<&str> = calls_of(&image, "api_qld")
+        .into_iter()
+        .map(|(addr, target)| {
+            assert!(
+                target >= stubs.addr && target < stubs.addr + stubs.size,
+                "bl at {addr:#x} must reach a PLT call stub, not {target:#x}"
+            );
+            assert_eq!((target - stubs.addr) % 32, 0, "stubs are 32 bytes");
+            assert_eq!(
+                image.insn(addr + 4),
+                LD_R2_40_R1,
+                "the nop after the call at {addr:#x} restores the TOC pointer"
+            );
+            by_slot[&stub_slot(&image, target)]
+        })
+        .collect();
+    // The compiler chooses the order of the two operands' calls.
+    called.sort_unstable();
+    assert_eq!(called, ["ext1_qld", "ext2_qld", "helper_qld"]);
+}
+
+/// In position-independent output a function descriptor is relocated by
+/// the dynamic linker: `R_PPC64_RELATIVE` on the entry point and on the TOC
+/// pointer. `DT_PPC64_OPD` and `DT_PPC64_OPDSZ` say where the descriptors
+/// are, and a pointer to a preemptible function is bound by name.
+#[test]
+fn descriptors_are_relocated_in_pic_output() {
+    let tools = require!();
+    let dir = scratch("opd-pic");
+    compile(tools, &dir, "lib.c", SHARED, &["-O2", "-fPIC"]);
+    qld_ok(
+        &dir,
+        &["-m", "elf64ppc", "-shared", "-o", "lib.so", "lib.o"],
+    );
+    let image = elf::Elf::read(&dir.join("lib.so"));
+    let opd = image.section(".opd");
+    let text = image.section(".text");
+    assert_eq!(image.dynamic(DT_PPC64_OPD), Some(opd.addr));
+    assert_eq!(image.dynamic(DT_PPC64_OPDSZ), Some(opd.size));
+    let relocs = image.relocs(".rela.dyn");
+    let relative = |at: u64| {
+        relocs
+            .iter()
+            .find(|r| r.offset == at)
+            .filter(|r| r.kind == R_PPC64_RELATIVE)
+            .map(|r| r.addend)
+    };
+    let dynsym = image.dynsym();
+    for name in ["api_qld", "helper_qld"] {
+        let symbol = dynsym
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("{name} is not exported"));
+        assert!(
+            symbol.value >= opd.addr && symbol.value < opd.addr + opd.size,
+            "{name}: a function symbol is its descriptor"
+        );
+        let entry = relative(symbol.value)
+            .unwrap_or_else(|| panic!("{name}: no R_PPC64_RELATIVE on the entry point"));
+        assert!(
+            entry >= text.addr && entry < text.addr + text.size,
+            "{name}: the entry point {entry:#x} must be in .text"
+        );
+        assert_eq!(
+            relative(symbol.value + 8),
+            Some(toc_base(&image)),
+            "{name}: R_PPC64_RELATIVE on the TOC pointer"
+        );
+    }
+    let pointer = dynsym.iter().find(|s| s.name == "pointer_qld").unwrap();
+    let bound = relocs
+        .iter()
+        .find(|r| r.offset == pointer.value)
+        .expect("the function pointer needs a dynamic relocation");
+    assert_eq!(
+        (bound.kind, bound.symbol.as_str(), bound.addend),
+        (R_PPC64_ADDR64, "helper_qld", 0)
+    );
+}
+
+const CLIENT: &str = r#"
+extern int api_qld(int);
+extern int helper_qld(int);
+int (*client_pointer_qld)(int) = helper_qld;
+__attribute__((noinline)) int client_qld(int x) { return api_qld(x) + client_pointer_qld(x); }
+void _start(void) { client_qld(1); for (;;) {} }
+"#;
+
+/// Executables against a shared library, position-dependent and PIE: the
+/// call goes through a PLT stub, and the address of a library function is
+/// that of its descriptor in the library, which only the dynamic linker
+/// knows, so the pointer gets an `R_PPC64_ADDR64` and the undefined symbol
+/// keeps the value 0 (ELFv1 has no canonical PLT entries).
+#[test]
+fn executables_bind_library_functions() {
+    let tools = require!();
+    let dir = scratch("client");
+    compile(tools, &dir, "lib.c", SHARED, &["-O2", "-fPIC"]);
+    qld_ok(
+        &dir,
+        &[
+            "-m",
+            "elf64ppc",
+            "-shared",
+            "-soname",
+            "lib.so",
+            "-o",
+            "lib.so",
+            "lib.o",
+            "--allow-shlib-undefined",
+        ],
+    );
+    for (pic, out, extra) in [("-fno-pic", "exe", ""), ("-fPIE", "pie", "-pie")] {
+        let object = format!("{out}.o");
+        compile(tools, &dir, &format!("{out}.c"), CLIENT, &["-O2", pic]);
+        let mut args = vec!["-m", "elf64ppc", "-o", out, &object, "lib.so"];
+        args.push("--allow-shlib-undefined");
+        if !extra.is_empty() {
+            args.push(extra);
+        }
+        qld_ok(&dir, &args);
+        let image = elf::Elf::read(&dir.join(out));
+        let interp = image.section(".interp");
+        assert_eq!(
+            image.at(interp.addr, interp.size as usize),
+            b"/lib64/ld64.so.1\0"
+        );
+        let bound = check_lazy_binding(&image);
+        assert_eq!(
+            bound.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["api_qld"],
+            "{out}"
+        );
+        let calls = calls_of(&image, "client_qld");
+        assert_eq!(
+            calls.len(),
+            1,
+            "{out}: the other call is through the pointer"
+        );
+        assert_eq!(
+            stub_slot(&image, calls[0].1),
+            bound["api_qld"],
+            "{out}: the call goes through api_qld's PLT entry"
+        );
+        assert_eq!(image.insn(calls[0].0 + 4), LD_R2_40_R1);
+        let pointer = image.symbols["client_pointer_qld"].value;
+        let relocs = image.relocs(".rela.dyn");
+        let bound = relocs
+            .iter()
+            .find(|r| r.offset == pointer)
+            .unwrap_or_else(|| panic!("{out}: the function pointer needs a relocation"));
+        assert_eq!(
+            (bound.kind, bound.symbol.as_str(), bound.addend),
+            (R_PPC64_ADDR64, "helper_qld", 0),
+            "{out}"
+        );
+        for symbol in image.dynsym() {
+            if symbol.name == "api_qld" || symbol.name == "helper_qld" {
+                assert_eq!(
+                    (symbol.value, symbol.shndx),
+                    (0, 0),
+                    "{out}: {} stays undefined, with no canonical PLT address",
+                    symbol.name
+                );
+            }
+        }
+        // A PIE's own descriptors are relocated; a position-dependent
+        // executable's are final.
+        let opd = image.section(".opd");
+        let relative = relocs
+            .iter()
+            .filter(|r| r.kind == R_PPC64_RELATIVE)
+            .filter(|r| r.offset >= opd.addr && r.offset < opd.addr + opd.size)
+            .count();
+        assert_eq!(relative, if extra.is_empty() { 0 } else { 4 }, "{out}");
+    }
+}
+
+/// From PLT index 0x8000 on, a lazy `.glink` entry needs three instructions
+/// to load the index, which is how glibc counts them; and a stub whose PLT
+/// entry straddles a 64 KiB boundary of the TOC forms the address with an
+/// `addi`.
+#[test]
+fn large_plts_use_long_lazy_entries() {
+    let tools = require!();
+    let dir = scratch("large-plt");
+    const COUNT: usize = 0x8003;
+    let mut source = String::from("\t.abiversion 1\n\t.text\n\t.globl caller_qld\ncaller_qld:\n");
+    for index in 0..COUNT {
+        source.push_str(&format!("\tbl f{index}_qld\n\tnop\n"));
+    }
+    source.push_str("\tblr\n");
+    compile(tools, &dir, "many.s", &source, &[]);
+    qld_ok(
+        &dir,
+        &["-m", "elf64ppc", "-shared", "-o", "many.so", "many.o"],
+    );
+    let image = elf::Elf::read(&dir.join("many.so"));
+    let bound = check_lazy_binding(&image);
+    assert_eq!(bound.len(), COUNT);
+    let glink = image.section(".plt");
+    assert_eq!(glink.size, 52 + 8 * 0x8000 + 12 * 3);
+    let stubs = image.section(".plt.sec");
+    assert_eq!(stubs.size, 32 * COUNT as u64);
+    let mut slots: Vec<u64> = (0..COUNT as u64)
+        .map(|index| stub_slot(&image, stubs.addr + 32 * index))
+        .collect();
+    let with_addi = (0..COUNT as u64)
+        .filter(|index| image.insn(stubs.addr + 32 * index + 12) >> 16 == 0x396b)
+        .count();
+    assert!(
+        with_addi > 0,
+        "some PLT entry must straddle a 64 KiB boundary"
+    );
+    slots.sort_unstable();
+    let mut expected: Vec<u64> = bound.values().copied().collect();
+    expected.sort_unstable();
+    assert_eq!(slots, expected, "every stub loads its own PLT entry");
+    // The calls reach the stubs in order, each followed by the restore.
+    let caller = image.symbols["caller_qld"].value;
+    for index in [0u64, 1, 0x7fff, 0x8000, 0x8002] {
+        let call = caller + 8 * index;
+        assert_eq!(branch_target(&image, call), stubs.addr + 32 * index);
+        assert_eq!(image.insn(call + 4), LD_R2_40_R1);
+    }
+}
+
+/// An IFUNC, its address taken three ways (a `.toc` entry, a GOT entry and
+/// a data word), and called.
+const IFUNC: &str = r#"
+	.abiversion 1
+	.section .opd,"aw",@progbits
+	.p2align 3
+	.globl pick_qld
+	.type pick_qld,@gnu_indirect_function
+pick_qld:
+	.quad .Lresolve, .TOC.@tocbase, 0
+	.type two_qld,@function
+two_qld:
+	.quad .Ltwo, .TOC.@tocbase, 0
+	.globl _start
+	.type _start,@function
+_start:
+	.quad .Lstart, .TOC.@tocbase, 0
+	.text
+.Lresolve:
+	addis 3,2,.LCtwo@toc@ha
+	ld 3,.LCtwo@toc@l(3)
+	blr
+.Ltwo:
+	li 3,2
+	blr
+.Lstart:
+	bl pick_qld
+	nop
+	addis 9,2,.LCpick@toc@ha
+	ld 9,.LCpick@toc@l(9)
+	addis 10,2,pick_qld@got@ha
+	ld 10,pick_qld@got@l(10)
+	b .
+	.section .toc,"aw",@progbits
+.LCtwo:
+	.tc two_qld[TC],two_qld
+.LCpick:
+	.tc pick_qld[TC],pick_qld
+	.data
+	.globl pointer_qld
+pointer_qld:
+	.quad pick_qld
+"#;
+
+/// The address of an ELFv1 IFUNC is a function descriptor like any other
+/// function's: its PLT entry, which `R_PPC64_JMP_IREL` fills at startup
+/// with the descriptor the resolver returns (GNU ld's `.iplt`). Calls go
+/// through the ordinary PLT call stub for that entry, so a call and a
+/// pointer reach the same function.
+#[test]
+fn an_ifunc_address_is_its_plt_descriptor() {
+    let tools = require!();
+    let dir = scratch("ifunc");
+    compile(tools, &dir, "ifunc.s", IFUNC, &[]);
+    for (out, extra) in [("static", "-static"), ("pie", "-pie")] {
+        qld_ok(&dir, &["-m", "elf64ppc", extra, "-o", out, "ifunc.o"]);
+        let image = elf::Elf::read(&dir.join(out));
+        let pie = extra == "-pie";
+        let relocs = image.relocs(if pie { ".rela.dyn" } else { ".rela.plt" });
+        let fills: Vec<&elf::Rela> = relocs
+            .iter()
+            .filter(|r| r.kind == R_PPC64_JMP_IREL)
+            .collect();
+        assert_eq!(fills.len(), 1, "{out}: one R_PPC64_JMP_IREL");
+        let descriptor = fills[0].offset;
+        assert_eq!(
+            fills[0].addend, image.symbols["pick_qld"].value,
+            "{out}: the addend is the resolver's descriptor"
+        );
+        let plt = image.section(".got.plt");
+        assert!(
+            descriptor >= plt.addr && descriptor + 24 <= plt.addr + plt.size,
+            "{out}: the descriptor is a PLT entry"
+        );
+        // The call.
+        let start = image.word(image.symbols["_start"].value);
+        let stub = branch_target(&image, start);
+        assert_eq!(
+            stub_slot(&image, stub),
+            descriptor,
+            "{out}: the call's stub"
+        );
+        assert_eq!(image.insn(start + 4), LD_R2_40_R1);
+        // The three pointers: `.toc` (the `ld` at +12), the GOT (+20), data.
+        let toc = toc_base(&image);
+        let loaded = |at: u64| {
+            let insn = image.insn(start + at);
+            assert_eq!(insn >> 26, 58, "{out}: ld at +{at}");
+            toc.wrapping_add_signed(i64::from(insn as u16 as i16 & !3))
+        };
+        for (what, word) in [
+            ("the .toc entry", loaded(12)),
+            ("the GOT entry", loaded(20)),
+            ("the data word", image.symbols["pointer_qld"].value),
+        ] {
+            if pie {
+                let relative = relocs
+                    .iter()
+                    .find(|r| r.offset == word)
+                    .unwrap_or_else(|| panic!("{out}: {what} needs a relocation"));
+                assert_eq!(
+                    (relative.kind, relative.addend),
+                    (R_PPC64_RELATIVE, descriptor),
+                    "{out}: {what}"
+                );
+            } else {
+                assert_eq!(image.word(word), descriptor, "{out}: {what}");
+            }
+        }
+    }
+}
+
+const TLS_LIBRARY: &str = r#"
+__thread int counter_qld = 5;
+int bump_qld(void) { return ++counter_qld; }
+"#;
+
+/// General-dynamic TLS in a shared object: the module and offset pair in
+/// the GOT, and `__tls_get_addr` called through the PLT.
+#[test]
+fn shared_objects_keep_general_dynamic_tls() {
+    let tools = require!();
+    let dir = scratch("tls");
+    compile(tools, &dir, "tls.c", TLS_LIBRARY, &["-O2", "-fPIC"]);
+    qld_ok(
+        &dir,
+        &["-m", "elf64ppc", "-shared", "-o", "tls.so", "tls.o"],
+    );
+    let image = elf::Elf::read(&dir.join("tls.so"));
+    let bound = check_lazy_binding(&image);
+    assert!(bound.contains_key("__tls_get_addr"), "{bound:?}");
+    let got = image.section(".got");
+    let module = image
+        .relocs(".rela.dyn")
+        .into_iter()
+        .find(|r| r.kind == R_PPC64_DTPMOD64)
+        .expect("the GOT pair needs R_PPC64_DTPMOD64");
+    assert_eq!(module.symbol, "counter_qld");
+    assert!(module.offset >= got.addr && module.offset < got.addr + got.size);
+    let calls = calls_of(&image, "bump_qld");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(stub_slot(&image, calls[0].1), bound["__tls_get_addr"]);
+    assert_eq!(image.insn(calls[0].0 + 4), LD_R2_40_R1);
+}
+
+/// What ELFv1 cannot express is diagnosed: the address of a library
+/// function in read-only data of a position-dependent executable would
+/// have to be a PLT entry's code, which is not a function address in this
+/// ABI.
+#[test]
+fn a_read_only_library_function_address_is_refused() {
+    let tools = require!();
+    let dir = scratch("canonical");
+    compile(tools, &dir, "lib.c", SHARED, &["-O2", "-fPIC"]);
+    qld_ok(
+        &dir,
+        &[
+            "-m",
+            "elf64ppc",
+            "-shared",
+            "-o",
+            "lib.so",
+            "lib.o",
+            "--allow-shlib-undefined",
+        ],
+    );
+    let source = "\t.abiversion 1\n\t.section .rodata\n\t.quad helper_qld\n";
+    compile(tools, &dir, "ro.s", source, &[]);
+    let output = qld(
+        &dir,
+        &[
+            "-m",
+            "elf64ppc",
+            "-o",
+            "out",
+            "ro.o",
+            "lib.so",
+            "--allow-shlib-undefined",
+        ],
+    );
+    assert!(!output.status.success(), "the link must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("helper_qld"), "{stderr}");
+}
+
+/// `.toc` is folded into `.got`, as GNU ld's `elf64ppc` script does
+/// (`*(.got .toc)`), so every entry is within reach of the TOC pointer.
+#[test]
+fn the_toc_is_part_of_the_got() {
+    let tools = require!();
+    let dir = scratch("toc-in-got");
+    compile(tools, &dir, "lib.c", SHARED, &["-O2", "-fPIC"]);
+    qld_ok(
+        &dir,
+        &["-m", "elf64ppc", "-shared", "-o", "lib.so", "lib.o"],
+    );
+    let image = elf::Elf::read(&dir.join("lib.so"));
+    assert!(image.find_section(".toc").is_none(), ".toc must be in .got");
+    // The compiler's `.toc` entry for `shared_data_qld` is a word of
+    // `.got`, after the TOC pointer's own.
+    let got = image.section(".got");
+    assert!(
+        image.relocs(".rela.dyn").iter().any(|r| {
+            r.offset > got.addr
+                && r.offset < got.addr + got.size
+                && r.kind == R_PPC64_ADDR64
+                && r.symbol == "shared_data_qld"
+        }),
+        "the .toc entry for shared_data_qld must be relocated inside .got"
+    );
+}
+
+/// When GNU ld is installed: it binds the same functions through the PLT
+/// and records the same ELFv1 dynamic tags.
+#[test]
+fn dynamic_output_matches_gnu_ld() {
+    let tools = require!();
+    let Some(reference) = &tools.reference else {
+        eprintln!("SKIPPED: powerpc64-linux-gnu-ld is not installed");
+        assert!(
+            std::env::var_os("QLD_REQUIRE_TOOLS").is_none(),
+            "QLD_REQUIRE_TOOLS is set but GNU ld for PowerPC64 is missing"
+        );
+        return;
+    };
+    let dir = scratch("dynamic-gnu");
+    compile(tools, &dir, "lib.c", SHARED, &["-O2", "-fPIC"]);
+    qld_ok(
+        &dir,
+        &["-m", "elf64ppc", "-shared", "-o", "ours.so", "lib.o"],
+    );
+    run_ok(
+        &dir,
+        reference,
+        &["-m", "elf64ppc", "-shared", "-o", "theirs.so", "lib.o"],
+    );
+    let ours = elf::Elf::read(&dir.join("ours.so"));
+    let theirs = elf::Elf::read(&dir.join("theirs.so"));
+    let slots = |image: &elf::Elf| -> Vec<String> {
+        let mut names: Vec<String> = image
+            .relocs(".rela.plt")
+            .into_iter()
+            .filter(|r| r.kind == R_PPC64_JMP_SLOT)
+            .map(|r| r.symbol)
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(slots(&ours), slots(&theirs), "the JMP_SLOT symbols");
+    for image in [&ours, &theirs] {
+        // Both point DT_PPC64_GLINK 32 bytes before the lazy entry of PLT
+        // index 0, `li r0, 0`.
+        let glink = image.dynamic(DT_PPC64_GLINK).expect("DT_PPC64_GLINK");
+        assert_eq!(image.insn(glink + 32), 0x3800_0000);
+        let opd = image.section(".opd");
+        assert_eq!(image.dynamic(DT_PPC64_OPD), Some(opd.addr));
+        assert_eq!(image.dynamic(DT_PPC64_OPDSZ), Some(opd.size));
+    }
+    let relative = |image: &elf::Elf| {
+        let opd = image.section(".opd");
+        image
+            .relocs(".rela.dyn")
+            .iter()
+            .filter(|r| r.kind == R_PPC64_RELATIVE)
+            .filter(|r| r.offset >= opd.addr && r.offset < opd.addr + opd.size)
+            .count()
+    };
+    assert_eq!(relative(&ours), relative(&theirs), "RELATIVE on .opd");
 }
 
 /// `-m elf64ppc` alone selects the backend, with no input to sniff.

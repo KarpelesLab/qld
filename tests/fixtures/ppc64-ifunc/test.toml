@@ -1,17 +1,16 @@
 # M4: an IFUNC in a static PowerPC64 BE executable. An ELFv1 resolver
-# returns a function pointer, which is the address of a descriptor, so the
-# call stub loads the descriptor's address out of the GOT slot an
-# `R_PPC64_IRELATIVE` filled, then the entry point and the callee's TOC
-# pointer out of the descriptor; the caller's `nop` becomes
-# `ld r2, 40(r1)`, ELFv1's TOC save slot. GNU ld writes a `R_PPC64_JMP_IREL`
-# against a `.iplt` entry that is the descriptor itself instead, so the
-# relocation type is not compared.
-description = "IFUNC called in a static executable, for PowerPC64 BE (ELFv1)"
+# returns a function pointer, which is the address of a descriptor, and an
+# `R_PPC64_JMP_IREL` copies that descriptor into the IFUNC's PLT entry at
+# startup (GNU ld's `.iplt`). The call stub loads the entry point and the
+# callee's TOC pointer out of that entry; the caller's `nop` becomes
+# `ld r2, 40(r1)`, ELFv1's TOC save slot. The address of the IFUNC is the
+# address of that PLT entry, a descriptor like any other function's.
+description = "IFUNC called and its address taken in a static executable, for PowerPC64 BE (ELFv1)"
 compile = ["cc -O2 -c ifunc.c"]
 driver = "cc"
 link = "-static -o out ifunc.o"
 run = "./out"
-expect.stdout = "pick 2 3\n"
+expect.stdout = "pick 2 2 same\n"
 expect.readelf = [
   "PowerPC64",
   "big endian",

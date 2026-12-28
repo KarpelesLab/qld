@@ -1,0 +1,25 @@
+# M4: a dynamic PIE against glibc on PowerPC64 BE, the ELFv1 ABI. Covers
+# the PLT of function descriptors the dynamic linker fills (`DT_PLTGOT`,
+# `R_PPC64_JMP_SLOT`), the call stubs that load a descriptor and save r2 at
+# 40(r1), `.glink` with `DT_PPC64_GLINK` for lazy binding, the
+# `R_PPC64_RELATIVE` pairs on the executable's own `.opd` descriptors, and
+# `DT_PPC64_OPD`.
+description = "dynamic PIE hello world in C, for PowerPC64 BE (ELFv1)"
+compile = ["cc -O2 -fPIE -c hello.c"]
+driver = "cc"
+link = "-pie -o hello hello.o"
+run = "./hello"
+expect.stdout = "hello, dynamic world (20)\n"
+expect.readelf = [
+  "PowerPC64",
+  "big endian",
+  "abiv1",
+  "DYN (",
+  "INTERP",
+  "ld64.so.1",
+  "R_PPC64_JMP_SLOT",
+  "R_PPC64_RELATIVE",
+  "PPC64_GLINK",
+]
+targets = ["powerpc64-linux-gnu"]
+determinism = true

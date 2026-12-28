@@ -735,9 +735,9 @@ impl Synth {
                         (0, align)
                     } else {
                         (
-                            self.arch.plt_header_size(flags).saturating_add(
-                                entries.saturating_mul(self.arch.plt_entry_size(flags)),
-                            ),
+                            self.arch
+                                .plt_header_size(flags)
+                                .saturating_add(self.arch.plt_entries_size(entries, flags)),
                             align,
                         )
                     }
@@ -792,6 +792,7 @@ impl Synth {
                 };
                 (
                     slots
+                        .saturating_mul(self.arch.got_plt_slot_words())
                         .saturating_add(self.got_plt_reserved)
                         .saturating_mul(self.arch.got_entry_size()),
                     self.arch.got_entry_size(),

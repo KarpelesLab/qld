@@ -822,8 +822,8 @@ fn owner_value<F: crate::elf::read::ElfFormat>(
     addresses: &Addresses<'_, '_, F>,
     owner: Owner,
 ) -> u64 {
-    if let Some(stub) = addresses.iplt_address(owner) {
-        return stub;
+    if let Some(address) = addresses.ifunc_address(owner) {
+        return address;
     }
     symbol_value(addresses, owner)
 }
@@ -986,6 +986,13 @@ fn write_got_plt<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]
         .unwrap_or(8)
         .max(1);
     let reserved = usize::try_from(synth.got_plt_reserved).unwrap_or(0);
+    if synth.arch.got_plt_slot_words() != 1 {
+        // PowerPC64 ELFv1: function descriptors, which the dynamic linker
+        // fills (`JMP_SLOT`, or `JMP_IREL` for an IFUNC), as it does its
+        // own three words. GNU ld's `.plt` has no contents at all.
+        out.fill(0);
+        return;
+    }
     if synth.dynamic() {
         if synth.arch.got_plt_holds_dynamic()
             && let Some(first) = out.get_mut(..size)
@@ -1072,9 +1079,17 @@ fn write_plt<F: crate::elf::read::ElfFormat>(
     };
     arch.write_plt_header(header, base, got_plt, flags)
         .map_err(|_| range())?;
-    let step = usize::try_from(arch.plt_entry_size(flags)).unwrap_or(16);
-    for (index, entry) in rest.chunks_exact_mut(step).enumerate() {
+    // Entries are of one size, except PowerPC64 ELFv1's
+    // ([`Arch::plt_entries_size`]).
+    let offset = |index: u64| usize::try_from(arch.plt_entries_size(index, flags)).ok();
+    for index in 0..usize::try_from(synth.plt_entries()).unwrap_or(0) {
         let index64 = u64::try_from(index).unwrap_or(u64::MAX);
+        let Some(entry) = offset(index64)
+            .zip(offset(index64.saturating_add(1)))
+            .and_then(|(start, end)| rest.get_mut(start..end))
+        else {
+            break;
+        };
         let address = addresses.lazy_plt_address(index64).unwrap_or(0);
         let slot = addresses.igot_address(index).unwrap_or(0);
         let reloc_index = u32::try_from(index).map_err(|_| range())?;
@@ -1483,9 +1498,9 @@ fn target_value<F: crate::elf::read::ElfFormat>(
         .symbol_address(target, addend)
         .unwrap_or((0, addend));
     if target.is_ifunc()
-        && let Some(stub) = addresses.iplt_address(owner)
+        && let Some(address) = addresses.ifunc_address(owner)
     {
-        s = stub;
+        s = address;
     }
     (s, a)
 }
@@ -1892,14 +1907,14 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
             if target.is_ifunc()
                 && let Some(stub) = addresses.iplt_address(owner)
             {
-                // The ELFv1 ABI's canonical address of a function is its
-                // descriptor, and qld's IFUNC stub is code, so taking one's
-                // address is refused rather than written wrong (M4).
-                if arch == super::arch::Arch::Ppc64Be && class.kind != Kind::Pc {
-                    report(ppc64_opd_ifunc_address(refs, file_index, rel.symbol));
-                    continue;
-                }
-                s = stub;
+                // The ELFv1 ABI's address of a function is its descriptor,
+                // which an IFUNC's PLT entry is; only a call reaches the
+                // stub's code.
+                s = if class.kind == Kind::Pc {
+                    stub
+                } else {
+                    addresses.ifunc_address(owner).unwrap_or(stub)
+                };
             }
             if flags.contains(SymbolFlags::NEEDS_PLT | PREEMPTIBLE)
                 && matches!(class.kind, Kind::Pc | Kind::GotRel)
@@ -2215,23 +2230,6 @@ fn add_delta(kind: Kind, value: u64) -> Option<u64> {
         Kind::Sub => Some(value.wrapping_neg()),
         _ => None,
     }
-}
-
-/// The diagnostic for taking the address of an ELFv1 IFUNC, which needs
-/// the function descriptor GNU ld's `.iplt` entry is; qld's IFUNC stub is
-/// code, so the address is refused rather than written wrong.
-#[cold]
-#[inline(never)]
-fn ppc64_opd_ifunc_address<F: crate::elf::read::ElfFormat>(
-    refs: &Refs<'_, '_, F>,
-    file: usize,
-    symbol: u32,
-) -> String {
-    let name = symbol_name(refs, file, symbol);
-    format!(
-        "taking the address of the ifunc `{name}' is not implemented for the \
-         PowerPC64 ELFv1 ABI: it needs a function descriptor"
-    )
 }
 
 /// The code a PowerPC64 ELFv1 call reaches: the symbol names a function

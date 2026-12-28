@@ -19,6 +19,34 @@
 //! - `R_PPC64_TOC`, which fills a descriptor's second doubleword, is the
 //!   value of `.TOC.` ([`super::Kind::GotBase`]).
 //!
+//! **Dynamic linking.** The ABI's PLT is not code but an array of
+//! function descriptors that the dynamic linker fills: `DT_PLTGOT` names
+//! it, its first descriptor is the dynamic linker's own (the resolver's
+//! entry point and TOC pointer, and the link map), and each
+//! `R_PPC64_JMP_SLOT` names one of the others. In qld's model that array
+//! is the `.got.plt` part, with three-word slots
+//! ([`super::Arch::got_plt_slot_words`]); the `.plt` part is what the ABI
+//! calls `.glink`, the resolver stub and one lazy entry per PLT index
+//! ([`write_glink_header`], [`write_glink_entry`]); and the `.plt.sec`
+//! part holds the call stubs ([`write_call_stub`]) that `bl`s to
+//! preemptible functions reach. `DT_PPC64_GLINK` points 32 bytes before
+//! the first lazy entry, and `DT_PPC64_OPD`/`DT_PPC64_OPDSZ` describe
+//! `.opd`. In position-independent output a descriptor's two words get
+//! `R_PPC64_RELATIVE` relocations like any other address.
+//!
+//! The address of a function of a shared library is the address of its
+//! descriptor there, so a pointer to one is always a dynamic relocation
+//! (`R_PPC64_ADDR64` against the symbol, in writable data): there are no
+//! canonical PLT entries, and a reference that would need one is an
+//! error.
+//!
+//! **IFUNC.** An IFUNC's PLT entry is filled at startup by
+//! `R_PPC64_JMP_IREL`, which copies the descriptor the resolver returns
+//! into it, as GNU ld's `.iplt` entries are; in a static executable the
+//! `.got.plt` part holds only those. Calls go through the ordinary call
+//! stub for that entry, and the address of the IFUNC is the address of the
+//! entry, a descriptor like any other function's.
+//!
 //! The ABI also keeps the caller's TOC pointer at 40(r1) rather than the
 //! 24(r1) of ELFv2 ([`LD_R2_40_R1`]), and `e_flags` records ABI version 1.
 //!
@@ -49,9 +77,38 @@ pub const LD_R2_40_R1: u32 = 0xe841_0028;
 /// `std r2, 40(r1)`: saves it there.
 pub const STD_R2_40_R1: u32 = 0xf841_0028;
 
-/// Size of a call stub that jumps through a GOT word holding a function
-/// descriptor's address.
-pub const CALL_STUB_SIZE: u64 = 28;
+/// Size of a PLT call stub ([`write_call_stub`]): eight instructions.
+pub const CALL_STUB_SIZE: u64 = 32;
+
+/// Doublewords in one PLT entry, which is a function descriptor the
+/// dynamic linker fills (entry point, TOC pointer, environment pointer).
+/// The dynamic linker's own three doublewords at the start of the PLT
+/// (the resolver's entry point and TOC pointer, and the link map) have the
+/// same shape.
+pub const PLT_SLOT_WORDS: u64 = 3;
+
+/// Size of `__glink_PLTresolve`, the lazy-binding resolver stub at the
+/// start of `.glink`: the doubleword that locates the PLT, then eleven
+/// instructions. glibc expects the first lazy entry 32 bytes past
+/// `DT_PPC64_GLINK`, which is therefore this size less 32.
+pub const GLINK_HEADER_SIZE: u64 = 52;
+
+/// Size of a lazy `.glink` entry whose PLT index fits `li r0, index`.
+pub const GLINK_ENTRY_SIZE: u64 = 8;
+
+/// The first PLT index that needs the three-instruction lazy entry
+/// (`lis r0; ori r0; b`), which is how glibc's `GLINK_ENTRY_WORDS` counts
+/// them too.
+pub const GLINK_SHORT_ENTRIES: u64 = 0x8000;
+
+/// The size of the first `count` lazy `.glink` entries: two instructions
+/// each, three from index [`GLINK_SHORT_ENTRIES`] on.
+#[must_use]
+pub const fn glink_entries_size(count: u64) -> u64 {
+    count
+        .saturating_mul(GLINK_ENTRY_SIZE)
+        .saturating_add(count.saturating_sub(GLINK_SHORT_ENTRIES).saturating_mul(4))
+}
 
 /// The name of the section that holds function descriptors.
 pub const OPD_SECTION: &[u8] = b".opd";
@@ -133,21 +190,37 @@ pub fn descriptor<F: ElfFormat>(
     None
 }
 
-/// Writes the call stub that reaches the function whose descriptor's
-/// address is in the GOT word at `slot`, addressed from the TOC pointer
-/// `toc`: save the caller's TOC pointer, load the descriptor's address,
-/// then the entry point and the callee's TOC pointer out of it, and jump.
-/// The caller's `nop` after the `bl` reloads its own TOC pointer
-/// ([`finish_call`]).
+fn encode_error(error: insn::EncodeError) -> ApplyError {
+    match error {
+        insn::EncodeError::Overflow => ApplyError::Overflow,
+        insn::EncodeError::BadInstruction => ApplyError::BadInstruction,
+    }
+}
+
+/// Writes the PLT call stub for the PLT entry (a function descriptor) at
+/// `slot`, addressed from the TOC pointer `toc`: save the caller's TOC
+/// pointer, load the entry point and the callee's TOC pointer out of the
+/// descriptor, and jump. The caller's `nop` after the `bl` reloads its own
+/// TOC pointer ([`finish_call`]).
 ///
-/// GNU ld's `.iplt` entry is the descriptor itself, filled by a
-/// `R_PPC64_JMP_IREL`, so its stub loads the two words directly. qld's GOT
-/// word holds the descriptor's address (`R_PPC64_IRELATIVE`, which glibc's
-/// static startup also resolves for this ABI), so there is one more load.
+/// This is GNU ld's stub with `--plt-thread-safe`: the `xor`/`add` pair
+/// makes the load of the TOC pointer depend on the load of the entry
+/// point, so a thread racing the dynamic linker's lazy update of the
+/// descriptor (TOC pointer first, entry point last) never pairs a new
+/// entry point with an old TOC pointer. Unlike GNU ld, the `addis` is kept
+/// when its operand is zero, so every stub has the same size.
+///
+/// When the two words straddle a 64 KiB boundary of the TOC (the second
+/// displacement would be 0x8000), the address is formed with an `addi`
+/// instead, as GNU ld does, and the dependency pair is left out to stay
+/// within the stub's size.
+///
+/// An IFUNC's PLT entry is filled at startup by `R_PPC64_JMP_IREL`, so its
+/// stub is the same.
 ///
 /// # Errors
 ///
-/// [`ApplyError`] when the word is more than 2 GiB from the TOC pointer,
+/// [`ApplyError`] when the entry is more than 2 GiB from the TOC pointer,
 /// misaligned, or `out` is too short.
 pub fn write_call_stub(out: &mut [u8], slot: u64, toc: u64) -> Result<(), ApplyError> {
     let offset = slot.wrapping_sub(toc) as i64;
@@ -155,19 +228,115 @@ pub fn write_call_stub(out: &mut [u8], slot: u64, toc: u64) -> Result<(), ApplyE
         return Err(ApplyError::Overflow);
     }
     let value = offset as u64;
+    let lo = insn::lo(value);
+    let words = if (0x7ff8..0x8000).contains(&lo) {
+        [
+            STD_R2_40_R1,
+            ADDIS_R11_R2 | insn::ha(value),
+            LD_R12_0_R11 | lo,
+            ADDI_R11_R11 | lo,
+            insn::MTCTR_R12,
+            LD_R2_0_R11 | 8,
+            insn::BCTR,
+            insn::NOP,
+        ]
+    } else {
+        [
+            STD_R2_40_R1,
+            ADDIS_R11_R2 | insn::ha(value),
+            LD_R12_0_R11 | lo,
+            insn::MTCTR_R12,
+            XOR_R2_R12_R12,
+            ADD_R11_R11_R2,
+            LD_R2_0_R11 | (lo.wrapping_add(8) & 0xffff),
+            insn::BCTR,
+        ]
+    };
+    insn::write_words::<Big>(out, 0, &words).map_err(encode_error)
+}
+
+/// `addis r11, r2, 0`.
+const ADDIS_R11_R2: u32 = 0x3d62_0000;
+/// `addi r11, r11, 0`.
+const ADDI_R11_R11: u32 = 0x396b_0000;
+/// `ld r12, 0(r11)`.
+const LD_R12_0_R11: u32 = 0xe98b_0000;
+/// `ld r2, 0(r11)`.
+const LD_R2_0_R11: u32 = 0xe84b_0000;
+/// `ld r11, 0(r11)`.
+const LD_R11_0_R11: u32 = 0xe96b_0000;
+/// `xor r2, r12, r12`: zero, but depending on `r12`.
+const XOR_R2_R12_R12: u32 = 0x7d82_6278;
+/// `add r11, r11, r2`.
+const ADD_R11_R11_R2: u32 = 0x7d6b_1214;
+
+/// Writes `__glink_PLTresolve` at address `glink` (the start of `.glink`),
+/// for the PLT at `plt`: a doubleword holding the PLT's distance, then the
+/// code every lazy entry branches to, which loads the resolver's entry
+/// point and TOC pointer and the link map from the PLT's first three
+/// doublewords (where the dynamic linker put them) and jumps, with the
+/// PLT index the lazy entry left in `r0`. The same code as GNU ld's.
+///
+/// # Errors
+///
+/// [`ApplyError`] when `out` is too short.
+pub fn write_glink_header(out: &mut [u8], glink: u64, plt: u64) -> Result<(), ApplyError> {
+    // Relative to the label the `bcl` leaves in the link register.
+    let delta = plt.wrapping_sub(glink.wrapping_add(16));
+    out.get_mut(..8)
+        .ok_or(ApplyError::OutOfBounds)?
+        .copy_from_slice(&delta.to_be_bytes());
     let words = [
-        STD_R2_40_R1,
-        0x3d82_0000 | insn::ha(value), // addis r12, r2, #ha
-        0xe96c_0000 | insn::lo(value), // ld r11, #lo(r12)
-        0xe98b_0000,                   // ld r12, 0(r11)
-        0xe84b_0008,                   // ld r2, 8(r11)
+        0x7d88_02a6,          // mflr r12
+        0x429f_0005,          // bcl 20, 31, 1f
+        0x7d68_02a6,          // 1: mflr r11
+        LD_R2_0_R11 | 0xfff0, // ld r2, -16(r11)
+        0x7d88_03a6,          // mtlr r12
+        0x7d62_5a14,          // add r11, r2, r11
+        LD_R12_0_R11,         // ld r12, 0(r11)
+        LD_R2_0_R11 | 8,      // ld r2, 8(r11)
         insn::MTCTR_R12,
+        LD_R11_0_R11 | 16, // ld r11, 16(r11)
         insn::BCTR,
     ];
-    insn::write_words::<Big>(out, 0, &words).map_err(|error| match error {
-        insn::EncodeError::Overflow => ApplyError::Overflow,
-        insn::EncodeError::BadInstruction => ApplyError::BadInstruction,
-    })
+    insn::write_words::<Big>(out, 8, &words).map_err(encode_error)
+}
+
+/// Writes the lazy `.glink` entry of PLT entry `index` at address `entry`:
+/// the index into `r0`, then a branch to `__glink_PLTresolve`, 8 bytes
+/// into the `.glink` at `glink`. `out` is
+/// [`glink_entries_size`]`(index + 1) - glink_entries_size(index)` bytes.
+///
+/// # Errors
+///
+/// [`ApplyError`] when the resolver is out of reach or the index does not
+/// fit 32 bits.
+pub fn write_glink_entry(
+    out: &mut [u8],
+    entry: u64,
+    glink: u64,
+    index: u64,
+) -> Result<(), ApplyError> {
+    let resolve = glink.wrapping_add(8);
+    let branch = |from: u64| -> Result<u32, ApplyError> {
+        let delta = resolve.wrapping_sub(from) as i64;
+        if !insn::fits_signed(delta, 26) || delta & 3 != 0 {
+            return Err(ApplyError::Overflow);
+        }
+        Ok(insn::B | (delta as u32 & 0x03ff_fffc))
+    };
+    if index < GLINK_SHORT_ENTRIES {
+        // li r0, index
+        let words = [0x3800_0000 | index as u32, branch(entry.wrapping_add(4))?];
+        return insn::write_words::<Big>(out, 0, &words).map_err(encode_error);
+    }
+    let index = u32::try_from(index).map_err(|_| ApplyError::Overflow)?;
+    let words = [
+        0x3c00_0000 | (index >> 16),    // lis r0, index@h
+        0x6000_0000 | (index & 0xffff), // ori r0, r0, index@l
+        branch(entry.wrapping_add(8))?,
+    ];
+    insn::write_words::<Big>(out, 0, &words).map_err(encode_error)
 }
 
 /// Finishes a direct call as [`super::ppc64::finish_call`] does, with the
@@ -228,6 +397,111 @@ mod tests {
             classify(R_PPC64_GOT_TPREL16_HA, &[], 0, tls).unwrap().kind,
             Kind::IeToLe
         );
+    }
+
+    fn words(code: &[u8]) -> Vec<u32> {
+        code.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_be_bytes(*w))
+            .collect()
+    }
+
+    /// GNU ld's thread-safe ELFv1 stub, and its `addi` form when the two
+    /// words of the PLT entry straddle a 64 KiB boundary of the TOC.
+    #[test]
+    fn call_stubs_load_the_descriptor() {
+        let mut stub = [0u8; 32];
+        write_call_stub(&mut stub, 0x1_0018, 0x2_8000).unwrap();
+        assert_eq!(
+            words(&stub),
+            [
+                0xf841_0028, // std r2, 40(r1)
+                0x3d62_ffff, // addis r11, r2, -1
+                0xe98b_8018, // ld r12, -32744(r11)
+                0x7d89_03a6, // mtctr r12
+                0x7d82_6278, // xor r2, r12, r12
+                0x7d6b_1214, // add r11, r11, r2
+                0xe84b_8020, // ld r2, -32736(r11)
+                0x4e80_0420, // bctr
+            ]
+        );
+        // The second word 8 bytes below the TOC pointer: lo is -8, lo + 8
+        // is 0 with the same `addis`.
+        write_call_stub(&mut stub, 0x2_7ff8, 0x2_8000).unwrap();
+        assert_eq!(words(&stub)[1..3], [0x3d62_0000, 0xe98b_fff8]);
+        assert_eq!(words(&stub)[6], 0xe84b_0000);
+        // lo is 0x7ff8: lo + 8 does not fit, the address is formed first.
+        write_call_stub(&mut stub, 0x2_fff8, 0x2_8000).unwrap();
+        assert_eq!(
+            words(&stub),
+            [
+                0xf841_0028,
+                0x3d62_0000, // addis r11, r2, 0
+                0xe98b_7ff8, // ld r12, 32760(r11)
+                0x396b_7ff8, // addi r11, r11, 32760
+                0x7d89_03a6,
+                0xe84b_0008, // ld r2, 8(r11)
+                0x4e80_0420,
+                0x6000_0000,
+            ]
+        );
+        assert_eq!(
+            write_call_stub(&mut stub, 0x1_0000_0000_0000, 0),
+            Err(ApplyError::Overflow)
+        );
+        assert_eq!(
+            write_call_stub(&mut stub[..28], 0x1_0018, 0x2_8000),
+            Err(ApplyError::Overflow)
+        );
+    }
+
+    /// `.glink` as glibc's `elf_machine_runtime_setup` walks it: the first
+    /// lazy entry 32 bytes past `DT_PPC64_GLINK`, two instructions each,
+    /// three from index 0x8000 on.
+    #[test]
+    fn glink_matches_the_dynamic_linker() {
+        assert_eq!(GLINK_HEADER_SIZE - 32, 20);
+        assert_eq!(glink_entries_size(0), 0);
+        assert_eq!(glink_entries_size(3), 24);
+        assert_eq!(glink_entries_size(0x8000), 0x4_0000);
+        assert_eq!(glink_entries_size(0x8002), 0x4_0000 + 24);
+        let mut header = [0u8; GLINK_HEADER_SIZE as usize];
+        write_glink_header(&mut header, 0x300, 0x2_0000).unwrap();
+        assert_eq!(
+            u64::from_be_bytes(header[..8].try_into().unwrap()),
+            0x1_fcf0
+        );
+        assert_eq!(
+            words(&header[8..]),
+            [
+                0x7d88_02a6,
+                0x429f_0005,
+                0x7d68_02a6,
+                0xe84b_fff0,
+                0x7d88_03a6,
+                0x7d62_5a14,
+                0xe98b_0000,
+                0xe84b_0008,
+                0x7d89_03a6,
+                0xe96b_0010,
+                0x4e80_0420,
+            ]
+        );
+        assert_eq!(
+            write_glink_header(&mut header[..48], 0x300, 0x2_0000),
+            Err(ApplyError::Overflow)
+        );
+        let mut entry = [0u8; 8];
+        write_glink_entry(&mut entry, 0x334, 0x300, 0).unwrap();
+        // li r0, 0; b __glink_PLTresolve (0x308)
+        assert_eq!(words(&entry), [0x3800_0000, 0x4bff_ffd0]);
+        write_glink_entry(&mut entry, 0x33c, 0x300, 0x7fff).unwrap();
+        assert_eq!(words(&entry), [0x3800_7fff, 0x4bff_ffc8]);
+        let mut long = [0u8; 12];
+        write_glink_entry(&mut long, 0x1000, 0x300, 0x1_8001).unwrap();
+        // lis r0, 1; ori r0, r0, 0x8001; b 0x308
+        assert_eq!(words(&long), [0x3c00_0001, 0x6000_8001, 0x4bff_f300]);
     }
 
     /// A 16-bit field is the second halfword of a big-endian instruction,

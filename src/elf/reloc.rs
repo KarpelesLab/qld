@@ -408,7 +408,13 @@ fn direct_reference(decision: &mut Decision, context: &Context, p: Props) {
     if context.mode.shared {
         decision.problem = Some(Problem::NeedsPic);
     } else if p.shared {
-        if p.function {
+        if p.function && context.arch == Arch::Ppc64Be {
+            // ELFv1: the address of a function is that of its descriptor
+            // in the library, which only a dynamic relocation in writable
+            // data can supply; a PLT entry's code is not a function
+            // address. (GNU ld copies the descriptor, with a warning.)
+            decision.problem = Some(Problem::NeedsPic);
+        } else if p.function {
             decision.flags |= SymbolFlags::NEEDS_PLT | SymbolFlags::NEEDS_CANONICAL_PLT;
         } else if context.copy_relocs {
             decision.flags |= SymbolFlags::NEEDS_COPY_RELOC;

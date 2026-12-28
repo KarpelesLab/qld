@@ -1322,6 +1322,15 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
             ));
         }
     }
+    // ELFv1: where the function descriptors are, as GNU ld records it.
+    if synth.arch == crate::elf::arch::Arch::Ppc64Be
+        && (input.has_output)(crate::elf::arch::ppc64_elfv1::OPD_SECTION)
+    {
+        use crate::elf::read::consts::ppc64::{DT_PPC64_OPD, DT_PPC64_OPDSZ};
+        let opd = crate::elf::arch::ppc64_elfv1::OPD_SECTION;
+        entries.push((DT_PPC64_OPD, OutputAddress(opd)));
+        entries.push((DT_PPC64_OPDSZ, OutputSize(opd)));
+    }
     // lld writes `DT_PPC64_OPT` into every ELFv2 output.
     if synth.arch == crate::elf::arch::Arch::Ppc64 {
         let options = if input.scan.multi_toc() {

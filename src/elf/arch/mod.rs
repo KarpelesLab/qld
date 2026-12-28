@@ -642,10 +642,7 @@ impl Arch {
     }
 
     /// Why this architecture cannot produce the output being linked, if it
-    /// cannot: the ELFv1 ABI's PLT is an array of function descriptors the
-    /// dynamic linker fills, addressed by `DT_PLTGOT`, where qld's model
-    /// has code in `.plt` and one-word slots in `.got.plt`, so a dynamic
-    /// ELFv1 output would be silently wrong.
+    /// cannot.
     #[must_use]
     pub fn unsupported_output(self, dynamic: bool) -> Option<String> {
         if self == Self::M68k && dynamic {
@@ -656,11 +653,7 @@ impl Arch {
                     .to_owned(),
             );
         }
-        (self == Self::Ppc64Be && dynamic).then(|| {
-            "dynamic output for the PowerPC64 ELFv1 ABI (elf64ppc): its PLT is an array \
-             of function descriptors (roadmap M4). Static output (-static) works."
-                .to_owned()
-        })
+        None
     }
 
     /// The ELF class and byte order of the output.
@@ -851,7 +844,34 @@ impl Arch {
         match self {
             Self::I386 | Self::S390x | Self::Arm | Self::ArmBe | Self::M68k => 3,
             Self::X86_64 | Self::X32 | Self::AArch64 => 3,
-            Self::RiscV64 | Self::RiscV32 | Self::LoongArch64 | Self::Ppc64 | Self::Ppc64Be => 2,
+            Self::RiscV64 | Self::RiscV32 | Self::LoongArch64 | Self::Ppc64 => 2,
+            // One function descriptor: the resolver's entry point and TOC
+            // pointer, and the link map.
+            Self::Ppc64Be => ppc64_elfv1::PLT_SLOT_WORDS,
+        }
+    }
+
+    /// Words in one `.got.plt` slot: one, the address the PLT entry jumps
+    /// to, except in the PowerPC64 ELFv1 ABI, whose PLT entries are
+    /// function descriptors the dynamic linker fills (and whose `.got.plt`
+    /// is therefore what that ABI calls `.plt`).
+    #[must_use]
+    pub fn got_plt_slot_words(self) -> u64 {
+        match self {
+            Self::Ppc64Be => ppc64_elfv1::PLT_SLOT_WORDS,
+            _ => 1,
+        }
+    }
+
+    /// The size of the first `count` lazy `.plt` entries after the header:
+    /// `count` entries of [`Arch::plt_entry_size`], except in the
+    /// PowerPC64 ELFv1 ABI, whose lazy entries grow by an instruction from
+    /// PLT index 0x8000 on.
+    #[must_use]
+    pub fn plt_entries_size(self, count: u64, flags: PltFlags) -> u64 {
+        match self {
+            Self::Ppc64Be => ppc64_elfv1::glink_entries_size(count),
+            _ => count.saturating_mul(self.plt_entry_size(flags)),
         }
     }
 
@@ -1300,15 +1320,14 @@ impl Arch {
     pub fn glink_offset(self) -> Option<u64> {
         match self {
             Self::Ppc64 => Some(crate::arch::ppc64::GLINK_HEADER_SIZE.wrapping_sub(32)),
-            // ELFv1 has no lazy PLT in qld yet (M4).
-            Self::Ppc64Be => None,
+            Self::Ppc64Be => Some(ppc64_elfv1::GLINK_HEADER_SIZE.wrapping_sub(32)),
             _ => None,
         }
     }
 
     /// Whether a dynamic output calls PLT entries through `.plt.sec`:
     /// x86-64 with IBT, and PowerPC64 always, its call stubs being there
-    /// while `.plt` holds the lazy-binding entries.
+    /// while `.plt` holds the lazy-binding entries (the ABI's `.glink`).
     #[must_use]
     pub fn has_plt_sec(self, ibt: bool) -> bool {
         match self {
@@ -1320,9 +1339,8 @@ impl Arch {
             | Self::S390x
             | Self::Arm
             | Self::ArmBe
-            | Self::M68k
-            | Self::Ppc64Be => false,
-            Self::Ppc64 => true,
+            | Self::M68k => false,
+            Self::Ppc64 | Self::Ppc64Be => true,
         }
     }
 
@@ -1331,6 +1349,7 @@ impl Arch {
     pub fn plt_sec_entry_size(self, flags: PltFlags) -> u64 {
         match self {
             Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
+            Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
             _ => self.plt_entry_size(flags),
         }
     }
@@ -1472,6 +1491,10 @@ impl Arch {
             },
             Self::Ppc64 | Self::Ppc64Be => match kind {
                 DynKind::Relative => p64::R_PPC64_RELATIVE,
+                // ELFv1: an IFUNC's PLT entry is a function descriptor,
+                // which `JMP_IREL` copies from the one the resolver
+                // returns.
+                DynKind::Irelative if self == Self::Ppc64Be => p64::R_PPC64_JMP_IREL,
                 DynKind::Irelative => p64::R_PPC64_IRELATIVE,
                 DynKind::JumpSlot => p64::R_PPC64_JMP_SLOT,
                 DynKind::GlobDat => p64::R_PPC64_GLOB_DAT,
@@ -1657,7 +1680,8 @@ impl Arch {
             }
             Self::RiscV64 | Self::RiscV32 => riscv::PLT_HEADER_SIZE,
             Self::LoongArch64 => loongarch::PLT_HEADER_SIZE,
-            Self::Ppc64 | Self::Ppc64Be => crate::arch::ppc64::GLINK_HEADER_SIZE,
+            Self::Ppc64 => crate::arch::ppc64::GLINK_HEADER_SIZE,
+            Self::Ppc64Be => ppc64_elfv1::GLINK_HEADER_SIZE,
             Self::S390x => s390x::PLT_HEADER_SIZE,
             Self::M68k => m68k::PLT_ENTRY_SIZE,
         }
@@ -1673,7 +1697,9 @@ impl Arch {
             Self::AArch64 => aarch64::plt_entry_size(flags),
             Self::RiscV64 | Self::RiscV32 => riscv::PLT_ENTRY_SIZE,
             Self::LoongArch64 => loongarch::PLT_ENTRY_SIZE,
-            Self::Ppc64 | Self::Ppc64Be => 4,
+            Self::Ppc64 => 4,
+            // From PLT index 0x8000 on, 12 ([`Arch::plt_entries_size`]).
+            Self::Ppc64Be => ppc64_elfv1::GLINK_ENTRY_SIZE,
             Self::S390x => s390x::PLT_ENTRY_SIZE,
             Self::M68k => m68k::PLT_ENTRY_SIZE,
         }
@@ -1800,7 +1826,7 @@ impl Arch {
             }
             Self::LoongArch64 => loongarch::write_plt_header(out, plt, got_plt),
             Self::Ppc64 => ppc64::write_plt_header::<Little>(out, plt, got_plt),
-            Self::Ppc64Be => ppc64::write_plt_header::<Big>(out, plt, got_plt),
+            Self::Ppc64Be => ppc64_elfv1::write_glink_header(out, plt, got_plt),
             // `got_plt` is the GOT pointer on s390x (see `write_plt`).
             Self::S390x => s390x::write_plt_header(out, plt, got_plt),
             Self::M68k => Err(ApplyError::BadInstruction),
@@ -1848,7 +1874,7 @@ impl Arch {
             }
             Self::LoongArch64 => loongarch::write_plt_entry(out, entry, slot),
             Self::Ppc64 => ppc64::write_plt_entry::<Little>(out, entry, plt),
-            Self::Ppc64Be => ppc64::write_plt_entry::<Big>(out, entry, plt),
+            Self::Ppc64Be => ppc64_elfv1::write_glink_entry(out, entry, plt, u64::from(index)),
             Self::S390x => s390x::write_plt_entry(out, entry, slot, index, plt),
             Self::M68k => Err(ApplyError::BadInstruction),
         }

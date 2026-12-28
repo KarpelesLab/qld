@@ -1810,7 +1810,7 @@ pub(crate) fn set_links(sections: &mut [OutSection<'_>], synth: &Synth) {
                 _ => None,
             })
             .collect();
-        for kind in kinds {
+        for &kind in &kinds {
             match kind {
                 Synthetic::GnuHash => {
                     section.link = dynsym;
@@ -1870,6 +1870,20 @@ pub(crate) fn set_links(sections: &mut [OutSection<'_>], synth: &Synth) {
                 // Arm PLT entries are 12 bytes, which is not the 16 the
                 // other architectures use; lld leaves the entry size out.
                 Synthetic::Plt if synth.arch.is_arm() => section.entsize = 0,
+                // PowerPC64 ELFv1: `.plt` is the ABI's `.glink`, whose lazy
+                // entries are not of one size; the call stubs are, and
+                // `.got.plt` is the ABI's `.plt` of function descriptors.
+                Synthetic::Plt if synth.arch == super::arch::Arch::Ppc64Be => section.entsize = 0,
+                Synthetic::PltSec if synth.arch == super::arch::Arch::Ppc64Be => {
+                    section.entsize = super::arch::ppc64_elfv1::CALL_STUB_SIZE;
+                }
+                Synthetic::GotPlt
+                    if synth.arch == super::arch::Arch::Ppc64Be
+                        && !kinds.contains(&Synthetic::Got) =>
+                {
+                    section.entsize = super::arch::ppc64_elfv1::PLT_SLOT_WORDS
+                        .saturating_mul(synth.arch.got_entry_size());
+                }
                 Synthetic::Plt | Synthetic::PltSec => section.entsize = 16,
                 Synthetic::PltGot => section.entsize = if synth.ibt { 16 } else { 8 },
                 _ => {}
