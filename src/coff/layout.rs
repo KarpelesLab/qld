@@ -24,7 +24,12 @@
 //! library's head, symbol and tail members land in the right order.
 //!
 //! Anything a rule does not match is an orphan: it gets an output section
-//! named after the part before its `$`, placed after the known sections.
+//! named after the part before its `$`, placed where GNU `ld`'s
+//! `place_orphan` (`pe.em`, `pep.em`) puts it, by the flags of the first
+//! input section of that name: code after `.text`, writable data after
+//! `.data`, read-only data after `.rdata` and uninitialized data after
+//! `.bss`, each in the order the orphans are first seen. Debugging sections
+//! follow `.reloc`, and a section with no contents flag closes the image.
 //!
 //! `i386pe`'s script differs in three places, which the recipe follows for
 //! PE32 images: the constructor lists start and end with 4-byte rather than
@@ -44,7 +49,8 @@ use super::machine::Machine;
 use super::options::PeOptions;
 use super::read::consts::{
     IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA,
-    IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
+    IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_SHARED,
+    IMAGE_SCN_MEM_WRITE,
 };
 
 /// How the contributions matched by a rule are ordered.
@@ -528,8 +534,7 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
             Step::Place(rule) => rule.output,
             Step::Insert(name, _) | Step::Align(name, _) | Step::AlignWide(name, _) => name,
         };
-        let rank = u32::try_from(index).unwrap_or(0);
-        step_output.push(build.section(name, rank));
+        step_output.push(build.section(name, recipe_rank(index)));
     }
     for (offset, name) in TRAILING.iter().enumerate() {
         let rank = RANK_TRAILING.saturating_add(u32::try_from(offset).unwrap_or(0));
@@ -567,7 +572,15 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                 }
                 None => {
                     let base = orphan_name(name);
-                    let at = build.section(base, orphan_rank(base));
+                    let flags = section.header.characteristics;
+                    let at = build.orphan(base, orphan_rank(base, flags));
+                    // An orphan's flags are the union of its inputs', as
+                    // GNU ld makes them: a writable one must stay writable.
+                    if build.orphans.get(at) == Some(&true)
+                        && let Some(out) = build.sections.get_mut(at)
+                    {
+                        out.characteristics |= flags & ORPHAN_FLAGS;
+                    }
                     let sort = if base.len() == name.len() {
                         Sort::None
                     } else {
@@ -820,13 +833,38 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
     })
 }
 
-/// Rank given to orphan output sections: after everything the recipe names.
+/// Rank of a synthetic output section the recipe does not name: after
+/// everything it does. Ranks below this are [`recipe_rank`]s.
 const RANK_ORPHAN: u32 = 1000;
 /// Rank of the sections in [`TRAILING`], which close the image.
 const RANK_TRAILING: u32 = 2000;
 /// Rank of the debugging sections, which follow `.reloc` in the order of
 /// [`DEBUG_ORDER`].
 const RANK_DEBUG: u32 = 3000;
+/// Rank of an orphan that is not allocated and is not debugging
+/// information: GNU `ld` appends it to the image.
+const RANK_UNALLOCATED: u32 = 4000;
+
+/// The rank of the output section whose first recipe step is `step`. Ranks
+/// are even, which leaves the odd one after each section for the orphans
+/// placed behind it.
+fn recipe_rank(step: usize) -> u32 {
+    u32::try_from(step).unwrap_or(0).saturating_mul(2)
+}
+
+/// The rank that follows the recipe's output section `name` and precedes
+/// the next one.
+fn rank_after(name: &[u8]) -> u32 {
+    RECIPE
+        .iter()
+        .position(|step| match step {
+            Step::Place(rule) => rule.output == name,
+            Step::Insert(output, _) | Step::Align(output, _) | Step::AlignWide(output, _) => {
+                *output == name
+            }
+        })
+        .map_or(RANK_ORPHAN, |step| recipe_rank(step).saturating_add(1))
+}
 
 /// The non-loaded sections GNU `ld`'s PE scripts place after `.reloc`, in
 /// the scripts' order. A debugging section not listed follows them.
@@ -867,10 +905,16 @@ pub fn is_debug_section(name: &[u8]) -> bool {
     name.starts_with(b".debug") || name.starts_with(b".zdebug") || name.starts_with(b".stab")
 }
 
-/// The rank of an orphan output section: debugging sections go after
-/// `.reloc` in GNU `ld`'s order (`.zdebug_*` next to its `.debug_*`), the
-/// rest after the sections the recipe names.
-fn orphan_rank(name: &[u8]) -> u32 {
+/// The rank of an orphan output section, from its name and the
+/// `Characteristics` of the first input section that creates it.
+///
+/// Debugging sections go after `.reloc` in GNU `ld`'s order (`.zdebug_*`
+/// next to its `.debug_*`). The rest follow `place_orphan` in GNU `ld`'s
+/// `pe.em`: a section with no contents flag is not allocated and goes
+/// last; uninitialized data goes after `.bss`, anything writable after
+/// `.data`, other data after `.rdata` and code after `.text`. Orphans that
+/// share a place keep the order they were first seen in.
+fn orphan_rank(name: &[u8], characteristics: u32) -> u32 {
     let plain = match name.strip_prefix(b".z") {
         Some(rest) if rest.starts_with(b"debug") => [b".".as_slice(), rest].concat(),
         _ => name.to_vec(),
@@ -884,13 +928,40 @@ fn orphan_rank(name: &[u8]) -> u32 {
     if plain.starts_with(b".debug") {
         return RANK_DEBUG.saturating_add(u32::try_from(DEBUG_ORDER.len()).unwrap_or(0));
     }
-    RANK_ORPHAN
+    let has = |flags: u32| characteristics & flags != 0;
+    if !has(IMAGE_SCN_CNT_CODE | IMAGE_SCN_CNT_INITIALIZED_DATA) {
+        return if has(IMAGE_SCN_CNT_UNINITIALIZED_DATA) {
+            rank_after(b".bss")
+        } else {
+            RANK_UNALLOCATED
+        };
+    }
+    if has(IMAGE_SCN_MEM_WRITE) {
+        rank_after(b".data")
+    } else if has(IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE) {
+        rank_after(b".text")
+    } else {
+        rank_after(b".rdata")
+    }
 }
+
+/// The `Characteristics` an orphan output section takes from its inputs.
+const ORPHAN_FLAGS: u32 = IMAGE_SCN_CNT_CODE
+    | IMAGE_SCN_CNT_INITIALIZED_DATA
+    | IMAGE_SCN_CNT_UNINITIALIZED_DATA
+    | IMAGE_SCN_MEM_DISCARDABLE
+    | IMAGE_SCN_MEM_SHARED
+    | IMAGE_SCN_MEM_EXECUTE
+    | IMAGE_SCN_MEM_READ
+    | IMAGE_SCN_MEM_WRITE;
 
 /// The output sections under construction, with their ordering keys.
 #[derive(Default)]
 struct Builder {
     sections: Vec<OutSection>,
+    /// Whether the section was created for an orphan that is not debugging
+    /// information, so that its flags come from its inputs.
+    orphans: Vec<bool>,
     order: Vec<Vec<Placed>>,
     pending: Vec<Vec<u32>>,
     ranks: Vec<u32>,
@@ -917,7 +988,24 @@ impl Builder {
         self.order.push(Vec::new());
         self.pending.push(Vec::new());
         self.ranks.push(rank);
+        self.orphans.push(false);
         self.sections.len().saturating_sub(1)
+    }
+
+    /// [`section`](Self::section) for an orphan input section. A new
+    /// output section that is not debugging information starts with no
+    /// flags, and collects them from the input sections placed in it.
+    fn orphan(&mut self, name: &[u8], rank: u32) -> usize {
+        let known = self.sections.len();
+        let at = self.section(name, rank);
+        if at == known
+            && !is_debug_section(name)
+            && let (Some(out), Some(orphan)) = (self.sections.get_mut(at), self.orphans.get_mut(at))
+        {
+            out.characteristics = 0;
+            *orphan = true;
+        }
+        at
     }
 }
 
@@ -1026,12 +1114,44 @@ mod tests {
 
     #[test]
     fn debugging_sections_follow_reloc_in_gnu_order() {
-        assert!(orphan_rank(b".debug_aranges") < orphan_rank(b".debug_info"));
-        assert!(orphan_rank(b".debug_line_str") < orphan_rank(b".debug_rnglists"));
-        assert_eq!(orphan_rank(b".zdebug_info"), orphan_rank(b".debug_info"));
-        assert!(orphan_rank(b".debug_info") > RANK_TRAILING);
-        assert!(orphan_rank(b".debug_unknown") > orphan_rank(b".debug_gdb_scripts"));
-        assert_eq!(orphan_rank(b".mysection"), RANK_ORPHAN);
+        let rank = |name: &[u8]| orphan_rank(name, characteristics_for(name));
+        assert!(rank(b".debug_aranges") < rank(b".debug_info"));
+        assert!(rank(b".debug_line_str") < rank(b".debug_rnglists"));
+        assert_eq!(rank(b".zdebug_info"), rank(b".debug_info"));
+        assert!(rank(b".debug_info") > RANK_TRAILING);
+        assert!(rank(b".debug_unknown") > rank(b".debug_gdb_scripts"));
+    }
+
+    /// The rank of the recipe's output section `name`.
+    fn rank_of(name: &[u8]) -> u32 {
+        rank_after(name).saturating_sub(1)
+    }
+
+    #[test]
+    fn orphans_follow_the_section_of_their_kind() {
+        const R: u32 = IMAGE_SCN_MEM_READ;
+        const W: u32 = IMAGE_SCN_MEM_WRITE;
+        const X: u32 = IMAGE_SCN_MEM_EXECUTE;
+        const DATA: u32 = IMAGE_SCN_CNT_INITIALIZED_DATA;
+        const BSS: u32 = IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+        const CODE: u32 = IMAGE_SCN_CNT_CODE;
+        // The recipe's sections keep even ranks below the synthetic ones.
+        assert!(recipe_rank(RECIPE.len()) < RANK_ORPHAN);
+        for (flags, after, before) in [
+            (CODE | X | R, b".text".as_slice(), b".data".as_slice()),
+            (DATA | R | W, b".data", b".rdata"),
+            // Writable wins over executable, as in `place_orphan`.
+            (CODE | X | R | W, b".data", b".rdata"),
+            (DATA | R, b".rdata", b".eh_frame"),
+            (BSS | R | W, b".bss", b".edata"),
+        ] {
+            let rank = orphan_rank(b".mysection", flags);
+            assert_eq!(rank, rank_after(after), "{flags:#x}");
+            assert!(rank_of(after) < rank && rank < rank_of(before), "{flags:#x}");
+        }
+        // No contents flag: not allocated, after everything else.
+        assert_eq!(orphan_rank(b".mysection", R), RANK_UNALLOCATED);
+        assert!(RANK_UNALLOCATED > orphan_rank(b".debug_unknown", DATA | R));
     }
 
     #[test]
