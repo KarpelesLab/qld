@@ -49,6 +49,8 @@ mod library;
 mod namespace;
 #[path = "macho_link/objc.rs"]
 mod objc;
+#[path = "macho_link/relocatable_debug.rs"]
+mod relocatable_debug;
 #[path = "macho_link/search_paths.rs"]
 mod search_paths;
 #[path = "macho_link/suite.rs"]
@@ -1989,8 +1991,7 @@ fn apple_relocatable(arch: &str, objects: &[&Path], ours: &[u8], merged: &Path, 
 /// More `-r` inputs: Objective-C metadata (selector references into merged
 /// method names), `LC_LINKER_OPTION` carried to the final link, x86_64
 /// `SIGNED_n` stores, private externs (made local, or kept with
-/// `-keep_private_externs`), and debug information (dropped, with a
-/// warning).
+/// `-keep_private_externs`), and debug information (left in the inputs).
 #[test]
 fn relocatable_variants() {
     for arch in ["arm64", "x86_64"] {
@@ -2112,10 +2113,8 @@ fn relocatable_variants() {
             }
             args.extend(os(&["-o", merged.to_str().unwrap()]));
             let (bytes, messages) = link_bytes(&args).unwrap();
-            assert!(
-                messages.iter().any(|m| m.contains("DWARF")),
-                "{arch}: no warning about debug sections: {messages:?}"
-            );
+            assert!(messages.is_empty(), "{arch}: {messages:?}");
+            // The DWARF stays in the input: see `relocatable_debug`.
             assert!(
                 !section_names(&bytes)
                     .iter()

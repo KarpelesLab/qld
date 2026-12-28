@@ -16,16 +16,21 @@
 //! - `N_SO` with an empty name and `n_sect` = 1 to close the file.
 //!
 //! Only the compile unit's name and directory are read from the DWARF.
+//!
+//! An object without DWARF that has a debug map of its own (the output of
+//! `-r`, which describes the objects that went into it) passes it through:
+//! its entries follow the code and data they describe, as in ld64.
 
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::macho::read::bytes::{read_sleb, read_uleb};
-use crate::macho::read::consts::{N_FUN, N_GSYM, N_OSO, N_SECT, N_SO, N_STSYM};
+use crate::macho::read::consts::{N_BNSYM, N_ENSYM, N_FUN, N_GSYM, N_OSO, N_SECT, N_SO, N_STSYM};
 
 use super::addr::Addresses;
 use super::buf::{get32, get64, to_u64, to_usize};
 use super::object::LinkObject;
 use super::reloc::Value;
+use super::state::NONE;
 use super::symtab::Nlist;
 use super::unwind::is_code;
 
@@ -296,7 +301,8 @@ fn object_path(addresses: &Addresses<'_, '_>, file: usize) -> Vec<u8> {
 }
 
 /// Builds the debug map for the object symbols `symbols` (file and symbol
-/// table index) that the symbol table contains.
+/// table index) that the symbol table contains. Objects without DWARF that
+/// carry a debug map of their own (the output of `-r`) pass it through.
 #[must_use]
 pub fn build(addresses: &Addresses<'_, '_>, symbols: &[(usize, u32)]) -> Vec<Nlist> {
     let link = addresses.link;
@@ -304,26 +310,62 @@ pub fn build(addresses: &Addresses<'_, '_>, symbols: &[(usize, u32)]) -> Vec<Nli
     ordered.sort_by_key(|&(file, _)| file);
     let cpu_subtype = u8::try_from(link.config.arch.cpu_subtype & 0xff).unwrap_or(0);
     let mut out = Vec::new();
-    let mut current: Option<usize> = None;
-    let mut sources: hashbrown::HashMap<usize, Option<Vec<u8>>> = hashbrown::HashMap::new();
-    let stab = |n_type: u8, name: Vec<u8>, n_sect: u8, n_desc: u16, n_value: u64| Nlist {
+    let mut rest = ordered.as_slice();
+    for file in 0..link.files.len() {
+        let count = rest.iter().take_while(|&&(f, _)| f == file).count();
+        let (mine, later) = rest.split_at(count);
+        rest = later;
+        let Some(object) = link.object(file) else {
+            continue;
+        };
+        match source_file(object) {
+            Some(source) => describe(addresses, file, object, source, cpu_subtype, mine, &mut out),
+            None => carry(addresses, file, object, &mut out),
+        }
+    }
+    out
+}
+
+fn stab(n_type: u8, name: Vec<u8>, n_sect: u8, n_desc: u16, n_value: u64) -> Nlist {
+    Nlist {
         name,
         n_type,
         n_sect,
         n_desc,
         n_value,
+    }
+}
+
+/// The ordinal of the output section holding `address`, which is in atom
+/// `atom` (global numbering).
+fn section_ordinal(addresses: &Addresses<'_, '_>, atom: usize, address: u64) -> u8 {
+    let layout = addresses.layout;
+    let index = match layout.atom_section.get(atom) {
+        Some(&section) if section != NONE => Some(to_usize(u64::from(section))),
+        _ => layout
+            .sections
+            .iter()
+            .position(|s| address >= s.addr && address < s.end().max(s.addr.saturating_add(1))),
     };
-    for (file, symbol) in ordered {
-        let Some(object) = link.object(file) else {
-            continue;
-        };
-        let source = sources
-            .entry(file)
-            .or_insert_with(|| source_file(object))
-            .clone();
-        let Some(source) = source else {
-            continue;
-        };
+    index
+        .and_then(|i| u8::try_from(i.saturating_add(1)).ok())
+        .unwrap_or(0)
+}
+
+/// The debug map entries of an object with DWARF: `symbols` are its symbols
+/// in the output.
+fn describe(
+    addresses: &Addresses<'_, '_>,
+    file: usize,
+    object: &LinkObject<'_>,
+    source: Vec<u8>,
+    cpu_subtype: u8,
+    symbols: &[(usize, u32)],
+    out: &mut Vec<Nlist>,
+) {
+    let link = addresses.link;
+    let mut source = Some(source);
+    for &(_, symbol) in symbols {
         let Ok(entry) = object.file.symbols().get(symbol) else {
             continue;
         };
@@ -333,11 +375,13 @@ pub fn build(addresses: &Addresses<'_, '_>, symbols: &[(usize, u32)]) -> Vec<Nli
         let Some(Value::Address(address)) = addresses.object_symbol(file, symbol) else {
             continue;
         };
-        if current != Some(file) {
-            if current.is_some() {
-                out.push(stab(N_SO, Vec::new(), 1, 0, 0));
-            }
-            current = Some(file);
+        let Some(atom) = object.atoms.symbol_atom(symbol) else {
+            continue;
+        };
+        let Some(section) = object.file.section_by_ordinal(u32::from(entry.n_sect)) else {
+            continue;
+        };
+        if let Some(source) = source.take() {
             out.push(stab(N_SO, source, 0, 0, 0));
             let mtime = link.files.get(file).map_or(0, |f| f.mtime);
             out.push(stab(
@@ -348,16 +392,7 @@ pub fn build(addresses: &Addresses<'_, '_>, symbols: &[(usize, u32)]) -> Vec<Nli
                 mtime,
             ));
         }
-        let n_sect = addresses
-            .layout
-            .sections
-            .iter()
-            .position(|s| address >= s.addr && address < s.end().max(s.addr.saturating_add(1)))
-            .and_then(|i| u8::try_from(i.saturating_add(1)).ok())
-            .unwrap_or(0);
-        let Some(section) = object.file.section_by_ordinal(u32::from(entry.n_sect)) else {
-            continue;
-        };
+        let n_sect = section_ordinal(addresses, link.atom_id(file, atom), address);
         if is_code(section.segname, section.sectname, section.flags) {
             out.push(stab(N_FUN, entry.name.to_vec(), n_sect, 0, address));
             out.push(stab(N_FUN, Vec::new(), 0, 0, symbol_size(object, symbol)));
@@ -370,10 +405,115 @@ pub fn build(addresses: &Addresses<'_, '_>, symbols: &[(usize, u32)]) -> Vec<Nli
             out.push(stab(kind, entry.name.to_vec(), n_sect, 0, address));
         }
     }
-    if current.is_some() {
+    if source.is_none() {
         out.push(stab(N_SO, Vec::new(), 1, 0, 0));
     }
-    out
+}
+
+/// Where the address `value` of input section ordinal `n_sect` of `object`
+/// went: the output section ordinal and address, or `None` when what was
+/// there is not in the output.
+fn moved(
+    addresses: &Addresses<'_, '_>,
+    file: usize,
+    object: &LinkObject<'_>,
+    n_sect: u8,
+    value: u64,
+) -> Option<(u8, u64)> {
+    let link = addresses.link;
+    let index = usize::from(n_sect).checked_sub(1)?;
+    let section = object.file.sections().get(index)?;
+    let offset = value.checked_sub(section.addr)?;
+    let atom = super::state::atom_containing(object, index, offset)?;
+    if !link.is_live(file, atom) {
+        return None;
+    }
+    let info = object.atoms.atoms().get(atom)?;
+    let id = link.atom_id(file, atom);
+    let address = addresses
+        .layout
+        .atom_address(id)?
+        .checked_add(offset.checked_sub(info.offset)?)?;
+    Some((section_ordinal(addresses, id, address), address))
+}
+
+/// Passes the debug map of an object without DWARF through (the output of
+/// an earlier `-r`): `N_SO` and `N_OSO` entries are copied, entries with an
+/// address follow what they describe, and those of functions and data that
+/// are not in the output are dropped, along with files left empty.
+fn carry(
+    addresses: &Addresses<'_, '_>,
+    file: usize,
+    object: &LinkObject<'_>,
+    out: &mut Vec<Nlist>,
+) {
+    // Where the current source file's entries start in `out`, and whether
+    // it has any entry besides `N_SO` and `N_OSO`.
+    let mut group: Option<(usize, bool)> = None;
+    // Inside the entries of a function that was dropped: up to its
+    // `N_ENSYM` (2) or, without `N_BNSYM`, the size after its `N_FUN` (1).
+    let mut dropped = 0u8;
+    for symbol in object.file.symbols().iter_all().flatten() {
+        if !symbol.is_stab() {
+            continue;
+        }
+        let n_type = symbol.n_type;
+        let copy = |n_sect: u8, n_value: u64| {
+            stab(n_type, symbol.name.to_vec(), n_sect, symbol.n_desc, n_value)
+        };
+        match n_type {
+            N_SO if symbol.name.is_empty() => {
+                // The end of a source file.
+                match group.take() {
+                    Some((start, false)) => out.truncate(start),
+                    _ => out.push(copy(symbol.n_sect, symbol.n_value)),
+                }
+                dropped = 0;
+            }
+            N_SO => {
+                // A directory and a file name may come as two entries.
+                if group.is_none() {
+                    group = Some((out.len(), false));
+                }
+                out.push(copy(symbol.n_sect, symbol.n_value));
+            }
+            N_OSO => out.push(copy(symbol.n_sect, symbol.n_value)),
+            N_BNSYM | N_STSYM | N_FUN | N_GSYM
+                if symbol.n_sect != 0 && !(n_type == N_FUN && symbol.name.is_empty()) =>
+            {
+                match moved(addresses, file, object, symbol.n_sect, symbol.n_value) {
+                    Some((n_sect, address)) => {
+                        dropped = 0;
+                        out.push(copy(n_sect, address));
+                        if let Some(group) = &mut group {
+                            group.1 = true;
+                        }
+                    }
+                    None if n_type == N_BNSYM => dropped = 2,
+                    None if n_type == N_FUN => dropped = dropped.max(1),
+                    None => {}
+                }
+            }
+            N_FUN | N_ENSYM => {
+                // The size of the function before it.
+                if dropped == 0 {
+                    out.push(copy(symbol.n_sect, symbol.n_value));
+                }
+                if n_type == N_ENSYM || dropped == 1 {
+                    dropped = 0;
+                }
+            }
+            _ => {
+                out.push(copy(symbol.n_sect, symbol.n_value));
+                if let Some(group) = &mut group {
+                    group.1 = true;
+                }
+            }
+        }
+    }
+    if let Some((start, false)) = group {
+        out.truncate(start);
+    }
 }
 
 /// The size of a symbol: up to the next symbol of its atom, or the atom's

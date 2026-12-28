@@ -92,7 +92,9 @@ every output format:
 - PE (MinGW): DWARF in named PE sections (M7). CodeView/PDB belongs to the
   future MSVC flavor.
 - Mach-O: DWARF is not copied into the output. qld emits the STABS debug map
-  (`N_OSO`, `N_FUN`, …) so that `dsymutil` can find it (M8).
+  (`N_OSO`, `N_FUN`, …) so that `dsymutil` can find it (M8). `-r` output
+  gets the map too, and an input that has a map instead of DWARF (a `-r`
+  output) passes it through.
 
 ## Raw binary and embedded outputs (M3)
 
@@ -196,7 +198,8 @@ path carries no run-time checks.
   host executable's symbols with the main-executable ordinal.
 - **`-r`** writes an `MH_OBJECT` with one segment, sections in input order,
   relocations rewritten against output symbols, and labels for symbol-less
-  atoms so `.subsections_via_symbols` stays valid.
+  atoms so `.subsections_via_symbols` stays valid. `LC_DATA_IN_CODE` and
+  `LC_LINKER_OPTIMIZATION_HINT` are rewritten for the new addresses.
 - **Determinism:** `LC_UUID` is an MD5 of the output (version-3 UUID). The
   ad-hoc code signature is computed last, over the finished image.
 

@@ -345,7 +345,7 @@ fn link_arch_once(
     super::objc::plan(&mut link)?;
     options.check_cancelled()?;
     if config.is_relocatable() {
-        return super::relocatable::write(&link, options, diagnostics).map(Attempt::Done);
+        return super::relocatable::write(&link, options).map(Attempt::Done);
     }
     let filter = ExportFilter::new(options)?;
     let synthetic = scan::scan(&link, options, &filter)?;

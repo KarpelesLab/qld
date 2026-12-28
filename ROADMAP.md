@@ -88,10 +88,8 @@ for every benchmark.
 
 ## Mach-O leftovers
 
-- `-r`: DWARF sections, data-in-code and LOHs are not carried over.
-- `-force_flat_namespace`, `-alias_list`; undefined symbols reported before
-  dead stripping; legacy dyld-info output binds everything at load time;
-  `-v` with inputs prints a note instead of the version.
+- Legacy dyld-info output binds everything at load time; `-v` with inputs
+  prints a note instead of the version.
 - Relative method lists add a second link attempt when a method name has no
   selector reference. arm64_32.
 

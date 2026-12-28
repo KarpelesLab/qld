@@ -32,30 +32,38 @@
 //!   duplicates, for the final link to act on. `MH_SUBSECTIONS_VIA_SYMBOLS`
 //!   is set when every input has it.
 //!
-//! Not carried over (see `docs/compatibility.md`): DWARF sections
-//! (`S_ATTR_DEBUG`), whose offsets into each other would need rewriting,
-//! STABS, `LC_DATA_IN_CODE` and `LC_LINKER_OPTIMIZATION_HINT`.
+//! - Debug information stays in the input objects, as with ld64: DWARF
+//!   sections (`S_ATTR_DEBUG`) are not copied, and the output gets a STABS
+//!   debug map ([`super::stabs`]) naming each input object with DWARF and
+//!   where its functions and data went. The final link passes that map
+//!   through, so `dsymutil` and debuggers find the DWARF in the original
+//!   objects. The debug map of an input that is itself the output of `-r`
+//!   is passed through the same way. `-S` leaves the map out.
+//! - `LC_DATA_IN_CODE` entries and `LC_LINKER_OPTIMIZATION_HINT`s follow
+//!   the code they describe; those of code that was coalesced away are
+//!   dropped.
 
 #![deny(clippy::arithmetic_side_effects)]
 
 use hashbrown::HashMap;
 
 use crate::args::LinkOptions;
-use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::error::{Error, Result};
 use crate::ids::{FileId, SymbolId};
 use crate::macho::read::consts::{
     ARM64_RELOC_ADDEND, ARM64_RELOC_BRANCH26, ARM64_RELOC_UNSIGNED, CPU_SUBTYPE_ARM64_ALL,
-    CPU_SUBTYPE_X86_64_ALL, CPU_TYPE_ARM64, CPU_TYPE_X86_64, LC_BUILD_VERSION, LC_DYSYMTAB,
-    LC_LINKER_OPTION, LC_SEGMENT_64, LC_SYMTAB, MH_MAGIC_64, MH_OBJECT, MH_SUBSECTIONS_VIA_SYMBOLS,
-    N_ABS, N_EXT, N_INDR, N_PEXT, N_SECT, N_TYPE, N_UNDF, N_WEAK_DEF, N_WEAK_REF, S_ATTR_DEBUG,
-    X86_64_RELOC_UNSIGNED,
+    CPU_SUBTYPE_X86_64_ALL, CPU_TYPE_ARM64, CPU_TYPE_X86_64, LC_BUILD_VERSION, LC_DATA_IN_CODE,
+    LC_DYSYMTAB, LC_LINKER_OPTIMIZATION_HINT, LC_LINKER_OPTION, LC_SEGMENT_64, LC_SYMTAB,
+    MH_MAGIC_64, MH_OBJECT, MH_SUBSECTIONS_VIA_SYMBOLS, N_ABS, N_EXT, N_INDR, N_PEXT, N_SECT,
+    N_TYPE, N_UNDF, N_WEAK_DEF, N_WEAK_REF, S_ATTR_DEBUG, X86_64_RELOC_UNSIGNED,
 };
 use crate::macho::read::{AtomKind, AtomRelocation, Relocation, Section};
 use crate::symbols::SymbolUse;
 
 use super::addr::Addresses;
-use super::buf::{align_up, get32, get64, pad_to, push_name16, push32, push64, put32, put64};
+use super::buf::{
+    align_up, get32, get64, pad_to, push_name16, push_uleb, push16, push32, push64, put32, put64,
+};
 use super::buf::{to_u64, to_usize};
 use super::layout::{self, Layout, Member, OutSection, OutSegment, SectionKind};
 use super::object::LinkObject;
@@ -77,26 +85,8 @@ const RELOCATION_SIZE: u64 = 8;
 /// [`Error::Unimplemented`] for what `-r` does not support yet (export
 /// lists, `N_INDR` symbols, relocations into coalesced code), and
 /// relocation errors.
-pub fn write(
-    link: &Link<'_>,
-    options: &LinkOptions,
-    diagnostics: &dyn DiagnosticSink,
-) -> Result<Vec<u8>> {
+pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
     let darwin = &options.darwin;
-    let dropped_debug = (0..link.files.len())
-        .filter_map(|file| link.object(file))
-        .any(|object| {
-            object
-                .file
-                .sections()
-                .iter()
-                .any(|s| !carried(s) && s.is_debug())
-        });
-    if dropped_debug {
-        diagnostics.emit(Diagnostic::warning(
-            "-r does not carry DWARF debug sections over to the output yet",
-        ));
-    }
     if !darwin.exported_symbols.is_empty()
         || !darwin.exported_symbols_lists.is_empty()
         || !darwin.unexported_symbols.is_empty()
@@ -136,6 +126,8 @@ pub fn write(
 
     let symbols = Symbols::build(link, &layout, darwin.keep_private_externs)?;
     let linker_options = linker_options(link)?;
+    let data_in_code = data_in_code(link, &layout, &canonical);
+    let hints = optimization_hints(link, &layout, &canonical)?;
 
     // Load commands.
     let nsects = to_u64(layout.sections.len());
@@ -143,13 +135,18 @@ pub fn write(
         .iter()
         .map(|strings| linker_option_size(strings))
         .fold(0u64, u64::saturating_add);
-    let ncmds = 4usize.saturating_add(linker_options.len());
+    let ncmds = 4usize
+        .saturating_add(linker_options.len())
+        .saturating_add(usize::from(!data_in_code.is_empty()))
+        .saturating_add(usize::from(!hints.is_empty()));
     let sizeofcmds = 72u64
         .saturating_add(nsects.saturating_mul(80))
         .saturating_add(24)
         .saturating_add(options_size)
         .saturating_add(24)
-        .saturating_add(80);
+        .saturating_add(80)
+        .saturating_add(if data_in_code.is_empty() { 0 } else { 16 })
+        .saturating_add(if hints.is_empty() { 0 } else { 16 });
     let header_size = 32u64.saturating_add(sizeofcmds);
     for section in &mut layout.sections {
         if !section.is_zerofill() {
@@ -219,15 +216,21 @@ pub fn write(
         relocations.push(bytes);
     }
 
-    // Relocations, the symbol table and the string table follow the
-    // section contents.
+    // Relocations, the optimization hints, the data-in-code entries, the
+    // symbol table and the string table follow the section contents, in
+    // the order the assemblers write them.
     let mut at = align_up(to_u64(image.len()), 8);
     let mut reloc_offsets = Vec::with_capacity(relocations.len());
     for bytes in &relocations {
         reloc_offsets.push(if bytes.is_empty() { 0 } else { at });
         at = at.saturating_add(to_u64(bytes.len()));
     }
-    let symoff = align_up(at, 8);
+    let hints_offset = align_up(at, 8);
+    let data_in_code_offset = hints_offset.saturating_add(to_u64(hints.len()));
+    let symoff = align_up(
+        data_in_code_offset.saturating_add(to_u64(data_in_code.len())),
+        8,
+    );
     let (nlist, strings) = symbols.encode();
     let stroff = symoff.saturating_add(to_u64(nlist.len()));
     let end = stroff.saturating_add(to_u64(strings.len()));
@@ -235,6 +238,8 @@ pub fn write(
     for (bytes, &offset) in relocations.iter().zip(&reloc_offsets) {
         copy(&mut image, offset, bytes)?;
     }
+    copy(&mut image, hints_offset, &hints)?;
+    copy(&mut image, data_in_code_offset, &data_in_code)?;
     copy(&mut image, symoff, &nlist)?;
     copy(&mut image, stroff, &strings)?;
 
@@ -354,6 +359,17 @@ pub fn write(
     for _ in 0..12 {
         push32(&mut header, 0);
     }
+    for (command, offset, data) in [
+        (LC_DATA_IN_CODE, data_in_code_offset, &data_in_code),
+        (LC_LINKER_OPTIMIZATION_HINT, hints_offset, &hints),
+    ] {
+        if !data.is_empty() {
+            push32(&mut header, command);
+            push32(&mut header, 16);
+            push32(&mut header, u32_of(offset)?);
+            push32(&mut header, u32_of(to_u64(data.len()))?);
+        }
+    }
     if to_u64(header.len()) != header_size {
         return Err(Error::Internal(format!(
             "relocatable header takes {} bytes, {header_size} planned",
@@ -396,6 +412,90 @@ fn eh_frame_flags(link: &Link<'_>) -> u32 {
                 .map(|(_, section)| section.flags)
         })
         .unwrap_or(0x6800_000b)
+}
+
+/// Where the address `address` of `object` is in the output, or `None` when
+/// the code there was coalesced away.
+fn moved_address(
+    link: &Link<'_>,
+    layout: &Layout,
+    canonical: &[bool],
+    file: usize,
+    object: &LinkObject<'_>,
+    address: u64,
+) -> Option<u64> {
+    let section = object.file.section_at_address(address)?;
+    let header = object.file.sections().get(section)?;
+    let offset = address.checked_sub(header.addr)?;
+    let atom = super::state::atom_containing(object, section, offset)?;
+    let id = link.atom_id(file, atom);
+    if !canonical.get(id).copied().unwrap_or(false) {
+        return None;
+    }
+    let info = object.atoms.atoms().get(atom)?;
+    layout
+        .atom_address(id)?
+        .checked_add(offset.checked_sub(info.offset)?)
+}
+
+/// The `LC_DATA_IN_CODE` entries of the inputs, at their new addresses, in
+/// address order.
+fn data_in_code(link: &Link<'_>, layout: &Layout, canonical: &[bool]) -> Vec<u8> {
+    let mut entries: Vec<(u32, u16, u16)> = Vec::new();
+    for file in 0..link.files.len() {
+        let Some(object) = link.object(file) else {
+            continue;
+        };
+        for entry in object.file.data_in_code() {
+            let address = u64::from(entry.offset);
+            if let Some(offset) = moved_address(link, layout, canonical, file, object, address)
+                .and_then(|a| u32::try_from(a).ok())
+            {
+                entries.push((offset, entry.length, entry.kind));
+            }
+        }
+    }
+    entries.sort_unstable();
+    let mut out = Vec::with_capacity(entries.len().saturating_mul(8));
+    for (offset, length, kind) in entries {
+        push32(&mut out, offset);
+        push16(&mut out, length);
+        push16(&mut out, kind);
+    }
+    out
+}
+
+/// The `LC_LINKER_OPTIMIZATION_HINT` stream of the inputs, with the
+/// addresses of the instructions in the output, padded to 8 bytes. A hint
+/// with an instruction that is not in the output is dropped.
+fn optimization_hints(link: &Link<'_>, layout: &Layout, canonical: &[bool]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for file in 0..link.files.len() {
+        let Some(object) = link.object(file) else {
+            continue;
+        };
+        for hint in object.file.optimization_hints() {
+            let hint = hint?;
+            let mut addresses = [0u64; 3];
+            let mut complete = true;
+            for (slot, &address) in addresses.iter_mut().zip(hint.addresses()) {
+                match moved_address(link, layout, canonical, file, object, address) {
+                    Some(new) => *slot = new,
+                    None => complete = false,
+                }
+            }
+            if !complete {
+                continue;
+            }
+            push_uleb(&mut out, hint.kind);
+            push_uleb(&mut out, u64::from(hint.count));
+            for &address in addresses.iter().take(usize::from(hint.count)) {
+                push_uleb(&mut out, address);
+            }
+        }
+    }
+    pad_to(&mut out, 8);
+    Ok(out)
 }
 
 /// Whether an input section is copied into the relocatable output:
@@ -700,6 +800,8 @@ impl Symbols {
         };
 
         let mut locals: Vec<(Entry, Option<(usize, u32)>)> = Vec::new();
+        // The section symbols in the table, for the debug map.
+        let mut origins: Vec<(usize, u32)> = Vec::new();
         let mut labels = 0usize;
         for file in 0..link.files.len() {
             let Some(object) = link.object(file) else {
@@ -718,6 +820,13 @@ impl Symbols {
                     N_ABS => (0, symbol.n_value),
                     _ => continue,
                 };
+                if n_sect != 0
+                    && !symbol.name.is_empty()
+                    && !symbol.name.starts_with(b"l")
+                    && !symbol.name.starts_with(b"L")
+                {
+                    origins.push((file, symbol.index));
+                }
                 locals.push((
                     Entry {
                         name: symbol.name.to_vec(),
@@ -813,6 +922,10 @@ impl Symbols {
                     };
                     let private = entry.is_private_external()
                         || link.files.get(file).is_some_and(|f| f.hidden);
+                    // An alias shares its target's debug map entry.
+                    if n_type == N_SECT && entry.name == name {
+                        origins.push((file, *symbol));
+                    }
                     if private && !keep_private_externs {
                         hidden.push((
                             Entry {
@@ -875,6 +988,37 @@ impl Symbols {
         }
         extdefs.sort_by(|a, b| a.0.name.cmp(&b.0.name));
         undefs.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+
+        // The debug map comes first, as in a linked image.
+        let stabs = if link.config.debug_map {
+            super::stabs::build(
+                &Addresses {
+                    link,
+                    layout,
+                    synthetic: &Synthetic::default(),
+                    thunks: &Thunks::default(),
+                },
+                &origins,
+            )
+        } else {
+            Vec::new()
+        };
+        let locals: Vec<(Entry, Option<(usize, u32)>)> = stabs
+            .into_iter()
+            .map(|stab| {
+                (
+                    Entry {
+                        name: stab.name,
+                        n_type: stab.n_type,
+                        n_sect: stab.n_sect,
+                        n_desc: stab.n_desc,
+                        n_value: stab.n_value,
+                    },
+                    None,
+                )
+            })
+            .chain(locals)
+            .collect();
 
         let mut symbols = Self {
             locals: Vec::with_capacity(locals.len().saturating_add(hidden.len())),

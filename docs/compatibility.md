@@ -991,11 +991,20 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
 - Weak definitions marked "can be hidden" in every object are hidden, as in
   ld64 and lld.
 - `-r` keeps `.subsections_via_symbols`, compact unwind, `__eh_frame`,
-  linker options, and merges weak definitions and literals. DWARF sections
-  are dropped with a warning (link the original objects for debug info),
-  data-in-code and linker optimization hints are dropped, and export lists
-  and `N_INDR` symbols are rejected. ld64.lld has no `-r`; qld's output is
-  compared with Apple's `ld -r` in CI.
+  linker options, data-in-code entries and linker optimization hints, and
+  merges weak definitions and literals. Export lists and `N_INDR` symbols
+  are rejected. ld64.lld has no `-r`; qld's output is compared with Apple's
+  `ld -r` in CI.
+- `-r` and debug information: as in ld64, DWARF sections are not copied.
+  The output gets a STABS debug map (`N_OSO` and friends) naming the input
+  objects, which a later link passes through, so `dsymutil` and debuggers
+  read the DWARF from the original objects; those must still exist then.
+  (Darwin assemblers write the offsets between DWARF sections without
+  relocations, so concatenated DWARF sections would not be valid.) The
+  entries of one object keep qld's form (`N_FUN` pairs without
+  `N_BNSYM`/`N_ENSYM`, `N_GSYM` with the address) and come in symbol-table
+  order. ld64.lld ignores the STABS of its inputs, so it loses the debug
+  map of a `-r` output.
 - `-init` is an error unless `-dylib`, as in ld64 (ld64.lld ignores it).
 - `-force_flat_namespace` (executables only) and `-alias_list` are
   supported.
