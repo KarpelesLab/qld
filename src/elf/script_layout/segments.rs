@@ -404,6 +404,22 @@ fn default_maps(input: &SegmentInput<'_>, sections: &[OutSection<'_>], phdr_size
             ..Map::default()
         });
     }
+    // RISC-V: `PT_RISCV_ATTRIBUTES` covers the merged build attributes,
+    // as in the default layout. (The name tells the architecture: other
+    // machines use the same section type number for their own.)
+    if let Some(attributes) = sections.iter().position(|s| {
+        s.name == b".riscv.attributes"
+            && s.sh_type == crate::elf::read::consts::SHT_RISCV_ATTRIBUTES
+            && s.trailer == Trailer::None
+            && s.size != 0
+    }) {
+        maps.push(Map {
+            p_type: crate::elf::arch::riscv::PT_RISCV_ATTRIBUTES,
+            flags: Some(PF_R),
+            sections: vec![attributes],
+            ..Map::default()
+        });
+    }
     if options.gnu_stack
         && (input.stack_note
             || options.exec_stack != ExecStack::FromInputs
@@ -888,7 +904,9 @@ pub fn assign(input: &SegmentInput<'_>, sections: &mut [OutSection<'_>]) -> Resu
                         && s.sh_type != SHT_NOBITS
                     {
                         p.filesz = s.offset.wrapping_sub(p.offset).wrapping_add(s.size);
-                        if map.p_type == PT_NOTE && s.flags & SHF_ALLOC != 0 {
+                        if (map.p_type == PT_NOTE && s.flags & SHF_ALLOC != 0)
+                            || map.p_type == crate::elf::arch::riscv::PT_RISCV_ATTRIBUTES
+                        {
                             p.memsz = p.filesz;
                         }
                         break;
