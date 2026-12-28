@@ -1662,7 +1662,9 @@ fn auto_image_base_options() {
 #[test]
 fn output_format_of_a_script_selects_pe() {
     let files = |path: &Path| -> io::Result<Vec<u8>> {
-        match path.to_str() {
+        // `-L dir` joins with the host's separator.
+        let name = path.to_string_lossy().replace('\\', "/");
+        match Some(name.as_str()) {
             Some("pe.ld") => Ok(b"OUTPUT_FORMAT(pei-x86-64)\n".to_vec()),
             Some("dir/found.ld") => Ok(b"INCLUDE inner.ld\n".to_vec()),
             Some("dir/inner.ld") => Ok(
