@@ -42,6 +42,16 @@ fn link(args: &[std::ffi::OsString], diagnostics: &dyn DiagnosticSink) -> qld::R
             println!("{}", qld::version_line());
             return Ok(());
         }
+        // `--verbose`, `--print-output-format`, `--print-sysroot`: text to
+        // print, then the link, if the command line names one.
+        ParseOutcome::Print(request) => {
+            use std::io::Write as _;
+            let _ = std::io::stdout().write_all(&request.text()?);
+            match request.into_link() {
+                Some(options) => options,
+                None => return Ok(()),
+            }
+        }
     };
     // Parsing does no reporting: warnings such as an unknown `-z` keyword
     // come back in the options, for the caller to emit.

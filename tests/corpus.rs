@@ -118,7 +118,7 @@ fn corpus_command_lines_parse() {
                 common::tools::skip(format!("{}: not implemented yet: {what}", file.name));
             }
             Err(error) => failures.push(format!("{}: parse error: {error}", file.name)),
-            Ok(ParseOutcome::Help | ParseOutcome::Version) => {
+            Ok(ParseOutcome::Help | ParseOutcome::Version | ParseOutcome::Print(_)) => {
                 failures.push(format!("{}: parsed as --help/--version", file.name));
             }
             Ok(ParseOutcome::Link(options)) => {

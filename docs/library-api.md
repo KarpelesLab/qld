@@ -66,6 +66,9 @@ use qld::args::{InputAttrs, InputKind, LinkOptions, OutputKind};
 use qld::diag::Collect;
 
 // Parse a GNU-style command line, exactly as the `qld` binary does.
+// The outcome is a link, `Help`, `Version`, or `Print`: text for the caller
+// to print (`--verbose`, `--print-output-format`, `--print-sysroot`) and
+// the link to run after it, if any. The library itself prints nothing.
 let outcome = qld::parse_gnu(&["qld", "-o", "hello", "crt1.o", "hello.o", "-lc"])?;
 
 // Or build the options programmatically.

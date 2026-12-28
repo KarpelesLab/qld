@@ -168,15 +168,18 @@ fn run_link(
             return Ok(0);
         }
         ParseOutcome::Link(options) => options,
-        // `--print-sysroot`, `--print-output-format`, `--verbose`.
+        // `--print-sysroot`, `--print-output-format`, `--verbose`. The
+        // child of `--fork` parses the same argv: its parent has printed.
         ParseOutcome::Print(request) => {
             use std::io::Write as _;
-            let text = request.text()?;
-            let mut stdout = std::io::stdout().lock();
-            stdout
-                .write_all(&text)
-                .and_then(|()| stdout.flush())
-                .map_err(|e| qld::Error::io("<stdout>", e))?;
+            if hook.is_none() {
+                let text = request.text()?;
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(&text)
+                    .and_then(|()| stdout.flush())
+                    .map_err(|e| qld::Error::io("<stdout>", e))?;
+            }
             match request.into_link() {
                 Some(options) => options,
                 None => return Ok(0),

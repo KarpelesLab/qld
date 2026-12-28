@@ -691,10 +691,11 @@ the output needs an Amiga emulator and the user asked not to use one.
   after `.text`, writable data after `.data`, read-only data after `.rdata`,
   uninitialized data after `.bss`) and keep their inputs' flags.
 
-- **W53 (options):** `--print-sysroot`/`--print-output-format`: the text
-  is computed in `src/args/print.rs` (W60); they still need
-  `ParseOutcome::Print` and a `src/main.rs` arm (frozen), and
-  `OUTPUT_FORMAT` from `-T` is not reported. Left unsupported with reasons: `--unique` (needs per-input output sections),
+- **W53 (options):** `--print-sysroot`, `--print-output-format` (with
+  `OUTPUT_FORMAT` from `-T`) and `--verbose` are done: `ParseOutcome::Print`
+  carries an `args::print::PrintRequest`, `src/main.rs` prints its text,
+  and `src/elf/default_script.rs` writes the built-in layout as a script
+  (`tests/args_print.rs`). Left unsupported with reasons: `--unique` (needs per-input output sections),
   `--execute-only` (AArch64 segment splitting), `--no-define-common`,
   `--no-fortran-common`.
 
@@ -787,7 +788,8 @@ that cross workstream boundaries. The integrator does these between merges.
 | W1 | Re-export `parse_gnu_with` from the crate root | done |
 | W3 | `Error` variant for script errors with line and column | done: `Error::Script` |
 | W3 | Layout-side script semantics: `DATA_SEGMENT_*` relro adjustment, `PROVIDE` only-if-referenced, `NEXT_SECTION`, section-relative symbols from `.` | done (W19) |
-| W1 | Let `ParseOutcome` grow print-and-exit variants (`--print-sysroot`, `--print-output-format`); `main.rs` must handle them | open: the text is in `src/args/print.rs` (W60); needs the frozen-file change |
+| W1 | Let `ParseOutcome` grow print-and-exit variants (`--print-sysroot`, `--print-output-format`); `main.rs` must handle them | done: `ParseOutcome::Print(Box<PrintRequest>)`, one arm in `main.rs`; also `--verbose` |
+| W19/W38 | Script engine: an empty aligned orphan moves the location counter; the first TLS section lacks the `PT_TLS` alignment; `_GLOBAL_OFFSET_TABLE_` is 0 without a GOT (the built-in layout and GNU ld agree against it) | open: found by the `--verbose` round trip |
 | W1 | `target.rs`: more operating systems (FreeBSD, …) and architectures (MIPS, PowerPC32, …) for their `-m` emulations | open, when needed |
 | W6 | Split `merge_sections` into a parse-time split step and a post-GC dedup/offset step, so the relocation scan can map references to pieces (see architecture stage 4 and 8) | done: `split_section` + `merge_split_sections` |
 | W8 | `Location` label so duplicate symbols print `>>> defined at` | done: `Diagnostic::detail` |

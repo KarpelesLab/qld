@@ -405,6 +405,19 @@ fn verbose_script_round_trips() {
             script_of(&String::from_utf8_lossy(&output.stdout)),
         )
         .unwrap();
+        // With `--fork` (the default) the script is printed once, by the
+        // parent, and the child links.
+        let forked = format!("{name}.forked");
+        let mut args = options.to_vec();
+        args.extend(["--verbose", "program.o", "-o", &forked]);
+        let by_fork = run(&dir, env!("CARGO_BIN_EXE_qld"), &args);
+        assert!(by_fork.status.success(), "{name}");
+        assert_eq!(by_fork.stdout, output.stdout, "{name}: --fork");
+        assert_eq!(
+            fs::read(dir.join(&forked)).unwrap(),
+            fs::read(dir.join(&default)).unwrap(),
+            "{name}: --fork changed the output"
+        );
         // Without inputs it prints the same script, and exits.
         let mut args = options.to_vec();
         args.push("--verbose");

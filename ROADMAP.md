@@ -14,10 +14,13 @@ parts of M4, M5 and M9.
 
 ## M3 leftover
 
-- `--verbose` does not dump the effective default linker script.
-- `--print-sysroot` / `--print-output-format`: the text is computed in
-  `src/args/print.rs`; they need a print-and-exit `ParseOutcome` and an arm
-  in `src/main.rs`. `OUTPUT_FORMAT` from `-T` is not reported.
+- Script engine against the built-in layout (found by the `--verbose`
+  round trip, `tests/args_print.rs`; GNU ld agrees with the built-in
+  layout in each case): an empty orphan section with an alignment moves
+  the location counter (`.tm_clone_table` of `crtbegin.o` pushes `.bss`
+  up); the first TLS section does not get the alignment of `PT_TLS`;
+  `_GLOBAL_OFFSET_TABLE_` is 0 when there is no GOT. In
+  `src/elf/script_layout/`.
 
 ## M4: More ELF architectures
 

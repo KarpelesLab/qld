@@ -361,7 +361,50 @@ Layout from scripts follows GNU ld's algorithms, including orphan placement
 and the address fixpoint ("address assignment did not converge after 12
 passes" when it cannot settle). Known differences:
 
-- `--verbose` does not dump the effective default script.
+- **`--verbose`** prints, like GNU ld, the version line, the supported
+  emulations and the linker script in use between two lines of `=`, then
+  links if there are input files. The built-in script is not GNU ld's
+  text: it is qld's own layout (the rule table of `src/elf/rules.rs` and
+  the address assignment of `src/elf/layout.rs`) written as a script by
+  `src/elf/default_script.rs`, for the `-m` emulation (or the default
+  target: the inputs are not looked at) and the options that change the
+  layout (`-shared`, `-pie`, `-r`, `-N`, `-n`, `-z separate-code`,
+  `-z relro`, `-z now`, `--image-base`). Passed back with `-T` it gives
+  the same section addresses, segments and symbol values as the default
+  link (tested for x86-64), and GNU ld reads it too. Where it differs
+  from GNU ld's script, it is because the built-in layout does:
+  - `DATA_SEGMENT_RELRO_END (0, .)` follows `.got`, so `.got.plt` is
+    outside the RELRO region unless `-z now` moves it into `.got`; a
+    statement before `DATA_SEGMENT_ALIGN` starts the search for the RELRO
+    region's place at the next page plus the offset in the page, where
+    GNU ld starts at the next page.
+  - `_end` follows `.lbss`, `.lrodata` and `.ldata`; `.bss` is not padded
+    to a word; `__executable_start` and the array bounds are
+    `PROVIDE_HIDDEN` in every output kind; `etext` ends the read-only
+    data without `-z separate-code`.
+  - There are no `ONLY_IF_RO`/`ONLY_IF_RW` pairs, no `SEARCH_DIR`, and
+    `ENTRY(_start)` only for executables.
+  - Known gaps of the round trip: the three script-engine differences
+    listed in `ROADMAP.md`; boundary symbols of an *empty* section
+    (`__preinit_array_start` after an aligned `.tbss`, `_edata` when
+    nothing writable has contents) take the script's value, which is GNU
+    ld's; orphan sections in the RELRO region are not counted when its
+    start is computed.
+  - For `-r` the script is the x86-64 section order; other architectures
+    print a comment (sections keep the order of first appearance). PE/COFF
+    and Mach-O emulations print no script. The lines GNU ld adds while
+    linking (`attempt to open ...`) are not printed, and a command line
+    with only `-T` scripts and `--verbose` or `--print-output-format`
+    prints and exits without reading `INPUT` commands.
+- **`--print-output-format`** prints the `--oformat` name, else the first
+  `OUTPUT_FORMAT` of the `-T` scripts (`-EB`/`-EL` choosing among its
+  three names), else the emulation's BFD name, then links if there are
+  inputs. GNU ld applies `-EB`/`-EL` only if they precede the `-T`; qld
+  applies them wherever they are. The link itself still takes the *last*
+  `OUTPUT_FORMAT` (`src/elf/script_layout/load.rs`).
+- **`--print-sysroot`** prints the last `--sysroot=DIR` and exits where
+  GNU ld does, at the option; nothing is printed without one, as by a GNU
+  ld configured without a sysroot.
 - **`-r` with `-T`** runs the script for relocatable output, with GNU's rules:
   COMDAT members never match wildcards, orphans follow the script's sections,
   and `. = ALIGN(n)` pads as GNU does. Without a script, x86-64 uses GNU's
