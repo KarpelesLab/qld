@@ -23,11 +23,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::script::{CommandKind, FsReader, Script, parse_script};
+use crate::script::{CommandKind, FsReader, Script, ScriptReader, parse_script};
 use crate::target::{Architecture, BinaryFormat, Endianness, OperatingSystem, Target};
 
 use super::emulation;
 use super::options::{InputKind, LinkOptions, OutputFormat};
+use super::response::FileReader;
 
 /// The line GNU ld draws above and below the script `--verbose` prints.
 const RULE: &str = "==================================================";
@@ -46,6 +47,9 @@ pub struct PrintRequest {
     options: Box<LinkOptions>,
     /// Whether the command line names files to link.
     links: bool,
+    /// `-T` scripts that only name a PE output format, which the parser
+    /// applied ([`ScriptFormat`]).
+    consumed: Vec<PathBuf>,
 }
 
 impl PrintRequest {
@@ -56,6 +60,7 @@ impl PrintRequest {
             output_format,
             options: Box::new(options),
             links,
+            consumed: Vec::new(),
         }
     }
 
@@ -66,6 +71,7 @@ impl PrintRequest {
             output_format: false,
             options: Box::default(),
             links: false,
+            consumed: Vec::new(),
         }
     }
 
@@ -86,8 +92,17 @@ impl PrintRequest {
     /// The link to perform after printing, or `None` when the command line
     /// only asked for information: `--print-sysroot`, or no input files.
     #[must_use]
-    pub fn into_link(self) -> Option<Box<LinkOptions>> {
+    pub fn into_link(mut self) -> Option<Box<LinkOptions>> {
+        // Scripts whose `OUTPUT_FORMAT` chose a PE target have said all
+        // they had to say; they were kept until now to be printed.
+        let consumed = std::mem::take(&mut self.consumed);
+        drop_scripts(&mut self.options, &consumed);
         self.links.then_some(self.options)
+    }
+
+    /// Records the scripts [`into_link`](Self::into_link) removes.
+    pub(crate) fn consume_scripts(&mut self, scripts: Vec<PathBuf>) {
+        self.consumed = scripts;
     }
 
     /// The bytes to write to standard output.
@@ -139,7 +154,9 @@ impl PrintRequest {
         if self.output_format {
             let name = match (
                 &options.output_format,
-                script_output_format(options, &scripts),
+                scripts.iter().find_map(|file| {
+                    script_output_format(options, std::slice::from_ref(&file.script))
+                }),
             ) {
                 (None, Some(format)) => format.name().to_owned(),
                 _ => output_format_name(options),
@@ -205,10 +222,10 @@ fn read_scripts(options: &LinkOptions) -> Result<Vec<ScriptFile>> {
 /// The output format the scripts select: the first `OUTPUT_FORMAT`, as in
 /// GNU ld, where a later one does not replace it. Of its three-name form,
 /// `-EB` and `-EL` pick the big- or little-endian name.
-fn script_output_format(options: &LinkOptions, scripts: &[ScriptFile]) -> Option<OutputFormat> {
+fn script_output_format(options: &LinkOptions, scripts: &[Script]) -> Option<OutputFormat> {
     scripts
         .iter()
-        .flat_map(|file| &file.script.commands)
+        .flat_map(|script| &script.commands)
         .find_map(|command| match &command.kind {
             CommandKind::OutputFormat {
                 default,
@@ -224,6 +241,99 @@ fn script_output_format(options: &LinkOptions, scripts: &[ScriptFile]) -> Option
             }
             _ => None,
         })
+}
+
+/// What the `-T` scripts of a command line say about the output format.
+pub(crate) struct ScriptFormat {
+    /// The first `OUTPUT_FORMAT`.
+    pub(crate) format: OutputFormat,
+    /// The scripts (as `-T` names them) that hold nothing but
+    /// `OUTPUT_FORMAT` and `OUTPUT_ARCH` commands.
+    pub(crate) format_only: Vec<PathBuf>,
+}
+
+/// Reads the `-T` scripts of `options` through `reader`, as the parser
+/// does to see whether an `OUTPUT_FORMAT` selects another kind of output
+/// than the default (GNU ld reads a `-T` script when it meets the option).
+///
+/// A script is looked for under its name, then in the `-L` directories.
+/// `None` when no script names a format, and when one cannot be found,
+/// read or parsed: the link reports that.
+pub(crate) fn script_format(
+    options: &LinkOptions,
+    reader: &dyn FileReader,
+) -> Option<ScriptFormat> {
+    let mut format = None;
+    let mut format_only = Vec::new();
+    for input in &options.inputs {
+        let InputKind::Script(name) = &input.kind else {
+            continue;
+        };
+        let mut candidates = vec![name.clone()];
+        if name.is_relative() {
+            candidates.extend(options.search_paths.iter().map(|dir| dir.join(name)));
+        }
+        let (path, data) = candidates
+            .into_iter()
+            .find_map(|path| reader.read_file(&path).ok().map(|data| (path, data)))?;
+        let mut includes = IncludesThrough {
+            reader,
+            search_dirs: &options.search_paths,
+        };
+        let script = parse_script(&data, &path, &mut includes).ok()?;
+        if format.is_none() {
+            format = script_output_format(options, std::slice::from_ref(&script));
+        }
+        if !script.commands.is_empty()
+            && script.commands.iter().all(|command| {
+                matches!(
+                    command.kind,
+                    CommandKind::OutputFormat { .. } | CommandKind::OutputArch(_)
+                )
+            })
+        {
+            format_only.push(name.clone());
+        }
+    }
+    Some(ScriptFormat {
+        format: format?,
+        format_only,
+    })
+}
+
+/// Removes the `-T` scripts named `scripts` from the inputs of `options`.
+pub(crate) fn drop_scripts(options: &mut LinkOptions, scripts: &[PathBuf]) {
+    if scripts.is_empty() {
+        return;
+    }
+    options
+        .inputs
+        .retain(|input| !matches!(&input.kind, InputKind::Script(path) if scripts.contains(path)));
+}
+
+/// `INCLUDE` files read through the parser's [`FileReader`]: the name as
+/// written, then in the `-L` directories.
+struct IncludesThrough<'r> {
+    reader: &'r dyn FileReader,
+    search_dirs: &'r [PathBuf],
+}
+
+impl ScriptReader for IncludesThrough<'_> {
+    fn read_include(&mut self, name: &[u8], _from: &Path) -> std::io::Result<(PathBuf, Vec<u8>)> {
+        let name = super::response::bytes_to_path(name);
+        let mut candidates = vec![name.clone()];
+        if name.is_relative() {
+            candidates.extend(self.search_dirs.iter().map(|dir| dir.join(&name)));
+        }
+        let mut last_error = None;
+        for candidate in candidates {
+            match self.reader.read_file(&candidate) {
+                Ok(data) => return Ok((candidate, data)),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound)))
+    }
 }
 
 /// What `--print-sysroot` prints for the expanded command line `args`

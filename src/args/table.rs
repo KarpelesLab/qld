@@ -271,6 +271,9 @@ pub(crate) enum PeAction {
     ExcludeSymbols,
     ExcludeModulesForImplib,
     Export,
+    /// `--enable-auto-image-base[=ADDRESS]` (`true`) or
+    /// `--disable-auto-image-base`.
+    AutoImageBase(bool),
 }
 
 /// A boolean PE/COFF option, set by an `--x` / `--disable-x` pair.
@@ -2292,8 +2295,20 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Use a zero timestamp, so the output is reproducible (default)",
     ),
-    ign("enable-auto-image-base", OV),
-    ign("disable-auto-image-base", F),
+    imp(
+        "enable-auto-image-base",
+        OV,
+        A::Pe(P::AutoImageBase(true)),
+        "ADDRESS",
+        "Choose a DLL's image base from its name, starting at ADDRESS",
+    ),
+    imp(
+        "disable-auto-image-base",
+        F,
+        A::Pe(P::AutoImageBase(false)),
+        "",
+        "Use the default image base for a DLL (default)",
+    ),
     imp(
         "enable-long-section-names",
         F,

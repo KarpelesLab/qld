@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 
 use crate::args::emulation;
 use crate::args::options::{
-    BuildId, ColorChoice, DebugCompression, HashStyle, IcfMode, InputAttrs, InputFormat, InputKind,
-    LinkOptions, OrphanHandling, OutputFormat, OutputKind, ReportLevel, SortSection,
-    UnresolvedSymbols, Visibility,
+    AutoImageBase, BuildId, ColorChoice, DebugCompression, HashStyle, IcfMode, InputAttrs,
+    InputFormat, InputKind, LinkOptions, OrphanHandling, OutputFormat, OutputKind, ReportLevel,
+    SortSection, UnresolvedSymbols, Visibility,
 };
 use crate::args::options::{CallGraphSort, Flavor};
 use crate::args::print::{self, PrintRequest};
@@ -88,7 +88,9 @@ fn process_defaults(outcome: ParseOutcome) -> Result<ParseOutcome> {
 
 /// Like [`parse_gnu`], but reads `@response` files through `reader`.
 ///
-/// This performs no other I/O, so it is suitable for hermetic tests.
+/// The `-T` scripts are read through it too, when neither `-m` nor
+/// `--oformat` chose the output, to see whether an `OUTPUT_FORMAT` selects
+/// PE. This performs no other I/O, so it is suitable for hermetic tests.
 ///
 /// # Errors
 ///
@@ -109,8 +111,51 @@ pub fn parse_gnu_with<S: AsRef<OsStr>>(
                 .collect();
             let quoting = response::quoting_from_args(&raw)?;
             let expanded = response::expand(raw, reader, quoting)?;
-            GnuParser::new().run(expanded)
+            let mut outcome = GnuParser::new().run(expanded)?;
+            select_script_format(&mut outcome, reader);
+            Ok(outcome)
         }
+    }
+}
+
+/// `OUTPUT_FORMAT(pei-x86-64)` and the other PE names in a `-T` script
+/// select PE output as `--oformat` does, when neither `-m` nor `--oformat`
+/// chose the output: the scripts are read here, through `reader`, because
+/// the target decides which driver links. A script with nothing else in it
+/// has then done its work and leaves the inputs (the PE driver takes no
+/// linker script).
+fn select_script_format(outcome: &mut ParseOutcome, reader: &dyn FileReader) {
+    let options = match outcome {
+        ParseOutcome::Link(options) => &**options,
+        ParseOutcome::Print(request) => request.options(),
+        _ => return,
+    };
+    if options.target.is_some() || options.output_format.is_some() {
+        return;
+    }
+    if !options
+        .inputs
+        .iter()
+        .any(|input| matches!(input.kind, InputKind::Script(_)))
+    {
+        return;
+    }
+    let Some(found) = print::script_format(options, reader) else {
+        return;
+    };
+    let Some(target) = emulation::pe_for_bfd_name(found.format.name()) else {
+        return;
+    };
+    match outcome {
+        ParseOutcome::Link(options) => {
+            options.target = Some(target);
+            print::drop_scripts(options, &found.format_only);
+        }
+        ParseOutcome::Print(request) => {
+            request.options_mut().target = Some(target);
+            request.consume_scripts(found.format_only);
+        }
+        _ => {}
     }
 }
 
@@ -991,6 +1036,17 @@ impl GnuParser {
                 pe.exclude_modules_for_implib.extend(comma_list(m)?);
             }
             PeAction::Export => pe.exports.push(text(m)?),
+            PeAction::AutoImageBase(false) => pe.auto_image_base = AutoImageBase::Disabled,
+            PeAction::AutoImageBase(true) => {
+                // GNU ld reads the address with `strtoul`: no value, or an
+                // empty one, is the emulation's default start.
+                pe.auto_image_base = match m.value.as_deref() {
+                    None | Some([]) => AutoImageBase::Enabled,
+                    Some(value) => AutoImageBase::From(crate::coff::options::parse_c_unsigned(
+                        &String::from_utf8_lossy(value),
+                    )),
+                };
+            }
         }
         Ok(())
     }

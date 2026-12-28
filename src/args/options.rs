@@ -651,12 +651,31 @@ pub struct PeArgs {
     pub exports: Vec<String>,
     /// `--warn-duplicate-exports`.
     pub warn_duplicate_exports: bool,
+    /// `--enable-auto-image-base[=ADDRESS]` / `--disable-auto-image-base`
+    /// (default).
+    pub auto_image_base: AutoImageBase,
     /// Which options with a per-emulation default the command line set.
     ///
     /// The fields above start at the `i386pep` defaults; `i386pe` and
     /// `arm64pe` differ in a few of them, and the PE backend applies the
     /// target's own default where the command line said nothing.
     pub explicit: PeExplicit,
+}
+
+/// Whether a DLL with no `--image-base` gets a base computed from its
+/// output name, so that the DLLs of one program rarely collide
+/// (`--enable-auto-image-base`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoImageBase {
+    /// `--disable-auto-image-base`, the default: the emulation's DLL base.
+    #[default]
+    Disabled,
+    /// `--enable-auto-image-base`: bases start at the emulation's own
+    /// address (`0x61500000` for `i386pe`, `0x1C0000000` for `i386pep`).
+    Enabled,
+    /// `--enable-auto-image-base=ADDRESS`: bases start at `ADDRESS`.
+    From(u64),
 }
 
 /// The PE options whose default depends on the emulation, and whether the
@@ -716,6 +735,7 @@ impl Default for PeArgs {
             runtime_pseudo_reloc: true,
             exports: Vec::new(),
             warn_duplicate_exports: false,
+            auto_image_base: AutoImageBase::Disabled,
             explicit: PeExplicit::default(),
         }
     }

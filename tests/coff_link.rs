@@ -659,6 +659,128 @@ fn oformat_selects_pe_output() {
     assert!(headers.contains("IMAGE_FILE_MACHINE_I386"), "{headers}");
 }
 
+/// `OUTPUT_FORMAT` with a PE BFD name in a `-T` script selects PE output
+/// as `--oformat` does, and a script that says nothing else is not handed
+/// to the PE driver, which takes no linker script.
+#[test]
+fn output_format_in_a_script_selects_pe_output() {
+    let dir = scratch("script-format-pe");
+    let parse = |args: &[&str]| -> LinkOptions {
+        let words: Vec<std::ffi::OsString> = std::iter::once("qld")
+            .chain(args.iter().copied())
+            .map(std::ffi::OsString::from)
+            .collect();
+        match qld::parse_gnu(&words) {
+            Ok(qld::ParseOutcome::Link(options)) => *options,
+            other => panic!("cannot parse {args:?}: {other:?}"),
+        }
+    };
+    let script = |name: &str, text: &str| -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    for (name, arch) in [
+        ("pe-i386", Architecture::X86),
+        ("pei-i386", Architecture::X86),
+        ("pe-x86-64", Architecture::X86_64),
+        ("pei-x86-64", Architecture::X86_64),
+        ("pei-aarch64-little", Architecture::Aarch64),
+    ] {
+        let file = script("format.ld", &format!("OUTPUT_FORMAT({name})\n"));
+        let options = parse(&["-T", &file, "a.o"]);
+        let target = options
+            .target
+            .unwrap_or_else(|| panic!("OUTPUT_FORMAT({name}) selected no target"));
+        assert_eq!(target.format, BinaryFormat::Pe, "{name}");
+        assert_eq!(target.arch, arch, "{name}");
+        // The script has been applied.
+        assert_eq!(options.inputs.len(), 1, "{name}: {:?}", options.inputs);
+    }
+    let pe = script(
+        "pe.ld",
+        "OUTPUT_FORMAT(\"pei-x86-64\")\nOUTPUT_ARCH(i386:x86-64)\n",
+    );
+    let elf = script("elf.ld", "OUTPUT_FORMAT(elf64-x86-64)\n");
+    // The first OUTPUT_FORMAT counts, as in GNU ld; `-m` and `--oformat`
+    // decide when they are given.
+    assert_eq!(
+        parse(&["-T", &pe, "-T", &elf, "a.o"])
+            .target
+            .map(|t| t.format),
+        Some(BinaryFormat::Pe)
+    );
+    assert_eq!(parse(&["-T", &elf, "-T", &pe, "a.o"]).target, None);
+    let both = parse(&["-T", &pe, "-m", "elf_x86_64", "a.o"]);
+    assert_eq!(both.target.map(|t| t.format), Some(BinaryFormat::Elf));
+    assert_eq!(both.inputs.len(), 2);
+    assert_eq!(
+        parse(&["-T", &pe, "--oformat", "binary", "a.o"]).target,
+        None
+    );
+    // A script with a layout stays among the inputs, for the driver to
+    // report.
+    let layout = script(
+        "layout.ld",
+        "OUTPUT_FORMAT(pei-x86-64)\nSECTIONS { .text : { *(.text) } }\n",
+    );
+    let options = parse(&["-T", &layout, "a.o"]);
+    assert_eq!(options.target.map(|t| t.format), Some(BinaryFormat::Pe));
+    assert_eq!(options.inputs.len(), 2);
+    // The script is found in a `-L` directory, and a missing one is the
+    // link's error, not the parser's.
+    let found = parse(&["-L", dir.to_str().unwrap(), "-T", "pe.ld", "a.o"]);
+    assert_eq!(found.target.map(|t| t.format), Some(BinaryFormat::Pe));
+    assert_eq!(parse(&["-T", "no-such-script.ld", "a.o"]).target, None);
+
+    // `--print-output-format` reports it, and the link that follows the
+    // printing is the same one.
+    let words: Vec<std::ffi::OsString> = ["qld", "-T", &pe, "--print-output-format", "a.o"]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    match qld::parse_gnu(&words) {
+        Ok(qld::ParseOutcome::Print(request)) => {
+            assert_eq!(request.text().unwrap(), b"pei-x86-64\n");
+            let options = request.into_link().expect("a link");
+            assert_eq!(options.target.map(|t| t.format), Some(BinaryFormat::Pe));
+            assert_eq!(options.inputs.len(), 1);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A whole link: an i386 object, no `-m`, and a PE32 image comes out.
+    let Some(gcc) = i386_gcc() else {
+        return;
+    };
+    let source = "int start(void) { return 0; }\n";
+    let Some(object) = compile_via(&gcc, &dir, "start", source, &[]) else {
+        return;
+    };
+    let i386 = script("i386.ld", "OUTPUT_FORMAT(pei-i386)\n");
+    let output = dir.join("start.exe");
+    let options = parse(&[
+        "-T",
+        &i386,
+        "-e",
+        "_start",
+        "-nostdlib",
+        object.as_str(),
+        "-o",
+        output.to_str().unwrap(),
+    ]);
+    let sink = Collect::new();
+    if let Err(error) = qld::link(&options, &sink) {
+        panic!("qld failed to link: {error}\n{:?}", sink.take_sorted());
+    }
+    let image = std::fs::read(&output).unwrap();
+    assert!(image.starts_with(b"MZ"), "not a PE image");
+    let Some(headers) = readobj(&dir, "start.exe", &["--file-headers"]) else {
+        return;
+    };
+    assert!(headers.contains("IMAGE_FILE_MACHINE_I386"), "{headers}");
+}
+
 #[test]
 fn image_base_and_alignment_options_are_validated() {
     let mut pe = PeOptions::default();

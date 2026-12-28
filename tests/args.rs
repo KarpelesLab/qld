@@ -193,6 +193,7 @@ const SETS_DEFAULT: &[&str] = &[
     "enable-auto-import",
     "enable-runtime-pseudo-reloc",
     "enable-runtime-pseudo-reloc-v2",
+    "disable-auto-image-base",
 ];
 
 /// Every way an option can be written, each as a list of argv entries.
@@ -1581,12 +1582,134 @@ fn mingw_windows_and_shared_command_lines() {
     assert_eq!(o.kind, OutputKind::Shared);
     assert_eq!(o.entry.as_deref(), Some("DllMainCRTStartup"));
     assert_eq!(o.pe.out_implib, Some(PathBuf::from("libd.dll.a")));
-    assert_eq!(o.ignored, [OsString::from("--enable-auto-image-base")]);
-    assert!(o.warnings.is_empty());
+    assert_eq!(o.pe.auto_image_base, qld::args::AutoImageBase::Enabled);
+    assert!(o.warnings.is_empty() && o.ignored.is_empty());
 
     let pe = qld::coff::PeOptions::from_link_options(&o);
     assert!(pe.dll);
     assert_eq!(pe.out_implib, Some(PathBuf::from("libd.dll.a")));
+}
+
+/// `--enable-auto-image-base[=ADDRESS]` and `--disable-auto-image-base`
+/// are options of their own: the last one counts, the address is read as
+/// `strtoul` reads it, and nothing lands in the ignored list.
+#[test]
+fn auto_image_base_options() {
+    use qld::args::AutoImageBase;
+    let parsed = |words: &[&str]| {
+        let mut args = vec!["-m", "i386pe", "-shared", "a.o"];
+        args.extend_from_slice(words);
+        let o = link(&args);
+        assert!(o.ignored.is_empty() && o.warnings.is_empty(), "{words:?}");
+        o.pe.auto_image_base
+    };
+    assert_eq!(parsed(&[]), AutoImageBase::Disabled);
+    assert_eq!(
+        parsed(&["--enable-auto-image-base"]),
+        AutoImageBase::Enabled
+    );
+    assert_eq!(parsed(&["-enable-auto-image-base"]), AutoImageBase::Enabled);
+    assert_eq!(
+        parsed(&["--enable-auto-image-base="]),
+        AutoImageBase::Enabled
+    );
+    assert_eq!(
+        parsed(&["--enable-auto-image-base=0x20000000"]),
+        AutoImageBase::From(0x2000_0000)
+    );
+    assert_eq!(
+        parsed(&["--enable-auto-image-base=010"]),
+        AutoImageBase::From(8)
+    );
+    // The value is optional, so the next word is not taken for it.
+    assert_eq!(
+        parsed(&["--enable-auto-image-base", "b.o"]),
+        AutoImageBase::Enabled
+    );
+    assert_eq!(
+        parsed(&[
+            "--enable-auto-image-base=0x1000",
+            "--disable-auto-image-base"
+        ]),
+        AutoImageBase::Disabled
+    );
+    assert_eq!(
+        parsed(&["--disable-auto-image-base", "--enable-auto-image-base"]),
+        AutoImageBase::Enabled
+    );
+    // The PE backend turns it into the start address of the emulation.
+    let o = link(&["-m", "i386pe", "-shared", "a.o", "--enable-auto-image-base"]);
+    assert_eq!(
+        qld::coff::PeOptions::from_link_options(&o).auto_image_base,
+        Some(0x6150_0000)
+    );
+    let o = link(&[
+        "-m",
+        "i386pep",
+        "-shared",
+        "a.o",
+        "--enable-auto-image-base",
+    ]);
+    assert_eq!(
+        qld::coff::PeOptions::from_link_options(&o).auto_image_base,
+        Some(0x1_C000_0000)
+    );
+}
+
+/// `OUTPUT_FORMAT` with a PE name in a `-T` script selects the PE target;
+/// the script is read through the parser's file reader, and only when
+/// neither `-m` nor `--oformat` chose the output.
+#[test]
+fn output_format_of_a_script_selects_pe() {
+    let files = |path: &Path| -> io::Result<Vec<u8>> {
+        match path.to_str() {
+            Some("pe.ld") => Ok(b"OUTPUT_FORMAT(pei-x86-64)\n".to_vec()),
+            Some("dir/found.ld") => Ok(b"INCLUDE inner.ld\n".to_vec()),
+            Some("dir/inner.ld") => Ok(
+                b"OUTPUT_FORMAT(\"pei-i386\", \"pei-i386\", \"pei-i386\")\nENTRY(start)\n".to_vec(),
+            ),
+            Some("elf.ld") => Ok(b"OUTPUT_FORMAT(elf64-x86-64)\n".to_vec()),
+            Some("broken.ld") => Ok(b"OUTPUT_FORMAT(pei-x86-64\nSECTIONS {".to_vec()),
+            _ => no_files(path),
+        }
+    };
+    let parsed = |args: &[&str]| -> Box<LinkOptions> {
+        let mut argv = vec!["ld"];
+        argv.extend_from_slice(args);
+        match parse_gnu_with(&argv, &files) {
+            Ok(ParseOutcome::Link(options)) => options,
+            other => panic!("{args:?}: {other:?}"),
+        }
+    };
+    let scripts = |o: &LinkOptions| {
+        o.inputs
+            .iter()
+            .filter(|input| matches!(input.kind, InputKind::Script(_)))
+            .count()
+    };
+    let o = parsed(&["-T", "pe.ld", "a.o"]);
+    assert_eq!(o.target, qld::args::emulation::lookup("i386pep"));
+    assert_eq!(scripts(&o), 0);
+    assert_eq!(o.output_format, None);
+    // Found in a -L directory, through an INCLUDE; it has more than the
+    // format in it, so it stays an input.
+    let o = parsed(&["-L", "dir", "-T", "found.ld", "a.o"]);
+    assert_eq!(o.target, qld::args::emulation::lookup("i386pe"));
+    assert_eq!(scripts(&o), 1);
+    // The first OUTPUT_FORMAT counts.
+    let o = parsed(&["-T", "elf.ld", "-T", "pe.ld", "a.o"]);
+    assert_eq!(o.target, None);
+    assert_eq!(scripts(&o), 2);
+    // -m and --oformat are not overridden, and then nothing is read.
+    let o = link(&["-m", "elf_x86_64", "-T", "pe.ld", "a.o"]);
+    assert_eq!(o.target.map(|t| t.format), Some(BinaryFormat::Elf));
+    let o = link(&["--oformat", "binary", "-T", "pe.ld", "a.o"]);
+    assert_eq!(o.target, None);
+    // A script that cannot be read or parsed is the link's to report.
+    let o = link(&["-T", "missing.ld", "a.o"]);
+    assert_eq!((o.target, scripts(&o)), (None, 1));
+    let o = parsed(&["-T", "broken.ld", "a.o"]);
+    assert_eq!((o.target, scripts(&o)), (None, 1));
 }
 
 /// `--dll` is GNU ld's PE spelling of `-shared`.

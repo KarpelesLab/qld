@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use crate::args::{LinkOptions, OutputKind, StripMode};
+use crate::args::{AutoImageBase, LinkOptions, OutputKind, StripMode};
 use crate::error::{Error, Result};
 
 use super::machine::Machine;
@@ -294,7 +294,13 @@ impl PeOptions {
             machine,
             dll,
             image_base: options.image_base,
-            auto_image_base: auto_image_base_option(options, Machine::or_default(machine)),
+            auto_image_base: match pe.auto_image_base {
+                AutoImageBase::Enabled => {
+                    Some(Machine::or_default(machine).auto_image_base_start())
+                }
+                AutoImageBase::From(start) => Some(start),
+                _ => None,
+            },
             section_alignment: pe.section_alignment,
             file_alignment: pe.file_alignment,
             subsystem: pe.subsystem,
@@ -456,41 +462,10 @@ fn gnu_name_hash(name: &[u8]) -> u64 {
     mix(hash, u64::try_from(name.len()).unwrap_or(u64::MAX))
 }
 
-/// What the command line says about `--enable-auto-image-base`: the start
-/// address when the last such option enables it.
-///
-/// The option table accepts the two options as ignored ones, so they are
-/// read back from [`LinkOptions::ignored`], where they are recorded as
-/// written. The address is parsed as C's `strtoul` with base 0 does.
-fn auto_image_base_option(options: &LinkOptions, machine: Machine) -> Option<u64> {
-    let mut chosen = None;
-    for word in &options.ignored {
-        let Some(word) = word.to_str() else {
-            continue;
-        };
-        let name = word.trim_start_matches('-');
-        if word.len().saturating_sub(name.len()) > 2 || name.len() == word.len() {
-            continue;
-        }
-        if name == "disable-auto-image-base" {
-            chosen = None;
-        } else if name == "enable-auto-image-base" {
-            chosen = Some(machine.auto_image_base_start());
-        } else if let Some(address) = name.strip_prefix("enable-auto-image-base=") {
-            chosen = Some(if address.is_empty() {
-                machine.auto_image_base_start()
-            } else {
-                parse_c_unsigned(address)
-            });
-        }
-    }
-    chosen
-}
-
 /// The leading number of `text` as `strtoul(text, NULL, 0)` reads it: `0x`
 /// hexadecimal, a leading `0` octal, decimal otherwise, stopping at the
 /// first character that is not a digit, and 0 when there is none.
-fn parse_c_unsigned(text: &str) -> u64 {
+pub(crate) fn parse_c_unsigned(text: &str) -> u64 {
     let (digits, radix) =
         if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
             (hex, 16)
