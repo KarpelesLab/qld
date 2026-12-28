@@ -74,9 +74,12 @@ for every benchmark.
 
 ## ELF leftovers
 
-- `-r`: non-COMDAT section groups, `SHT_REL` inputs,
-  `--compress-debug-sections`, `.eh_frame` editing, section ordering, a
-  built-in layout for architectures other than x86-64.
+- `-r`: a built-in layout for architectures outside the x86 family (GNU
+  ld's per-emulation `.xr` scripts), and `--verbose -r` printing it for
+  i386 and x32; members of section groups that are not COMDAT should not
+  match a linker script's wildcards; inputs that mix `SHT_REL` and
+  `SHT_RELA`; GNU ld's symbol matching when a reference to a discarded
+  COMDAT copy is pointed at the kept one.
 - `.dynstr` tail merging; GNU's spare `.dynamic` slots and tag order;
   version-definition symbols in `.symtab`.
 - `.debug_names` built from DIEs for objects with no index.

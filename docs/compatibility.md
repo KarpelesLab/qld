@@ -249,11 +249,37 @@ succeed. The error message names the missing search path.
   `.plt.got` entries exist, and calls to undefined weak symbols in static PIEs
   go through `.plt.got`; copy-relocated aliases share one copy (lld style).
 - Imports appear in `.symtab` as `name@VERSION`.
-- **`-r`:** output sections appear in first-appearance order (GNU uses its
-  script order); `SHF_MERGE` sections are concatenated, not deduplicated;
-  `.eh_frame` is kept as-is (GNU removes duplicate CIEs); with
-  `--gc-sections`, unreferenced common symbols are kept; `--defsym x=sym+off`
-  makes `x` relative to `sym`'s section (GNU makes it absolute).
+- **`-r`:** outside the x86 family, output sections appear in
+  first-appearance order (GNU uses its script order); `SHF_MERGE` sections
+  are concatenated, not deduplicated; with `--gc-sections`, unreferenced
+  common symbols are kept; `--defsym x=sym+off` makes `x` relative to
+  `sym`'s section (GNU makes it absolute).
+- **`-r` and `.eh_frame`:** as in GNU ld, the input sections are kept
+  record for record (CIEs are not merged), minus the FDEs of functions
+  that are not in the output (discarded COMDAT copies, garbage-collected
+  sections) and the CIEs left without an FDE; the section's bytes are GNU
+  ld's. GNU ld leaves an `R_*_NONE` behind for each relocation of a
+  removed record; qld removes the relocation. lld keeps those FDEs. A
+  section is copied whole when it cannot be split into records, when a
+  removed record's size is not a multiple of the section alignment, and in
+  a `-T` script output that has data commands or symbols inside it. An
+  addend that points into an edited `.eh_frame` section from elsewhere is
+  not adjusted (symbols are).
+- **`-r` and section groups:** groups that are not COMDAT are kept, one
+  per input, as in GNU ld and lld, and `--gc-sections` keeps or drops a
+  group as a whole (in final links too). Under a `-T` script, GNU ld
+  never lets a group member match a wildcard; qld does that for COMDAT
+  groups only, and a member of another group that the script places
+  leaves its group.
+- **`-r` and discarded COMDAT copies:** a reference to a section of a
+  discarded copy is pointed at the kept copy's section of the same name
+  and size (not from `.eh_frame` or `.gcc_except_table`). GNU ld matches
+  the two by the symbols they define instead, so a section that defines
+  none (only `.L` labels) gets `R_*_NONE` there, or loses the relocation
+  in a debug section.
+- **`-r --compress-debug-sections`** compresses the non-allocated
+  `.debug_*` sections as final links do (`zlib`, `zlib-gnu`, `zstd`); the
+  headers and the decoded DWARF match GNU ld's.
 - **`--emit-relocs`:** relocations to discarded COMDAT copies become
   `R_*_NONE` (GNU redirects debug relocations to the kept copy).
 - **`--cref`** leaves out symbols mentioned only by shared libraries; **`-y`**
@@ -391,7 +417,9 @@ passes" when it cannot settle). Known differences:
     ld's; orphan sections in the RELRO region are not counted when its
     start is computed.
   - For `-r` the script is the x86-64 section order; other architectures
-    print a comment (sections keep the order of first appearance). PE/COFF
+    print a comment (sections keep the order of first appearance) — also
+    i386 and x32 for now, although their `-r` links use that same order.
+    PE/COFF
     and Mach-O emulations print no script. The lines GNU ld adds while
     linking (`attempt to open ...`) are not printed, and a command line
     with only `-T` scripts and `--verbose` or `--print-output-format`
@@ -407,9 +435,10 @@ passes" when it cannot settle). Known differences:
   ld configured without a sysroot.
 - **`-r` with `-T`** runs the script for relocatable output, with GNU's rules:
   COMDAT members never match wildcards, orphans follow the script's sections,
-  and `. = ALIGN(n)` pads as GNU does. Without a script, x86-64 uses GNU's
-  built-in `-r` section order; other architectures keep first-appearance
-  order.
+  and `. = ALIGN(n)` pads as GNU does. Without a script, x86-64, i386 and
+  x32 use GNU's built-in `-r` section order (the three `.xr` scripts name
+  the same sections in the same order); other architectures keep
+  first-appearance order.
 - **`--defsym`** takes full linker-script expressions (`ADDR`, `SIZEOF`,
   `ALIGN`, `LOADADDR`, `MAX`, `DEFINED`, `CONSTANT`, forward references).
   Arithmetic gives an absolute symbol and a lone symbol keeps its section, as
@@ -418,9 +447,8 @@ passes" when it cannot settle). Known differences:
   executables and become local in shared objects; linker and script symbols
   that are hidden are local without visibility; each input contributes a
   `FILE` symbol.
-- Remaining `-r` differences from GNU ld: section addresses are written as 0;
-  `.eh_frame` keeps the FDEs of discarded COMDAT copies and the last FDE's
-  padding. In PIEs, hidden functions called through `PLT32` stay
+- Remaining `-r` differences from GNU ld: section addresses are written as 0.
+  In PIEs, hidden functions called through `PLT32` stay
   `GLOBAL HIDDEN`.
 - Other known differences, with the reason for each:
   - `.dynstr` is not tail-merged: the table is built once, in parallel, from
@@ -560,8 +588,10 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
 - **`--separate-debug-file[=FILE]`** follows mold, since GNU ld has no such
   option: the output keeps `.gnu_debuglink` and loses its debug sections,
   `.symtab` and `.strtab`; the debug file defaults to `OUTPUT.dbg`.
-- `-r` with `--gdb-index` or `--debug-names` is an error, and section
-  ordering with `-r` is unimplemented.
+- `-r` with `--gdb-index` or `--debug-names` is an error.
+  `--symbol-ordering-file` and the call graph options order nothing with
+  `-r`, as with lld (which still reads the files and warns about them;
+  qld does not read them).
 
 ## AArch64 ELF
 
@@ -703,15 +733,22 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   Arm, `SHT_RELA` elsewhere, as GNU ld chooses. A `SHT_REL` entry has no
   addend field, so the offset a redirected section reference needs is added
   to the field being patched, as BFD does.
-- An input whose relocation form is not the architecture's is refused.
+- On i386 and Arm, inputs whose relocation sections are all `SHT_RELA`
+  give `SHT_RELA` output, as with lld. A mix of the two forms is refused,
+  as lld refuses it (GNU ld writes both a `.rel` and a `.rela` section but
+  loses the `SHT_RELA` addends on these architectures); so is `SHT_REL`
+  on an architecture that uses `SHT_RELA`, in final links too.
+- The in-place addends of `SHT_REL` output are GNU ld's on i386 (fields
+  of 8, 16 and 32 bits) and lld's on Arm (Arm and Thumb branches,
+  `movw`/`movt`, data). GNU ld also appends an `EXIDX_CANTUNWIND` entry to
+  each `.ARM.exidx` section in `-r`; qld and lld do not.
 - `--emit-relocs` keeps `.ARM.exidx` relocations that lld drops, and on
   RISC-V keeps debug-section relocations lld drops.
 - `.gdb_index` is little-endian on every target, as in GDB's format and
   lld's output; `.debug_names` follows the output's byte order. Both work
   for big-endian output.
-- Still open: section ordering with `-r`, `-r` with `--gdb-index` or
-  `--debug-names`, and GNU's built-in `-r` layout for architectures other
-  than x86-64.
+- Still open: `-r` with `--gdb-index` or `--debug-names`, and GNU's
+  built-in `-r` layout for architectures outside the x86 family.
 
 ## x86 family (i386, x32, x86-64)
 
@@ -902,8 +939,8 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
 - Without `-m`, the target is that of the first input that names one (ELF
   objects, shared libraries, GCC LTO objects, LLVM bitcode), else the host's,
   as GNU ld's default emulation would be.
-- `-r` and `-b binary` are not implemented for 32-bit ELF yet (clear errors).
-  `-b binary` wrappers are machine-neutral (`EM_NONE`) on the other targets.
+- `-b binary` wrappers are machine-neutral (`EM_NONE`) objects of the
+  link's class and byte order.
 - GNU ld 2.46 adds the `GLIBC_ABI_GNU_TLS` / `GLIBC_ABI_GNU2_TLS` version
   dependencies (`--gnu-tls-tag`, `--gnu2-tls-tag`); qld adds neither yet, on
   x86-64 as well.

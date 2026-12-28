@@ -147,8 +147,10 @@ file, including relocated code and data bytes, is compared byte for byte
 
 `-r` writes records in the output's class and byte order, with the
 architecture's relocation form (`SHT_REL` for i386 and 32-bit Arm,
-`SHT_RELA` elsewhere). Code gaps between members are padded with NOPs, as
-GNU ld does.
+`SHT_RELA` elsewhere, and for inputs that are all `SHT_RELA`). Code gaps
+between members are padded with NOPs, as GNU ld does. Section groups stay
+groups, COMDAT or not; `.eh_frame` loses the FDEs of functions that are
+not in the output; `--compress-debug-sections` applies.
 
 ## ELF32 output
 

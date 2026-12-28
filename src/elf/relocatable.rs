@@ -8,7 +8,8 @@
 //!
 //! # Sections
 //!
-//! A linker script (`-T`, or on x86-64 the built-in `-r` layout of
+//! A linker script (`-T`, or on x86-64, i386 and x32 the built-in `-r`
+//! layout of
 //! [`crate::elf::script_layout::defaults::relocatable_script`]) decides the
 //! output sections it names, in its order
 //! ([`crate::elf::script_layout::relocatable`]); the rules below place the
@@ -16,9 +17,10 @@
 //!
 //! Input sections with the same name, type class (`SHT_NOBITS` joins
 //! `SHT_PROGBITS`) and allocation are concatenated into one output section,
-//! in order of first appearance. Members of a kept COMDAT group stay in
-//! sections of their own, listed by an output `SHT_GROUP` section (all group
-//! sections come first, as with GNU ld). `SHF_LINK_ORDER` sections outside
+//! in order of first appearance. Members of a section group — a COMDAT
+//! group that was kept, or any other group — stay in sections of their
+//! own, listed by an output `SHT_GROUP` section (all group sections come
+//! first, as with GNU ld). `SHF_LINK_ORDER` sections outside
 //! groups are combined when the sections they link to share an output
 //! section (GNU ld's `elf_orphan_compatible`), ordered by where those
 //! sections ended up; one whose linked-to section is gone is dropped.
@@ -29,6 +31,12 @@
 //! Alignment gaps in executable sections are filled with NOPs, as GNU ld
 //! does, so that disassemblers (objtool) stay in step. `-d` allocates common
 //! symbols at the end of `.bss`; otherwise they stay common.
+//!
+//! `.eh_frame` sections are copied record for record, without the FDEs of
+//! functions that are not in the output and the CIEs those leave unused
+//! (`EhEdit`), as GNU ld edits them. `--compress-debug-sections`
+//! compresses each non-allocated `.debug_*` output section as a whole;
+//! its relocations keep referring to the uncompressed offsets.
 //!
 //! # Symbols
 //!
@@ -51,7 +59,8 @@
 //! The records are the output class's and byte order's, and the relocations
 //! keep the form the architecture's inputs use: `.rela` sections of
 //! `Elf_Rela` everywhere except i386 and 32-bit Arm, which get `.rel`
-//! sections of `Elf_Rel`. A `SHT_REL` relocation has no addend field, so
+//! sections of `Elf_Rel` (unless every input uses `SHT_RELA`; a mix is
+//! refused). A `SHT_REL` relocation has no addend field, so
 //! the member offset a redirected section reference needs goes into the
 //! field the relocation patches instead, as GNU ld's
 //! `_bfd_relocate_contents` does.

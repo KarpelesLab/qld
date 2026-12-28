@@ -746,10 +746,15 @@ the output needs an Amiga emulator and the user asked not to use one.
   clang but needs an `unsafe extern` call and a frozen-file change; slimmer
   `ObjectInput`/`InputSection`; COMDAT slots keyed by symbol ID.
 - **W29 (debug indexes):** `.debug_names` built from DIEs for objects with no
-  index; section ordering with `-r`.
-- **W38 (scripts):** `-r` `.eh_frame` editing; `.dynstr` tail merging; GNU's
-  spare `.dynamic` slots and tag order; version-definition symbols in
-  `.symtab`; a built-in `-r` layout for architectures other than x86-64.
+  index. (Section ordering with `-r` is settled: ignored, as lld does.)
+- **W38 (scripts):** `.dynstr` tail merging; GNU's spare `.dynamic` slots
+  and tag order; version-definition symbols in `.symtab`; a built-in `-r`
+  layout for architectures outside the x86 family (i386 and x32 share
+  x86-64's; `default_script.rs` still prints a comment for them); under
+  `-r -T`, members of section groups that are not COMDAT should not match
+  wildcards (`script_layout/relocatable.rs` checks COMDAT membership
+  only). `-r` `.eh_frame` editing is done (`src/elf/relocatable.rs`,
+  `EhEdit`).
 - **W37 (AArch64):** done: `$x` for thunks and erratum patches and the
   patches' names (`src/elf/arch/aarch64_mapping.rs`, through the hooks
   32-bit Arm's mapping symbols use), a thunk pool on both sides of an
