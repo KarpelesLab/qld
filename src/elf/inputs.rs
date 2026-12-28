@@ -676,10 +676,9 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
     // provides when nothing else defines them: lazy objects after every
     // other input.
     if options.kind != crate::args::OutputKind::Relocatable
-        && walker.target.is_some_and(|target| {
-            target.arch == crate::target::Architecture::PowerPc64
-                && target.endian == crate::target::Endianness::Little
-        })
+        && walker
+            .target
+            .is_some_and(|target| target.arch == crate::target::Architecture::PowerPc64)
     {
         let lazy = InputAttrs {
             lazy: true,

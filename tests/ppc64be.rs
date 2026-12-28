@@ -1485,6 +1485,68 @@ fn gc_sections_follows_descriptors() {
     );
 }
 
+/// The out-of-line register save and restore routines GCC's `-Os` code
+/// calls are provided by the linker in ELFv1 as in ELFv2, and are code
+/// symbols there too: the `bl` reaches the routine itself, with no
+/// descriptor to follow and no TOC pointer to restore.
+#[test]
+fn save_and_restore_routines_are_provided() {
+    let tools = require!();
+    let dir = scratch("savres");
+    let source = "\t.abiversion 1\n\t.text\n\t.globl _start\n_start:\n\
+                  \tmflr 0\n\tbl _savegpr0_29\n\tnop\n\tbl _savefpr_30\n\tnop\n\
+                  \tb _restgpr0_29\n";
+    compile(tools, &dir, "savres.s", source, &[]);
+    qld_ok(
+        &dir,
+        &[
+            "-m", "elf64ppc", "-static", "-e", "_start", "-o", "out", "savres.o",
+        ],
+    );
+    let image = elf::Elf::read(&dir.join("out"));
+    let start = image.symbols["_start"].value;
+    let save = image.symbols["_savegpr0_29"].value;
+    assert_eq!(branch_target(&image, start + 4), save);
+    // std r29, -24(r1); std r30, -16(r1); std r31, -8(r1); std r0, 16(r1); blr
+    let expected = [
+        0xfba1_ffe8u32,
+        0xfbc1_fff0,
+        0xfbe1_fff8,
+        0xf801_0010,
+        0x4e80_0020,
+    ];
+    for (index, word) in expected.iter().enumerate() {
+        assert_eq!(
+            image.insn(save + 4 * index as u64),
+            *word,
+            "_savegpr0_29 + {index}"
+        );
+    }
+    assert_eq!(
+        image.insn(start + 8),
+        0x6000_0000,
+        "no TOC restore after it"
+    );
+    assert_eq!(
+        branch_target(&image, start + 12),
+        image.symbols["_savefpr_30"].value
+    );
+    // stfd f30, -16(r1)
+    assert_eq!(image.insn(image.symbols["_savefpr_30"].value), 0xdbc1_fff0);
+    assert_eq!(
+        branch_target(&image, start + 20),
+        image.symbols["_restgpr0_29"].value
+    );
+    assert!(
+        !image.symbols.contains_key("_savevr_20"),
+        "a family nothing calls is not linked"
+    );
+    assert!(
+        image.find_section(".opd").is_none(),
+        "no descriptor is made"
+    );
+}
+
 /// When GNU ld is installed: it binds the same functions through the PLT
 /// and records the same ELFv1 dynamic tags.
 #[test]

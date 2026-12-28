@@ -56,7 +56,7 @@
 //!
 //! **Linker-provided code.** GCC's `-Os` code calls out-of-line register
 //! save and restore routines (`_savegpr0_14`, …) that the linker defines
-//! when nothing else does ([`save_restore_objects`]).
+//! when nothing else does ([`save_restore_objects`]), in both ABIs.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -984,7 +984,13 @@ fn save_restore_object<F: crate::elf::read::ElfFormat>(
         e_type: ET_REL,
         e_machine: EM_PPC64,
         e_version: 1,
-        e_flags: ABI_VERSION,
+        // ELFv2, or ELFv1 for a big-endian link: the code is the same, and
+        // in ELFv1 too the entry points are code, not function
+        // descriptors (GNU ld's `.sfpr`).
+        e_flags: match <F::Endian as Endian>::ENDIANNESS {
+            crate::target::Endianness::Little => ABI_VERSION,
+            crate::target::Endianness::Big => super::ppc64_elfv1::ABI_VERSION,
+        },
         e_shoff: len(shoff)?,
         e_shnum: 5,
         e_shstrndx: 4,
