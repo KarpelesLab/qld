@@ -4,6 +4,12 @@
 [What W41 changed](#what-w41-changed) at the end. The rows below are marked
 **Done (W41)** where they were.
 
+**Update (M9 pass):** the smaller items W41 left are done where they could
+be done without a new breaking change; see
+[What the M9 pass changed](#what-the-m9-pass-changed). What remains needs a
+decision and is listed in [Open decisions](#open-decisions). The tables
+below are the original review and are not updated row by row.
+
 This review covers the public surface of the `qld` crate at `65d6536` plus
 the W36 additions. It sorts every public item into one of three groups,
 recommends what to do with each, and lists the concrete changes by owner.
@@ -348,17 +354,110 @@ Cost: the `clang` link measured with
 (`--no-fork --threads=1`) went from 4,998,368,098 to 4,998,963,517
 instructions, +0.012%, with the same output hash (`ffad1ac52df901c0`).
 
-Still open for 1.0, in rough order of value:
+## What the M9 pass changed
 
-- `ParseOutcome` is not `#[non_exhaustive]`, and `warnings`/`ignored` are
-  still options rather than parse results (rows 11 and 12).
-- `#[non_exhaustive]` and constructors for `Diagnostic`, `Location`,
-  `SourceLocation` and `Target` (rows 13 and 14).
-- `InputKind::Bytes::name` is a `String` while `Source::Bytes::name` is a
-  `PathBuf`.
-- `src/symbols/resolve.rs` still reads `QLD_TIMING` on its own.
-- `DarwinArgs` and the `args::darwin` enums still need
-  `#[non_exhaustive]`.
+The smaller items the W41 list ended with, and an audit of the public
+enums and structs of the 1.0 surface (the crate root, `args`, `diag`,
+`error`, `target`) for the same hazards.
+
+1. **`diag`** (row 13). `Diagnostic`, `Location` and `SourceLocation` are
+   `#[non_exhaustive]`. `Location::file(path)` and the builder methods
+   `member`, `section`, `offset` and `source` (beside the existing
+   `relation`) and `SourceLocation::column` say what a struct literal
+   said. The three structs are `PartialEq + Eq`; `Severity` and `Relation`
+   are `Hash`. `DiagnosticSink::error_count` has a body (`0`), so a sink is
+   one method. `Collect` and `Stderr` ignore a poisoned lock rather than
+   panic.
+2. **`target`** (row 14). `Target` is `#[non_exhaustive]`, with
+   `const fn Target::new(format, arch, endian, pointer_width, os)`;
+   `is_64bit` is `const`. The five struct literals in `tests/` became
+   `Target::new` calls.
+3. **`args::darwin`** (the W34 row). `DarwinArgs`, `DarwinLto`,
+   `MachOutputType`, `UndefinedTreatment`, `UuidMode` and `LoadMode` are
+   `#[non_exhaustive]`; `DarwinOption`, `DarwinArg`, `DARWIN_OPTIONS`,
+   `find_option`, `darwin_usage` and `parse` are `#[doc(hidden)]`.
+4. **`args::options`**, found by the audit: `CallGraphSort`,
+   `Aarch64Features` and `PeExplicit`, added since the review, were
+   exhaustive; they are `#[non_exhaustive]` now, and `qld::args`
+   re-exports them, the Darwin enums, `DarwinLto`, `PlatformVersion` and
+   `PrintRequest` (each was reachable only through its submodule).
+5. **Hidden, as the review recommended:** the modules `args::table` and
+   `args::emulation`; `args::response::{Quoting, tokenize, expand,
+   quoting_from_args}`; `args::print::sysroot_text`; `sysroot_relative`;
+   `OutputCompleteHook`, `LinkOptions::{fork, exit_on_plugin_fatal,
+   on_output_complete}` and `LinkOptions::output_complete`, which only the
+   `qld` binary and the drivers use. `args::usage` stays documented:
+   `ParseOutcome::Help` carries no text, so a caller needs it.
+6. **Root re-exports** (row 10). `FileId`, `SectionId` and `SymbolId` are
+   gone from the crate root; `tests/passes.rs` and `tests/symbols.rs`
+   import them from `qld::ids`.
+7. **`ParseOutcome`** is `#[non_exhaustive]` (row 12, done before this
+   pass).
+8. **Rustdoc.** The crate docs have a quick start that runs as a doctest
+   (a `-T` script served by `MemoryFiles`, the raw image returned by
+   `link_to_memory`), and `link`, `link_to_memory`, `parse_gnu`,
+   `parse_gnu_with`, `LinkOptions`, `InputProvider`, `MemoryFiles`,
+   `CancelToken`, `OutputBuffer`, `TextOutput`, `DiagnosticSink`,
+   `Collect`, `Stderr`, `Diagnostic`, `Location`, `Target` and `Error`
+   each have one. `tests/api.rs` pins `Send + Sync`, `Clone` and `Debug`
+   on the public types, so losing one fails a test.
+
+The audit found nothing missing among `#[must_use]`, `Debug`, `Clone` and
+`Send`/`Sync` on the surface, apart from the constructors that gained
+`#[must_use]` (`Diagnostic::{new, error, warning}`, `Stderr::with_writer`,
+`Error::{io, malformed}`, `OutputCompleteHook::new`). `Error` is not
+`Clone` because it carries a `std::io::Error`; that is intended.
+
+## Open decisions
+
+Each of these is a breaking change, or needs code another owner holds, so
+none was made in the M9 pass.
+
+- **`LinkOptions::{warnings, ignored}` are parse results** (rows 11 and
+  12). Moving them into a `Parsed { options, warnings, ignored }` carried
+  by `ParseOutcome::Link` changes the variant's payload, the parsers in
+  `src/args` and the match in `src/main.rs`. `ParseOutcome` being
+  non-exhaustive does not make this additive.
+- **`InputKind::Bytes::name` is a `String`**, while `Source::Bytes::name`
+  and diagnostics treat it as a path. Changing the field to `PathBuf` is a
+  type change in `src/args/options.rs`; `InputKind::bytes(name, data)`
+  could take `impl Into<PathBuf>` at the same time.
+- **`src/symbols/resolve.rs` still reads `QLD_TIMING`** and prints its own
+  laps to standard error (`Steps::new`, `Steps::print`). It is the last
+  place the library reads the environment or prints. `resolve_symbols`
+  takes no options: the fix is a provided `RoundHook::timing() ->
+  Option<&TextOutput>` that `Steps` uses, implemented by the hooks in
+  `src/elf/lto.rs` and `src/coff/link.rs` from `LinkOptions::timing`.
+- **`Error`'s struct variants** (`Malformed`, `Io`, `Reported`) are
+  exhaustive. `#[non_exhaustive]` on them would let a source span or a
+  count of warnings be added later, but stops callers from building them
+  (`examples/link_argv.rs` returns `Error::Reported { errors }`) and from
+  matching without `..` (`tests/api.rs`, `tests/plugin.rs`,
+  `examples/custom_sink.rs`). It would need constructors
+  (`Error::reported(n)`) first.
+- **`ScriptError`** is re-exported at the root as stable, but is an
+  exhaustive struct with five public fields in `src/script/error.rs`.
+  `#[non_exhaustive]` there is safe today (nothing outside the crate
+  builds one with a literal; `ScriptError::new` exists).
+- **Types of hidden modules in the documented option model:**
+  `DarwinArgs::archs` is a `Vec<macho::read::Arch>`, and
+  `PlatformVersion::{min, sdk}`, `DarwinArgs::{current_version,
+  compatibility_version}` are `macho::read::commands::PackedVersion`.
+  Either the two types are re-exported from `args::darwin` and reviewed as
+  stable, or the fields change type. `PlatformVersion` was left exhaustive
+  because it has no constructor and mirrors the three operands of
+  `-platform_version`.
+- **`InputAttrs::format` is honoured only for `InputKind::File`**: a
+  `-b binary` input passed as `InputKind::Bytes` is identified by its
+  contents, and an in-memory linker script with `SECTIONS` passed as
+  `Bytes` is refused (`-T` through an `InputProvider` works). Behaviour,
+  in `src/elf`.
+- **Kept exhaustive on purpose:** `Severity`, `Endianness`, `PointerWidth`
+  (the review's decision). `FileReader` has no `Send + Sync` bound, which
+  cannot be added later; the parsers do not need one.
+- **Still public only for the tests:** the hidden modules and items above
+  can become `pub(crate)` as the tests stop reaching them (`elf::link`,
+  `coff::link_with`, `macho::link_to_bytes`, `args::table`).
 
 ## Semver policy to adopt at 1.0
 

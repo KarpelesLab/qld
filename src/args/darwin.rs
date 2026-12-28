@@ -68,7 +68,6 @@ pub enum UuidMode {
 
 /// `-platform_version <platform> <min> <sdk>`, or the older
 /// `-macos_version_min` family.
-#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlatformVersion {
     /// `PLATFORM_*` (`1` for macOS).

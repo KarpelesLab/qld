@@ -1,17 +1,31 @@
 # Library API
 
 The `qld` crate exposes the linker as a library for build tools, compilers,
-JIT/AOT pipelines, test harnesses and packagers. The API will be unstable
-until 1.0 (M9). This document records the intended shape so that internal
-design choices don't close it off.
+JIT/AOT pipelines, test harnesses and packagers. The API can still change
+between minor versions until 1.0. This document records its shape; the
+rustdoc (`cargo doc --no-deps`) is the reference, and its examples run as
+doctests.
 
-**Status (W41):**
+**Status:**
 - **Documented surface:** the crate root, `args`, `diag`, `error` and
   `target`. Every other module is `#[doc(hidden)]`: it is public for qld's own
-  tests and tools, and is not covered by semantic versioning.
+  tests and tools, and is not covered by semantic versioning. So are the
+  parts of `args` only the `qld` binary and the tests use (`args::table`,
+  `args::emulation`, the ld64 option table, the response-file tokenizer,
+  `LinkOptions::fork` and the output-complete hook).
 - **One way to build options:** `LinkOptions::default()` is
-  `LinkOptions::new()`. `LinkOptions`, `InputSpec` and `InputAttrs` are
-  `#[non_exhaustive]`.
+  `LinkOptions::new()`.
+- **Room to grow:** every struct and enum that will gain fields or variants
+  is `#[non_exhaustive]`: `LinkOptions`, `InputSpec`, `InputAttrs`,
+  `PeArgs`, `DarwinArgs`, `Diagnostic`, `Location`, `SourceLocation`,
+  `Target`, `Error`, `ParseOutcome` and the option enums. They are built
+  with a constructor (`LinkOptions::new`, `Diagnostic::error`,
+  `Location::file`, `Target::new`, …) and field assignment or builder
+  methods, never with a struct literal, and a `match` on such an enum has
+  a wildcard arm. `Severity`, `Endianness` and `PointerWidth` are closed
+  sets.
+- **Sinks are one method:** `DiagnosticSink::emit`. `error_count` and
+  `flush` have bodies.
 - **Typed options:** ICF mode, orphan handling, section sorting, debug
   compression, start-stop visibility and `--oformat` are enums, not strings.
 - **Hermetic by default:** a `LinkOptions::new()` link prints nothing and
@@ -39,7 +53,11 @@ design choices don't close it off.
 - **Examples:** `examples/` has `link_argv`, `in_memory`, `custom_sink`,
   `rayon_pool`, `cancel` and `link_map`.
 - **Review:** [tests/projects/api-review.md](../tests/projects/api-review.md)
-  lists every public item, the 1.0 blockers and the semver policy.
+  lists every public item, the semver policy, and the decisions still open
+  before 1.0 (among them: parse warnings are still a `LinkOptions` field,
+  and symbol resolution still reads `QLD_TIMING` on its own).
+- **Pinned by tests:** `tests/api.rs` checks that the public types stay
+  `Send + Sync`, `Clone` and `Debug`, and exercises every constructor.
 
 ## Requirements
 
@@ -58,11 +76,11 @@ design choices don't close it off.
 
 ## Sketch
 
-The types below exist today in `src/args/options.rs` and `src/diag.rs`; the
-parts marked *planned* do not.
+The types below are in `src/args/options.rs`, `src/diag.rs` and
+`src/input/source.rs`; the part marked *planned* does not exist.
 
 ```rust
-use qld::args::{InputAttrs, InputKind, LinkOptions, OutputKind};
+use qld::{InputAttrs, InputKind, LinkOptions, OutputKind};
 use qld::diag::Collect;
 
 // Parse a GNU-style command line, exactly as the `qld` binary does.
@@ -79,13 +97,19 @@ options.search_paths.push("/usr/lib64".into());
 options.gc_sections = true;
 options.push_input(InputKind::File("crt1.o".into()), InputAttrs::default());
 options.push_input(
-    InputKind::Bytes { name: "hello.o".into(), data: object_bytes }, // in-memory input
+    InputKind::bytes("hello.o", object_bytes), // in-memory input
     InputAttrs::default(),
 );
 options.push_input(InputKind::Library("c".into()), InputAttrs::default());
 
 let diagnostics = Collect::new();
-qld::link(&options, &diagnostics)?;
+qld::link(&options, &diagnostics)?;          // writes `hello`
+let image = qld::link_to_memory(&options, &diagnostics)?; // or returns it
+
+// Fatal errors are returned; everything else is in the sink.
+for diagnostic in diagnostics.take_sorted() {
+    eprint!("{}", diagnostic.render("my-tool", false));
+}
 ```
 
 ### Main types
@@ -93,15 +117,17 @@ qld::link(&options, &diagnostics)?;
 | Type | Role |
 | --- | --- |
 | `LinkOptions` | All link options. Plain data, no I/O; built by hand or by an argv front end |
-| `Target` | Format + architecture + endianness + pointer width + OS |
-| `InputKind` | `File`, `Library`, `LibraryExact`, `Script`, or `Bytes` (`Arc<[u8]>`) for in-memory inputs |
-| `InputAttrs` | Positional state per input: whole-archive, as-needed, static-only, in-group |
-| `DiagnosticSink` | Trait receiving `Diagnostic { severity, message, locations, notes, order }`; `Collect` and `Stderr` implement it |
+| `ParseOutcome` | What a command line asked for: a link, help, the version, or text to print and then perhaps a link |
+| `Target` | Format + architecture + endianness + pointer width + OS; `Target::new` or a constant |
+| `InputKind` | `File`, `Library`, `LibraryExact`, `Framework`, `Script`, `JustSymbols`, or `Bytes` (`Arc<[u8]>`) for in-memory inputs |
+| `InputAttrs` | Positional state per input: whole-archive, as-needed, static-only, in-group, `-b` format, Mach-O load mode |
+| `MemoryFiles`, `InputProvider` | Files served by path from memory, ahead of the disk |
+| `OutputBuffer` | Receives the output image instead of the output file |
+| `CancelToken` | Stops a link from another thread |
+| `TextOutput` | Receives the link map and stage timings, which are otherwise dropped |
+| `DiagnosticSink` | Trait receiving each `Diagnostic` (severity, message, `Location`s, details, notes, order); `Collect` and `Stderr` implement it |
 | `Error` | Non-exhaustive enum. Fatal errors only; warnings go to the sink |
-| `LinkReport` *(planned)* | Output bytes when writing to memory, per-stage timing, statistics, map data |
-
-*Planned:* an in-memory `Output`, a cancellation token, and a builder API that
-does not require setting public fields directly.
+| `LinkReport` *(planned)* | Per-stage timing, statistics and map data as values rather than text |
 
 ### Extension points (post-1.0 candidates)
 

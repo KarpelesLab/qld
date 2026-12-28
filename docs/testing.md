@@ -203,6 +203,9 @@ default), new and empty on every call. Two tests passing the same name, in
 one process or in two (`cargo nextest`, two runs sharing a target
 directory), never share or delete each other's files, and a test that asks
 twice gets two directories.
+The per-process tool probes and `gcc -B` shim directories of the
+architecture suites (`i386`, `x32`, `s390x`) come from it too, as do the
+directories of `hints.rs`, `input.rs`, `elf_read.rs` and `macho_read.rs`.
 
 Nothing is removed when a test ends, so a failed test's files stay there to
 be inspected; `ls -t target/tmp/<suite>` lists the newest first. The first

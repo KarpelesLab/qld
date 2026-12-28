@@ -665,11 +665,6 @@ the output needs an Amiga emulator and the user asked not to use one.
 
 ## Integration follow-ups
 
-- **Scratch directories (W57 leftovers):** the per-process probe and shim
-  directories (`i386-ld`, `x32-ld`, `*-probe`) and `hints.rs`/`input.rs`
-  still use fixed names; only two concurrent runs of one test binary could
-  collide there.
-
 - **W56 (incompatible libraries):** done in W60. PE/COFF only changed its
   message names.
 

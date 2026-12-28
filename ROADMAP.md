@@ -105,14 +105,14 @@ for every benchmark.
 - The Linux release binaries are fullrust builds (static, no libc). Open:
   confirm the `fullrust` CI job and that the release binaries are linked by
   qld itself (the second build in `release.yml`).
-- Test-harness scratch directories: the per-process probe and shim
-  directories still use fixed names.
 
 ## M9: Library API stabilization and 1.0
 
-- The smaller items at the end of
-  [api-review.md](tests/projects/api-review.md).
-- Complete rustdoc with examples.
+- The decisions listed under "Open decisions" in
+  [api-review.md](tests/projects/api-review.md): parse warnings as a parse
+  result rather than a `LinkOptions` field, `InputKind::Bytes::name` as a
+  path, symbol resolution reading `QLD_TIMING` on its own, and the types of
+  hidden modules in the Darwin options.
 - **Exit criteria:** every milestone's exit criteria still pass, and the API
   has had no breaking changes for one release cycle.
 
