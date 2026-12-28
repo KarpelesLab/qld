@@ -57,6 +57,8 @@ mod search_paths;
 mod suite;
 #[path = "macho_link/undefined.rs"]
 mod undefined;
+#[path = "macho_link/verbose.rs"]
+mod verbose;
 #[path = "macho_link/weak_binding.rs"]
 mod weak_binding;
 

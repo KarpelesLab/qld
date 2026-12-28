@@ -1005,6 +1005,10 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   `N_BNSYM`/`N_ENSYM`, `N_GSYM` with the address) and come in symbol-table
   order. ld64.lld ignores the STABS of its inputs, so it loses the debug
   map of a `-r` output.
+- `-v` with inputs prints the version line, `Library search paths:` and
+  `Framework search paths:` (the directories that exist) on standard error
+  and then links, as ld64 and ld64.lld do. `-v` alone prints the version
+  line on standard output and exits (ld64 writes it to standard error).
 - `-init` is an error unless `-dylib`, as in ld64 (ld64.lld ignores it).
 - `-force_flat_namespace` (executables only) and `-alias_list` are
   supported.

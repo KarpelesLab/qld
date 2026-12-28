@@ -35,7 +35,7 @@ use std::path::PathBuf;
 
 use crate::args::InputKind;
 use crate::args::darwin::PlatformVersion;
-use crate::diag::{Diagnostic, DiagnosticSink};
+use crate::diag::DiagnosticSink;
 use crate::error::{Error, Result};
 use crate::input::FileTable;
 use crate::macho::read::consts::{
@@ -98,6 +98,24 @@ pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<(
     Ok(())
 }
 
+/// `-v` with a link: the version line, then the library and framework
+/// search directories that exist, on standard error, as ld64 and ld64.lld
+/// print them.
+fn print_version(options: &LinkOptions) {
+    use std::fmt::Write as _;
+    let search = super::inputs::SearchPaths::new(options);
+    let mut text = crate::version_line();
+    text.push_str("\nLibrary search paths:\n");
+    for directory in search.libraries.iter().filter(|d| d.is_dir()) {
+        let _ = writeln!(text, "\t{}", directory.display());
+    }
+    text.push_str("Framework search paths:\n");
+    for directory in search.frameworks.iter().filter(|d| d.is_dir()) {
+        let _ = writeln!(text, "\t{}", directory.display());
+    }
+    crate::args::TextOutput::stderr().write(&text);
+}
+
 /// Links and returns the output bytes instead of writing a file: a thin
 /// Mach-O image for one architecture, or a universal binary for several.
 ///
@@ -106,10 +124,7 @@ pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<(
 /// As for [`link`].
 pub fn link_to_bytes(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<Vec<u8>> {
     if options.darwin.print_version {
-        diagnostics.emit(Diagnostic::new(
-            crate::diag::Severity::Note,
-            crate::version_line(),
-        ));
+        print_version(options);
     }
     let archs = match options.darwin.archs.as_slice() {
         [] => vec![infer_arch(options)?],

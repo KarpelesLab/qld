@@ -189,7 +189,8 @@ pub struct DarwinArgs {
     pub lto: DarwinLto,
     /// `-bundle_loader`: the executable a bundle is loaded into.
     pub bundle_loader: Option<PathBuf>,
-    /// `-v` given together with a link: print the version first.
+    /// `-v` given together with a link: the link first prints the version
+    /// and the search directories on standard error, as ld64 does.
     pub print_version: bool,
     /// `-keep_private_externs`: with `-r`, private externs stay private
     /// externs instead of becoming local symbols.
