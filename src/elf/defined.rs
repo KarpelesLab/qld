@@ -500,6 +500,26 @@ pub fn linker_shndx<F: crate::elf::read::ElfFormat>(
             let first = layout.sections.iter().position(|s| s.is_alloc())?;
             u32::try_from(first).ok()?
         }
+        // `__init_array_end` and the like are assigned inside their output
+        // section in GNU ld's scripts, so they belong to it even when the
+        // next section starts at the same address.
+        Value::SectionStart(name) | Value::SectionEnd(name) => {
+            let holder = layout
+                .sections
+                .iter()
+                .position(|s| s.name == name.as_bytes())?;
+            u32::try_from(holder).ok()?
+        }
+        // `__rela_iplt_start`/`__rela_iplt_end` bound the `IRELATIVE`
+        // relocations, and belong to the section that holds them.
+        Value::RelaIpltStart | Value::RelaIpltEnd => {
+            let member = super::layout::Member::Synthetic(super::rules::Synthetic::RelaPlt);
+            let holder = layout
+                .sections
+                .iter()
+                .position(|s| s.members.iter().any(|p| p.member == member))?;
+            u32::try_from(holder).ok()?
+        }
         _ => return None,
     };
     u16::try_from(position.checked_add(1)?)
