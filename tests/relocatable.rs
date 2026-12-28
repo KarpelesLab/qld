@@ -1185,3 +1185,105 @@ fn relocatable_output_compresses_debug_sections() {
         run_ok(&dir, &suite.ld, &["-e", "main", "-o", "out", &ours]);
     }
 }
+
+/// `.eh_frame` in `-r`: the input sections are kept record for record —
+/// CIEs are not merged — except that the FDE of a function that is not in
+/// the output (the discarded copy of an inline function here) is removed
+/// with its relocations, as is a CIE left without FDEs, and the CIE
+/// pointers of the FDEs after them are shortened. The section's bytes are GNU ld's on x86-64 and on i386
+/// (`SHT_REL`), and exceptions still unwind through the combined object.
+#[test]
+fn relocatable_output_drops_the_fdes_of_discarded_functions() {
+    let Some(suite) = gnu_suite() else { return };
+    let Some(cxx) = tools().cxx.clone() else {
+        skip("no C++ compiler");
+        return;
+    };
+    let one = "inline int inl(int v) { return v * 2 + 1; }\n\
+               int f1(int x) { return inl(x) + 1; }\n\
+               int thrower(int x) { if (x) throw x; return 0; }\n";
+    let two = "inline int inl(int v) { return v * 2 + 1; }\n\
+               int f1(int); int thrower(int);\n\
+               int main() {\n\
+                 try { thrower(f1(3)); } catch (int v) { return v + inl(4) == 17 ? 0 : 1; }\n\
+                 return 2;\n\
+               }\n";
+    for (name, flags, emulation) in [
+        ("host", &[][..], "elf_x86_64"),
+        ("i386", &["-m32"][..], "elf_i386"),
+    ] {
+        let dir = scratch(&format!("eh-frame-{name}"));
+        fs::write(dir.join("e1.cc"), one).unwrap();
+        fs::write(dir.join("e2.cc"), two).unwrap();
+        let build = |source: &str, object: &str| {
+            let mut args = flags.to_vec();
+            args.extend(["-O0", "-c", "-o", object, source]);
+            run(&dir, &cxx, &args).status.success()
+        };
+        if !build("e1.cc", "e1.o") || !build("e2.cc", "e2.o") {
+            skip(format!("the C++ compiler cannot build {name} objects"));
+            continue;
+        }
+        let combine = ["-m", emulation, "-r", "e1.o", "e2.o", "-o"];
+        if !run(&dir, &suite.ld, &[&combine[..], &["g.o"]].concat())
+            .status
+            .success()
+        {
+            skip(format!("GNU ld has no {emulation} emulation"));
+            continue;
+        }
+        qld(&dir, &[&combine[..], &["q.o"]].concat());
+        let frames = |path: &str| {
+            let records = readelf(&dir, &suite, &["--debug-dump=frames"], path)
+                .lines()
+                .filter(|l| l.contains(" CIE") || l.contains(" FDE "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            (records, readelf(&dir, &suite, &["-x", ".eh_frame"], path))
+        };
+        let (records, bytes) = frames("q.o");
+        let (gnu_records, gnu_bytes) = frames("g.o");
+        assert_eq!(records, gnu_records, "{name}");
+        assert_eq!(
+            bytes.replace("q.o", "g.o"),
+            gnu_bytes,
+            "{name}: .eh_frame differs from GNU ld's"
+        );
+        // The second copy of `inl` lost its FDE (and, where the compiler
+        // gave it one of its own, the CIE only it used).
+        let inputs: usize = ["e1.o", "e2.o"]
+            .iter()
+            .map(|o| frames(o).0.iter().filter(|l| l.contains(" FDE ")).count())
+            .sum();
+        let kept = records.iter().filter(|l| l.contains(" FDE ")).count();
+        assert!(kept < inputs, "{name}: no FDE was removed");
+        // The relocations are GNU ld's too, which leaves an `R_*_NONE`
+        // behind for each one it removes.
+        let relocs = |path: &str| {
+            contents_and_relocs(&dir, &suite.readelf, path, &[])
+                .split("== ")
+                .find(|table| {
+                    table.starts_with(".rel.eh_frame") || table.starts_with(".rela.eh_frame")
+                })
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| !l.contains("_NONE"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(relocs("q.o"), relocs("g.o"), "{name}");
+
+        let mut link = flags.to_vec();
+        link.extend(["-o", "out", "q.o"]);
+        if !run(&dir, &cxx, &link).status.success() {
+            skip(format!("cannot link {name} C++ programs"));
+            continue;
+        }
+        let output = run(&dir, &dir.join("out"), &[]);
+        if output.status.code().is_none() {
+            skip(format!("cannot run {name} programs"));
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(0), "{name}: unwinding failed");
+    }
+}

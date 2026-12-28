@@ -77,7 +77,7 @@ use crate::elf::read::{
     ElfFormat, Endian, RawRecord, RawSymbol, Relocation, Relocations, SectionHeader, SectionIndex,
 };
 use crate::error::{Error, Result};
-use crate::ids::SymbolId;
+use crate::ids::{SectionId, SymbolId};
 use crate::output::{ChunkRange, FileMode, OutputFile, OutputOptions};
 use crate::symbols::{DefinitionKind, SymbolFlags, SymbolName};
 
@@ -515,6 +515,8 @@ struct Plan<'a> {
     reloc_size: u64,
     /// The architecture, for `SHT_REL` in-place addends.
     arch_for_addends: Option<crate::elf::arch::Arch>,
+    /// The `.eh_frame` sections that lose records, by section ID.
+    eh_edits: Vec<EhEdit>,
 }
 
 impl<'a> Plan<'a> {
@@ -530,6 +532,7 @@ impl<'a> Plan<'a> {
             kept: &self.kept,
             script_outs: &self.script_outs,
             use_rel: self.use_rel,
+            eh_edits: &self.eh_edits,
         }
     }
 }
@@ -543,12 +546,17 @@ struct MergedAttributes {
 }
 
 /// The bytes input section `section` (`id`) contributes: its size, except
-/// for build attributes, merged into the first section.
+/// for build attributes, merged into the first section, and for an
+/// `.eh_frame` section that loses records.
 fn member_size(
     attributes: Option<&MergedAttributes>,
+    eh_edits: &[EhEdit],
     id: Option<crate::ids::SectionId>,
     section: &crate::elf::object::InputSection<'_>,
 ) -> u64 {
+    if let Some(edit) = eh_edit(eh_edits, id) {
+        return section.header.sh_size.saturating_sub(edit.total());
+    }
     match attributes {
         Some(merged) if section.header.sh_type == merged.sh_type => {
             if id == Some(merged.first) {
@@ -653,6 +661,204 @@ fn adjust_in_place(arch: crate::elf::arch::Arch, rel: &Relocation, delta: i64, d
         },
         _ => {}
     }
+}
+
+/// The records an input `.eh_frame` section loses in relocatable output.
+///
+/// As GNU ld does, the FDE of a function that is not in the output — a
+/// discarded COMDAT copy, a garbage-collected section — is removed, so
+/// that a later link does not find a record without a function, and so is
+/// a CIE that no remaining FDE of the section uses. Duplicate CIEs are
+/// not merged.
+#[derive(Debug)]
+struct EhEdit {
+    /// The section.
+    section: SectionId,
+    /// The removed ranges of the input section, ascending: start, end, and
+    /// the bytes removed up to and including the range.
+    removed: Vec<(u64, u64, u64)>,
+    /// The CIE pointers of FDEs that moved closer to their CIE: offset in
+    /// the output member, new value, and whether the field is 8 bytes wide
+    /// (64-bit DWARF).
+    fixups: Vec<(u64, u64, bool)>,
+}
+
+impl EhEdit {
+    /// The bytes removed.
+    fn total(&self) -> u64 {
+        self.removed.last().map_or(0, |r| r.2)
+    }
+
+    /// Where `offset` of the input section lands in the output member, or
+    /// `None` inside a removed record.
+    fn map(&self, offset: u64) -> Option<u64> {
+        let after = self.removed.partition_point(|r| r.0 <= offset);
+        let Some(before) = after.checked_sub(1).and_then(|i| self.removed.get(i)) else {
+            return Some(offset);
+        };
+        (offset >= before.1).then(|| offset.saturating_sub(before.2))
+    }
+
+    /// As [`map`](Self::map), with the start of the removed record for an
+    /// offset inside one (symbol values).
+    fn map_value(&self, offset: u64) -> u64 {
+        let after = self.removed.partition_point(|r| r.0 <= offset);
+        match after.checked_sub(1).and_then(|i| self.removed.get(i)) {
+            Some(before) if offset >= before.1 => offset.saturating_sub(before.2),
+            Some(before) => before.1.saturating_sub(before.2),
+            None => offset,
+        }
+    }
+}
+
+/// The edit of section `id`, if it has one.
+fn eh_edit(edits: &[EhEdit], id: Option<SectionId>) -> Option<&EhEdit> {
+    if edits.is_empty() {
+        return None;
+    }
+    let id = id?;
+    let at = edits.binary_search_by_key(&id, |e| e.section).ok()?;
+    edits.get(at)
+}
+
+/// Finds the FDEs to remove from the `.eh_frame` sections in the output.
+///
+/// A section is left alone when it cannot be split into records (it is
+/// then copied as it is, as GNU ld copies it after a warning), when a
+/// removed record's size is not a multiple of the output section's
+/// alignment (the members after it could not simply move up), and in a
+/// linker script output with data commands or symbols inside it, whose
+/// offsets the script fixed.
+fn plan_eh_edits<F: ElfFormat>(
+    input: &RelocatableInput<'_, '_, F>,
+    assign: &[u32],
+    outs: &[OutSection<'_>],
+) -> Vec<EhEdit> {
+    let refs = &input.refs;
+    let Ok(frames) = super::ehframe::split(refs.files, refs.sections) else {
+        return Vec::new();
+    };
+    let in_output = |file: usize, section: u32| {
+        refs.sections
+            .id(file, section)
+            .is_some_and(|id| slot(assign, id.index()) != NONE)
+    };
+    let mut edits: Vec<EhEdit> = frames
+        .sections
+        .par_iter()
+        .filter_map(|eh| {
+            let out = outs.get(slot(assign, eh.id.index()) as usize)?;
+            if out.kind != OutKind::Content {
+                return None;
+            }
+            if let Some(index) = out.script {
+                let script = input.script?;
+                let output = script.outputs.get(index as usize)?;
+                let pinned = script.symbols.iter().any(|d| {
+                    matches!(d.value, ScriptValue::Output(o, offset) if o == index && offset != 0)
+                });
+                if pinned || !output.data.is_empty() {
+                    return None;
+                }
+            }
+            let object = refs.files.get(eh.file)?.object.as_ref()?;
+            // Whether the function an FDE describes is not in the output.
+            let dead = |record: &super::ehframe::Record| {
+                let Some(rel) = record.pc_begin.and_then(|i| eh.reloc(i as usize)) else {
+                    return false;
+                };
+                let index = rel.symbol as usize;
+                if index == 0 {
+                    return false;
+                }
+                if index >= object.first_global {
+                    // GNU ld's `bfd_elf_reloc_symbol_deleted_p`: a global
+                    // symbol another file defines is not this function.
+                    return match refs
+                        .global_id(eh.file, index)
+                        .map(|id| refs.global_target(id, false).def)
+                    {
+                        Some(Def::Section { file, section, .. }) => {
+                            file != eh.file || !in_output(file, section)
+                        }
+                        _ => false,
+                    };
+                }
+                let symbols = object.elf.symbols();
+                let Some(raw) = symbols.get_raw(index) else {
+                    return false;
+                };
+                match symbols.section(index, &raw) {
+                    Ok(SectionIndex::Section(section)) => !in_output(eh.file, section),
+                    _ => false,
+                }
+            };
+            // A CIE stays while an FDE that stays uses it. A record with
+            // no CIE that is longer than its length field is a CIE; the
+            // zero terminator is not.
+            let mut used = vec![false; eh.records.len()];
+            let gone: Vec<bool> = eh
+                .records
+                .iter()
+                .map(|record| record.cie.is_some() && dead(record))
+                .collect();
+            for (record, gone) in eh.records.iter().zip(&gone) {
+                if !gone && let Some(slot) = record.cie.and_then(|c| used.get_mut(c as usize)) {
+                    *slot = true;
+                }
+            }
+            let mut removed: Vec<(u64, u64, u64)> = Vec::new();
+            for (position, record) in eh.records.iter().enumerate() {
+                let unused_cie = record.cie.is_none() && record.size > 4 && !slot(&used, position);
+                if !slot(&gone, position) && !unused_cie {
+                    continue;
+                }
+                let size = u64::from(record.size);
+                if size.checked_rem(out.align.max(1)) != Some(0) {
+                    return None;
+                }
+                let start = u64::from(record.offset);
+                removed.push((start, start.saturating_add(size), 0));
+            }
+            if removed.is_empty() {
+                return None;
+            }
+            removed.sort_unstable();
+            let mut total = 0u64;
+            for range in &mut removed {
+                total = total.saturating_add(range.1.saturating_sub(range.0));
+                range.2 = total;
+            }
+            let mut edit = EhEdit {
+                section: eh.id,
+                removed,
+                fixups: Vec::new(),
+            };
+            for record in &eh.records {
+                let Some(cie) = record.cie.and_then(|c| eh.records.get(c as usize)) else {
+                    continue;
+                };
+                let start = u64::from(record.offset);
+                let wide = usize::try_from(record.offset)
+                    .ok()
+                    .and_then(|at| eh.data.get(at..at.checked_add(4)?))
+                    == Some(&[0xff; 4]);
+                let field = start.saturating_add(if wide { 12 } else { 4 });
+                let cie_start = u64::from(cie.offset);
+                let (Some(new_field), Some(new_cie)) = (edit.map(field), edit.map(cie_start))
+                else {
+                    continue;
+                };
+                let new = new_field.wrapping_sub(new_cie);
+                if new != field.wrapping_sub(cie_start) {
+                    edit.fixups.push((new_field, new, wide));
+                }
+            }
+            Some(edit)
+        })
+        .collect();
+    edits.sort_by_key(|e| e.section);
+    edits
 }
 
 fn align_to(value: u64, align: u64) -> Result<u64> {
@@ -1096,6 +1302,9 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         commons_place = Some(out_index);
     }
 
+    // `.eh_frame` records of sections that are not in the output go.
+    let eh_edits = plan_eh_edits(input, &assign, &outs);
+
     // Member offsets and section sizes.
     // Sections with SHF_LINK_ORDER go last, ordered by where the sections
     // they link to ended up (GNU ld's `elf_fixup_link_order`).
@@ -1164,6 +1373,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         let synthesize_align =
             arch == crate::elf::arch::Arch::LoongArch64 && out.flags & SHF_EXECINSTR != 0;
         let mut relaxable_seen = false;
+        let mut shift = 0u64;
         for member in &mut out.members {
             let Some(object) = files
                 .get(member.file as usize)
@@ -1192,7 +1402,8 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             }
             member.align_pad = pad;
             let offset = if keep_offsets {
-                member.offset
+                // What earlier `.eh_frame` members lost moves this one up.
+                member.offset.saturating_sub(shift)
             } else if pad != 0 {
                 add(size, pad)?
             } else {
@@ -1200,7 +1411,13 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             };
             member.offset = offset;
             let id = sections.id(member.file as usize, member.section);
-            size = add(offset, member_size(attributes.as_ref(), id, section))?;
+            size = add(
+                offset,
+                member_size(attributes.as_ref(), &eh_edits, id, section),
+            )?;
+            if keep_offsets && let Some(edit) = eh_edit(&eh_edits, id) {
+                shift = add(shift, edit.total())?;
+            }
             if let Some(id) = sections.id(member.file as usize, member.section)
                 && let Some(slot) = offsets.get_mut(id.index())
             {
@@ -1215,7 +1432,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             size = add(offset, commons.size)?;
         }
         out.size = if keep_offsets {
-            out.size.max(size)
+            out.size.saturating_sub(shift).max(size)
         } else {
             size
         };
@@ -1236,6 +1453,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         kept: &kept,
         script_outs: &script_outs,
         use_rel,
+        eh_edits: &eh_edits,
     };
     let scanned: Vec<Result<ScanOutput>> = files
         .par_iter()
@@ -1513,6 +1731,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         use_rel,
         reloc_size,
         arch_for_addends: use_rel.then_some(arch),
+        eh_edits,
     })
 }
 
@@ -1553,6 +1772,8 @@ struct Context<'c, 'r, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::El
     script_outs: &'c [u32],
     /// Whether the output relocation sections are `SHT_REL`.
     use_rel: bool,
+    /// The `.eh_frame` sections that lose records, by section ID.
+    eh_edits: &'c [EhEdit],
 }
 
 impl<F: crate::elf::read::ElfFormat> Context<'_, '_, '_, F> {
@@ -1561,6 +1782,15 @@ impl<F: crate::elf::read::ElfFormat> Context<'_, '_, '_, F> {
         let id = self.refs.sections.id(file, section)?;
         let out = slot(self.assign, id.index());
         (out != NONE).then(|| (out, slot(self.offsets, id.index())))
+    }
+
+    /// Where offset `value` of an input section is in its output member:
+    /// the same offset, except in an `.eh_frame` section that lost records.
+    fn moved(&self, file: usize, section: u32, value: u64) -> u64 {
+        match eh_edit(self.eh_edits, self.refs.sections.id(file, section)) {
+            Some(edit) => edit.map_value(value),
+            None => value,
+        }
     }
 
     /// For a section of a discarded COMDAT group copy, the placement of the
@@ -1742,8 +1972,16 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
         let Some(relas) = relocations_of(object, section, context.use_rel)? else {
             continue;
         };
+        let edit = eh_edit(
+            context.eh_edits,
+            context.refs.sections.id(file_index, index),
+        );
         let mut count = 0u64;
         for rel in (0..relas.len()).filter_map(|i| relas.get(i)) {
+            // The relocations of a removed `.eh_frame` record go with it.
+            if edit.is_some_and(|e| e.map(rel.offset).is_none()) {
+                continue;
+            }
             match rewrite(context, file_index, object, &rel, section)? {
                 Rewritten::Drop => {}
                 Rewritten::Keep { symbol, .. } => {
@@ -1785,7 +2023,8 @@ fn local_place<F: crate::elf::read::ElfFormat>(
     match object.elf.symbols().section(index, raw).ok()? {
         SectionIndex::Section(section) => {
             if let Some((out, offset)) = context.placed(file_index, section) {
-                return Some((Place::Out(out), raw.st_value.wrapping_add(offset)));
+                let value = context.moved(file_index, section, raw.st_value);
+                return Some((Place::Out(out), value.wrapping_add(offset)));
             }
             let at = plan
                 .groups
@@ -1998,6 +2237,7 @@ fn plan_globals<F: crate::elf::read::ElfFormat>(
                             value,
                         } => {
                             let (out, offset) = context.placed(file, section)?;
+                            let value = context.moved(file, section, value);
                             Some(defined(Place::Out(out), value.wrapping_add(offset)))
                         }
                         Def::Absolute(value) => Some(defined(Place::Absolute, value)),
@@ -2220,7 +2460,7 @@ fn write_file<'a, F: crate::elf::read::ElfFormat>(
                             .and_then(|o| o.section(member.section));
                         let id = input.refs.sections.id(member.file as usize, member.section);
                         let size = section.map_or(0, |section| {
-                            member_size(plan.attributes.as_ref(), id, section)
+                            member_size(plan.attributes.as_ref(), &plan.eh_edits, id, section)
                         });
                         if let Some(section) = section
                             && !section.is_nobits()
@@ -2468,6 +2708,55 @@ fn write_member<'a, F: ElfFormat>(
         } else {
             &[]
         };
+    }
+    let id = context
+        .refs
+        .sections
+        .id(member.file as usize, member.section);
+    if let Some(edit) = eh_edit(context.eh_edits, id) {
+        // An `.eh_frame` section that loses records: the in-place addends
+        // are moved in a copy of the whole section, which is then written
+        // without the removed records, and the CIE pointers that span one
+        // are shortened.
+        let mut whole = data.to_vec();
+        if let Some(arch) = addend_arch {
+            adjust_member(context, member, object, section, &mut whole, arch)?;
+        }
+        let mut at = 0usize;
+        let mut from = 0usize;
+        let mut copy = |range: std::ops::Range<usize>| {
+            let Some(source) = whole.get(range) else {
+                return;
+            };
+            if let Some(dest) = at
+                .checked_add(source.len())
+                .and_then(|end| out.get_mut(at..end))
+            {
+                dest.copy_from_slice(source);
+            }
+            at = at.saturating_add(source.len());
+        };
+        for &(start, end, _) in &edit.removed {
+            let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+                break;
+            };
+            copy(from..start.min(whole.len()));
+            from = end.min(whole.len());
+        }
+        copy(from..whole.len());
+        for &(offset, value, wide) in &edit.fixups {
+            let Ok(at) = usize::try_from(offset) else {
+                continue;
+            };
+            if wide {
+                if let Some(dest) = out.get_mut(at..).and_then(|d| d.first_chunk_mut::<8>()) {
+                    *dest = F::Endian::put_u64(value);
+                }
+            } else if let Some(dest) = out.get_mut(at..).and_then(|d| d.first_chunk_mut::<4>()) {
+                *dest = F::Endian::put_u32(value as u32);
+            }
+        }
+        return Ok(());
     }
     let Some(dest) = out.get_mut(..data.len()) else {
         return Ok(());
@@ -2846,19 +3135,20 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
         }
         return Ok(());
     };
-    let context = Context {
-        refs,
-        assign: &plan.assign,
-        offsets: &plan.offsets,
-        kept: &plan.kept,
-        script_outs: &plan.script_outs,
-        use_rel: plan.use_rel,
-    };
+    let context = plan.context(refs);
     // GNU ld sorts each output relocation section by offset, keeping the
     // order of equal offsets (`elf_link_adjust_relocs`); members do not
     // overlap, so sorting each member's relocations is enough.
+    let edit = eh_edit(context.eh_edits, refs.sections.id(file, member.section));
     let mut sorted: Vec<Relocation> = Vec::with_capacity(relas.len());
     for rel in (0..relas.len()).filter_map(|i| relas.get(i)) {
+        let offset = match edit {
+            Some(edit) => match edit.map(rel.offset) {
+                Some(offset) => offset,
+                None => continue,
+            },
+            None => rel.offset,
+        };
         let Rewritten::Keep {
             symbol,
             r_type,
@@ -2878,7 +3168,7 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
             None => (0, R_NONE, 0),
         };
         sorted.push(Relocation {
-            offset: rel.offset.wrapping_add(member.offset),
+            offset: offset.wrapping_add(member.offset),
             symbol: index,
             r_type,
             // `SHT_REL` keeps the addend in the field the relocation
@@ -2989,14 +3279,7 @@ fn write_symtab<'a, F: crate::elf::read::ElfFormat>(
     plan: &Plan<'a>,
     out: &mut [u8],
 ) -> Result<()> {
-    let context = Context {
-        refs: &input.refs,
-        assign: &plan.assign,
-        offsets: &plan.offsets,
-        kept: &plan.kept,
-        script_outs: &plan.script_outs,
-        use_rel: plan.use_rel,
-    };
+    let context = plan.context(&input.refs);
     let width = <F::Sym as RawRecord>::SIZE;
     let (head, files, globals) = split_symbols(plan, out, width);
     let mut entries = head.chunks_mut(width);
@@ -3082,14 +3365,7 @@ fn write_shndx<'a, F: crate::elf::read::ElfFormat>(
     out: &mut [u8],
 ) {
     out.fill(0);
-    let context = Context {
-        refs: &input.refs,
-        assign: &plan.assign,
-        offsets: &plan.offsets,
-        kept: &plan.kept,
-        script_outs: &plan.script_outs,
-        use_rel: plan.use_rel,
-    };
+    let context = plan.context(&input.refs);
     let (head, files, globals) = split_symbols(plan, out, 4);
     for (out_section, entry) in plan
         .outs
