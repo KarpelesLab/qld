@@ -266,7 +266,7 @@ fn every_option_in_every_spelling() {
                         );
                         assert!(options.ignored.is_empty(), "{what}: {:?}", options.ignored);
                     }
-                    Ok(ParseOutcome::Help | ParseOutcome::Version) => {}
+                    Ok(ParseOutcome::Help | ParseOutcome::Version | ParseOutcome::Print(_)) => {}
                     Err(error) => panic!("{what}: {error}"),
                 },
                 Status::Ignored => {
@@ -839,6 +839,93 @@ fn help_and_version_stop_parsing() {
     assert!(parse(&["--bogus", "-v"]).is_err());
     // `-o -v` names an output file called "-v".
     assert_eq!(link(&["-o", "-v", "a.o"]).output, Some(PathBuf::from("-v")));
+}
+
+/// `--print-sysroot`, `--print-output-format` and `--verbose` give a
+/// [`ParseOutcome::Print`]: the text for the caller to print, and the link
+/// to run after it, if any. Expected texts are GNU ld 2.46's.
+#[test]
+fn print_requests() {
+    let request = |args: &[&str]| match parse(args) {
+        Ok(ParseOutcome::Print(request)) => request,
+        other => panic!("{args:?}: expected a print request, got {other:?}"),
+    };
+    let text = |args: &[&str]| String::from_utf8(request(args).text().unwrap()).unwrap();
+
+    // --print-sysroot stops at the option, like --version, and never links.
+    assert_eq!(text(&["--print-sysroot"]), "");
+    assert_eq!(text(&["--sysroot=/x", "--print-sysroot"]), "/x\n");
+    assert_eq!(text(&["--sysroot=/x", "-print-sysroot", "--bogus"]), "/x\n");
+    assert_eq!(
+        text(&["--print-sysroot", "a.o", "--sysroot=/a", "--sysroot=/b"]),
+        "/b\n"
+    );
+    assert!(
+        request(&["--sysroot=/x", "a.o", "--print-sysroot"])
+            .into_link()
+            .is_none()
+    );
+    assert!(parse(&["--bogus", "--print-sysroot"]).is_err());
+
+    // --print-output-format waits for the end of the command line, and
+    // links when there is something to link.
+    assert_eq!(text(&["--print-output-format"]), "elf64-x86-64\n");
+    assert_eq!(
+        text(&["--print-output-format", "-m", "elf_i386"]),
+        "elf32-i386\n"
+    );
+    assert_eq!(
+        text(&["-m", "aarch64linux", "-EB", "--print-output-format"]),
+        "elf64-bigaarch64\n"
+    );
+    assert_eq!(
+        text(&["--oformat", "binary", "--print-output-format"]),
+        "binary\n"
+    );
+    assert!(parse(&["--print-output-format", "--bogus"]).is_err());
+    assert!(request(&["--print-output-format"]).into_link().is_none());
+    let options = request(&["--print-output-format", "a.o", "-o", "out"])
+        .into_link()
+        .expect("a link");
+    assert_eq!(options.output, Some(PathBuf::from("out")));
+    assert_eq!(options.inputs.len(), 1);
+
+    // --verbose: the version, the emulations, the built-in script.
+    let verbose = text(&["--verbose"]);
+    let mut lines = verbose.lines();
+    assert_eq!(lines.next(), Some(qld::version_line().as_str()));
+    assert_eq!(lines.next(), Some("  Supported emulations:"));
+    assert_eq!(lines.next(), Some("   elf_x86_64"));
+    let rule = "=".repeat(50);
+    let script: Vec<&str> = verbose
+        .lines()
+        .skip_while(|line| *line != "using internal linker script:")
+        .collect();
+    assert_eq!(script.get(1), Some(&rule.as_str()), "{verbose}");
+    assert_eq!(script.last(), Some(&rule.as_str()), "{verbose}");
+    assert!(script.contains(&"SECTIONS"), "{verbose}");
+    assert!(request(&["--verbose"]).into_link().is_none());
+    let options = request(&["--verbose", "a.o"]).into_link().expect("a link");
+    assert!(options.verbose);
+    // Both: the script first, the format last.
+    assert!(
+        text(&["--print-output-format", "--verbose", "-m", "elf_i386"])
+            .ends_with(&format!("}}\n\n{rule}\nelf32-i386\n"))
+    );
+    // --version and --help still win.
+    assert!(matches!(
+        parse(&["--verbose", "--version"]),
+        Ok(ParseOutcome::Version)
+    ));
+    // PE and Mach-O layouts are not scripts.
+    let pe = text(&["--verbose", "-m", "i386pep"]);
+    assert!(pe.contains("Supported emulations") && !pe.contains("linker script"));
+    // The script follows the options.
+    assert!(text(&["--verbose", "-shared"]).contains("/* Script for -shared"));
+    assert!(text(&["--verbose", "-r"]).contains("/* Script for -r */"));
+
+    // Without --print-* and --verbose, nothing to link is an error.
+    assert_eq!(error(&["-o", "out"]), "no input files");
 }
 
 #[test]

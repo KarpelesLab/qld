@@ -1,10 +1,11 @@
-//! What `--print-output-format` and `--print-sysroot` print, as GNU ld
-//! prints it.
+//! What `--print-output-format`, `--print-sysroot` and `--verbose` print,
+//! as GNU ld prints it.
 //!
-//! The two options are still rejected by the parser: printing and exiting
-//! needs a [`ParseOutcome`](super::ParseOutcome) variant that the `qld`
-//! binary handles, and the binary is a frozen file. These functions are the
-//! text the binary will print once it does:
+//! The parser returns a [`PrintRequest`] in
+//! [`ParseOutcome::Print`](super::ParseOutcome::Print); the caller (the
+//! `qld` binary) writes [`PrintRequest::text`] to standard output and then
+//! links, or exits successfully when there is nothing to link. The library
+//! itself prints nothing.
 //!
 //! - `--print-sysroot` prints the sysroot and exits as soon as GNU ld
 //!   reads the option, whatever follows; the sysroot is the last
@@ -12,11 +13,218 @@
 //!   since GNU ld scans for it before parsing ([`sysroot_text`]).
 //! - `--print-output-format` prints the BFD name of the output format once
 //!   the command line is parsed, and then links if there are inputs, or
-//!   exits successfully if there are none ([`output_format_name`]).
+//!   exits successfully if there are none ([`output_format_name`],
+//!   [`PrintRequest::text`] for `OUTPUT_FORMAT` in a `-T` script).
+//! - `--verbose` prints the version, the emulations and the linker script
+//!   in use — the `-T` script, or the built-in layout of the selected
+//!   emulation written as a script
+//!   ([`crate::elf::default_script`]) — and then links if there are inputs.
 
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+use crate::script::{CommandKind, FsReader, Script, parse_script};
 use crate::target::{Architecture, BinaryFormat, Endianness, OperatingSystem, Target};
 
-use super::options::LinkOptions;
+use super::emulation;
+use super::options::{InputKind, LinkOptions, OutputFormat};
+
+/// The line GNU ld draws above and below the script `--verbose` prints.
+const RULE: &str = "==================================================";
+
+/// What a command line asked to be printed, and the link to run after it.
+///
+/// Returned in [`ParseOutcome::Print`](super::ParseOutcome::Print) for
+/// `--print-sysroot`, `--print-output-format` and `--verbose`.
+#[derive(Clone, Debug)]
+pub struct PrintRequest {
+    /// `--print-sysroot`: the text, which is all there is to print.
+    sysroot: Option<Vec<u8>>,
+    /// `--print-output-format`.
+    output_format: bool,
+    /// The parsed command line.
+    options: Box<LinkOptions>,
+    /// Whether the command line names files to link.
+    links: bool,
+}
+
+impl PrintRequest {
+    /// `--print-output-format` and/or `--verbose` (in `options`).
+    pub(crate) fn new(options: LinkOptions, output_format: bool, links: bool) -> Self {
+        Self {
+            sysroot: None,
+            output_format,
+            options: Box::new(options),
+            links,
+        }
+    }
+
+    /// `--print-sysroot`, which prints `text` and never links.
+    pub(crate) fn sysroot(text: Vec<u8>) -> Self {
+        Self {
+            sysroot: Some(text),
+            output_format: false,
+            options: Box::default(),
+            links: false,
+        }
+    }
+
+    /// The options of the link that follows the printing (those parsed so
+    /// far, for `--print-sysroot`).
+    #[must_use]
+    pub fn options(&self) -> &LinkOptions {
+        &self.options
+    }
+
+    /// The options, to change before [`text`](Self::text) reads `-T`
+    /// scripts through them (an
+    /// [`input_provider`](LinkOptions::input_provider), say).
+    pub fn options_mut(&mut self) -> &mut LinkOptions {
+        &mut self.options
+    }
+
+    /// The link to perform after printing, or `None` when the command line
+    /// only asked for information: `--print-sysroot`, or no input files.
+    #[must_use]
+    pub fn into_link(self) -> Option<Box<LinkOptions>> {
+        self.links.then_some(self.options)
+    }
+
+    /// The bytes to write to standard output.
+    ///
+    /// `--verbose` gives the version line, the emulations and the linker
+    /// script in use between two lines of `=`; `--print-output-format`
+    /// the output format's BFD name on a line; `--print-sysroot` the
+    /// sysroot on a line, or nothing when there is none.
+    ///
+    /// This reads the `-T` scripts of the command line (and
+    /// `--default-script`): the output format is the first
+    /// `OUTPUT_FORMAT` they give unless `--oformat` names one, and
+    /// `--verbose` shows the last script in place of the built-in one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for a script that does not exist, [`Error::Io`]
+    /// for one that cannot be read and [`Error::Script`] for one that
+    /// cannot be parsed, as the link would report them.
+    pub fn text(&self) -> Result<Vec<u8>> {
+        if let Some(sysroot) = &self.sysroot {
+            return Ok(sysroot.clone());
+        }
+        let options = &*self.options;
+        let scripts = read_scripts(options)?;
+        let mut text = Vec::new();
+        if options.verbose {
+            text.extend_from_slice(crate::version_line().as_bytes());
+            text.extend_from_slice(b"\n  Supported emulations:\n");
+            for (name, _) in emulation::EMULATIONS {
+                text.extend_from_slice(format!("   {name}\n").as_bytes());
+            }
+            if let Some(script) = scripts.last() {
+                text.extend_from_slice(
+                    format!(
+                        "using external linker script: {}\n{RULE}\n",
+                        script.path.display()
+                    )
+                    .as_bytes(),
+                );
+                text.extend_from_slice(&script.data);
+                text.extend_from_slice(format!("\n{RULE}\n").as_bytes());
+            } else if let Some(script) = crate::elf::default_script::for_options(options) {
+                text.extend_from_slice(
+                    format!("using internal linker script:\n{RULE}\n{script}\n{RULE}\n").as_bytes(),
+                );
+            }
+        }
+        if self.output_format {
+            let name = match (
+                &options.output_format,
+                script_output_format(options, &scripts),
+            ) {
+                (None, Some(format)) => format.name().to_owned(),
+                _ => output_format_name(options),
+            };
+            text.extend_from_slice(name.as_bytes());
+            text.push(b'\n');
+        }
+        Ok(text)
+    }
+}
+
+/// A `-T` script (or `--default-script`) of the command line.
+struct ScriptFile {
+    /// Where it was found.
+    path: PathBuf,
+    /// Its text.
+    data: Vec<u8>,
+    /// Its commands.
+    script: Script,
+}
+
+/// Reads the scripts the command line names with `-T`, in order, then
+/// `--default-script`, looked up as the link looks them up.
+fn read_scripts(options: &LinkOptions) -> Result<Vec<ScriptFile>> {
+    let named: Vec<&Path> = options
+        .inputs
+        .iter()
+        .filter_map(|input| match &input.kind {
+            InputKind::Script(path) => Some(path.as_path()),
+            _ => None,
+        })
+        .chain(options.default_script.as_deref())
+        .collect();
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fs = crate::input::FileTable::for_link(options);
+    let search = crate::input::SearchContext {
+        search_paths: &options.search_paths,
+        sysroot: options.sysroot.as_deref(),
+        naming: crate::input::LibraryNaming::Elf,
+        fs: &fs,
+    };
+    let mut scripts = Vec::with_capacity(named.len());
+    for name in named {
+        let path = search.find_script(name).ok_or_else(|| {
+            Error::NotFound(format!("cannot open linker script file {}", name.display()))
+        })?;
+        let data = match options.input_provider.as_ref().and_then(|p| p.read(&path)) {
+            Some(data) => data.to_vec(),
+            None => std::fs::read(&path).map_err(|e| Error::io(&path, e))?,
+        };
+        let mut includes = FsReader {
+            search_dirs: options.search_paths.clone(),
+        };
+        let script =
+            parse_script(&data, &path, &mut includes).map_err(|e| Error::Script(Box::new(e)))?;
+        scripts.push(ScriptFile { path, data, script });
+    }
+    Ok(scripts)
+}
+
+/// The output format the scripts select: the first `OUTPUT_FORMAT`, as in
+/// GNU ld, where a later one does not replace it. Of its three-name form,
+/// `-EB` and `-EL` pick the big- or little-endian name.
+fn script_output_format(options: &LinkOptions, scripts: &[ScriptFile]) -> Option<OutputFormat> {
+    scripts
+        .iter()
+        .flat_map(|file| &file.script.commands)
+        .find_map(|command| match &command.kind {
+            CommandKind::OutputFormat {
+                default,
+                big,
+                little,
+            } => {
+                let chosen = match options.endian {
+                    Some(Endianness::Big) => big.as_ref().unwrap_or(default),
+                    Some(Endianness::Little) => little.as_ref().unwrap_or(default),
+                    None => default,
+                };
+                Some(OutputFormat::from_name(&String::from_utf8_lossy(chosen)))
+            }
+            _ => None,
+        })
+}
 
 /// What `--print-sysroot` prints for the expanded command line `args`
 /// (without `argv[0]`): the last `--sysroot=DIR` and a newline, or nothing
@@ -46,7 +254,8 @@ pub fn sysroot_text(args: &[Vec<u8>]) -> Vec<u8> {
 /// architecture), else that of the default target.
 ///
 /// An `OUTPUT_FORMAT` in a `-T` script, which GNU ld also reports, is not
-/// known until the script is read, so it is not seen here.
+/// known until the script is read, so it is not seen here:
+/// [`PrintRequest::text`] reads the scripts.
 #[must_use]
 pub fn output_format_name(options: &LinkOptions) -> String {
     if let Some(format) = &options.output_format {
@@ -65,7 +274,7 @@ pub fn output_format_name(options: &LinkOptions) -> String {
 
 /// Whether `-EB`/`-EL` select the byte order on `arch`, as they do for
 /// GNU ld's bi-endian targets; elsewhere they are ignored.
-fn bi_endian(arch: Architecture) -> bool {
+pub(crate) fn bi_endian(arch: Architecture) -> bool {
     matches!(
         arch,
         Architecture::Aarch64

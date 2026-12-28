@@ -19,6 +19,7 @@ use crate::args::options::{
     UnresolvedSymbols, Visibility,
 };
 use crate::args::options::{CallGraphSort, Flavor};
+use crate::args::print::{self, PrintRequest};
 use crate::args::response::{self, FileReader, FsReader};
 use crate::args::table::{
     self, Action, ArgKind, DynFlag, OptionDef, PeAction, PeFlag, Status, ZAction, ZArg,
@@ -34,6 +35,11 @@ pub enum ParseOutcome {
     Help,
     /// Print the version line and exit successfully.
     Version,
+    /// Print [`PrintRequest::text`] to standard output, then perform the
+    /// link [`PrintRequest::into_link`] returns, or exit successfully when
+    /// it returns none (`--print-sysroot`, `--print-output-format`,
+    /// `--verbose`).
+    Print(Box<PrintRequest>),
 }
 
 /// Parses a GNU ld / gold / lld / mold command line.
@@ -68,6 +74,10 @@ fn process_defaults(outcome: ParseOutcome) -> Result<ParseOutcome> {
         ParseOutcome::Link(mut options) => {
             options.use_process_defaults();
             ParseOutcome::Link(options)
+        }
+        ParseOutcome::Print(mut request) => {
+            request.options_mut().use_process_defaults();
+            ParseOutcome::Print(request)
         }
         other => other,
     })
@@ -354,6 +364,10 @@ struct GnuParser {
     shared: bool,
     pie: Option<bool>,
     relocatable: bool,
+    /// `--print-output-format`.
+    print_output_format: bool,
+    /// What `--print-sysroot` prints for this command line.
+    sysroot: Vec<u8>,
 }
 
 impl GnuParser {
@@ -365,10 +379,14 @@ impl GnuParser {
             shared: false,
             pie: None,
             relocatable: false,
+            print_output_format: false,
+            sysroot: Vec::new(),
         }
     }
 
     fn run(mut self, args: Vec<Vec<u8>>) -> Result<ParseOutcome> {
+        // GNU ld finds the sysroot before it parses anything.
+        self.sysroot = print::sysroot_text(&args);
         let mut args = args.into_iter();
         let mut only_inputs = false;
         while let Some(arg) = args.next() {
@@ -432,7 +450,15 @@ impl GnuParser {
     }
 
     fn finish(mut self) -> Result<ParseOutcome> {
-        if self.options.inputs.is_empty() {
+        let prints = self.print_output_format || self.options.verbose;
+        // Scripts count as inputs here, but not for GNU ld, which exits
+        // after printing when no file is to be linked.
+        let links = self
+            .options
+            .inputs
+            .iter()
+            .any(|input| !matches!(input.kind, InputKind::Script(_)));
+        if self.options.inputs.is_empty() && !prints {
             return Err(Error::Option("no input files".into()));
         }
         let static_at_end = self.attrs.static_only;
@@ -467,6 +493,13 @@ impl GnuParser {
             && let Some(target) = emulation::pe_for_bfd_name(format.name())
         {
             self.options.target = Some(target);
+        }
+        if prints {
+            return Ok(ParseOutcome::Print(Box::new(PrintRequest::new(
+                self.options,
+                self.print_output_format,
+                links,
+            ))));
         }
         Ok(ParseOutcome::Link(Box::new(self.options)))
     }
@@ -836,6 +869,12 @@ impl GnuParser {
             Action::Cref => o.cref = true,
             Action::Trace => o.trace = true,
             Action::Verbose => o.verbose = true,
+            Action::PrintOutputFormat => self.print_output_format = true,
+            Action::PrintSysroot => {
+                return Ok(Some(ParseOutcome::Print(Box::new(PrintRequest::sysroot(
+                    std::mem::take(&mut self.sysroot),
+                )))));
+            }
             Action::Demangle(on) => o.demangle = on,
             Action::FatalWarnings(on) => o.fatal_warnings = on,
             Action::NoWarnings => o.no_warnings = true,

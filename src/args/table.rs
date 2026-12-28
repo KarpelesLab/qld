@@ -226,6 +226,8 @@ pub(crate) enum Action {
     Cref,
     Trace,
     Verbose,
+    PrintOutputFormat,
+    PrintSysroot,
     Demangle(bool),
     FatalWarnings(bool),
     NoWarnings,
@@ -419,7 +421,6 @@ const PE_FUNCTIONPADMIN: &str = "hot-patchable prologue padding is not supported
 const PE_EXE_SUFFIX: &str = "qld writes the output file it was given, with no added suffix";
 const INCREMENTAL: &str = "incremental linking is not supported";
 const NOT_PLANNED: &str = "not supported by qld";
-const PRINTS: &str = "printing information and exiting is not supported yet";
 const REPORT: &str = "writing this report is not supported yet";
 const DYNAMIC: &str = "not supported by qld's dynamic linking yet";
 
@@ -1567,8 +1568,20 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     ign("print-memory-usage", F),
     ign("traditional-format", F),
     uns("task-link", V, NOT_PLANNED),
-    uns("print-output-format", F, PRINTS),
-    uns("print-sysroot", F, PRINTS),
+    imp(
+        "print-output-format",
+        F,
+        Action::PrintOutputFormat,
+        "",
+        "Print the name of the output format",
+    ),
+    imp(
+        "print-sysroot",
+        F,
+        Action::PrintSysroot,
+        "",
+        "Print the sysroot directory and exit",
+    ),
     imp(
         "plugin-save-temps",
         F,
@@ -1754,7 +1767,7 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         OV,
         A::Verbose,
         "LEVEL",
-        "Print more information about the link",
+        "Print the version, the emulations and the linker script in use",
     ),
     imp(
         "dependency-file",

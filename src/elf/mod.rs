@@ -26,6 +26,7 @@
 //! | [`place`] | 10a: output section assignment and orphan placement |
 //! | [`script_layout`] | Linker-script-driven placement, address assignment and segments (M3) |
 //! | [`binary_input`] | `-b binary` inputs wrapped as objects |
+//! | [`default_script`] | `--verbose`: the built-in layout written as a linker script |
 //! | [`defined`] | Linker-defined symbols (`_end`, `_DYNAMIC`, `__start_SEC`, `--defsym`, …) |
 //! | [`ehframe`] | `.eh_frame` records: GC edges, FDE liveness, CIE deduplication |
 //! | [`gc`] | 7: `--gc-sections` graph and roots, `--print-gc-sections`, `--why-live` |
@@ -71,6 +72,7 @@
 pub mod arch;
 pub mod binary_input;
 pub mod common;
+pub mod default_script;
 pub mod defined;
 pub mod dso;
 pub mod dynsym;
