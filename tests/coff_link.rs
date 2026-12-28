@@ -394,6 +394,264 @@ fn sections_match_gnu_ld() {
     );
 }
 
+/// Sections no rule of GNU `ld`'s script names: code, writable and
+/// read-only data (one of them grouped with `$`) and uninitialized data.
+const ORPHANS: &str = r#"
+int __attribute__((section(".averylongname"))) writable = 1;
+const int __attribute__((section(".rorph"))) constant = 2;
+int __attribute__((section(".xorph"))) code(void) { return 3; }
+int __attribute__((section(".worph2"))) writable2 = 4;
+const int __attribute__((section(".rorph2$b"))) grouped_b = 5;
+const int __attribute__((section(".rorph2$a"))) grouped_a = 6;
+__asm__(".section .borph,\"b\"\n.globl zeroed\nzeroed: .space 16\n.text\n");
+extern int zeroed;
+int main(void) {
+    writable += zeroed;
+    return writable + constant + code() + writable2 + grouped_b + grouped_a - 21;
+}
+"#;
+
+/// Orphan sections land where GNU `ld`'s `place_orphan` puts them — code
+/// after `.text`, writable data after `.data`, read-only data after
+/// `.rdata`, uninitialized data after `.bss` — and keep their inputs'
+/// flags, so a writable orphan is writable in the image.
+///
+/// RUN ON WINDOWS: `orphans-qld.exe` should exit 0.
+#[test]
+fn orphan_sections_match_gnu_ld() {
+    if tool(&mingw("gcc")).is_none() {
+        skip(&format!("{} not found", mingw("gcc")));
+        return;
+    }
+    let dir = scratch("orphan-sections");
+    let Some(object) = compile(&dir, "orphans", ORPHANS, &[]) else {
+        return;
+    };
+    let args = [object.as_str(), "-o", "orphans-gnu.exe", "-fno-lto"];
+    let Some(argv) = link_argv(&dir, &args) else {
+        return;
+    };
+    let options = options_from(&argv, &dir.join("orphans-qld.exe"));
+    let pe = PeOptions::from_link_options(&options);
+    if let Err(error) = qld_link(&options, &pe) {
+        panic!("qld failed to link:\n{error}");
+    }
+    // Each section's name, flags and whether it has file contents.
+    let sections = |file: &str| -> Option<Vec<(String, String, bool)>> {
+        let text = readobj(&dir, file, &["--sections"])?;
+        let mut list: Vec<(String, String, bool)> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(name) = line.strip_prefix("Name: ") {
+                let name = name.split_whitespace().next().unwrap_or("").to_owned();
+                list.push((name, String::new(), false));
+            } else if let Some(size) = line.strip_prefix("RawDataSize: ") {
+                if let Some(last) = list.last_mut() {
+                    last.2 = size != "0";
+                }
+            } else if let Some(flags) = line.strip_prefix("Characteristics [ (") {
+                if let Some(last) = list.last_mut() {
+                    last.1 = flags.trim_end_matches(')').to_owned();
+                }
+            }
+        }
+        Some(list)
+    };
+    let Some(ours) = sections("orphans-qld.exe") else {
+        return;
+    };
+    let names: Vec<&str> = ours.iter().map(|(name, _, _)| name.as_str()).collect();
+    let at = |name: &str| {
+        names
+            .iter()
+            .position(|candidate| *candidate == name)
+            .unwrap_or_else(|| panic!("{name} missing from {names:?}"))
+    };
+    // Section names are truncated to eight bytes without DWARF.
+    let long = if names.contains(&".averylongname") {
+        ".averylongname"
+    } else {
+        ".averylo"
+    };
+    assert_eq!(at(".xorph"), at(".text") + 1, "{names:?}");
+    assert_eq!(at(long), at(".data") + 1, "{names:?}");
+    assert_eq!(at(".worph2"), at(".data") + 2, "{names:?}");
+    assert_eq!(at(".rorph"), at(".rdata") + 1, "{names:?}");
+    assert_eq!(at(".rorph2"), at(".rdata") + 2, "{names:?}");
+    assert_eq!(at(".borph"), at(".bss") + 1, "{names:?}");
+    let flags = |name: &str| ours[at(name)].1.as_str();
+    assert_eq!(flags(long), "0xC0000040", "a writable orphan");
+    assert_eq!(flags(".xorph"), "0x60000020");
+    assert_eq!(flags(".rorph"), "0x40000040");
+    assert_eq!(flags(".borph"), "0xC0000080");
+    assert!(!ours[at(".borph")].2, "an uninitialized orphan has no bytes");
+
+    if run(&mingw("gcc"), &args, &dir).is_none() {
+        return;
+    }
+    let Some(gnu) = sections("orphans-gnu.exe") else {
+        return;
+    };
+    assert_eq!(ours, gnu, "sections differ from GNU ld");
+}
+
+/// `--enable-auto-image-base`, which gcc's `-shared` passes: a DLL's base
+/// comes from a hash of its output name, exactly as GNU `ld` computes it,
+/// and `--image-base` or `--disable-auto-image-base` turn that off.
+#[test]
+fn auto_image_base_matches_gnu_ld() {
+    let image_base = |dir: &Path, file: &str| -> Option<String> {
+        let headers = readobj(dir, file, &["--file-headers"])?;
+        header_field(&headers, "ImageBase").map(str::to_owned)
+    };
+    for (gcc, target, fixed) in [
+        (Some(mingw("gcc")), pe_target(), "0x180000000"),
+        (Some(mingw32("gcc")), i386_target(), "0x10000000"),
+    ] {
+        let Some(gcc) = gcc.filter(|gcc| tool(gcc).is_some()) else {
+            skip("no MinGW gcc for this target");
+            continue;
+        };
+        let bits = if target.arch == Architecture::X86 {
+            "32"
+        } else {
+            "64"
+        };
+        let dir = scratch(&format!("auto-image-base-{bits}"));
+        let source = "__declspec(dllexport) int answer(void) { return 42; }\n";
+        let Some(object) = compile_via(&gcc, &dir, "answer", source, &[]) else {
+            continue;
+        };
+        // The hash covers the output name as written, so both linkers are
+        // given the same absolute path, one after the other.
+        let output = dir.join("answer.dll");
+        let output_name = output.to_str().unwrap();
+        for (variant, extra, expect_fixed) in [
+            ("auto", &[] as &[&str], false),
+            ("disabled", &["-Wl,--disable-auto-image-base"], true),
+        ] {
+            let mut args = vec!["-shared", object.as_str(), "-o", output_name, "-fno-lto"];
+            args.extend_from_slice(extra);
+            let Some(argv) = link_argv_via(&gcc, &dir, &args) else {
+                continue;
+            };
+            assert!(
+                argv.iter().any(|word| word == "--enable-auto-image-base"),
+                "gcc -shared no longer passes --enable-auto-image-base: {argv:?}"
+            );
+            let options = options_for(&argv, &output, target);
+            let pe = PeOptions::from_link_options(&options);
+            if let Err(error) = qld_link(&options, &pe) {
+                panic!("qld failed to link the {variant} DLL:\n{error}");
+            }
+            let Some(ours) = image_base(&dir, "answer.dll") else {
+                continue;
+            };
+            assert_eq!(ours == fixed, expect_fixed, "{variant} ({bits}-bit): {ours}");
+            if run(&gcc, &args, &dir).is_none() {
+                continue;
+            }
+            let Some(gnu) = image_base(&dir, "answer.dll") else {
+                continue;
+            };
+            assert_eq!(ours, gnu, "{variant} ({bits}-bit): image base differs");
+        }
+        // `--image-base` wins over the automatic one.
+        let args = [
+            "-shared",
+            object.as_str(),
+            "-o",
+            output_name,
+            "-fno-lto",
+            "-Wl,--image-base=0x30000000",
+        ];
+        let Some(argv) = link_argv_via(&gcc, &dir, &args) else {
+            continue;
+        };
+        let options = options_for(&argv, &output, target);
+        let pe = PeOptions::from_link_options(&options);
+        if let Err(error) = qld_link(&options, &pe) {
+            panic!("qld failed to link the based DLL:\n{error}");
+        }
+        assert_eq!(
+            image_base(&dir, "answer.dll").as_deref(),
+            Some("0x30000000")
+        );
+    }
+}
+
+/// `--oformat` with a PE BFD name selects PE output when no `-m` names an
+/// emulation, through [`qld::link`]'s own dispatch.
+#[test]
+fn oformat_selects_pe_output() {
+    let parse = |args: &[&str]| -> LinkOptions {
+        let words: Vec<std::ffi::OsString> = std::iter::once("qld")
+            .chain(args.iter().copied())
+            .map(std::ffi::OsString::from)
+            .collect();
+        match qld::parse_gnu(&words) {
+            Ok(qld::ParseOutcome::Link(options)) => *options,
+            other => panic!("cannot parse {args:?}: {other:?}"),
+        }
+    };
+    for (name, arch, width) in [
+        ("pe-i386", Architecture::X86, PointerWidth::Bits32),
+        ("pei-i386", Architecture::X86, PointerWidth::Bits32),
+        ("pe-x86-64", Architecture::X86_64, PointerWidth::Bits64),
+        ("pei-x86-64", Architecture::X86_64, PointerWidth::Bits64),
+        (
+            "pei-aarch64-little",
+            Architecture::Aarch64,
+            PointerWidth::Bits64,
+        ),
+    ] {
+        let target = parse(&["--oformat", name, "a.o"])
+            .target
+            .unwrap_or_else(|| panic!("--oformat {name} selected no target"));
+        assert_eq!(target.format, BinaryFormat::Pe, "{name}");
+        assert_eq!(target.arch, arch, "{name}");
+        assert_eq!(target.pointer_width, width, "{name}");
+        assert_eq!(target.os, OperatingSystem::Windows, "{name}");
+    }
+    // `-m` decides when both are given, wherever it stands; an ELF name
+    // or a raw format selects nothing.
+    let both = parse(&["--oformat", "pe-i386", "-m", "i386pep", "a.o"]);
+    assert_eq!(both.target.map(|t| t.arch), Some(Architecture::X86_64));
+    assert_eq!(parse(&["--oformat", "elf64-x86-64", "a.o"]).target, None);
+    assert_eq!(parse(&["--oformat", "binary", "a.o"]).target, None);
+
+    // A whole link: an i386 object, no `-m`, and a PE32 image comes out.
+    let Some(gcc) = i386_gcc() else {
+        return;
+    };
+    let dir = scratch("oformat-pe");
+    let source = "int start(void) { return 0; }\n";
+    let Some(object) = compile_via(&gcc, &dir, "start", source, &[]) else {
+        return;
+    };
+    let output = dir.join("start.exe");
+    let options = parse(&[
+        "--oformat",
+        "pe-i386",
+        "-e",
+        "_start",
+        "-nostdlib",
+        object.as_str(),
+        "-o",
+        output.to_str().unwrap(),
+    ]);
+    let sink = Collect::new();
+    if let Err(error) = qld::link(&options, &sink) {
+        panic!("qld failed to link: {error}\n{:?}", sink.take_sorted());
+    }
+    let image = std::fs::read(&output).unwrap();
+    assert!(image.starts_with(b"MZ"), "not a PE image");
+    let Some(headers) = readobj(&dir, "start.exe", &["--file-headers"]) else {
+        return;
+    };
+    assert!(headers.contains("IMAGE_FILE_MACHINE_I386"), "{headers}");
+}
+
 #[test]
 fn image_base_and_alignment_options_are_validated() {
     let mut pe = PeOptions::default();
@@ -503,7 +761,16 @@ fn dll_with_import_library() {
     };
     assert!(headers.contains("IMAGE_FILE_DLL"), "{headers}");
     assert!(!headers.contains("ExportTableRVA: 0x0"), "{headers}");
-    assert!(headers.contains("ImageBase: 0x180000000"), "{headers}");
+    // gcc's `-shared` passes `--enable-auto-image-base`, so the base is
+    // GNU ld's hash of the output name rather than the fixed default.
+    let base = pe
+        .auto_dll_image_base(&options.output_path())
+        .expect("gcc -shared enables the automatic image base");
+    assert_ne!(base, 0x1_8000_0000);
+    assert!(
+        headers.contains(&format!("ImageBase: {base:#X}")),
+        "{base:#x}\n{headers}"
+    );
 
     let def = std::fs::read_to_string(dir.join("sample.def")).unwrap();
     assert!(def.starts_with("EXPORTS\n"), "{def}");
@@ -1777,7 +2044,13 @@ fn i386_dll_and_client() {
     let Some(headers) = readobj(&dir, "sample.dll", &["--file-headers"]) else {
         return;
     };
-    assert!(headers.contains("ImageBase: 0x10000000"), "{headers}");
+    let base = pe
+        .auto_dll_image_base(&options.output_path())
+        .expect("gcc -shared enables the automatic image base");
+    assert!(
+        headers.contains(&format!("ImageBase: {base:#X}")),
+        "{base:#x}\n{headers}"
+    );
     assert!(headers.contains("IMAGE_FILE_DLL"), "{headers}");
 
     let Some(client) = compile_via(&gcc, &dir, "client", CLIENT32, &[]) else {

@@ -79,6 +79,12 @@ pub struct PeOptions {
     pub dll: bool,
     /// `--image-base`. `None` uses the default for the output kind.
     pub image_base: Option<u64>,
+    /// `--enable-auto-image-base[=ADDRESS]`: a DLL with no `--image-base`
+    /// gets a base derived from a hash of its output name, starting at
+    /// this address, so that DLLs built without thought for their bases
+    /// rarely collide. `None` (`--disable-auto-image-base`, the default)
+    /// uses the fixed default. See [`PeOptions::auto_dll_image_base`].
+    pub auto_image_base: Option<u64>,
     /// `--section-alignment`.
     pub section_alignment: u32,
     /// `--file-alignment`.
@@ -199,6 +205,7 @@ impl PeOptions {
             machine,
             dll: false,
             image_base: None,
+            auto_image_base: None,
             section_alignment: DEFAULT_SECTION_ALIGNMENT,
             file_alignment: DEFAULT_FILE_ALIGNMENT,
             subsystem: None,
@@ -276,6 +283,7 @@ impl PeOptions {
             machine,
             dll,
             image_base: options.image_base,
+            auto_image_base: auto_image_base_option(options, Machine::or_default(machine)),
             section_alignment: pe.section_alignment,
             file_alignment: pe.file_alignment,
             subsystem: pe.subsystem,
@@ -345,6 +353,30 @@ impl PeOptions {
             .unwrap_or_else(|| self.target().default_image_base(self.dll))
     }
 
+    /// The image base `--enable-auto-image-base` gives the DLL written to
+    /// `output`, or `None` when the option is off, the output is not a DLL
+    /// or `--image-base` chose one.
+    ///
+    /// This is GNU `ld`'s `compute_dll_image_base`: the start address plus
+    /// some bits of a hash of the output file name, as it was written on
+    /// the command line. `i386pe` spreads DLLs over 1024 slots of 256 KiB
+    /// above `0x61500000`; `i386pep` over 131072 slots of 64 KiB above
+    /// `0x1C0000000`. ARM64 uses the `i386pep` rule.
+    #[must_use]
+    pub fn auto_dll_image_base(&self, output: &std::path::Path) -> Option<u64> {
+        let start = self.auto_image_base?;
+        if !self.dll || self.image_base.is_some() {
+            return None;
+        }
+        let hash = gnu_name_hash(output.as_os_str().as_encoded_bytes());
+        let mask = if self.target().is_pe32() {
+            0x0FFC_0000
+        } else {
+            0x1_FFFF_0000
+        };
+        Some(start.wrapping_add(hash.wrapping_shl(16) & mask))
+    }
+
     /// Rejects alignments PE cannot express.
     ///
     /// # Errors
@@ -393,6 +425,76 @@ impl PeOptions {
     pub fn keep_symbols(options: &LinkOptions) -> bool {
         options.strip < StripMode::All
     }
+}
+
+/// GNU `ld`'s `strhash` (`pe.em`), which `--enable-auto-image-base` applies
+/// to the output file name. The arithmetic is that of a 64-bit
+/// `unsigned long`, as on the hosts MinGW cross linkers run on.
+fn gnu_name_hash(name: &[u8]) -> u64 {
+    let mix = |hash: u64, value: u64| {
+        let hash = hash
+            .wrapping_add(value)
+            .wrapping_add(value.wrapping_shl(17));
+        hash ^ (hash >> 2)
+    };
+    let hash = name
+        .iter()
+        .fold(0u64, |hash, &byte| mix(hash, u64::from(byte)));
+    mix(hash, u64::try_from(name.len()).unwrap_or(u64::MAX))
+}
+
+/// What the command line says about `--enable-auto-image-base`: the start
+/// address when the last such option enables it.
+///
+/// The option table accepts the two options as ignored ones, so they are
+/// read back from [`LinkOptions::ignored`], where they are recorded as
+/// written. The address is parsed as C's `strtoul` with base 0 does.
+fn auto_image_base_option(options: &LinkOptions, machine: Machine) -> Option<u64> {
+    let mut chosen = None;
+    for word in &options.ignored {
+        let Some(word) = word.to_str() else {
+            continue;
+        };
+        let name = word.trim_start_matches('-');
+        if word.len().saturating_sub(name.len()) > 2 || name.len() == word.len() {
+            continue;
+        }
+        if name == "disable-auto-image-base" {
+            chosen = None;
+        } else if name == "enable-auto-image-base" {
+            chosen = Some(machine.auto_image_base_start());
+        } else if let Some(address) = name.strip_prefix("enable-auto-image-base=") {
+            chosen = Some(if address.is_empty() {
+                machine.auto_image_base_start()
+            } else {
+                parse_c_unsigned(address)
+            });
+        }
+    }
+    chosen
+}
+
+/// The leading number of `text` as `strtoul(text, NULL, 0)` reads it: `0x`
+/// hexadecimal, a leading `0` octal, decimal otherwise, stopping at the
+/// first character that is not a digit, and 0 when there is none.
+fn parse_c_unsigned(text: &str) -> u64 {
+    let (digits, radix) = if let Some(hex) = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if text.starts_with('0') {
+        (text, 8)
+    } else {
+        (text, 10)
+    };
+    let mut value = 0u64;
+    for digit in digits.chars().map_while(|c| c.to_digit(radix)) {
+        value = value
+            .saturating_mul(u64::from(radix))
+            .saturating_add(u64::from(digit));
+    }
+    value
 }
 
 /// The subsystem a `--subsystem` value names, with its optional
@@ -451,6 +553,86 @@ pub fn parse_subsystem(value: &str) -> Result<(u16, Option<Version>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bases GNU ld 2.44 gives these DLL names (`i386pep` and
+    /// `i386pe`, `-shared --enable-auto-image-base`).
+    #[test]
+    fn auto_image_base_matches_gnu_ld() {
+        use super::super::read::consts::IMAGE_FILE_MACHINE_I386;
+        use std::path::Path;
+        let dll = |machine: u16, start: Option<u64>| PeOptions {
+            dll: true,
+            auto_image_base: Some(
+                start.unwrap_or_else(|| Machine::or_default(machine).auto_image_base_start()),
+            ),
+            ..PeOptions::for_machine(machine)
+        };
+        let amd64 = dll(IMAGE_FILE_MACHINE_AMD64, None);
+        for (name, base) in [
+            ("a.dll", 0x3_A4DA_0000u64),
+            ("libfoo.dll", 0x2_E3E1_0000),
+            ("sub/x.dll", 0x3_9F64_0000),
+        ] {
+            assert_eq!(amd64.auto_dll_image_base(Path::new(name)), Some(base));
+        }
+        let i386 = dll(IMAGE_FILE_MACHINE_I386, None);
+        assert_eq!(
+            i386.auto_dll_image_base(Path::new("b32.dll")),
+            Some(0x709C_0000)
+        );
+        // `--enable-auto-image-base=0x20000000`.
+        let moved = dll(IMAGE_FILE_MACHINE_I386, Some(0x2000_0000));
+        assert_eq!(
+            moved.auto_dll_image_base(Path::new("b32.dll")),
+            Some(0x2F4C_0000)
+        );
+        // Only a DLL without `--image-base` gets one.
+        let exe = PeOptions {
+            dll: false,
+            ..amd64.clone()
+        };
+        assert_eq!(exe.auto_dll_image_base(Path::new("a.exe")), None);
+        let fixed = PeOptions {
+            image_base: Some(0x1000_0000),
+            ..amd64.clone()
+        };
+        assert_eq!(fixed.auto_dll_image_base(Path::new("a.dll")), None);
+        assert_eq!(
+            PeOptions::default().auto_dll_image_base(Path::new("a.dll")),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_image_base_options_are_read_in_order() {
+        let parse = |words: &[&str]| {
+            let mut argv = vec!["qld", "-m", "i386pe", "-shared", "a.o"];
+            argv.extend_from_slice(words);
+            match crate::parse_gnu(&argv) {
+                Ok(crate::ParseOutcome::Link(options)) => {
+                    PeOptions::from_link_options(&options).auto_image_base
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["--enable-auto-image-base"]), Some(0x6150_0000));
+        assert_eq!(
+            parse(&["--enable-auto-image-base=0x20000000"]),
+            Some(0x2000_0000)
+        );
+        assert_eq!(
+            parse(&["--enable-auto-image-base", "--disable-auto-image-base"]),
+            None
+        );
+        assert_eq!(
+            parse(&["--disable-auto-image-base", "-enable-auto-image-base"]),
+            Some(0x6150_0000)
+        );
+        assert_eq!(parse_c_unsigned("010"), 8);
+        assert_eq!(parse_c_unsigned("12k"), 12);
+        assert_eq!(parse_c_unsigned("zz"), 0);
+    }
 
     #[test]
     fn defaults_follow_mingw() {

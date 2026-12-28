@@ -84,6 +84,18 @@ pub fn link_with(
     diagnostics: &dyn DiagnosticSink,
 ) -> Result<()> {
     check_supported(options, pe)?;
+    // `--enable-auto-image-base` picks a DLL's base from its output name.
+    let based;
+    let pe = match pe.auto_dll_image_base(&options.output_path()) {
+        Some(base) => {
+            based = PeOptions {
+                image_base: Some(base),
+                ..pe.clone()
+            };
+            &based
+        }
+        None => pe,
+    };
     pe.validate()?;
 
     let entry_root = entry_symbol(options, pe);

@@ -139,6 +139,18 @@ impl Machine {
         }
     }
 
+    /// Where `--enable-auto-image-base` starts placing DLLs when it names
+    /// no address: GNU `ld`'s `pe_auto_image_base` and
+    /// `pep_auto_image_base`.
+    #[must_use]
+    pub const fn auto_image_base_start(self) -> u64 {
+        if self.is_pe32() {
+            0x6150_0000
+        } else {
+            0x1_C000_0000
+        }
+    }
+
     /// The `IMAGE_REL_BASED_*` type of a pointer-sized absolute address.
     #[must_use]
     pub const fn pointer_base_reloc(self) -> u16 {
