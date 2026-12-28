@@ -20,7 +20,7 @@ use rayon::prelude::*;
 use crate::args::LinkOptions;
 use crate::debug::tombstone::{DeadTarget, SectionTombstone, Tombstones};
 use crate::diag::{Collect, Diagnostic, DiagnosticSink, Severity};
-use crate::elf::read::consts::{ET_DYN, ET_EXEC, SHF_ALLOC, SHF_EXECINSTR};
+use crate::elf::read::consts::{ET_DYN, ET_EXEC, SHF_ALLOC, SHF_EXECINSTR, SHT_GNU_ATTRIBUTES};
 use crate::elf::read::{
     ElfFormat, ElfKind, Endian, FileHeader, ProgramHeader, RawRecord, Relocations, SectionHeader,
 };
@@ -1736,6 +1736,24 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
             return Ok(());
         };
         return write_eh_frame(input, eh, base, out);
+    }
+    // PowerPC64: the merged `.gnu.attributes`, in the place of the first.
+    if section.header.sh_type == SHT_GNU_ATTRIBUTES
+        && let Some(output) = &addresses.synth.gnu_attributes
+    {
+        if output.first == id {
+            let bytes = &output.merged.bytes;
+            if let Some(dest) = out.get_mut(..bytes.len()) {
+                dest.copy_from_slice(bytes);
+            }
+            for problem in &output.merged.warnings {
+                input.diagnostics.emit(Diagnostic::warning(problem.clone()));
+            }
+            for problem in &output.merged.errors {
+                input.diagnostics.emit(Diagnostic::error(problem.clone()));
+            }
+        }
+        return Ok(());
     }
     // Arm branches interwork and go through thunks, and its exception
     // index and attributes are rebuilt.

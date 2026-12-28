@@ -1547,6 +1547,72 @@ fn save_and_restore_routines_are_provided() {
     );
 }
 
+/// `.gnu.attributes` is one structure, not a list: the inputs' are merged
+/// into one section (the float ABI of one object, the `long double` format
+/// of another), and ABIs that cannot be mixed are GNU ld's error.
+#[test]
+fn gnu_attributes_are_merged() {
+    let tools = require!();
+    let dir = scratch("attributes");
+    let object = |name: &str, attributes: &str| {
+        let source =
+            format!("\t.abiversion 1\n{attributes}\t.text\n\t.globl {name}\n{name}:\n\tblr\n");
+        compile(tools, &dir, &format!("{name}.s"), &source, &[]);
+    };
+    object("_start", "\t.gnu_attribute 4, 1\n");
+    object("ibm_qld", "\t.gnu_attribute 4, 4\n\t.gnu_attribute 8, 2\n");
+    object("same_qld", "\t.gnu_attribute 4, 5\n");
+    object("soft_qld", "\t.gnu_attribute 4, 2\n");
+    let link = [
+        "-m", "elf64ppc", "-static", "-e", "_start", "-o", "out", "_start.o",
+    ];
+    let mut args = link.to_vec();
+    args.extend(["ibm_qld.o", "same_qld.o"]);
+    qld_ok(&dir, &args);
+    let bytes = fs::read(dir.join("out")).unwrap();
+    let image = elf::Elf::read(&dir.join("out"));
+    let section = image.section(".gnu.attributes");
+    let contents = &bytes[section.offset as usize..][..section.size as usize];
+    // 'A', the "gnu" subsection, its file attributes: FP 5, vector 2.
+    let mut expected = vec![b'A', 0, 0, 0, 17];
+    expected.extend_from_slice(b"gnu\0\x01\0\0\0\x09\x04\x05\x08\x02");
+    assert_eq!(contents, expected);
+    // `-r` merges them too, for the final link to read.
+    qld_ok(
+        &dir,
+        &[
+            "-m",
+            "elf64ppc",
+            "-r",
+            "-o",
+            "merged.o",
+            "_start.o",
+            "ibm_qld.o",
+        ],
+    );
+    let bytes = fs::read(dir.join("merged.o")).unwrap();
+    let image = elf::Elf::read(&dir.join("merged.o"));
+    let section = image.section(".gnu.attributes");
+    assert_eq!(
+        &bytes[section.offset as usize..][..section.size as usize],
+        expected
+    );
+
+    let mut args = link.to_vec();
+    args.extend(["ibm_qld.o", "soft_qld.o"]);
+    let output = qld(&dir, &args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a soft-float object must not link"
+    );
+    assert!(
+        stderr.contains("_start.o uses hard float")
+            && stderr.contains("soft_qld.o uses soft float"),
+        "{stderr}"
+    );
+}
+
 /// When GNU ld is installed: it binds the same functions through the PLT
 /// and records the same ELFv1 dynamic tags.
 #[test]

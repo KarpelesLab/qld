@@ -30,6 +30,7 @@ pub mod i386;
 pub mod loongarch;
 pub mod m68k;
 pub mod ppc64;
+pub mod ppc64_attributes;
 pub mod ppc64_elfv1;
 pub mod riscv;
 pub mod s390x;
@@ -634,8 +635,8 @@ impl Arch {
     /// every input's: the section is a single vendor section, not a list of
     /// them, so concatenating them leaves something no reader can parse.
     /// PowerPC64 is the architecture whose compilers always emit one
-    /// (`Tag_GNU_Power_ABI_FP`); qld keeps the first, where GNU ld merges
-    /// the tag values and diagnoses conflicts.
+    /// (`Tag_GNU_Power_ABI_FP`); the inputs' are merged
+    /// ([`ppc64_attributes`]).
     #[must_use]
     pub fn one_gnu_attributes(self) -> bool {
         matches!(self, Self::Ppc64 | Self::Ppc64Be)

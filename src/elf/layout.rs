@@ -2021,12 +2021,16 @@ pub(crate) fn member_size<F: crate::elf::read::ElfFormat>(
                 ));
             }
             // PowerPC64: `.gnu.attributes` is one vendor section, not a
-            // list, so only the first input's is kept.
-            if let Some(first) = input.synth.gnu_attributes
-                && first != id
-                && section.header.sh_type == crate::elf::read::consts::SHT_GNU_ATTRIBUTES
+            // list, so the merged one takes the place of the first.
+            if section.header.sh_type == crate::elf::read::consts::SHT_GNU_ATTRIBUTES
+                && let Some(output) = &input.synth.gnu_attributes
             {
-                return Ok((0, 1));
+                let size = if output.first == id {
+                    u64::try_from(output.merged.bytes.len()).unwrap_or(u64::MAX)
+                } else {
+                    0
+                };
+                return Ok((size, 1));
             }
             let size = section.header.sh_size;
             (size, section.header.sh_addralign)

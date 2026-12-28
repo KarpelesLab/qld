@@ -523,7 +523,8 @@ fn member_size(
 }
 
 /// Merges the build attribute sections the architecture carries:
-/// `.riscv.attributes` (RISC-V) and `.ARM.attributes` (32-bit Arm). Both
+/// `.riscv.attributes` (RISC-V), `.ARM.attributes` (32-bit Arm) and
+/// `.gnu.attributes` (PowerPC64). All
 /// are concatenated by a final link too, so `-r` must merge them rather
 /// than copy each input's copy.
 fn merged_attributes<F: ElfFormat>(
@@ -544,6 +545,16 @@ fn merged_attributes<F: ElfFormat>(
             sh_type: crate::elf::arch::arm::SHT_ARM_ATTRIBUTES,
             first: merged.first,
             bytes: merged.bytes,
+        });
+    }
+    // PowerPC64's `.gnu.attributes`; the final link reports the ABIs that
+    // do not mix.
+    if arch.one_gnu_attributes() {
+        let output = crate::elf::arch::ppc64_attributes::collect(refs)?;
+        return Some(MergedAttributes {
+            sh_type: crate::elf::read::consts::SHT_GNU_ATTRIBUTES,
+            first: output.first,
+            bytes: output.merged.bytes,
         });
     }
     None
