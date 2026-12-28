@@ -75,22 +75,22 @@ pub fn for_options(options: &LinkOptions) -> Option<String> {
     }
     let arch = Arch::from_target(target)?;
     if options.kind == OutputKind::Relocatable {
-        return Some(relocatable(arch));
+        return Some(relocatable(arch, target));
     }
     Some(Writer::new(options, arch, target).script())
 }
 
-/// The layout of `-r` output: GNU ld's `elf_x86_64.xr` order on x86-64,
-/// and the order of first appearance elsewhere.
-fn relocatable(arch: Arch) -> String {
+/// The layout of `-r` output: GNU ld's order where qld has it (the x86
+/// family and 32-bit Arm), and the order of first appearance elsewhere.
+fn relocatable(arch: Arch, target: Target) -> String {
     let mut text = String::from("/* Script for -r */\n");
-    if arch == Arch::X86_64 {
-        text.push_str(super::script_layout::defaults::relocatable_script());
-    } else {
-        text.push_str(
+    let embedded = target.os == crate::target::OperatingSystem::None;
+    match super::script_layout::defaults::relocatable_script(arch, embedded) {
+        Some(script) => text.push_str(&script),
+        None => text.push_str(
             "/* Sections keep their names and are written in the order in which\n   \
              the inputs first name them. */\n",
-        );
+        ),
     }
     text
 }

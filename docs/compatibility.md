@@ -258,8 +258,8 @@ succeed. The error message names the missing search path.
   `.plt.got` entries exist, and calls to undefined weak symbols in static PIEs
   go through `.plt.got`; copy-relocated aliases share one copy (lld style).
 - Imports appear in `.symtab` as `name@VERSION`.
-- **`-r`:** outside the x86 family, output sections appear in
-  first-appearance order (GNU uses its script order); `SHF_MERGE` sections
+- **`-r`:** outside the x86 family and 32-bit Arm, output sections appear
+  in first-appearance order (GNU uses its script order); `SHF_MERGE` sections
   are concatenated, not deduplicated; with `--gc-sections`, unreferenced
   common symbols are kept; `--defsym x=sym+off` makes `x` relative to
   `sym`'s section (GNU makes it absolute).
@@ -447,11 +447,11 @@ estimated; and without `PHDRS`, code gets segments of its own only where
     under the script when that saves a page (`ROADMAP.md`); orphan
     sections in the RELRO region are not counted when its start is
     computed.
-  - For `-r` the script is the x86-64 section order; other architectures
-    print a comment (sections keep the order of first appearance) — also
-    i386 and x32 for now, although their `-r` links use that same order.
-    PE/COFF
-    and Mach-O emulations print no script. The lines GNU ld adds while
+  - For `-r` the script is GNU ld's section order for the x86 family and
+    32-bit Arm (the output section statements of GNU ld's `.xr` script
+    of the emulation, in its order); other architectures print a comment
+    (sections keep the order of first appearance). PE/COFF and Mach-O
+    emulations print no script. The lines GNU ld adds while
     linking (`attempt to open ...`) are not printed, and a command line
     with only `-T` scripts and `--verbose` or `--print-output-format`
     prints and exits without reading `INPUT` commands.
@@ -467,10 +467,12 @@ estimated; and without `PHDRS`, code gets segments of its own only where
   ld configured without a sysroot.
 - **`-r` with `-T`** runs the script for relocatable output, with GNU's rules:
   COMDAT members never match wildcards, orphans follow the script's sections,
-  and `. = ALIGN(n)` pads as GNU does. Without a script, x86-64, i386 and
-  x32 use GNU's built-in `-r` section order (the three `.xr` scripts name
-  the same sections in the same order); other architectures keep
-  first-appearance order.
+  and `. = ALIGN(n)` pads as GNU does. Without a script, x86-64, i386,
+  x32 and 32-bit Arm use GNU's built-in `-r` section order (the `.xr`
+  script of the emulation; `-m armelf` and `-m armelfb` take the
+  bare-metal one, with `.persistent`, `.noinit` and `.stack`); other
+  architectures keep first-appearance order, since no GNU linker for them
+  was at hand to compare with.
 - **`--defsym`** takes full linker-script expressions (`ADDR`, `SIZEOF`,
   `ALIGN`, `LOADADDR`, `MAX`, `DEFINED`, `CONSTANT`, forward references).
   Arithmetic gives an absolute symbol and a lone symbol keeps its section, as
@@ -780,7 +782,8 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   lld's output; `.debug_names` follows the output's byte order. Both work
   for big-endian output.
 - Still open: `-r` with `--gdb-index` or `--debug-names`, and GNU's
-  built-in `-r` layout for architectures outside the x86 family.
+  built-in `-r` layout for architectures other than the x86 family and
+  32-bit Arm.
 
 ## x86 family (i386, x32, x86-64)
 

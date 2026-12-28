@@ -1404,3 +1404,191 @@ fn relocatable_output_orders_sections_as_gnu_ld_does() {
     }
     assert!(checked > 0, "no architecture was checked");
 }
+
+/// The GNU linker for 32-bit Arm, when one is installed: the Linux one or
+/// the bare-metal one (`QLD_ARM_GNU_LD` names another), and the emulation
+/// it links with.
+fn gnu_arm_ld() -> Option<(PathBuf, &'static str)> {
+    let ld = std::env::var_os("QLD_ARM_GNU_LD")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| find_program("arm-linux-gnueabihf-ld.bfd"))
+        .or_else(|| find_program("arm-linux-gnueabihf-ld"))
+        .or_else(|| find_program("arm-none-eabi-ld.bfd"))
+        .or_else(|| find_program("arm-none-eabi-ld"))?;
+    let listed = Command::new(&ld).arg("-V").output().ok()?;
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    if !listed.starts_with("GNU ld") {
+        return None;
+    }
+    let emulation = if listed
+        .lines()
+        .any(|line| line.trim() == "armelf_linux_eabi")
+    {
+        "armelf_linux_eabi"
+    } else {
+        "armelf"
+    };
+    Some((ld, emulation))
+}
+
+/// 32-bit Arm `-r` output has GNU ld's sections in GNU ld's order too:
+/// the exception tables after the read-only data, the attributes last,
+/// and with a bare-metal emulation `.persistent`, `.noinit` and `.stack`
+/// around `.bss`.
+#[test]
+fn relocatable_output_orders_arm_sections_as_gnu_ld_does() {
+    let Some(suite) = suite() else { return };
+    let Some(gnu) = gnu_suite() else { return };
+    let Some((ld, emulation)) = gnu_arm_ld() else {
+        skip("no GNU ld for 32-bit Arm (arm-linux-gnueabihf-ld or arm-none-eabi-ld)");
+        return;
+    };
+    let dir = scratch("order-arm");
+    let c = "__thread int tv = 3; __thread int tb;\n\
+             static const char *const names[] = {\"a\", \"b\"};\n\
+             int common_v; int data_v = 4; static int bss_v; const int ro = 5;\n\
+             __attribute__((constructor)) static void ctor(void) { bss_v++; }\n\
+             int ext(const char *, int);\n\
+             int fa(int x) { ext(names[x & 1], tv + tb + bss_v); return ro; }\n";
+    let cc = "int ext(const char *, int);\n\
+              inline int inl(int v) { return v * 2; }\n\
+              struct S { virtual ~S() {} virtual int f() { return 1; } };\n\
+              int fb(int x) { S s; if (x > 100) throw 3; return inl(x) + s.f() + ext(\"z\", 1); }\n";
+    // What only the bare-metal script names, and an orphan.
+    let s = "\t.section .stack,\"aw\",%progbits\n\t.word 1\n\
+             \t.section .noinit,\"aw\",%nobits\n\t.space 4\n\
+             \t.section .mine,\"aw\",%progbits\n\t.word 2\n\
+             \t.section .persistent,\"aw\",%progbits\n\t.word 3\n\
+             \t.section .data1,\"aw\",%progbits\n\t.word 4\n\
+             \t.bss\n\t.space 4\n\t.section .note.GNU-stack,\"\",%progbits\n";
+    fs::write(dir.join("c.c"), c).unwrap();
+    fs::write(dir.join("d.cc"), cc).unwrap();
+    fs::write(dir.join("e.s"), s).unwrap();
+    let flags = ["--target=armv7-linux-gnueabihf", "-g", "-O1", "-c"];
+    let built = run(
+        &dir,
+        &suite.cc,
+        &[&flags[..], &["-fcommon", "c.c"]].concat(),
+    )
+    .status
+    .success()
+        && run(&dir, &suite.cxx, &[&flags[..], &["d.cc"]].concat())
+            .status
+            .success()
+        && run(&dir, &suite.cc, &[&flags[..], &["e.s"]].concat())
+            .status
+            .success();
+    if !built {
+        skip("clang cannot build armv7-linux-gnueabihf");
+        return;
+    }
+    let mut inputs = vec!["c.o", "d.o"];
+    if emulation == "armelf" {
+        inputs.push("e.o");
+    }
+    let link = [&["-m", emulation, "-r"][..], &inputs, &["-o"]].concat();
+    run_ok(&dir, &ld, &[&link[..], &["g.o"]].concat());
+    qld(&dir, &[&link[..], &["q.o"]].concat());
+    let ours = section_list(&dir, &gnu, "q.o");
+    assert_eq!(ours, section_list(&dir, &gnu, "g.o"));
+    let at = |name: &str| {
+        ours.iter()
+            .position(|s| s.starts_with(name))
+            .unwrap_or_else(|| panic!("no {name}in {ours:?}"))
+    };
+    assert!(at(".rodata ") < at(".ARM.exidx "), "{ours:?}");
+    assert!(at(".ARM.exidx ") < at(".data "), "{ours:?}");
+    assert!(at(".debug_info ") < at(".ARM.attributes "), "{ours:?}");
+    // The attributes are merged into one record, with nothing after it.
+    let attributes = run_ok(&dir, &gnu.readelf, &["-A", "q.o"]);
+    assert_eq!(
+        String::from_utf8_lossy(&attributes.stderr),
+        "",
+        "readelf -A complains"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&attributes.stdout)
+            .matches("Tag_CPU_arch:")
+            .count(),
+        1
+    );
+    if emulation == "armelf" {
+        assert!(at(".data1 ") < at(".persistent "), "{ours:?}");
+        assert!(at(".bss ") < at(".noinit "), "{ours:?}");
+        assert!(at(".noinit ") < at(".stack "), "{ours:?}");
+    }
+}
+
+/// `--verbose -r` prints the built-in `-r` script of the emulation where
+/// there is one (the x86 family and 32-bit Arm), with GNU ld's output
+/// sections in GNU ld's order, and a comment elsewhere.
+#[test]
+fn verbose_prints_the_relocatable_script() {
+    let dir = scratch("verbose-r");
+    let rule = format!("{}\n", "=".repeat(50));
+    let script = |program: &Path, emulation: &str| -> Option<String> {
+        let output = run(&dir, program, &["-m", emulation, "-r", "--verbose"]);
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.split(rule.as_str()).nth(1).map(str::to_owned)
+    };
+    // The output section statements: `.name [0] [(TYPE)] :`.
+    let names = |script: &str| -> Vec<String> {
+        script
+            .lines()
+            .skip_while(|line| !line.starts_with("SECTIONS"))
+            .map(str::trim_start)
+            .filter(|line| line.starts_with('.') && line.contains(':'))
+            .filter_map(|line| line.split([' ', '\t', ':']).next())
+            .map(str::to_owned)
+            .collect()
+    };
+    let this = Path::new(env!("CARGO_BIN_EXE_qld"));
+    let host_gnu = tools().gnu_ld.clone();
+    let arm_gnu = gnu_arm_ld();
+    let mut compared = 0;
+    for (emulation, mark) in [
+        ("elf_x86_64", ".rela.text"),
+        ("elf_i386", ".rel.text"),
+        ("elf32_x86_64", ".rela.text"),
+        ("armelf_linux_eabi", ".ARM.exidx"),
+        ("armelf", ".noinit"),
+        ("armelfb_linux_eabi", ".ARM.exidx"),
+    ] {
+        let ours = script(this, emulation).unwrap_or_else(|| panic!("{emulation}"));
+        assert!(
+            ours.starts_with("/* Script for -r */\nSECTIONS\n"),
+            "{ours}"
+        );
+        let ours = names(&ours);
+        assert!(
+            ours.iter().any(|name| name == mark),
+            "{emulation}: {ours:?}"
+        );
+        assert_eq!(
+            emulation == "armelf",
+            ours.iter().any(|name| name == ".stack"),
+            "{emulation}"
+        );
+        let gnu = match &arm_gnu {
+            Some((ld, supported)) if *supported == emulation => Some(ld),
+            _ if emulation.starts_with("elf") => host_gnu.as_ref(),
+            _ => None,
+        };
+        if let Some(theirs) = gnu.and_then(|ld| script(ld, emulation)) {
+            assert_eq!(ours, names(&theirs), "{emulation}");
+            compared += 1;
+        }
+    }
+    if compared == 0 {
+        skip("no GNU ld to compare the -r scripts with");
+    }
+    for emulation in ["aarch64linux", "elf64lriscv", "elf64lppc", "elf64_s390"] {
+        let ours = script(this, emulation).unwrap_or_else(|| panic!("{emulation}"));
+        assert!(!ours.contains("SECTIONS"), "{emulation}: {ours}");
+        assert!(ours.contains("order in which"), "{emulation}: {ours}");
+    }
+}

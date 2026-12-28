@@ -745,8 +745,8 @@ the output needs an Amiga emulator and the user asked not to use one.
   index. (Section ordering with `-r` is settled: ignored, as lld does.)
 - **W38 (scripts):** `.dynstr` tail merging; GNU's spare `.dynamic` slots
   and tag order; version-definition symbols in `.symtab`; a built-in `-r`
-  layout for architectures outside the x86 family (i386 and x32 share
-  x86-64's; `default_script.rs` still prints a comment for them); under
+  layout for AArch64, RISC-V, PowerPC64, s390x and LoongArch (the x86
+  family and 32-bit Arm have theirs, `defaults::relocatable_script`); under
   `-r -T`, members of section groups that are not COMDAT should not match
   wildcards (`script_layout/relocatable.rs` checks COMDAT membership
   only). `-r` `.eh_frame` editing is done (`src/elf/relocatable.rs`,

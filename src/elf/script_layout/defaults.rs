@@ -1,4 +1,5 @@
-//! The built-in x86-64 layout as a linker script.
+//! The built-in x86-64 layout as a linker script, and the built-in
+//! layouts of relocatable output ([`relocatable_script`]).
 //!
 //! When the script engine runs without a `-T` script that replaces the
 //! default layout (implicit scripts, `INSERT`, `-Ttext`, `-N`, ...), this
@@ -12,6 +13,7 @@
 use std::fmt::Write as _;
 
 use crate::args::{LinkOptions, MagicMode, OutputKind, SeparateCode};
+use crate::elf::arch::Arch;
 
 /// The default script text for `options`.
 #[must_use]
@@ -350,51 +352,106 @@ PROVIDE (etext = .);
     s
 }
 
-/// The built-in layout of x86-64 relocatable output (`-r`), after GNU
-/// ld's `elf_x86_64.xr`: every output section at address 0, in its order,
-/// with `-r`'s narrower patterns (`.text.*` sections stay apart); what it
-/// does not name is an orphan, written after it in input order.
+/// The built-in layout of relocatable output (`-r`) for `arch`, after GNU
+/// ld's per-emulation `.xr` scripts: every output section at address 0, in
+/// GNU ld's order, with `-r`'s narrower patterns (`.text.*` sections stay
+/// apart); what it does not name is an orphan, written after it in input
+/// order. `None` for the architectures whose `-r` output keeps the order
+/// of first appearance (no GNU linker for them was at hand to compare
+/// with).
+///
+/// The x86 family and 32-bit Arm have one: `elf_x86_64.xr`, `elf_i386.xr`
+/// (no large-model sections), `elf32_x86_64.xr`, `armelf_linux_eabi.xr`
+/// and, with `embedded` (a bare-metal emulation such as `-m armelf`),
+/// `armelf.xr`, which adds `.persistent`, `.noinit` and `.stack`.
 #[must_use]
-pub fn relocatable_script() -> &'static str {
-    "SECTIONS
-{
-.note.gnu.build-id 0 : { *(.note.gnu.build-id) }
-.interp 0 : { *(.interp) }
-.hash 0 : { *(.hash) }
-.gnu.hash 0 : { *(.gnu.hash) }
-.dynsym 0 : { *(.dynsym) }
-.dynstr 0 : { *(.dynstr) }
-.gnu.version 0 : { *(.gnu.version) }
-.gnu.version_d 0 : { *(.gnu.version_d) }
-.gnu.version_r 0 : { *(.gnu.version_r) }
-.rela.init 0 : { *(.rela.init) }
-.rela.text 0 : { *(.rela.text) }
-.rela.fini 0 : { *(.rela.fini) }
-.rela.rodata 0 : { *(.rela.rodata) }
-.rela.data.rel.ro 0 : { *(.rela.data.rel.ro) }
-.rela.data 0 : { *(.rela.data) }
-.rela.tdata 0 : { *(.rela.tdata) }
-.rela.tbss 0 : { *(.rela.tbss) }
-.rela.ctors 0 : { *(.rela.ctors) }
-.rela.dtors 0 : { *(.rela.dtors) }
-.rela.got 0 : { *(.rela.got) }
-.rela.tls 0 : { *(.rela.tls) }
-.rela.bss 0 : { *(.rela.bss) }
-.rela.ldata 0 : { *(.rela.ldata) }
-.rela.lbss 0 : { *(.rela.lbss) }
-.rela.lrodata 0 : { *(.rela.lrodata) }
-.rela.ifunc 0 : { *(.rela.ifunc) }
-.rela.plt 0 : { *(.rela.plt) }
-.relr.dyn : { *(.relr.dyn) }
-.init 0 : { KEEP (*(SORT_NONE(.init))) }
-.plt 0 : { *(.plt) }
-.plt.got 0 : { *(.plt.got) }
-.plt.sec 0 : { *(.plt.sec) }
-.text 0 : { *(.text .stub) *(.gnu.warning) }
-.fini 0 : { KEEP (*(SORT_NONE(.fini))) }
-.rodata 0 : { *(.rodata) }
-.rodata1 0 : { *(.rodata1) }
-.eh_frame_hdr 0 : { *(.eh_frame_hdr) }
+pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
+    let arm = arch.is_arm();
+    let x86 = matches!(arch, Arch::X86_64 | Arch::I386 | Arch::X32);
+    if !arm && !x86 {
+        return None;
+    }
+    let large = matches!(arch, Arch::X86_64 | Arch::X32);
+    let embedded = embedded && arm;
+    let mut s = String::with_capacity(8192);
+    s.push_str("SECTIONS\n{\n");
+    let plain = |s: &mut String, name: &str| {
+        let _ = writeln!(s, "{name} 0 : {{ *({name}) }}");
+    };
+    let keep = |s: &mut String, name: &str| {
+        let _ = writeln!(s, "{name} 0 : {{ KEEP (*({name})) }}");
+    };
+    for name in [
+        ".note.gnu.build-id",
+        ".interp",
+        ".hash",
+        ".gnu.hash",
+        ".dynsym",
+        ".dynstr",
+        ".gnu.version",
+        ".gnu.version_d",
+        ".gnu.version_r",
+    ] {
+        plain(&mut s, name);
+    }
+    // Relocation sections are not input sections of a `-r` link; the
+    // statements are GNU ld's, and match nothing.
+    let prefixes: &[&str] = match arch {
+        Arch::I386 => &[".rel"],
+        _ if arm => &[".rel", ".rela"],
+        _ => &[".rela"],
+    };
+    let mut relocated = vec![
+        "init",
+        "text",
+        "fini",
+        "rodata",
+        "data.rel.ro",
+        "data",
+        "tdata",
+        "tbss",
+        "ctors",
+        "dtors",
+        "got",
+    ];
+    if x86 {
+        relocated.push("tls");
+    }
+    relocated.push("bss");
+    if large {
+        relocated.extend(["ldata", "lbss", "lrodata"]);
+    }
+    relocated.push(if arm { "iplt" } else { "ifunc" });
+    relocated.push("plt");
+    for name in relocated {
+        for prefix in prefixes {
+            plain(&mut s, &format!("{prefix}.{name}"));
+        }
+    }
+    if x86 {
+        s.push_str(".relr.dyn : { *(.relr.dyn) }\n");
+    }
+    s.push_str(".init 0 : { KEEP (*(SORT_NONE(.init))) }\n");
+    plain(&mut s, ".plt");
+    if arm {
+        plain(&mut s, ".iplt");
+        s.push_str(".gnu.sgstubs : { *(.gnu.sgstubs*) }\n");
+    } else {
+        plain(&mut s, ".plt.got");
+        plain(&mut s, ".plt.sec");
+    }
+    s.push_str(
+        ".text 0 : { *(.text .stub) *(.gnu.warning) }\n\
+         .fini 0 : { KEEP (*(SORT_NONE(.fini))) }\n",
+    );
+    plain(&mut s, ".rodata");
+    plain(&mut s, ".rodata1");
+    if arm {
+        plain(&mut s, ".ARM.extab");
+        plain(&mut s, ".ARM.exidx");
+    }
+    s.push_str(
+        ".eh_frame_hdr 0 : { *(.eh_frame_hdr) }
 .eh_frame 0 : ONLY_IF_RO { KEEP (*(.eh_frame)) }
 .sframe 0 : ONLY_IF_RO { KEEP (*(.sframe)) }
 .gcc_except_table 0 : ONLY_IF_RO { *(.gcc_except_table) }
@@ -405,56 +462,87 @@ pub fn relocatable_script() -> &'static str {
 .gnu_extab 0 : ONLY_IF_RW { *(.gnu_extab) }
 .gcc_except_table 0 : ONLY_IF_RW { *(.gcc_except_table) }
 .exception_ranges 0 : ONLY_IF_RW { *(.exception_ranges) }
-.tdata 0 : { *(.tdata) }
-.tbss 0 : { *(.tbss) }
-.jcr 0 : { KEEP (*(.jcr)) }
-.dynamic 0 : { *(.dynamic) }
-.got 0 : { *(.got) }
-.got.plt 0 : { *(.got.plt) }
-.data 0 : { *(.data) }
-.data1 0 : { *(.data1) }
-.bss 0 : { *(.bss) }
-.lbss 0 : { *(.lbss) }
-.lrodata 0 : { *(.lrodata) }
-.ldata 0 : { *(.ldata) }
-.stab 0 : { *(.stab) }
-.stabstr 0 : { *(.stabstr) }
-.stab.excl 0 : { *(.stab.excl) }
-.stab.exclstr 0 : { *(.stab.exclstr) }
-.stab.index 0 : { *(.stab.index) }
-.stab.indexstr 0 : { *(.stab.indexstr) }
-.comment 0 (INFO) : { *(.comment) }
-.gnu.build.attributes : { *(.gnu.build.attributes) }
-.debug 0 : { *(.debug) }
-.line 0 : { *(.line) }
-.debug_srcinfo 0 : { *(.debug_srcinfo) }
-.debug_sfnames 0 : { *(.debug_sfnames) }
-.debug_aranges 0 : { *(.debug_aranges) }
-.debug_pubnames 0 : { *(.debug_pubnames) }
-.debug_info 0 : { *(.debug_info) }
-.debug_abbrev 0 : { *(.debug_abbrev) }
-.debug_line 0 : { *(.debug_line) }
-.debug_frame 0 : { *(.debug_frame) }
-.debug_str 0 : { *(.debug_str) }
-.debug_loc 0 : { *(.debug_loc) }
-.debug_macinfo 0 : { *(.debug_macinfo) }
-.debug_weaknames 0 : { *(.debug_weaknames) }
-.debug_funcnames 0 : { *(.debug_funcnames) }
-.debug_typenames 0 : { *(.debug_typenames) }
-.debug_varnames 0 : { *(.debug_varnames) }
-.debug_pubtypes 0 : { *(.debug_pubtypes) }
-.debug_ranges 0 : { *(.debug_ranges) }
-.debug_addr 0 : { *(.debug_addr) }
-.debug_line_str 0 : { *(.debug_line_str) }
-.debug_loclists 0 : { *(.debug_loclists) }
-.debug_macro 0 : { *(.debug_macro) }
-.debug_names 0 : { *(.debug_names) }
-.debug_rnglists 0 : { *(.debug_rnglists) }
-.debug_str_offsets 0 : { *(.debug_str_offsets) }
-.debug_sup 0 : { *(.debug_sup) }
-.gnu.attributes 0 : { KEEP (*(.gnu.attributes)) }
-}
-"
+",
+    );
+    plain(&mut s, ".tdata");
+    plain(&mut s, ".tbss");
+    keep(&mut s, ".jcr");
+    plain(&mut s, ".dynamic");
+    plain(&mut s, ".got");
+    if x86 {
+        plain(&mut s, ".got.plt");
+    }
+    plain(&mut s, ".data");
+    plain(&mut s, ".data1");
+    if embedded {
+        plain(&mut s, ".persistent");
+    }
+    plain(&mut s, ".bss");
+    if embedded {
+        s.push_str(".noinit 0 (NOLOAD) : { *(.noinit) }\n");
+        plain(&mut s, ".stack");
+    }
+    if large {
+        plain(&mut s, ".lbss");
+        plain(&mut s, ".lrodata");
+        plain(&mut s, ".ldata");
+    }
+    for name in [
+        ".stab",
+        ".stabstr",
+        ".stab.excl",
+        ".stab.exclstr",
+        ".stab.index",
+        ".stab.indexstr",
+    ] {
+        plain(&mut s, name);
+    }
+    s.push_str(
+        ".comment 0 (INFO) : { *(.comment) }\n\
+         .gnu.build.attributes : { *(.gnu.build.attributes) }\n",
+    );
+    if arm {
+        s.push_str(".note.GNU-stack : { *(.note.GNU-stack) }\n");
+    }
+    for name in [
+        ".debug",
+        ".line",
+        ".debug_srcinfo",
+        ".debug_sfnames",
+        ".debug_aranges",
+        ".debug_pubnames",
+        ".debug_info",
+        ".debug_abbrev",
+        ".debug_line",
+        ".debug_frame",
+        ".debug_str",
+        ".debug_loc",
+        ".debug_macinfo",
+        ".debug_weaknames",
+        ".debug_funcnames",
+        ".debug_typenames",
+        ".debug_varnames",
+        ".debug_pubtypes",
+        ".debug_ranges",
+        ".debug_addr",
+        ".debug_line_str",
+        ".debug_loclists",
+        ".debug_macro",
+        ".debug_names",
+        ".debug_rnglists",
+        ".debug_str_offsets",
+        ".debug_sup",
+    ] {
+        plain(&mut s, name);
+    }
+    if arm {
+        s.push_str(".ARM.attributes 0 : { KEEP (*(.ARM.attributes)) KEEP (*(.gnu.attributes)) }\n");
+        keep(&mut s, ".note.gnu.arm.ident");
+    } else {
+        keep(&mut s, ".gnu.attributes");
+    }
+    s.push_str("}\n");
+    Some(s)
 }
 
 #[cfg(test)]
@@ -478,11 +566,60 @@ mod tests {
                 }
             }
         }
-        parse_script(
-            relocatable_script().as_bytes(),
-            Path::new("default"),
-            &mut NoIncludes,
-        )
-        .unwrap();
+    }
+
+    /// The output section names of a script, in order.
+    fn statement_names(text: &str) -> Vec<String> {
+        text.lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with('.'))
+            .filter_map(|line| line.split([' ', '\t']).next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn relocatable_scripts_parse() {
+        use Arch::*;
+        for arch in [X86_64, I386, X32, Arm, ArmBe] {
+            for embedded in [false, true] {
+                let text = relocatable_script(arch, embedded).expect("a script");
+                parse_script(text.as_bytes(), Path::new("default"), &mut NoIncludes)
+                    .unwrap_or_else(|e| panic!("{e}\n{text}"));
+            }
+        }
+        for arch in [
+            AArch64,
+            RiscV64,
+            RiscV32,
+            LoongArch64,
+            Ppc64,
+            Ppc64Be,
+            S390x,
+            M68k,
+        ] {
+            assert_eq!(relocatable_script(arch, false), None);
+        }
+        // The x86-64 order, which the other scripts vary.
+        let names = statement_names(&relocatable_script(X86_64, false).unwrap());
+        assert_eq!(names.len(), 95);
+        let at = |name: &str| names.iter().position(|n| n == name).expect(name);
+        assert!(at(".text") < at(".rodata") && at(".rodata") < at(".eh_frame"));
+        assert!(at(".got.plt") < at(".data") && at(".bss") < at(".lbss"));
+        // i386 has no large-model sections; Arm has its exception tables
+        // after `.rodata1` and its attributes last.
+        let names = statement_names(&relocatable_script(I386, false).unwrap());
+        assert_eq!(names.len(), 89);
+        assert!(!names.iter().any(|n| n == ".lbss" || n == ".rela.text"));
+        let names = statement_names(&relocatable_script(Arm, true).unwrap());
+        assert_eq!(names.len(), 107);
+        let at = |name: &str| names.iter().position(|n| n == name).expect(name);
+        assert_eq!(at(".ARM.extab"), at(".rodata1") + 1);
+        assert_eq!(at(".ARM.exidx"), at(".rodata1") + 2);
+        assert_eq!(at(".ARM.attributes"), names.len() - 2);
+        assert_eq!(
+            statement_names(&relocatable_script(Arm, false).unwrap()).len(),
+            104
+        );
     }
 }

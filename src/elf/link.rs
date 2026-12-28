@@ -216,16 +216,11 @@ fn link_as<F: crate::elf::read::ElfFormat>(
         narrow.run(|| inputs::collect::<F>(options, &table, &internal, config, diagnostics))?
     };
     lap("inputs");
-    // Relocatable output of the x86 family follows GNU ld's built-in `-r`
-    // layout: `elf_i386.xr` and `elf32_x86_64.xr` are `elf_x86_64.xr` with
-    // other relocation section names, which no input section has, and
-    // without the large-model sections (orphans there, were one to appear).
-    if let Some(default) = &prepared.relocatable_default
-        && matches!(
-            super::arch::Arch::of(options, &inputs.files),
-            super::arch::Arch::X86_64 | super::arch::Arch::I386 | super::arch::Arch::X32
-        )
-    {
+    // Relocatable output follows GNU ld's built-in `-r` layout of the
+    // architecture, where qld has it (the x86 family and 32-bit Arm).
+    let relocatable_default =
+        prepared.relocatable_default(super::arch::Arch::of(options, &inputs.files))?;
+    if let Some(default) = &relocatable_default {
         script = Some(default);
     }
     options.check_cancelled()?;

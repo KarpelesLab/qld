@@ -43,13 +43,48 @@ pub struct Prepared {
     pub options: LinkOptions,
     /// The layout plan, when scripts or options call for the script engine.
     pub script: Option<LayoutScript>,
-    /// For a relocatable link without `-T`: [`Prepared::script`] with the
-    /// built-in x86-64 relocatable layout ([`super::defaults::relocatable_script`])
-    /// added, which the driver uses when the inputs are x86-64.
-    pub relocatable_default: Option<LayoutScript>,
+    /// A relocatable link without `-T`: its layout is the built-in one
+    /// of the architecture, when it has one
+    /// ([`Prepared::relocatable_default`]).
+    pub relocatable_builtin: bool,
 }
 
 impl Prepared {
+    /// For a relocatable link without `-T`: the `--defsym` assignments
+    /// with the built-in relocatable layout of `arch`
+    /// ([`super::defaults::relocatable_script`]), which the driver uses in
+    /// place of [`Prepared::script`] once the inputs tell the
+    /// architecture. `None` when the architecture has none.
+    ///
+    /// # Errors
+    ///
+    /// A `--defsym` expression that does not parse.
+    pub fn relocatable_default(
+        &self,
+        arch: crate::elf::arch::Arch,
+    ) -> Result<Option<LayoutScript>> {
+        if !self.relocatable_builtin {
+            return Ok(None);
+        }
+        let embedded = self
+            .options
+            .target
+            .is_some_and(|target| target.os == crate::target::OperatingSystem::None);
+        let Some(text) = super::defaults::relocatable_script(arch, embedded) else {
+            return Ok(None);
+        };
+        let default = parse_script(
+            text.as_bytes(),
+            Path::new("<default script>"),
+            &mut FsReader::default(),
+        )
+        .map_err(|e| Error::Internal(format!("built-in linker script: {e}")))?;
+        let mut builder = Builder::default();
+        builder.add(&defsym_script(&self.options)?)?;
+        builder.add(&default)?;
+        Ok(Some(builder.finish()?))
+    }
+
     /// Adds the symbols scripts refer to as references of the linker's
     /// internal file, so that archive members defining them are loaded
     /// and garbage collection keeps their sections. Symbols a script
@@ -542,24 +577,11 @@ pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
         plan.addresses_first = !explicit_override;
         Some(plan)
     };
-    let relocatable_default = if relocatable && loader.scripts.is_empty() {
-        let default = parse_script(
-            super::defaults::relocatable_script().as_bytes(),
-            Path::new("<default script>"),
-            &mut FsReader::default(),
-        )
-        .map_err(|e| Error::Internal(format!("built-in linker script: {e}")))?;
-        let mut builder = Builder::default();
-        builder.add(&defsyms)?;
-        builder.add(&default)?;
-        Some(builder.finish()?)
-    } else {
-        None
-    };
+    let relocatable_builtin = relocatable && loader.scripts.is_empty();
     Ok(Prepared {
         options: loader.out,
         script,
-        relocatable_default,
+        relocatable_builtin,
     })
 }
 

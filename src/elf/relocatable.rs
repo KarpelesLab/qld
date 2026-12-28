@@ -8,8 +8,8 @@
 //!
 //! # Sections
 //!
-//! A linker script (`-T`, or on x86-64, i386 and x32 the built-in `-r`
-//! layout of
+//! A linker script (`-T`, or for the x86 family and 32-bit Arm the
+//! built-in `-r` layout of
 //! [`crate::elf::script_layout::defaults::relocatable_script`]) decides the
 //! output sections it names, in its order
 //! ([`crate::elf::script_layout::relocatable`]); the rules below place the
@@ -1383,6 +1383,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             arch == crate::elf::arch::Arch::LoongArch64 && out.flags & SHF_EXECINSTR != 0;
         let mut relaxable_seen = false;
         let mut shift = 0u64;
+        let mut grown = 0u64;
         for member in &mut out.members {
             let Some(object) = files
                 .get(member.file as usize)
@@ -1411,8 +1412,15 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             }
             member.align_pad = pad;
             let offset = if keep_offsets {
-                // What earlier `.eh_frame` members lost moves this one up.
-                member.offset.saturating_sub(shift)
+                // What earlier members lost (`.eh_frame` records, build
+                // attributes merged into the first section) moves this
+                // one up, and what the first gained moves it down.
+                let moved = add(member.offset.saturating_sub(shift), grown)?;
+                if grown == 0 {
+                    moved
+                } else {
+                    align_to(moved, section.header.sh_addralign)?
+                }
             } else if pad != 0 {
                 add(size, pad)?
             } else {
@@ -1420,12 +1428,12 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             };
             member.offset = offset;
             let id = sections.id(member.file as usize, member.section);
-            size = add(
-                offset,
-                member_size(attributes.as_ref(), &eh_edits, id, section),
-            )?;
-            if keep_offsets && let Some(edit) = eh_edit(&eh_edits, id) {
-                shift = add(shift, edit.total())?;
+            let member_size = member_size(attributes.as_ref(), &eh_edits, id, section);
+            size = add(offset, member_size)?;
+            if keep_offsets {
+                let input_size = section.header.sh_size;
+                shift = add(shift, input_size.saturating_sub(member_size))?;
+                grown = add(grown, member_size.saturating_sub(input_size))?;
             }
             if let Some(id) = sections.id(member.file as usize, member.section)
                 && let Some(slot) = offsets.get_mut(id.index())

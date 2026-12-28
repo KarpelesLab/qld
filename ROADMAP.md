@@ -76,9 +76,10 @@ for every benchmark.
 
 ## ELF leftovers
 
-- `-r`: a built-in layout for architectures outside the x86 family (GNU
-  ld's per-emulation `.xr` scripts), and `--verbose -r` printing it for
-  i386 and x32; members of section groups that are not COMDAT should not
+- `-r`: a built-in layout for AArch64, RISC-V, PowerPC64, s390x and
+  LoongArch (GNU ld's per-emulation `.xr` scripts; the x86 family and
+  32-bit Arm have theirs, compared with `ld.bfd` and `arm-none-eabi-ld`);
+  members of section groups that are not COMDAT should not
   match a linker script's wildcards; inputs that mix `SHT_REL` and
   `SHT_RELA`; GNU ld's symbol matching when a reference to a discarded
   COMDAT copy is pointed at the kept one.
