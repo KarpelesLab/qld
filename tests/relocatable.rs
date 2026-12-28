@@ -732,3 +732,367 @@ fn relocatable_output_keeps_plain_section_groups() {
     assert_eq!(kept, readelf(&dir, &suite, &["-g"], "ggc.o"));
     assert!(kept.contains(".rela.data.a"), "{kept}");
 }
+
+/// The contents of the named sections of `path` and its relocations
+/// (offset, type, symbol value and name, by relocation section name):
+/// what two `-r` outputs of the same inputs must agree on wherever each
+/// linker put the sections and whatever it numbered the symbols.
+fn contents_and_relocs(dir: &Path, readelf: &Path, path: &str, sections: &[&str]) -> String {
+    let mut text = String::new();
+    for section in sections {
+        let dump = run_ok(dir, readelf, &["-x", section, path]);
+        text.push_str(&format!("== {section}\n"));
+        for line in String::from_utf8_lossy(&dump.stdout).lines() {
+            if line.trim_start().starts_with("0x") {
+                text.push_str(line.trim());
+                text.push('\n');
+            }
+        }
+    }
+    let relocs = run_ok(dir, readelf, &["-rW", path]);
+    let mut tables: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&relocs.stdout).lines() {
+        if let Some(rest) = line.strip_prefix("Relocation section '") {
+            let name = rest.split('\'').next().unwrap_or("");
+            tables.push(format!("== {name}\n"));
+        } else if let Some(table) = tables.last_mut() {
+            let mut fields = line.split_whitespace();
+            let (Some(offset), Some(_info)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if !offset.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            table.push_str(offset);
+            for field in fields {
+                table.push(' ');
+                table.push_str(field);
+            }
+            table.push('\n');
+        }
+    }
+    tables.sort();
+    text + &tables.concat()
+}
+
+/// i386 code and data whose `SHT_REL` relocations keep their addends in
+/// fields of every width, against section symbols that `-r` moves.
+const REL_I386_S: &str = r#"
+	.text
+	.globl _start
+_start:	call lf1
+	movl $ld1+3, %eax
+	movl ld1@GOTOFF(%ebx), %ecx
+	leal str1@GOTOFF(%ebx), %ecx
+	movw $ld1, %ax
+	jmp cfn
+lf1:	ret
+	.data
+	.long 0x11111111
+ld1:	.long lf1
+	.long ld1+0x7ffffff0
+	.long ld1-0x10
+	.long .Lx - .
+	.word ld1
+	.byte ld1
+.Lx:	.long cfn
+	.section .rodata.str1.1,"aMS",@progbits,1
+str1:	.string "one"
+	.section .text.c,"axG",@progbits,cfn,comdat
+	.globl cfn
+cfn:	movl $.Lc, %eax
+	ret
+	.section .rodata.c,"aG",@progbits,cfn,comdat
+	.long 5
+.Lc:	.long 7
+	.section .debug_info,"",@progbits
+	.long lf1
+	.long ld1
+	.section .tdata,"awT",@progbits
+tl:	.long 1
+	.text
+	movl %gs:tl@NTPOFF, %eax
+	movl tl@INDNTPOFF, %eax
+"#;
+
+/// `SHT_REL` inputs (i386): the addends live in the fields the relocations
+/// patch, so moving a section moves the addend of every reference to its
+/// section symbol in place, in 32, 16 and 8-bit fields. The combined
+/// object holds the bytes and relocations of GNU ld's.
+#[test]
+fn relocatable_output_moves_rel_addends_as_gnu_ld_does() {
+    let Some(suite) = gnu_suite() else { return };
+    let dir = scratch("rel-i386");
+    let second = REL_I386_S
+        .replace("_start", "second")
+        .replace("lf1", "lf2")
+        .replace("ld1", "ld2")
+        .replace("str1", "str2")
+        .replace("tl", "tm");
+    if !assemble(&dir, &suite.cc, "r1", REL_I386_S, &["-m32"])
+        || !assemble(&dir, &suite.cc, "r2", &second, &["-m32"])
+    {
+        skip("the C compiler cannot assemble i386 sources");
+        return;
+    }
+    if !run(
+        &dir,
+        &suite.ld,
+        &["-m", "elf_i386", "-r", "-o", "g.o", "r1.o", "r2.o"],
+    )
+    .status
+    .success()
+    {
+        skip("GNU ld has no elf_i386 emulation");
+        return;
+    }
+    qld(&dir, &["-m", "elf_i386", "-r", "-o", "q.o", "r1.o", "r2.o"]);
+    let sections = [
+        ".text",
+        ".data",
+        ".tdata",
+        ".text.c",
+        ".rodata.c",
+        ".rodata.str1.1",
+        ".debug_info",
+    ];
+    let ours = contents_and_relocs(&dir, &suite.readelf, "q.o", &sections);
+    assert_eq!(
+        ours,
+        contents_and_relocs(&dir, &suite.readelf, "g.o", &sections)
+    );
+    assert!(ours.contains("== .rel.data\n"), "{ours}");
+    assert!(ours.contains("R_386_16"), "{ours}");
+    assert!(!ours.contains(".rela"), "{ours}");
+}
+
+/// Arm and Thumb code whose `SHT_REL` addends sit in instruction fields
+/// (branches, `movw`/`movt` pairs) and in data.
+const REL_ARM_S: &str = r#"
+	.syntax unified
+	.arch armv7-a
+	.text
+	.arm
+	.globl _start
+	.type _start,%function
+_start:	bl lf1
+	bl tf1
+	blx tf1
+	b lf1
+	movw r0, #:lower16:ld1
+	movt r0, #:upper16:ld1
+	movw r1, #:lower16:(ld1+0x1234)
+	movt r1, #:upper16:(ld1+0x1234)
+	ldr r2, =ld1
+	ldr r3, .Lpool
+	bx lr
+.Lpool:	.word ld1 - .
+	.word ld1(GOTOFF)
+	.ltorg
+	.type lf1,%function
+lf1:	bx lr
+	.thumb
+	.type tf1,%function
+tf1:	bl lf1
+	bl tf2
+	b.w tf2
+	beq.w tf2
+	movw r0, #:lower16:ld1
+	movt r0, #:upper16:ld1
+	bx lr
+	.type tf2,%function
+tf2:	bx lr
+	.data
+	.word 0x11111111
+ld1:	.word lf1
+	.word tf1
+	.word ld1+0x100
+	.word ld1-8
+	.section .rodata.str1.1,"aMS",%progbits,1
+str1:	.string "one"
+	.section .debug_info,"",%progbits
+	.word lf1
+	.word ld1
+	.word tf1
+	.section .text.f,"ax",%progbits
+	.arm
+	.fnstart
+	.type ef1,%function
+	.globl ef1
+ef1:	bl lf1
+	bx lr
+	.fnend
+"#;
+
+/// `SHT_REL` inputs (32-bit Arm): addends inside Arm and Thumb instruction
+/// fields move with their sections as lld moves them.
+#[test]
+fn relocatable_output_moves_arm_rel_addends_as_lld_does() {
+    let Some(suite) = suite() else { return };
+    let Some(readelf) = tools().readelf.clone() else {
+        skip("no readelf");
+        return;
+    };
+    let dir = scratch("rel-arm");
+    let second = REL_ARM_S
+        .replace("_start", "second")
+        .replace("lf1", "lf2")
+        .replace("ld1", "ld2")
+        .replace("str1", "str2")
+        .replace("tf", "tg")
+        .replace("ef1", "ef2");
+    let flags = ["--target=armv7-none-eabi"];
+    if !assemble(&dir, &suite.cc, "a1", REL_ARM_S, &flags)
+        || !assemble(&dir, &suite.cc, "a2", &second, &flags)
+    {
+        skip("clang cannot assemble Arm sources");
+        return;
+    }
+    qld(&dir, &["-m", "armelf", "-r", "-o", "q.o", "a1.o", "a2.o"]);
+    run_ok(&dir, &suite.lld, &["-r", "-o", "l.o", "a1.o", "a2.o"]);
+    let sections = [
+        ".text",
+        ".data",
+        ".text.f",
+        ".ARM.exidx.text.f",
+        ".rodata.str1.1",
+        ".debug_info",
+    ];
+    let ours = contents_and_relocs(&dir, &readelf, "q.o", &sections);
+    assert_eq!(ours, contents_and_relocs(&dir, &readelf, "l.o", &sections));
+    assert!(ours.contains("R_ARM_MOVT_ABS"), "{ours}");
+    assert!(ours.contains("R_ARM_THM_CALL"), "{ours}");
+    assert!(!ours.contains(".rela"), "{ours}");
+}
+
+/// An i386 object whose relocations are `SHT_RELA`, which no assembler
+/// writes but the ABI allows (`yaml2obj` input).
+const RELA_I386_YAML: &str = r#"--- !ELF
+FileHeader:
+  Class:           ELFCLASS32
+  Data:            ELFDATA2LSB
+  Type:            ET_REL
+  Machine:         EM_386
+Sections:
+  - Name:            .text
+    Type:            SHT_PROGBITS
+    Flags:           [ SHF_ALLOC, SHF_EXECINSTR ]
+    AddressAlign:    0x1
+    Content:         B800000000C3
+  - Name:            .data
+    Type:            SHT_PROGBITS
+    Flags:           [ SHF_WRITE, SHF_ALLOC ]
+    AddressAlign:    0x1
+    Content:         020000000000000000000000
+  - Name:            .bss
+    Type:            SHT_NOBITS
+    Flags:           [ SHF_WRITE, SHF_ALLOC ]
+    AddressAlign:    0x1
+  - Name:            .note.gnu.property
+    Type:            SHT_NOTE
+    Flags:           [ SHF_ALLOC ]
+    AddressAlign:    0x4
+    Notes:
+      - Name:            GNU
+        Desc:            020001C00400000000000000010001C00400000001000000
+        Type:            NT_GNU_PROPERTY_TYPE_0
+  - Name:            .rela.text
+    Type:            SHT_RELA
+    Flags:           [ SHF_INFO_LINK ]
+    Link:            .symtab
+    AddressAlign:    0x4
+    Info:            .text
+    Relocations:
+      - Offset:          0x1
+        Symbol:          .data
+        Type:            R_386_32
+        Addend:          8
+  - Name:            .rela.data
+    Type:            SHT_RELA
+    Flags:           [ SHF_INFO_LINK ]
+    Link:            .symtab
+    AddressAlign:    0x4
+    Info:            .data
+    Relocations:
+      - Offset:          0x4
+        Symbol:          g
+        Type:            R_386_32
+      - Offset:          0x8
+        Symbol:          .data
+        Type:            R_386_32
+        Addend:          12
+  - Type:            SectionHeaderTable
+    Sections:
+      - Name:            .text
+      - Name:            .rela.text
+      - Name:            .data
+      - Name:            .rela.data
+      - Name:            .bss
+      - Name:            .note.gnu.property
+      - Name:            .symtab
+      - Name:            .strtab
+      - Name:            .shstrtab
+Symbols:
+  - Name:            .data
+    Type:            STT_SECTION
+    Section:         .data
+  - Name:            e
+    Section:         .data
+    Value:           0x4
+  - Name:            g
+    Section:         .text
+    Binding:         STB_GLOBAL
+...
+"#;
+
+/// Inputs that all use `SHT_RELA` on a `SHT_REL` architecture keep
+/// `SHT_RELA` (as lld does), with the member offsets in the addends; a
+/// mix of the two forms is refused, as lld refuses it.
+#[test]
+fn relocatable_output_keeps_rela_inputs_on_a_rel_architecture() {
+    let Some(suite) = suite() else { return };
+    let (Some(readelf), Some(yaml2obj)) = (tools().readelf.clone(), find_program("yaml2obj"))
+    else {
+        skip("no readelf or yaml2obj");
+        return;
+    };
+    let dir = scratch("rela-i386");
+    fs::write(dir.join("na.yaml"), RELA_I386_YAML).unwrap();
+    fs::write(
+        dir.join("nb.yaml"),
+        RELA_I386_YAML
+            .replace("Name:            g\n", "Name:            h\n")
+            .replace("Symbol:          g\n", "Symbol:          h\n")
+            .replace("Name:            e\n", "Name:            k\n"),
+    )
+    .unwrap();
+    run_ok(&dir, &yaml2obj, &["na.yaml", "-o", "na.o"]);
+    run_ok(&dir, &yaml2obj, &["nb.yaml", "-o", "nb.o"]);
+    qld(&dir, &["-m", "elf_i386", "-r", "-o", "q.o", "na.o", "nb.o"]);
+    run_ok(&dir, &suite.lld, &["-r", "-o", "l.o", "na.o", "nb.o"]);
+    let sections = [".text", ".data"];
+    let ours = contents_and_relocs(&dir, &readelf, "q.o", &sections);
+    assert_eq!(ours, contents_and_relocs(&dir, &readelf, "l.o", &sections));
+    assert!(ours.contains("== .rela.data\n"), "{ours}");
+    assert!(ours.contains(".data + 18"), "{ours}");
+
+    // With a `SHT_REL` object in the link, the forms are mixed.
+    if !assemble(
+        &dir,
+        &suite.cc,
+        "m",
+        "\t.text\n\t.globl f\nf:\tcall g\n\tret\n",
+        &["--target=i386-linux-gnu"],
+    ) {
+        skip("clang cannot assemble i386 sources");
+        return;
+    }
+    let mixed = run(
+        &dir,
+        Path::new(env!("CARGO_BIN_EXE_qld")),
+        &["-m", "elf_i386", "-r", "-o", "mixed.o", "m.o", "na.o"],
+    );
+    assert!(!mixed.status.success());
+    let message = String::from_utf8_lossy(&mixed.stderr);
+    assert!(message.contains("SHT_RELA relocations"), "{message}");
+}

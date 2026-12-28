@@ -693,7 +693,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     let attributes = merged_attributes(arch, refs);
     // i386 and Arm inputs carry their addends in the fields they patch, and
     // GNU ld writes them back the same way.
-    let use_rel = arch.uses_rel();
+    let use_rel = output_uses_rel(arch, refs);
     let reloc_size = reloc_size::<F>(use_rel);
     let mut kept: KeptGroups<'a> =
         HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x6b65_7074));
@@ -1577,12 +1577,38 @@ fn rewrite<F: crate::elf::read::ElfFormat>(
     })
 }
 
+/// Whether the output's relocation sections are `SHT_REL`: on the
+/// architectures whose objects use it (i386 and Arm; GNU ld's
+/// `default_use_rela_p`), unless every relocation section copied is
+/// `SHT_RELA`, which then stays `SHT_RELA` as with lld.
+fn output_uses_rel<F: ElfFormat>(arch: crate::elf::arch::Arch, refs: &Refs<'_, '_, F>) -> bool {
+    if !arch.uses_rel() {
+        return false;
+    }
+    let mut rela = false;
+    for (file_index, file) in refs.files.iter().enumerate() {
+        let Some(object) = &file.object else {
+            continue;
+        };
+        for (index, section) in object.sections.iter().enumerate() {
+            let live =
+                u32::try_from(index).is_ok_and(|index| refs.sections.is_live_in(file_index, index));
+            match object.section(section.relocs).map(|r| r.header.sh_type) {
+                Some(SHT_REL) if section.relocs != 0 && live => return true,
+                Some(SHT_RELA) if section.relocs != 0 && live => rela = true,
+                _ => {}
+            }
+        }
+    }
+    !rela
+}
+
 /// The relocations of a copied section, in the form the output uses.
 ///
-/// The output form is the architecture's (`SHT_REL` for i386 and Arm,
-/// `SHT_RELA` elsewhere), as GNU ld's `default_use_rela_p`; an input that
-/// disagrees would need its addends moved into or out of the fields they
-/// patch, which is not implemented.
+/// The output has one form ([`output_uses_rel`]); an input that disagrees
+/// would need its addends moved into or out of the fields they patch,
+/// which is not implemented (lld refuses the mix too, and GNU ld writes
+/// both forms but loses the `SHT_RELA` addends on these architectures).
 fn relocations_of<'a, F: ElfFormat>(
     object: &ObjectInput<'a, F>,
     section: &InputSection<'a>,
