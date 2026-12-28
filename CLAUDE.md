@@ -6,7 +6,7 @@ Mach-O (including fat binaries) and raw binary output.
 
 ## Read first
 
-- `ROADMAP.md`: what is in scope now (milestones M0–M9)
+- `ROADMAP.md`: what is still to do (finished work is not listed there)
 - `docs/architecture.md`: pipeline, module layout, data model
 - `docs/workstreams.md`: who owns which directory, and the rules for working
   in parallel — read your workstream's section before touching code
@@ -33,5 +33,7 @@ Mach-O (including fat binaries) and raw binary output.
 - **Deterministic output** regardless of thread count or scheduling.
 - **No `object` crate on hot paths.** Parsing is in-house and zero-copy;
   `object`/`gimli` are allowed as test oracles only.
-- Keep `docs/` and `ROADMAP.md` in sync with code changes. Intentional
+- Keep `docs/` in sync with code changes. **Delete an item from `ROADMAP.md`
+  when it is done** (do not tick it or mark it done), and delete the file
+  itself once nothing is left. Intentional
   differences from GNU ld go into `docs/compatibility.md`.

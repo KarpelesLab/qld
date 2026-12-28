@@ -105,4 +105,4 @@ See [architecture.md](architecture.md#module-layout) for the layout and
   fixture for any bug fix.
 - A PR that intentionally diverges from GNU ld behavior updates the list of
   differences in [compatibility.md](compatibility.md).
-- A PR that ticks off a roadmap item updates [ROADMAP.md](../ROADMAP.md).
+- A PR that finishes a roadmap item deletes it from [ROADMAP.md](../ROADMAP.md).

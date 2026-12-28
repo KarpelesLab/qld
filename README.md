@@ -92,7 +92,7 @@ can link programs in-process.
 
 | Document | Contents |
 | --- | --- |
-| [ROADMAP.md](ROADMAP.md) | Milestones, scope and exit criteria |
+| [ROADMAP.md](ROADMAP.md) | What is still to do |
 | [docs/workstreams.md](docs/workstreams.md) | Parallel work areas, file ownership, how to launch work |
 | [docs/architecture.md](docs/architecture.md) | Link pipeline, module layout, data model, parallelism |
 | [docs/compatibility.md](docs/compatibility.md) | Command-line flavors, option parsing rules, behavioral differences |
