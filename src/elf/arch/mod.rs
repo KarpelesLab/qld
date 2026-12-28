@@ -525,18 +525,16 @@ impl Arch {
         }
     }
 
-    /// The architecture the emulation (`-m`) of `options` names, if one
-    /// was given and qld links it. `-EB` and `-EL` pick the byte order of
-    /// an Arm emulation, as in GNU ld: `gcc -mbig-endian` passes `-EB`
-    /// with the emulation of its default byte order.
-    #[must_use]
-    pub fn of_emulation(options: &LinkOptions) -> Option<Self> {
-        let arch = options.target.and_then(Self::from_target)?;
-        Some(match (arch, options.endian) {
-            (Self::Arm, Some(crate::target::Endianness::Big)) => Self::ArmBe,
-            (Self::ArmBe, Some(crate::target::Endianness::Little)) => Self::Arm,
-            _ => arch,
-        })
+    /// Lets `-EB` and `-EL` pick the byte order of an Arm emulation
+    /// (`-m`), as in GNU ld: `gcc -mbig-endian` passes `-EB` with the
+    /// emulation of its default byte order. Everything after this reads
+    /// the byte order from the target.
+    pub fn apply_byte_order(options: &mut LinkOptions) {
+        if let (Some(target), Some(endian)) = (options.target.as_mut(), options.endian)
+            && target.arch == Architecture::Arm
+        {
+            target.endian = endian;
+        }
     }
 
     /// The architecture of a link: the emulation (`-m`) when one was given,
@@ -547,7 +545,9 @@ impl Arch {
         options: &LinkOptions,
         files: &[super::inputs::ElfInput<'_, F>],
     ) -> Self {
-        Self::of_emulation(options)
+        options
+            .target
+            .and_then(Self::from_target)
             .or_else(|| Self::of_files(files))
             .or_else(|| Self::from_target(crate::elf::target::default_target()))
             .unwrap_or_default()
@@ -1333,6 +1333,14 @@ impl Arch {
             Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
             _ => self.plt_entry_size(flags),
         }
+    }
+
+    /// Whether a TLS descriptor's argument is its first word and the
+    /// resolver its second (Arm's `struct tlsdesc`), rather than the
+    /// resolver first.
+    #[must_use]
+    pub fn tlsdesc_argument_first(self) -> bool {
+        self.is_arm()
     }
 
     /// Whether a preemptible function that also has a GOT entry is called

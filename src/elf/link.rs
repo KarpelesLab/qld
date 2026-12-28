@@ -81,7 +81,8 @@ const MAX_REFERENCES: usize = 3;
 pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     // `-plugin` needs no check here: compiler drivers always pass it, and
     // an IR input is reported as Unimplemented (M6) when it is loaded.
-    let prepared = super::script_layout::prepare(options)?;
+    let mut prepared = super::script_layout::prepare(options)?;
+    super::arch::Arch::apply_byte_order(&mut prepared.options);
     check_supported(&prepared.options)?;
     // The class and byte order are chosen once, here: everything below is
     // generic over them, so the pipeline is monomorphized and never checks
@@ -100,7 +101,7 @@ pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<(
 /// one (an object, a GCC LTO object, LLVM bitcode, or the first such member
 /// of an archive), else the default target's ([`super::target`]).
 pub(crate) fn input_kind(options: &LinkOptions) -> ElfKind {
-    if let Some(arch) = super::arch::Arch::of_emulation(options) {
+    if let Some(arch) = options.target.and_then(super::arch::Arch::from_target) {
         return arch.kind();
     }
     options

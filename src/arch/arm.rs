@@ -33,6 +33,120 @@ pub const THUMB_ADD_IP_PC: u16 = 0x44fc;
 pub const BX_IP: u32 = 0xe12f_ff1c;
 /// A32 `add ip, ip, pc`.
 pub const ADD_IP_IP_PC: u32 = 0xe08c_c00f;
+/// A32 `mov r0, r0`, the `nop` GNU ld writes over a relaxed TLS
+/// descriptor call (valid on every architecture version).
+pub const MOV_R0_R0: u32 = 0xe1a0_0000;
+/// A32 `ldr r0, [pc, r0]`: loads the GOT word a relaxed TLS descriptor
+/// call reads the thread-pointer offset from.
+pub const LDR_R0_PC_R0: u32 = 0xe79f_0000;
+/// Thumb `add r0, pc; ldr r0, [r0]`, the same in two 16-bit instructions.
+pub const THUMB_ADD_R0_PC_LDR_R0: u32 = 0x4478_6800;
+/// Thumb `mov r8, r8`, the 16-bit `nop`.
+pub const THUMB_NOP: u16 = 0x46c0;
+/// The TLS descriptor trampoline (GNU ld's `elf32_arm_tls_trampoline`):
+/// a `bl sym(tlscall)` enters it with the descriptor's offset from the
+/// return address in `r0`, and it calls the descriptor's resolver:
+///
+/// ```text
+/// add r0, lr, r0
+/// ldr r1, [r0, #4]
+/// bx  r1
+/// ```
+pub const TLS_TRAMPOLINE: [u32; 3] = [0xe08e_0000, 0xe590_1004, 0xe12f_ff11];
+
+/// What a TLS descriptor access is relaxed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsRelax {
+    /// Initial-exec: the offset from the thread pointer is loaded from
+    /// the GOT.
+    InitialExec,
+    /// Local-exec: the offset is a link-time constant, already in `r0`.
+    LocalExec,
+}
+
+/// A32 instruction `insn` of an inline TLS descriptor sequence
+/// (`R_ARM_TLS_DESCSEQ`: `add rX, pc, rY`; `ldr rX, [rY, #4]`; `blx rX`),
+/// relaxed as GNU ld relaxes it. `None` when it is none of the three.
+#[must_use]
+pub fn relax_tls_descseq(insn: u32, relax: TlsRelax) -> Option<u32> {
+    let local = relax == TlsRelax::LocalExec;
+    if insn & 0xffff_0ff0 == 0xe08f_0000 {
+        // add rX, pc, rY: the address of the GOT word, or `mov rX, rY`
+        // of the offset itself.
+        Some(if local {
+            MOV_R0_R0 | (insn & 0xffff)
+        } else {
+            insn
+        })
+    } else if insn & 0xfff0_0fff == 0xe590_0004 {
+        // ldr rX, [rY, #4]: `ldr rX, [rY]`, the offset.
+        Some(if local { MOV_R0_R0 } else { insn & 0xffff_f000 })
+    } else if insn & 0xffff_fff0 == 0xe12f_ff30 {
+        // blx rX: `mov r0, rX`.
+        Some(if local {
+            MOV_R0_R0
+        } else {
+            MOV_R0_R0 | (insn & 0xf)
+        })
+    } else {
+        None
+    }
+}
+
+/// 16-bit Thumb instruction `insn` of an inline TLS descriptor sequence
+/// (`R_ARM_THM_TLS_DESCSEQ`: `add rX, pc`; `ldr rX, [rY, #4]`; `blx rX`),
+/// relaxed as GNU ld relaxes it. `None` when it is none of the three.
+#[must_use]
+pub fn relax_thumb_tls_descseq(insn: u16, relax: TlsRelax) -> Option<u16> {
+    let local = relax == TlsRelax::LocalExec;
+    if insn & 0xff78 == 0x4478 {
+        // add rX, pc
+        Some(if local { THUMB_NOP } else { insn })
+    } else if insn & 0xffc0 == 0x6840 {
+        // ldr rX, [rY, #4]: `ldr rX, [rY]`.
+        Some(if local { THUMB_NOP } else { insn & 0xf83f })
+    } else if insn & 0xff87 == 0x4780 {
+        // blx rX: `mov r0, rX`.
+        Some(if local {
+            THUMB_NOP
+        } else {
+            0x4600 | (insn & 0x78)
+        })
+    } else {
+        None
+    }
+}
+
+/// What a `R_ARM_TLS_GOTDESC` word is off by, given the instruction its
+/// addend points back at: the word holds the descriptor's address
+/// relative to what that instruction adds to it — the return address of a
+/// `bl sym(tlscall)` (which the trampoline adds), or the PC an inline
+/// `add rX, pc` reads. `insn` is the A32 word, or a Thumb instruction
+/// as [`Field::read`] reads it (16-bit ones in the low half) when
+/// `thumb`. `None` for any other instruction.
+#[must_use]
+pub fn tls_gotdesc_bias(insn: u32, thumb: bool) -> Option<i64> {
+    if thumb {
+        if insn & 0xf800_c000 == 0xf000_c000 {
+            // bl, blx: the return address is 4 ahead, with bit 0 set.
+            Some(-6)
+        } else if insn & 0xffff_ff00 == 0x4400 {
+            // add rX, pc
+            Some(-5)
+        } else {
+            None
+        }
+    } else {
+        match insn >> 24 {
+            // bl, blx
+            0xeb | 0xfa => Some(-4),
+            // add
+            0xe0 => Some(-8),
+            _ => None,
+        }
+    }
+}
+
 /// `EXIDX_CANTUNWIND`: an exception index entry for code that cannot be
 /// unwound.
 pub const EXIDX_CANTUNWIND: u32 = 1;
@@ -971,6 +1085,46 @@ mod tests {
             Field::LdrsGroup { group: 0 }.encode(0xe1df_80b0, 0x1ab),
             Err(Overflow)
         );
+    }
+
+    /// The rewrites GNU ld 2.47 makes, instruction for instruction.
+    #[test]
+    fn tls_descriptor_sequences_relax_as_in_gnu_ld() {
+        use TlsRelax::{InitialExec, LocalExec};
+        // add r0, pc, r0; ldr r1, [r0, #4]; blx r1
+        assert_eq!(
+            relax_tls_descseq(0xe08f_0000, InitialExec),
+            Some(0xe08f_0000)
+        );
+        assert_eq!(
+            relax_tls_descseq(0xe590_1004, InitialExec),
+            Some(0xe590_1000)
+        );
+        assert_eq!(
+            relax_tls_descseq(0xe12f_ff31, InitialExec),
+            Some(0xe1a0_0001)
+        );
+        assert_eq!(relax_tls_descseq(0xe08f_0000, LocalExec), Some(0xe1a0_0000));
+        assert_eq!(relax_tls_descseq(0xe590_1004, LocalExec), Some(MOV_R0_R0));
+        assert_eq!(relax_tls_descseq(0xe12f_ff31, LocalExec), Some(MOV_R0_R0));
+        assert_eq!(relax_tls_descseq(0xe12f_ff1e, LocalExec), None);
+        // add r0, pc; ldr r1, [r0, #4]; blx r1
+        assert_eq!(relax_thumb_tls_descseq(0x4478, InitialExec), Some(0x4478));
+        assert_eq!(relax_thumb_tls_descseq(0x6841, InitialExec), Some(0x6801));
+        assert_eq!(relax_thumb_tls_descseq(0x4788, InitialExec), Some(0x4608));
+        for insn in [0x4478, 0x6841, 0x4788] {
+            assert_eq!(relax_thumb_tls_descseq(insn, LocalExec), Some(THUMB_NOP));
+        }
+        assert_eq!(relax_thumb_tls_descseq(0x4770, LocalExec), None);
+        // What the descriptor word is relative to.
+        assert_eq!(tls_gotdesc_bias(0xebff_fffe, false), Some(-4));
+        assert_eq!(tls_gotdesc_bias(0xfaff_fffe, false), Some(-4));
+        assert_eq!(tls_gotdesc_bias(0xe08f_0000, false), Some(-8));
+        assert_eq!(tls_gotdesc_bias(0xe59f_0000, false), None);
+        assert_eq!(tls_gotdesc_bias(0xf7ff_fffe, true), Some(-6));
+        assert_eq!(tls_gotdesc_bias(0xf7ff_effe, true), Some(-6));
+        assert_eq!(tls_gotdesc_bias(0x4478, true), Some(-5));
+        assert_eq!(tls_gotdesc_bias(0x4770, true), None);
     }
 
     #[test]

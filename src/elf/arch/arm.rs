@@ -49,7 +49,12 @@
 //! **TLS** follows lld: general-dynamic, local-dynamic, initial-exec and
 //! local-exec accesses are linked as they are, without relaxation (the
 //! code sequences are not fixed enough to rewrite); GOT pairs and entries
-//! are link-time constants in an executable.
+//! are link-time constants in an executable. GNU TLS descriptors
+//! (`-mtls-dialect=gnu2`) are the exception, since their relocations mark
+//! every instruction: a shared object keeps them, calling the
+//! descriptor's resolver through a trampoline that sits with the thunks,
+//! and an executable relaxes them to initial-exec or local-exec with GNU
+//! ld's rewrites ([`apply`]).
 //!
 //! **The PLT** is GNU ld's: a 20-byte header that jumps to the resolver
 //! through `.got.plt[2]` and 12-byte A32 entries (`add ip, pc; add ip, ip;
@@ -67,7 +72,7 @@ pub mod thunks;
 pub use crate::arch::arm::Order;
 use crate::arch::arm::{self as insn, Field};
 
-use super::{ApplyError, Class, ClassifyContext, ClassifyError, GotKind, Kind, Width};
+use super::{ApplyError, Class, ClassifyContext, ClassifyError, GotKind, Kind, TlsMode, Width};
 
 /// No relocation.
 pub const R_ARM_NONE: u32 = 0;
@@ -221,7 +226,8 @@ pub const R_ARM_TLS_LE12: u32 = 110;
 pub const R_ARM_TLS_IE12GP: u32 = 111;
 /// `GOT(S) + A - GOT_ORG`, in a Thumb-2 `ldr.w`'s 12-bit offset.
 pub const R_ARM_THM_GOT_BREL12: u32 = 131;
-/// Thumb TLS descriptor sequence marker (16-bit).
+/// Thumb TLS descriptor sequence marker (16-bit instructions;
+/// `R_ARM_THM_TLS_DESCSEQ`).
 pub const R_ARM_THM_TLS_DESCSEQ16: u32 = 129;
 /// Thumb TLS descriptor sequence marker (32-bit).
 pub const R_ARM_THM_TLS_DESCSEQ32: u32 = 130;
@@ -481,11 +487,10 @@ const fn ldr_got(kind: Kind, slot: GotKind) -> Class {
 /// # Errors
 ///
 /// [`ClassifyError::Unsupported`] for types qld does not link: the
-/// dynamic ones, GNU TLS descriptors, the RWPI static-base forms
+/// dynamic ones, the RWPI static-base forms
 /// (`R_ARM_SBREL32` and the `_SB_`/`_BREL` families, which GNU ld reports
 /// as "dangerous relocation" too), and the obsolete ones.
 pub fn classify(r_type: u32, context: ClassifyContext) -> Result<Class, ClassifyError> {
-    let _ = context;
     use Kind as K;
     use Width as W;
     Ok(match r_type {
@@ -535,6 +540,22 @@ pub fn classify(r_type: u32, context: ClassifyContext) -> Result<Class, Classify
         R_ARM_TLS_IE32 => got(K::Got, GotKind::TpOff),
         R_ARM_TLS_LDO32 => class(K::DtpOff, W::Any32),
         R_ARM_TLS_LE32 => class(K::TpOff, W::Any32),
+        // GNU TLS descriptors. The word that locates the descriptor says
+        // what the access needs: a descriptor in a shared object, the
+        // variable's GOT entry when relaxed to initial-exec, nothing when
+        // relaxed to local-exec. The writer computes all three itself
+        // ([`apply`]), because the word is relative to the instruction
+        // that uses it.
+        R_ARM_TLS_GOTDESC => match context.tls {
+            TlsMode::Dynamic => got(K::Got, GotKind::TlsDesc),
+            TlsMode::InitialExec => got(K::Got, GotKind::TpOff),
+            TlsMode::LocalExec => class(K::TpOff, W::Any32),
+        },
+        // The instructions of the access, which need nothing of their
+        // own; the writer rewrites them when the access is relaxed.
+        R_ARM_TLS_CALL | R_ARM_THM_TLS_CALL | R_ARM_TLS_DESCSEQ | R_ARM_THM_TLS_DESCSEQ16 => {
+            class(K::None, W::None)
+        }
         // The 12-bit forms of the same, in an `ldr` offset.
         R_ARM_GOT_BREL12 => ldr_got(K::GotSlotRel, GotKind::Address),
         R_ARM_THM_GOT_BREL12 => {
@@ -564,6 +585,28 @@ pub fn is_branch(r_type: u32) -> bool {
             | R_ARM_THM_JUMP19
             | R_ARM_PREL31
     )
+}
+
+/// Whether relocation `r_type` belongs to a GNU TLS descriptor access
+/// (`-mtls-dialect=gnu2`), which the writer links by type.
+#[must_use]
+pub fn is_tls_descriptor(r_type: u32) -> bool {
+    matches!(
+        r_type,
+        R_ARM_TLS_GOTDESC
+            | R_ARM_TLS_CALL
+            | R_ARM_THM_TLS_CALL
+            | R_ARM_TLS_DESCSEQ
+            | R_ARM_THM_TLS_DESCSEQ16
+    )
+}
+
+/// Whether relocation `r_type` is the call of a TLS descriptor access
+/// (`bl sym(tlscall)`), which goes to the TLS trampoline when the access
+/// is not relaxed ([`tls_trampoline_key`]).
+#[must_use]
+pub fn is_tls_call(r_type: u32) -> bool {
+    matches!(r_type, R_ARM_TLS_CALL | R_ARM_THM_TLS_CALL)
 }
 
 /// Whether relocation `r_type` is a branch that thunks serve (range
@@ -703,6 +746,24 @@ pub fn thunk_key(destination: u64, thumb_caller: bool, pic: bool, code: Order) -
 /// The bit of a thunk key that says its instructions are big-endian.
 const THUNK_BIG_CODE: u32 = 34;
 
+/// The bit of a thunk key that makes it the TLS descriptor trampoline
+/// rather than a branch.
+const THUNK_TLS_TRAMPOLINE: u32 = 35;
+
+/// The thunk key of the TLS descriptor trampoline
+/// ([`insn::TLS_TRAMPOLINE`]), which every unrelaxed `bl sym(tlscall)`
+/// near a pool shares. It is A32; Thumb callers reach it with `blx`.
+#[must_use]
+pub fn tls_trampoline_key(code: Order) -> u64 {
+    (1 << THUNK_TLS_TRAMPOLINE) | (u64::from(code == Order::Big) << THUNK_BIG_CODE)
+}
+
+/// Whether thunk key `key` is the TLS descriptor trampoline's.
+#[must_use]
+pub fn is_tls_trampoline(key: u64) -> bool {
+    key & (1 << THUNK_TLS_TRAMPOLINE) != 0
+}
+
 /// Writes the thunk of key `key` ([`thunk_key`]) at address `address` into
 /// `out` at `at`.
 ///
@@ -712,11 +773,17 @@ const THUNK_BIG_CODE: u32 = 34;
 pub fn write_thunk(out: &mut [u8], at: u64, address: u64, key: u64) -> Result<(), ApplyError> {
     let start = usize::try_from(at).map_err(|_| ApplyError::OutOfBounds)?;
     let slot = out.get_mut(start..).ok_or(ApplyError::OutOfBounds)?;
-    let kind = insn::ThunkKind {
-        thumb: key & (1 << 32) != 0,
-        pic: key & (1 << 33) != 0,
-    };
-    insn::write_thunk(slot, address, key & 0xffff_ffff, kind).map_err(|_| ApplyError::Overflow)?;
+    if is_tls_trampoline(key) {
+        slot.iter_mut().take(16).for_each(|b| *b = 0);
+        put_words(slot, &insn::TLS_TRAMPOLINE)?;
+    } else {
+        let kind = insn::ThunkKind {
+            thumb: key & (1 << 32) != 0,
+            pic: key & (1 << 33) != 0,
+        };
+        insn::write_thunk(slot, address, key & 0xffff_ffff, kind)
+            .map_err(|_| ApplyError::Overflow)?;
+    }
     if key & (1 << THUNK_BIG_CODE) != 0 {
         let size = usize::try_from(insn::THUNK_SIZE).unwrap_or(0);
         let thunk = slot.get_mut(..size).ok_or(ApplyError::OutOfBounds)?;
@@ -823,7 +890,24 @@ mod tests {
         assert_eq!(c(R_ARM_TLS_IE32).slot, GotKind::TpOff);
         assert_eq!(c(R_ARM_V4BX).kind, Kind::None);
         assert_eq!(c(R_ARM_THM_CALL).width, Width::Arm(Field::ThumbBranch24));
-        assert!(classify(R_ARM_TLS_GOTDESC, context()).is_err());
+        // GNU TLS descriptors follow the access model.
+        let desc = |tls| {
+            let context = ClassifyContext { tls, ..context() };
+            classify(R_ARM_TLS_GOTDESC, context).unwrap()
+        };
+        assert_eq!(desc(TlsMode::Dynamic).slot, GotKind::TlsDesc);
+        assert_eq!(desc(TlsMode::InitialExec).slot, GotKind::TpOff);
+        assert_eq!(desc(TlsMode::LocalExec).kind, Kind::TpOff);
+        for r_type in [
+            R_ARM_TLS_CALL,
+            R_ARM_THM_TLS_CALL,
+            R_ARM_TLS_DESCSEQ,
+            R_ARM_THM_TLS_DESCSEQ16,
+        ] {
+            assert_eq!(c(r_type).kind, Kind::None);
+            assert!(is_tls_descriptor(r_type));
+        }
+        assert!(classify(R_ARM_THM_TLS_DESCSEQ32, context()).is_err());
         assert!(classify(R_ARM_RELATIVE, context()).is_err());
         assert_eq!(reloc_name(R_ARM_THM_JUMP24), Some("R_ARM_THM_JUMP24"));
     }
@@ -943,6 +1027,16 @@ mod tests {
         let key = thunk_key(0x2_0000, false, true, Order::Little);
         write_thunk(&mut out, 0, 0x1000, key).unwrap();
         assert_eq!(insn::read32(&out, 12), Some(insn::BX_IP));
+        // The TLS descriptor trampoline is a thunk of its own key.
+        let mut tramp = [0xffu8; 16];
+        let key = tls_trampoline_key(Order::Little);
+        assert!(is_tls_trampoline(key) && !is_tls_trampoline(thunk_key(1, true, true, Order::Big)));
+        write_thunk(&mut tramp, 0, 0x1000, key).unwrap();
+        assert_eq!(insn::read32(&tramp, 0), Some(0xe08e_0000));
+        assert_eq!(insn::read32(&tramp, 8), Some(0xe12f_ff11));
+        assert_eq!(tramp[12..], [0; 4]);
+        write_thunk(&mut tramp, 0, 0x1000, tls_trampoline_key(Order::Big)).unwrap();
+        assert_eq!(Order::Big.read32(&tramp, 4), Some(0xe590_1004));
         // Big-endian code: the same instructions, most significant byte
         // first, and the padding untouched.
         let mut big = [0u8; 16];

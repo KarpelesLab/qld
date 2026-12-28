@@ -752,12 +752,29 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   `EF_ARM_BE8` on a little-endian file.
 - `-EB` and `-EL` pick the byte order of an Arm emulation, as in GNU ld
   (`gcc -mbig-endian` passes `-EB -m armelf_linux_eabi`).
+- GNU TLS descriptors (`-mtls-dialect=gnu2`: `R_ARM_TLS_GOTDESC`,
+  `TLS_CALL`, `THM_TLS_CALL`, `TLS_DESCSEQ`, `THM_TLS_DESCSEQ`) are linked,
+  with GNU ld's instruction rewrites, and these differences:
+  - A shared object's descriptors are in `.got` with their
+    `R_ARM_TLS_DESC` relocations in `.rel.dyn`, bound at load time. GNU ld
+    puts them in `.got.plt` after the PLT slots, binds them lazily from
+    `.rel.plt` unless `-z now` is given, and adds a lazy resolver stub to
+    `.plt` with `DT_TLSDESC_PLT` and `DT_TLSDESC_GOT`; qld writes neither.
+  - The trampoline a `bl sym(tlscall)` calls is in the thunk pool of its
+    output section, marked `$a`, rather than in `.plt`.
+  - In an executable every variable the executable defines is relaxed to
+    local-exec. GNU ld does that for local symbols only and relaxes its
+    own global variables to initial-exec, through a GOT entry that holds a
+    constant.
+  - A relaxed Thumb `bl sym(tlscall)` becomes `nop.w`; GNU ld writes two
+    16-bit `nop`s when the build attributes say the target has no Thumb-2.
+  - `R_ARM_THM_TLS_DESCSEQ32` is not linked (GNU ld does not link it
+    either).
 - `--target1-rel`, `--target2=`, `--fix-cortex-a8`, `--long-plt` and
   `--pic-veneer` are not supported.
 - Group relocations, `THM_PC8`, `THM_JUMP6` and the 12-bit GOT and TLS
   forms are linked; a checked group form reports an overflow when a residual
-  is left. GNU TLS descriptors (`-mtls-dialect=gnu2`) are still reported as
-  unsupported relocations. RWPI `SBREL` is refused, as GNU ld refuses it
+  is left. RWPI `SBREL` is refused, as GNU ld refuses it
   too ("dangerous relocation: unsupported relocation").
 
 ## AmigaOS Hunk and m68k

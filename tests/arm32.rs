@@ -1802,6 +1802,259 @@ fn relocatable_output_links_the_same_in() {
     assert_same(tools, &dir, "separate.lld", "combined.lld");
 }
 
+/// GNU TLS descriptor accesses (`-mtls-dialect=gnu2`), written out: a
+/// `bl var(tlscall)` and the inline sequence, in A32 and in Thumb, of a
+/// global and of a local variable. Every instruction that uses a
+/// descriptor word and every word has a label, for [`tls_descriptors`].
+const TLSDESC_S: &str = r#"
+	.syntax unified
+	.text
+	.arm
+	.globl _start
+	.type _start, %function
+_start:
+	ldr r0, lit_call_g
+	.globl call_g
+call_g:	bl gvar(tlscall)
+	ldr r0, lit_call_l
+	.globl call_l
+call_l:	bl lvar(tlscall)
+	ldr r0, lit_seq_g
+	.globl seq_g
+seq_g:
+	.tlsdescseq gvar
+	add r0, pc, r0
+	.tlsdescseq gvar
+	ldr r1, [r0, #4]
+	.tlsdescseq gvar
+	blx r1
+	bx lr
+	.size _start, .-_start
+	.thumb
+	.thumb_func
+	.globl tfunc
+	.type tfunc, %function
+tfunc:
+	ldr r0, lit_tcall_g
+	.globl tcall_g
+tcall_g:
+	bl gvar(tlscall)
+	ldr r0, lit_tseq_l
+	.globl tseq_l
+tseq_l:
+	.tlsdescseq lvar
+	add.n r0, pc
+	.tlsdescseq lvar
+	ldr.n r1, [r0, #4]
+	.tlsdescseq lvar
+	blx r1
+	bx lr
+	.p2align 2
+	.globl lit_call_g, lit_call_l, lit_seq_g, lit_tcall_g, lit_tseq_l
+lit_call_g:	.word gvar(tlsdesc) + (. - call_g)
+lit_call_l:	.word lvar(tlsdesc) + (. - call_l)
+lit_seq_g:	.word gvar(tlsdesc) + (. - seq_g)
+lit_tcall_g:	.word gvar(tlsdesc) + (. - tcall_g + 1)
+lit_tseq_l:	.word lvar(tlsdesc) + (. - tseq_l + 1)
+	.size tfunc, .-tfunc
+	.section .tdata,"awT",%progbits
+	.type lvar, %object
+	.word 0, 0
+lvar:	.word 2
+"#;
+
+/// The global variable of [`TLSDESC_S`].
+const TLSDESC_DEF_S: &str = r#"
+	.section .tdata,"awT",%progbits
+	.globl gvar
+	.type gvar, %object
+	.word 0
+gvar:	.word 1
+	.size gvar, 4
+"#;
+
+/// The accesses of [`TLSDESC_S`]: the label of the instruction that uses
+/// the descriptor word, the word's label, whether the code is Thumb, and
+/// how many bytes of instructions the access is.
+const TLSDESC_ACCESSES: [(&str, &str, bool, u64); 5] = [
+    ("call_g", "lit_call_g", false, 4),
+    ("call_l", "lit_call_l", false, 4),
+    ("seq_g", "lit_seq_g", false, 12),
+    ("tcall_g", "lit_tcall_g", true, 4),
+    ("tseq_l", "lit_tseq_l", true, 6),
+];
+
+/// What the TLS descriptor accesses of `file` do, in terms that do not
+/// depend on where the linker put things: the instructions (a call of
+/// the TLS trampoline by name), and what each descriptor word locates —
+/// the dynamic relocation of the GOT entry it leads to, with the entry's
+/// first word, or its value when it is a constant.
+fn tls_descriptor_report(tools: &Tools, dir: &Path, file: &str) -> String {
+    let image = Image::load(tools, dir, file);
+    let address = |name: &str| {
+        image
+            .symbols
+            .iter()
+            .find(|(_, _, n)| n == name)
+            .map(|&(value, ..)| value)
+            .unwrap_or_else(|| panic!("no {name} in {file}"))
+    };
+    let trampoline = |at: u64| {
+        [0xe08e_0000u32, 0xe590_1004, 0xe12f_ff11]
+            .iter()
+            .zip([0u64, 4, 8])
+            .all(|(&word, offset)| image.code_word(at + offset) == Some(word))
+    };
+    let mut out = Vec::new();
+    for (user, literal, thumb, len) in TLSDESC_ACCESSES {
+        let at = address(user);
+        let mut code = Vec::new();
+        // An unrelaxed call goes to the trampoline: `bl` in A32, `blx`
+        // in Thumb.
+        let word = image.code_word(at).unwrap();
+        let (hi, lo) = (image.half(at).unwrap(), image.half(at + 2).unwrap());
+        if !thumb && word >> 24 == 0xeb {
+            let offset = ((word & 0x00ff_ffff) << 8) as i32 >> 6;
+            let target = (at + 8).wrapping_add(offset as u64) & 0xffff_ffff;
+            assert!(trampoline(target), "{file}: {user} calls {target:#x}");
+            code.push("bl TRAMPOLINE".to_string());
+        } else if thumb && hi & 0xf800 == 0xf000 && lo & 0xd001 == 0xc000 {
+            let sign = (hi >> 10) & 1;
+            let i1 = !((lo >> 13) ^ sign) & 1;
+            let i2 = !((lo >> 11) ^ sign) & 1;
+            let value =
+                (sign << 24) | (i1 << 23) | (i2 << 22) | ((hi & 0x3ff) << 12) | ((lo & 0x7ff) << 1);
+            let offset = i64::from((value << 7) as i32 >> 7);
+            let target = ((at + 4) & !3).wrapping_add_signed(offset) & 0xffff_ffff;
+            assert!(trampoline(target), "{file}: {user} calls {target:#x}");
+            code.push("blx TRAMPOLINE".to_string());
+        } else if thumb {
+            for offset in (0..len).step_by(2) {
+                code.push(format!("{:04x}", image.half(at + offset).unwrap()));
+            }
+        } else {
+            for offset in (0..len).step_by(4) {
+                code.push(format!("{:08x}", image.code_word(at + offset).unwrap()));
+            }
+        }
+        // The word is relative to what its user adds to it: the return
+        // address of a call, or the PC the instruction reads.
+        let word = u64::from(image.word(address(literal)).unwrap());
+        let located = [4, 5, 8].iter().find_map(|bias| {
+            let entry = (word + at + bias) & 0xffff_ffff;
+            let reloc = image.dynrel.get(&entry)?;
+            Some(format!(
+                "{} [{:#x}]",
+                reloc.trim_end(),
+                image.word(entry).unwrap()
+            ))
+        });
+        let value = located.unwrap_or_else(|| format!("{word:#x}"));
+        out.push(format!("{user}: {} -> {value}", code.join(" ")));
+    }
+    out.join("\n")
+}
+
+/// GNU TLS descriptors against GNU ld (lld does not link them): kept in a
+/// shared object, where the word locates a descriptor with a
+/// `R_ARM_TLS_DESC` relocation and the call goes to the trampoline, and
+/// relaxed in an executable, to initial-exec for a shared object's
+/// variable and to local-exec for its own.
+fn tls_descriptors_match_gnu_ld_in() {
+    let tools = require!();
+    let Some((assembler, linker)) = require_gnu_arm() else {
+        return;
+    };
+    let dir = scratch("tls-descriptors");
+    let order = byte_order();
+    let endian = if order == ByteOrder::Little {
+        "-EL"
+    } else {
+        "-EB"
+    };
+    for (name, source, object) in [
+        ("desc.s", TLSDESC_S, "desc.o"),
+        ("def.s", TLSDESC_DEF_S, "def.o"),
+    ] {
+        fs::write(dir.join(name), source).unwrap();
+        run_ok(
+            dir.as_path(),
+            &assembler,
+            &[endian, "-march=armv7-a", "-o", object, name],
+        );
+    }
+    let qld = Path::new(env!("CARGO_BIN_EXE_qld"));
+    let be8: &[&str] = if order == ByteOrder::Be8 {
+        &["--be8"]
+    } else {
+        &[]
+    };
+    let link = |name: &str, args: &[&str]| -> (String, String) {
+        let gnu_out = format!("{name}.gnu");
+        let our_out = format!("{name}.qld");
+        let mut gnu_args = vec![endian];
+        gnu_args.extend_from_slice(be8);
+        gnu_args.extend_from_slice(args);
+        gnu_args.extend_from_slice(&["-o", &gnu_out]);
+        run_ok(dir.as_path(), &linker, &gnu_args);
+        let mut our_args = vec!["--threads=2"];
+        our_args.extend_from_slice(be8);
+        our_args.extend_from_slice(args);
+        our_args.extend_from_slice(&["-o", &our_out]);
+        run_ok(dir.as_path(), qld, &our_args);
+        (
+            tls_descriptor_report(tools, &dir, &gnu_out),
+            tls_descriptor_report(tools, &dir, &our_out),
+        )
+    };
+    // A shared object keeps the descriptors. `-z now`, because GNU ld
+    // binds descriptors lazily otherwise (from `.rel.plt`, with the
+    // symbol's index in the descriptor), and qld always binds them at
+    // load time.
+    let (gnu, ours) = link("shared", &["-shared", "-z", "now", "desc.o", "def.o"]);
+    assert_eq!(ours, gnu, "\nqld:\n{ours}\ngnu:\n{gnu}");
+    assert_eq!(
+        ours,
+        "call_g: bl TRAMPOLINE -> R_ARM_TLS_DESC gvar [0x0]\n\
+         call_l: bl TRAMPOLINE -> R_ARM_TLS_DESC [0x8]\n\
+         seq_g: e08f0000 e5901004 e12fff31 -> R_ARM_TLS_DESC gvar [0x0]\n\
+         tcall_g: blx TRAMPOLINE -> R_ARM_TLS_DESC gvar [0x0]\n\
+         tseq_l: 4478 6841 4788 -> R_ARM_TLS_DESC [0x8]"
+    );
+    // An executable using a shared object's variable: initial-exec for
+    // that one, local-exec for its own.
+    run_ok(
+        dir.as_path(),
+        &linker,
+        &[
+            endian, "-shared", "-soname", "def.so", "def.o", "-o", "def.so",
+        ],
+    );
+    let (gnu, ours) = link("exe", &["-e", "_start", "desc.o", "def.so"]);
+    assert_eq!(ours, gnu, "\nqld:\n{ours}\ngnu:\n{gnu}");
+    assert_eq!(
+        ours,
+        "call_g: e79f0000 -> R_ARM_TLS_TPOFF32 gvar [0x0]\n\
+         call_l: e1a00000 -> 0x10\n\
+         seq_g: e08f0000 e5901000 e1a00001 -> R_ARM_TLS_TPOFF32 gvar [0x0]\n\
+         tcall_g: 4478 6800 -> R_ARM_TLS_TPOFF32 gvar [0x0]\n\
+         tseq_l: 46c0 46c0 46c0 -> 0x10"
+    );
+    // A static executable: local-exec throughout. GNU ld relaxes a
+    // global variable's access to initial-exec with a constant GOT entry
+    // instead, so only qld's output is checked. `gvar` is at offset 4 of
+    // the first object's block, after the 8-byte TCB.
+    let (_, ours) = link("static", &["-e", "_start", "def.o", "desc.o"]);
+    assert_eq!(
+        ours,
+        "call_g: e1a00000 -> 0xc\n\
+         call_l: e1a00000 -> 0x18\n\
+         seq_g: e1a00000 e1a00000 e1a00000 -> 0xc\n\
+         tcall_g: f3af 8000 -> 0xc\n\
+         tseq_l: 46c0 46c0 46c0 -> 0x18"
+    );
+}
+
 const LIB_C: &str = r#"
 __thread int lib_tls = 1;
 static __thread int lib_tls_local = 2;
@@ -2342,4 +2595,5 @@ byte_order_tests! {
     every_relocation_kind_matches_lld => every_relocation_kind_matches_lld_in,
     gc_sections_matches_lld => gc_sections_matches_lld_in,
     relocatable_output_links_the_same => relocatable_output_links_the_same_in,
+    tls_descriptors_match_gnu_ld => tls_descriptors_match_gnu_ld_in,
 }

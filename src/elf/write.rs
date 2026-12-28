@@ -942,8 +942,13 @@ fn write_got<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]) {
                         SlotReloc::Module(_) if rel => value.wrapping_sub(tls.start),
                         _ => 0,
                     };
-                    put(address, 0);
-                    put(address.wrapping_add(size64), argument);
+                    let (first, second) = if synth.arch.tlsdesc_argument_first() {
+                        (argument, 0)
+                    } else {
+                        (0, argument)
+                    };
+                    put(address, first);
+                    put(address.wrapping_add(size64), second);
                 }
                 GotKind::DtpOff => {
                     let word = match relocs[0] {

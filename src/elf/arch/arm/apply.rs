@@ -346,6 +346,14 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             return; // Reported by the scan.
         };
         let class = decision.class;
+        // GNU TLS descriptor accesses are linked by relocation type: the
+        // class only says what the access needs.
+        if super::is_tls_descriptor(rel.r_type) {
+            if self.alloc && decision.problem.is_none() {
+                self.tls_descriptor(rel, out, &target, flags);
+            }
+            return;
+        }
         if class.kind == Kind::None || (self.alloc && decision.problem.is_some()) {
             return;
         }
@@ -564,21 +572,230 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
         }
     }
 
+    /// Links one relocation of a GNU TLS descriptor access
+    /// (`-mtls-dialect=gnu2`):
+    ///
+    /// ```text
+    ///     ldr r0, 1f
+    /// 2:  bl  var(tlscall)            @ R_ARM_TLS_CALL
+    ///     ...
+    /// 1:  .word var(tlsdesc) + (. - 2b)   @ R_ARM_TLS_GOTDESC
+    /// ```
+    ///
+    /// or, in place of the `bl`, the inline sequence `add r0, pc, r0;
+    /// ldr r1, [r0, #4]; blx r1`, each instruction marked
+    /// `R_ARM_TLS_DESCSEQ`. Either way `r0` ends up holding the variable's
+    /// offset from the thread pointer.
+    ///
+    /// In a shared object the word locates the variable's descriptor (two
+    /// GOT words with a `R_ARM_TLS_DESC` relocation) and the `bl` goes to
+    /// the TLS trampoline, which calls the descriptor's resolver. In an
+    /// executable the access is relaxed, with GNU ld's rewrites: to
+    /// initial-exec (the word locates the GOT entry holding the offset,
+    /// and the call loads it) or to local-exec (the word is the offset,
+    /// and the call is a `nop`).
+    fn tls_descriptor(
+        &self,
+        rel: &Relocation,
+        out: &mut [u8],
+        target: &Target,
+        flags: SymbolFlags,
+    ) {
+        use crate::elf::arch::TlsMode;
+        let addresses = self.addresses();
+        let context = &self.input.context;
+        let order = super::order_of::<F>();
+        let mode = reloc::classify_context(context, target, flags).tls;
+        let relax = match mode {
+            TlsMode::Dynamic => None,
+            TlsMode::InitialExec => Some(insn::TlsRelax::InitialExec),
+            TlsMode::LocalExec => Some(insn::TlsRelax::LocalExec),
+        };
+        let at = usize::try_from(rel.offset).unwrap_or(usize::MAX);
+        let place = self.section.base.wrapping_add(rel.offset);
+        let written = |result: Option<()>| {
+            if result.is_none() {
+                self.report_apply(rel, ApplyError::OutOfBounds);
+            }
+        };
+        match rel.r_type {
+            super::R_ARM_TLS_GOTDESC => {
+                let owner = Addresses::<F>::owner(target, self.section.file, rel.symbol);
+                // The addend is the distance back to the instruction that
+                // uses the word, with bit 0 set when it is Thumb.
+                let back = rel.addend;
+                let thumb = back & 1 != 0;
+                let value = match mode {
+                    TlsMode::LocalExec => {
+                        let tls = addresses.layout.tls.unwrap_or_default();
+                        match addresses.symbol_address(target, 0) {
+                            Some((s, _)) if !matches!(target.def, Def::Undefined { .. }) => {
+                                s.wrapping_sub(tls.tp(context.arch))
+                            }
+                            _ => 0,
+                        }
+                    }
+                    TlsMode::InitialExec => {
+                        let Some(slot) = addresses.got_entry_address(owner, GotKind::TpOff) else {
+                            self.report_apply(rel, ApplyError::BadInstruction);
+                            return;
+                        };
+                        // What `ldr r0, [pc, r0]` (A32) or `add r0, pc`
+                        // (Thumb) at the instruction adds: its PC.
+                        let bias = if thumb { -5 } else { -8 };
+                        slot.wrapping_sub(place)
+                            .wrapping_add_signed(back)
+                            .wrapping_add_signed(bias)
+                    }
+                    TlsMode::Dynamic => {
+                        let Some(slot) = addresses.got_entry_address(owner, GotKind::TlsDesc)
+                        else {
+                            self.report_apply(rel, ApplyError::BadInstruction);
+                            return;
+                        };
+                        let user = rel
+                            .offset
+                            .checked_sub((back & !1).unsigned_abs())
+                            .filter(|_| back >= 0)
+                            .and_then(|user| usize::try_from(user).ok());
+                        let field = if thumb {
+                            Field::ThumbBranch24
+                        } else {
+                            Field::Branch24
+                        };
+                        // A 16-bit Thumb instruction is the first halfword
+                        // alone.
+                        let data = self.section.data;
+                        let user = user.and_then(|user| match order.read16(data, user) {
+                            Some(half)
+                                if thumb && half & 0xf000 != 0xf000 && half & 0xf800 != 0xe800 =>
+                            {
+                                Some(u32::from(half))
+                            }
+                            _ => field.read_as(data, user, order),
+                        });
+                        let Some(bias) = user.and_then(|insn| insn::tls_gotdesc_bias(insn, thumb))
+                        else {
+                            self.report_apply(rel, ApplyError::BadInstruction);
+                            return;
+                        };
+                        slot.wrapping_sub(place)
+                            .wrapping_add_signed(back)
+                            .wrapping_add_signed(bias)
+                    }
+                };
+                written(order.write32(out, at, value as u32));
+            }
+            super::R_ARM_TLS_CALL => match relax {
+                None => self.tls_call(rel, out, false),
+                Some(insn::TlsRelax::InitialExec) => {
+                    written(order.write32(out, at, insn::LDR_R0_PC_R0));
+                }
+                Some(insn::TlsRelax::LocalExec) => {
+                    written(order.write32(out, at, insn::MOV_R0_R0));
+                }
+            },
+            super::R_ARM_THM_TLS_CALL => match relax {
+                None => self.tls_call(rel, out, true),
+                Some(insn::TlsRelax::InitialExec) => {
+                    written(order.write_thumb32(out, at, insn::THUMB_ADD_R0_PC_LDR_R0));
+                }
+                Some(insn::TlsRelax::LocalExec) => {
+                    written(order.write_thumb32(out, at, insn::THUMB_NOP_W));
+                }
+            },
+            super::R_ARM_TLS_DESCSEQ => {
+                let Some(relax) = relax else { return };
+                match order
+                    .read32(out, at)
+                    .map(|insn| insn::relax_tls_descseq(insn, relax))
+                {
+                    Some(Some(insn)) => written(order.write32(out, at, insn)),
+                    Some(None) => self.report_apply(rel, ApplyError::BadInstruction),
+                    None => self.report_apply(rel, ApplyError::OutOfBounds),
+                }
+            }
+            super::R_ARM_THM_TLS_DESCSEQ16 => {
+                let Some(relax) = relax else { return };
+                match order
+                    .read16(out, at)
+                    .map(|insn| insn::relax_thumb_tls_descseq(insn, relax))
+                {
+                    Some(Some(insn)) => written(order.write16(out, at, insn)),
+                    Some(None) => self.report_apply(rel, ApplyError::BadInstruction),
+                    None => self.report_apply(rel, ApplyError::OutOfBounds),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Writes an unrelaxed `bl var(tlscall)`: a call of the TLS
+    /// trampoline, which is A32, so a Thumb caller's `bl` becomes `blx`.
+    fn tls_call(&self, rel: &Relocation, out: &mut [u8], thumb: bool) {
+        let order = super::order_of::<F>();
+        let at = usize::try_from(rel.offset).unwrap_or(usize::MAX);
+        let place = self.section.base.wrapping_add(rel.offset);
+        let field = if thumb {
+            Field::ThumbBranch24
+        } else {
+            Field::Branch24
+        };
+        let Some(insn) = field.read_as(out, at, order) else {
+            self.report_apply(rel, ApplyError::OutOfBounds);
+            return;
+        };
+        let key = super::tls_trampoline_key(super::be8::code_order::<F>(self.input.options));
+        let Some(trampoline) = self.thunk_at(key, place) else {
+            self.report_apply(rel, ApplyError::Overflow);
+            return;
+        };
+        let (insn, value) = if thumb {
+            let source = place.wrapping_add(insn::THUMB_PC_BIAS) & !3;
+            (
+                insn::thumb_set_blx(insn, true),
+                trampoline.wrapping_sub(source),
+            )
+        } else {
+            let source = place.wrapping_add(insn::ARM_PC_BIAS);
+            let insn = if insn::is_arm_blx(insn) {
+                insn::arm_bl(insn)
+            } else {
+                insn
+            };
+            (insn, trampoline.wrapping_sub(source))
+        };
+        match field.encode(insn, i64::from(value as u32 as i32)) {
+            Ok(word) => {
+                if field.write_as(out, at, word, order).is_none() {
+                    self.report_apply(rel, ApplyError::OutOfBounds);
+                }
+            }
+            Err(_) => self.report_apply(rel, ApplyError::Overflow),
+        }
+    }
+
     /// The address of the thunk `branch` goes through.
     fn thunk_address(&self, branch: &Branch) -> Option<u64> {
-        let layout = self.addresses().layout;
         let key = super::thunks::key_of(
             branch,
             self.input.context.mode.pic,
             super::be8::code_order::<F>(self.input.options),
         )?;
+        self.thunk_at(key, branch.place)
+    }
+
+    /// The address of the thunk of key `key` nearest to `place`, in the
+    /// output section of the section being written.
+    fn thunk_at(&self, key: u64, place: u64) -> Option<u64> {
+        let layout = self.addresses().layout;
         let shndx = layout
             .section_shndx
             .get(self.section.id.index())
             .copied()
             .unwrap_or(0);
         let output = layout.output_of_shndx(shndx)?;
-        layout.thunk_for(output, key, branch.place)
+        layout.thunk_for(output, key, place)
     }
 }
 

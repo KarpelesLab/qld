@@ -24,7 +24,7 @@ parts of M4, M5 and M9.
 
 ## M4: More ELF architectures
 
-- **ARM (32-bit):** GNU TLS descriptors, group relocations past G0.
+- **ARM (32-bit):** group relocations past G0.
 - **PowerPC64 LE:** inline PLT sequences (`-fno-plt`/`-mlongcall`:
   `PLTSEQ`/`PLTCALL`/`PLT16_*`; GNU ld is the only oracle), multi-TOC.
 - **PowerPC64 BE (ELFv1):** dynamic output (ELFv1's `.plt` of descriptors

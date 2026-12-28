@@ -136,6 +136,9 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     let arch = input.synth.arch;
     let order = super::order_of::<F>();
     let code = super::be8::code_order::<F>(input.options);
+    // Descriptors are kept in a shared object only; an executable's
+    // accesses are relaxed.
+    let tls_trampolines = input.mode.dynamic && input.mode.shared;
     let mut needed: Vec<(u32, u32, u64)> = Vec::new();
     for (file_index, file) in refs.files.iter().enumerate() {
         let Some(object) = &file.object else {
@@ -173,6 +176,15 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                 continue;
             };
             crate::elf::arch::for_each_relocation!(arch, relocations.relocations, data, |rel| {
+                // An unrelaxed TLS descriptor call goes to the trampoline,
+                // which sits in a pool like a thunk.
+                if tls_trampolines && super::is_tls_call(rel.r_type) {
+                    let place = base.wrapping_add(rel.offset);
+                    let pool = crate::elf::arch::thunk::Pool::nearest(&layout.pools, output, place)
+                        .unwrap_or(0);
+                    needed.push((output, pool, super::tls_trampoline_key(code)));
+                    continue;
+                }
                 if !is_thunk_branch(rel.r_type) {
                     continue;
                 }

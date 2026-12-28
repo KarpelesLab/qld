@@ -96,8 +96,10 @@ pub fn thunk(key: u64) -> impl Iterator<Item = (u64, u32)> {
     let thumb = key & (1 << 32) != 0;
     let pic = key & (1 << 33) != 0;
     // `movw`, `movt`, an `add` in the position-independent forms, and the
-    // `bx`, which is two bytes in Thumb.
+    // `bx`, which is two bytes in Thumb. The TLS descriptor trampoline
+    // is three A32 instructions.
     let used = match (thumb, pic) {
+        _ if super::is_tls_trampoline(key) => 12,
         (false, false) => 12,
         (false, true) => 16,
         (true, false) => 10,
@@ -169,6 +171,8 @@ mod tests {
         assert_eq!(marks, [(0, T), (10, D)]);
         let marks: Vec<_> = thunk(thunk_key(0x2_0001, true, true, Order::Little)).collect();
         assert_eq!(marks, [(0, T), (12, D)]);
+        let key = crate::elf::arch::arm::tls_trampoline_key(Order::Big);
+        assert_eq!(thunk(key).collect::<Vec<_>>(), [(0, A), (12, D)]);
     }
 
     #[test]
