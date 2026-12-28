@@ -386,9 +386,19 @@ mod tests {
             for (r_type, kind, width, slot) in [
                 (R_68K_GOT32, Kind::Got, Width::Any32, GotKind::Address),
                 (R_68K_GOT16O, Kind::GotSlotRel, Width::I16, GotKind::Address),
-                (R_68K_TLS_GD32, Kind::GotSlotRel, Width::Any32, GotKind::TlsGd),
+                (
+                    R_68K_TLS_GD32,
+                    Kind::GotSlotRel,
+                    Width::Any32,
+                    GotKind::TlsGd,
+                ),
                 (R_68K_TLS_GD16, Kind::GotSlotRel, Width::I16, GotKind::TlsGd),
-                (R_68K_TLS_LDM16, Kind::GotSlotRel, Width::I16, GotKind::TlsLd),
+                (
+                    R_68K_TLS_LDM16,
+                    Kind::GotSlotRel,
+                    Width::I16,
+                    GotKind::TlsLd,
+                ),
                 (R_68K_TLS_IE8, Kind::GotSlotRel, Width::I8, GotKind::TpOff),
                 (R_68K_TLS_LDO16, Kind::DtpOff, Width::I16, GotKind::Address),
                 (R_68K_TLS_LE32, Kind::TpOff, Width::Any32, GotKind::Address),

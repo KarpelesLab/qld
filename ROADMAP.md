@@ -37,7 +37,11 @@ parts of M4, M5 and M9.
 - **s390x:** with GNU `as` objects, a shared object linked from `-r`
   output places some data four bytes away from a direct link's (seen in
   CI; `tests/s390x.rs` compares the code without those addresses).
-- **m68k:** range thunks, dynamic output, TLS beyond local-exec, IFUNC.
+- **m68k:** comparing the dynamic output with `m68k-linux-gnu-ld` and
+  running it under qemu (CI's `amiga-hunk` job does, in `tests/m68k.rs`;
+  no m68k toolchain was at hand when it was written, so the PLT and TLS
+  were checked by decoding qld's own output); the CPU32 and ColdFire PLT
+  forms; GNU ld's multi-GOT (`--got=`); `R_68K_PLT*O`.
 - `-l` should skip libraries for another machine in every case GNU ld does.
 - A range-extension thunk for a branch to a linker-defined symbol
   (`--defsym`, a script assignment), on every architecture with thunks:

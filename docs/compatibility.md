@@ -23,6 +23,7 @@ then the basename of `argv[0]`, then `gnu`.
 1. `-m <emulation>`, if given (`elf_x86_64`, `elf_i386`, `elf32_x86_64`,
    `aarch64linux`, `aarch64elf`, `elf64lriscv`, `elf32lriscv`,
    `armelf_linux_eabi`, `armelfb_linux_eabi`, `elf64lppc`, `elf64ppc`, `elf64loongarch`, `elf64_s390`,
+   `m68kelf`,
    `i386pep`, `i386pe`, `arm64pe`, …)
 2. Otherwise, the machine type of the first object file input (as lld does)
 3. Otherwise, `OUTPUT_FORMAT`/`OUTPUT_ARCH` from a linker script
@@ -850,14 +851,65 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   `.bss`, which is what vasm and vbcc emit.
 - **Out-of-range PC-relative branches are an error**, where vlink silently
   truncates a `bsr.w` that cannot reach. There are no range-extension
-  thunks yet.
+  thunks, and none are planned: GNU ld's m68k backend has no stubs either
+  ("relocation truncated to fit"); the remedy is a long branch in the
+  source (`bsr.l` on a 68020, `jsr` on a 68000).
 - Gaps in m68k code are zero-filled, as GNU ld's m68k backend leaves them,
   not `nop`-filled.
 - Hunk object output, overlays and Hunk input are not implemented; `-r` on
   a Hunk target reports "not implemented yet". Chip and fast memory
   attributes are always `MEMF_PUBLIC`.
-- m68k dynamic output, TLS beyond local-exec and IFUNC are refused with a
-  diagnostic rather than written wrong.
+
+### m68k Linux ELF (`m68kelf`)
+
+GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
+
+- **PLT:** the 68020 form only (20-byte header and entries, all
+  PC-relative). GNU ld picks one of four forms from the inputs' `e_flags`;
+  the CPU32 and ColdFire (ISA A+, ISA B/C) forms are not implemented, so
+  dynamic output for objects flagged CPU32, Fido or ColdFire is refused
+  ("only the 68020 form of the PLT is implemented") rather than given
+  entries those processors cannot execute. Static output of such objects
+  links as before.
+- **GOT layout:** `.got` (symbol and TLS entries) comes before `.got.plt`
+  (three reserved words, then the PLT's slots), and
+  `_GLOBAL_OFFSET_TABLE_` is the start of `.got.plt`, as on i386; `GOT*O`
+  offsets of ordinary entries are therefore negative. GNU ld's script puts
+  `.got.plt` first inside one `.got` output section, so its offsets are
+  positive. Both are what `(d16,%a5)` code and glibc expect: the GOT
+  pointer is `_GLOBAL_OFFSET_TABLE_`, whose first word is `_DYNAMIC`.
+- **One GOT.** GNU ld's `--got=negative` and `--got=multigot`, which keep
+  `-fpic` code linkable when the GOT outgrows a 16-bit offset, are not
+  implemented: such a link reports `R_68K_GOT16O` out of range, and
+  `-fPIC` is the remedy.
+- **`_GLOBAL_OFFSET_TABLE_@GOTPC`** (`R_68K_GOT32/16/8` against that
+  symbol) is the PC-relative address of the table, as in GNU ld, which
+  also goes by the symbol's name; against any other symbol those types
+  are the PC-relative address of its GOT entry. `GOT*O` add their addend
+  to the entry's offset; GNU ld ignores it (compilers emit none).
+- **`R_68K_PLT32O/16O/8O`** (the offset of a PLT entry in `.plt`) are
+  refused as unsupported; neither GCC nor GAS-assembled libraries use
+  them.
+- **TLS** is not relaxed, as in GNU ld: general-dynamic, local-dynamic and
+  initial-exec accesses keep their GOT entries in every output, and an
+  executable's entries are filled at link time (module 1, offsets biased
+  by 0x8000, thread pointer offsets by 0x7000). A PIE's entries for its
+  own variables are filled the same way, where GNU ld leaves them to
+  dynamic relocations (`R_68K_TLS_DTPMOD32`, `R_68K_TLS_TPREL32`).
+- **IFUNC does not exist on m68k.** The psABI has no `R_68K_IRELATIVE`
+  (the relocation numbers end at `R_68K_TLS_TPREL32`), and glibc's m68k
+  port has no IFUNC support. GNU ld links an `STT_GNU_IFUNC` symbol as if
+  it were the function, so calls run the resolver; qld refuses the object
+  ("m68k has no IFUNC").
+- **Text relocations for non-PIC code in a shared object:** a
+  PC-relative or 8/16-bit absolute reference to a preemptible symbol from
+  `-shared` output is an error ("recompile with -fPIC"), where GNU ld
+  emits dynamic `R_68K_PC32`/`R_68K_16`/… relocations in the text.
+- **Canonical PLT entries:** in an executable GNU ld gives every PLT
+  symbol the address of its entry in `.dynsym`; qld does so only when
+  the function's address is taken or it is referenced other than through
+  `@PLTPC` (the absolute `jsr` and PC-relative `jbsr` of non-PIC code
+  count), as on the other architectures.
 
 ## PowerPC64 BE (ELFv1)
 

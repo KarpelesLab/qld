@@ -64,6 +64,7 @@ survive GC.
 | LoongArch64 | `elf64loongarch` | M4 | relaxation with section shrinking, `R_LARCH_B26` range thunks |
 | PowerPC64 BE | `elf64ppc` | M4 | big-endian ELFv1: `.opd`, a PLT of descriptors, `.glink` |
 | s390x | `elf64_s390` | M4 | big-endian 64-bit |
+| m68k | `m68kelf` | M4 | big-endian 32-bit; static, `-shared`, PIE and dynamic executables with the 68020 PLT; TLS through the GOT (no relaxation, as GNU ld); no range thunks and no IFUNC, which the ABI lacks; also the input of AmigaOS Hunk output |
 
 ### DWARF and debug information
 

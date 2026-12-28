@@ -672,8 +672,9 @@ the output needs an Amiga emulator and the user asked not to use one.
   gives each input section name its own hunk); Hunk object output
   (`HUNK_UNIT`/`HUNK_EXT`), overlays and Hunk input; chip/fast memory
   attributes, which need an option since no ELF section header carries
-  them; `HUNK_RELOC32SHORT` selection; m68k range-extension thunks and
-  dynamic output.
+  them; `HUNK_RELOC32SHORT` selection. m68k Linux dynamic output and TLS
+  are done (`src/elf/arch/m68k.rs`, `tests/m68k.rs`); what is left is in
+  `ROADMAP.md` (the oracle run, the CPU32/ColdFire PLT forms, multi-GOT).
 
 - **W51 (diagnostics):** the GNU wording is done (W60); a truncated object
   still gets qld's more precise `malformed …` message (documented). A

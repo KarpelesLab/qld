@@ -140,6 +140,15 @@ platform jobs — while the thirteen cross-architecture comparison jobs
 the relocatable and debug-index suites and the long corruption pass) are
 gated on `github.event_name == 'push'`.
 
+The `amiga-hunk` job also installs `gcc-m68k-linux-gnu` and
+`qemu-user-static` for the m68k Linux half of `tests/m68k.rs`
+(`oracle::programs_link_and_run_like_gnu_ld`): C programs linked through
+the compiler driver with GNU ld and with qld, their dynamic relocations
+compared and every executable run with every library. Without the
+compiler that test prints `SKIPPED:` and passes (`QLD_REQUIRE_M68K_TOOLS=1`
+makes it fail instead, `QLD_REQUIRE_M68K_RUN=1` insists on qemu); the rest
+of the suite builds its m68k objects itself and needs no tool.
+
 The reason is runner capacity: with release-plz open, each master push
 produces both a push run and a pull-request run of the same workflow, which
 is roughly fifty jobs at once. A `concurrency` group per ref also cancels

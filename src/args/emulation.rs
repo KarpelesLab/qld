@@ -55,6 +55,7 @@ pub const EMULATIONS: &[(&str, Target)] = &[
     ("elf64ppc",           target(Elf, A::PowerPc64, Big, Bits64, Linux)),
     ("elf64loongarch",     target(Elf, A::LoongArch64, Little, Bits64, Linux)),
     ("elf64_s390",         target(Elf, A::S390x, Big, Bits64, Linux)),
+    ("m68kelf",            target(Elf, A::M68k, Big, Bits32, Linux)),
     ("i386pep",            target(Pe, A::X86_64, Little, Bits64, Windows)),
     ("i386pe",             target(Pe, A::X86, Little, Bits32, Windows)),
     ("arm64pe",            target(Pe, A::Aarch64, Little, Bits64, Windows)),

@@ -116,6 +116,12 @@ jobs:
       - name: What the tools produce now, against what is committed
         run: git diff --stat -- tests/data/hunk
       - run: git checkout -- tests/data/hunk
+      # m68k Linux: GNU ld is the oracle of tests/m68k.rs, and qemu-m68k
+      # runs what both linkers produced
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-m68k-linux-gnu binutils-m68k-linux-gnu \
+            qemu-user-static
       - run: cargo test --all-features --test hunk --test m68k -- --nocapture
 
   corruption:
