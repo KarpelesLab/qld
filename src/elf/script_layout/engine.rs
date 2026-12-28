@@ -201,6 +201,9 @@ struct Engine<'e, 'l, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::Elf
     dot: u64,
     current: Option<u32>,
     last_os: Option<u32>,
+    /// The position in the statement list of the output section statement
+    /// reached last in this pass (`NEXT_SECTION` is the one after it).
+    statement: Option<usize>,
     /// GNU's `prefer_next_section`: `.` was assigned outside an output
     /// section, so symbols assigned from `.` belong to the next section.
     prefer_next: bool,
@@ -228,6 +231,16 @@ struct Engine<'e, 'l, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::Elf
     /// The load region of each output, after GNU's
     /// `lang_propagate_lma_regions`.
     lma_regions: Vec<Option<usize>>,
+    /// The thread-local output sections from the first one up to the
+    /// first section of another kind. The first takes the largest
+    /// alignment among them, so that `PT_TLS` starts aligned (GNU's
+    /// `_bfd_elf_tls_setup`).
+    tls_run: Vec<u32>,
+    /// Whether GNU ld would still be in its first sizing pass: the program
+    /// header estimate has not been corrected and no `DATA_SEGMENT_ALIGN`
+    /// adjustment has been made. It resets what `_bfd_elf_tls_setup` did
+    /// to a `SUBALIGN` section after that pass.
+    first_sizing: bool,
     /// The thunks and erratum patches this round reserves room for.
     thunks: &'e Thunks,
     /// Whether output sections get thunk pools.
@@ -459,14 +472,17 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
 
     fn output_by_name(&self, name: &[u8]) -> Option<u32> {
         if name == b"NEXT_SECTION" {
-            let statements = &self.placed.statements;
-            let position = self.last_os.and_then(|last| {
-                statements
-                    .iter()
-                    .position(|s| matches!(s, Statement::Output(i) if *i == last))
-            })?;
-            return statements
-                .get(position.saturating_add(1)..)?
+            // GNU's `expld.last_os`: the output section statement reached
+            // last, whether or not it is output, so an empty section
+            // before the expression is not the next one.
+            let start = match self.statement {
+                Some(at) => at.saturating_add(1),
+                None => 0,
+            };
+            return self
+                .placed
+                .statements
+                .get(start..)?
                 .iter()
                 .find_map(|s| match s {
                     Statement::Output(i)
@@ -613,6 +629,12 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
         }
         let exists = self.outs.get(index as usize).is_some_and(|o| o.exists);
         if !exists {
+            // Where it would be, for the symbols the linker defines from
+            // the place of a section that may be absent
+            // (`_GLOBAL_OFFSET_TABLE_` without a GOT).
+            if let Some(out) = self.outs.get_mut(index as usize) {
+                out.vma = self.dot;
+            }
             self.dot = dot_before;
             return;
         }
@@ -637,6 +659,17 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
         if self.pooled && self.has_thunks(index) {
             // Thunks and patches are 4-byte aligned in the section.
             section_align = section_align.max(4);
+        }
+        // The first thread-local section starts where `PT_TLS` is
+        // aligned. With `SUBALIGN` it keeps its own alignment, and GNU ld
+        // places it on that boundary only when it sizes the sections
+        // once.
+        let mut placed_align = section_align;
+        if self.tls_run.first() == Some(&index) && (subalign.is_none() || self.first_sizing) {
+            placed_align = placed_align.max(self.tls_run_align(index));
+            if subalign.is_none() {
+                section_align = placed_align;
+            }
         }
 
         let alloc = self.alloc_of(index);
@@ -664,7 +697,7 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
             }
             region = Some(r);
             newdot = self.regions.get(r).map_or(self.dot, |reg| reg.current);
-            used_align = section_align;
+            used_align = placed_align;
         } else {
             region = Some(
                 stmt.region
@@ -672,6 +705,14 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
                     .and_then(|n| self.region_named(n))
                     .unwrap_or(self.default_region),
             );
+        }
+        if has_address && newdot != 0 {
+            // GNU ld lowers the alignment of a section to what the address
+            // it was given has.
+            let fits = 1u64
+                .checked_shl(newdot.trailing_zeros())
+                .unwrap_or(u64::MAX);
+            section_align = section_align.min(fits);
         }
         let before_align = newdot;
         newdot = align_up(newdot, used_align);
@@ -959,6 +1000,36 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
         }
     }
 
+    /// The largest alignment of the thread-local sections after `first`
+    /// in [`Self::tls_run`]: of their input sections or their `SUBALIGN`,
+    /// and their `ALIGN`.
+    fn tls_run_align(&mut self, first: u32) -> u64 {
+        let mut largest = 1u64;
+        for at in 0..self.tls_run.len() {
+            let Some(&index) = self.tls_run.get(at) else {
+                break;
+            };
+            if index == first {
+                continue;
+            }
+            let stmt = self.stmt(index);
+            let input = match stmt.and_then(|stmt| stmt.subalign.as_ref()) {
+                Some(expr) => eval_absolute(expr, self).unwrap_or(1),
+                None => self
+                    .entries
+                    .get(index as usize)
+                    .and_then(|list| list.iter().map(|e| e.align).max())
+                    .unwrap_or(1),
+            };
+            let attr = match stmt.and_then(|stmt| stmt.align.as_ref()) {
+                Some(expr) => eval_absolute(expr, self).unwrap_or(1),
+                None => 1,
+            };
+            largest = largest.max(input).max(attr);
+        }
+        largest
+    }
+
     /// Whether the plan of this round puts any thunk or patch in output
     /// section `index`.
     fn has_thunks(&self, index: u32) -> bool {
@@ -1080,6 +1151,7 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
         self.dot = 0;
         self.current = None;
         self.last_os = None;
+        self.statement = None;
         self.prefer_next = false;
         self.found_end = false;
         self.pass = self.pass.wrapping_add(1);
@@ -1098,7 +1170,10 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
         self.reset_pass()?;
         self.final_pass = final_pass;
         let statements = &self.placed.statements;
-        for statement in statements {
+        for (position, statement) in statements.iter().enumerate() {
+            if matches!(statement, Statement::Output(_)) {
+                self.statement = Some(position);
+            }
             self.statement(statement);
         }
         Ok(())
@@ -2045,6 +2120,8 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         }
     }
 
+    let tls_run = tls_run(input, placed, &outs);
+
     let raw_output = options.output_format.as_ref().is_some_and(|f| {
         matches!(
             f.name(),
@@ -2195,6 +2272,7 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         dot: 0,
         current: None,
         last_os: None,
+        statement: None,
         prefer_next: false,
         found_end: false,
         pass: 0,
@@ -2211,6 +2289,8 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         span: Span::default(),
         by_name,
         lma_regions: Vec::new(),
+        tls_run,
+        first_sizing: headers_override.is_none(),
         thunks,
         pooled: input.synth.arch.needs_thunks(),
     };
@@ -2253,6 +2333,7 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         if engine.dataseg.phase == SegPhase::EndSeen {
             let mut reset = false;
             if engine.relro && engine.dataseg.relro_end != 0 {
+                engine.first_sizing = false;
                 let initial = engine.dataseg.base;
                 let expected = relro_adjust(&mut engine);
                 engine.run_pass(false)?;
@@ -2264,6 +2345,7 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
                 reset = true;
             }
             if reset {
+                engine.first_sizing = false;
                 engine.run_pass(false)?;
             }
         } else {
@@ -2323,6 +2405,40 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         return Err(fail(input, script, &errors));
     }
     assemble(engine, relro)
+}
+
+/// The thread-local output sections GNU's `_bfd_elf_tls_setup` looks at:
+/// the first one and those that follow it directly. Sections that do not
+/// exist are not in the way; a section that is not thread-local ends the
+/// run.
+fn tls_run<F: crate::elf::read::ElfFormat>(
+    input: &LayoutInput<'_, '_, F>,
+    placed: &ScriptPlacement,
+    outs: &[OutState],
+) -> Vec<u32> {
+    let mut run = Vec::new();
+    for statement in &placed.statements {
+        let Statement::Output(index) = statement else {
+            continue;
+        };
+        let at = *index as usize;
+        if !placed.enabled.get(at).copied().unwrap_or(false)
+            || !outs.get(at).is_some_and(|o| o.exists)
+        {
+            continue;
+        }
+        let tls = input
+            .placement
+            .outputs
+            .get(at)
+            .is_some_and(|o| o.flags & SHF_TLS != 0);
+        if tls {
+            run.push(*index);
+        } else if !run.is_empty() {
+            break;
+        }
+    }
+    run
 }
 
 /// GNU's `lang_find_relro_sections`: whether a non-empty allocated input
@@ -2529,7 +2645,15 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         ) else {
             continue;
         };
-        if !engine.enabled(index) || !out.exists {
+        if !engine.enabled(index) {
+            continue;
+        }
+        if !out.exists {
+            // As the built-in layout does for an empty output: the place
+            // it would have, and no section.
+            if let Some(slot) = output_places.get_mut(index as usize) {
+                *slot = (out.vma, out.vma, NONE);
+            }
             continue;
         }
         if let Some(slot) = output_places.get_mut(index as usize) {

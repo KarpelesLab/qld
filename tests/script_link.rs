@@ -1615,3 +1615,233 @@ fn symbol_table_bindings_like_gnu_ld() {
         );
     }
 }
+
+/// `NEXT_SECTION` is the first output section after the statement that
+/// names it, whatever the sections before it are: an empty orphan with an
+/// alignment (the `.tm_clone_table` of `crtbegin.o`), which GNU ld inserts
+/// before the first assignment to `.` after `.data`, is behind
+/// `. = ALIGN(ALIGNOF(NEXT_SECTION))` and does not move `.bss`.
+#[test]
+fn next_section_skips_what_is_before_the_statement() {
+    require_tools!();
+    let dir = scratch("next-section");
+    assemble(
+        &dir,
+        "a",
+        r#"
+.text
+.globl _start
+_start: lea tmc_end(%rip), %rax
+ret
+.data
+.byte 1, 2, 3
+.section .tm_clone_table,"aw",@progbits
+.balign 64
+.globl tmc_end
+.hidden tmc_end
+tmc_end:
+.bss
+.zero 5
+"#,
+    );
+    let script = |middle: &str, before_bss: &str| {
+        format!(
+            "SECTIONS {{\n  . = 0x10000;\n  .text : {{ *(.text) }}\n  .data : {{ *(.data) }}\n  \
+             {middle}\n  x1 = .;\n  . = ALIGN(ALIGNOF(NEXT_SECTION));\n  x2 = .;\n  \
+             {before_bss}\n  .bss : {{ *(.bss) }}\n  x3 = SIZEOF(NEXT_SECTION);\n}}\n"
+        )
+    };
+    let explicit = ".tm_clone_table : { *(.tm_clone_table) }";
+    let cases = [
+        // The orphan goes before `. = ALIGN(…)`.
+        ("orphan", script("", "")),
+        // An empty section before the statement is not the next one …
+        ("before", script(explicit, "")),
+        // … and one after it is, even though it is not output.
+        ("after", script("", explicit)),
+        // A statement nothing is placed in does not count.
+        (
+            "absent",
+            script("", ".nothing : ALIGN(128) { *(.nothing) }"),
+        ),
+        (
+            "symbol",
+            script("", ".marked : ALIGN(32) { marked = .; *(.nothing) }"),
+        ),
+    ];
+    for (name, text) in &cases {
+        let file = format!("{name}.ld");
+        fs::write(dir.join(&file), text).unwrap();
+        let args = ["-T", file.as_str(), "a.o"];
+        let (ok, stderr) = qld_only(&dir, &[args.as_slice(), &["-o", "qld.out"]].concat());
+        assert!(ok, "{name}: {stderr}");
+        let symbols = summarize(&dir, "qld.out").symbols;
+        let value = |symbol: &str| {
+            symbols
+                .iter()
+                .find_map(|line| line.strip_suffix(&format!(" {symbol}")))
+                .and_then(|value| u64::from_str_radix(value, 16).ok())
+                .unwrap_or_else(|| panic!("{name}: no {symbol} in {symbols:?}"))
+        };
+        println!("{name}: x1={:#x} x2={:#x}", value("x1"), value("x2"));
+        compare(&dir, &args);
+    }
+}
+
+/// The first thread-local section takes the largest alignment of the
+/// thread-local sections that follow it, so that `PT_TLS` starts aligned
+/// (GNU ld's `_bfd_elf_tls_setup`), and a section given an address keeps
+/// no more alignment than the address has.
+#[test]
+fn first_tls_section_takes_the_alignment_of_pt_tls() {
+    require_tools!();
+    let dir = scratch("tls-align");
+    assemble(
+        &dir,
+        "a",
+        r#"
+.text
+.globl _start
+_start: mov %fs:0, %rax
+ret
+.data
+.long 7
+.section .tdata,"awT",@progbits
+.balign 8
+.globl tl
+tl: .quad 5
+.section .tbss,"awT",@nobits
+.balign 64
+.globl tz
+tz: .zero 8
+"#,
+    );
+    let script = |tls: &str| {
+        format!(
+            "SECTIONS {{\n  . = 0x10000 + SIZEOF_HEADERS;\n  .text : {{ *(.text) }}\n  {tls}\n  \
+             .data : {{ *(.data) }}\n  .bss : {{ *(.bss) }}\n}}\n"
+        )
+    };
+    let cases = [
+        ("plain", ".tdata : { *(.tdata) } .tbss : { *(.tbss) }"),
+        // A statement with nothing in it is not in the way.
+        (
+            "absent",
+            ".tdata : { *(.tdata) } .none : { *(.none) } .tbss : { *(.tbss) }",
+        ),
+        // ALIGN of a later section counts, SUBALIGN replaces the inputs'.
+        (
+            "align",
+            ".tdata : { *(.tdata) } .tbss : ALIGN(128) { *(.tbss) }",
+        ),
+        (
+            "subalign",
+            ".tdata : { *(.tdata) } .tbss : SUBALIGN(16) { *(.tbss) }",
+        ),
+        // With SUBALIGN the first section is placed on the boundary and
+        // keeps its own alignment.
+        (
+            "subalign-first",
+            ".tdata : SUBALIGN(1) { *(.tdata) } .tbss : SUBALIGN(16) { *(.tbss) }",
+        ),
+        (
+            "subalign-2",
+            ".tdata : SUBALIGN(2) { *(.tdata) } .tbss : { *(.tbss) }",
+        ),
+        // The address decides, and limits the alignment.
+        (
+            "address",
+            ".tdata 0x12344 : { *(.tdata) } .tbss : { *(.tbss) }",
+        ),
+        (
+            "address-128",
+            ".tdata 0x12340 : { *(.tdata) } .tbss : ALIGN(128) { *(.tbss) }",
+        ),
+        // `.tbss` first, and both as orphans.
+        ("reversed", ".tbss : { *(.tbss) } .tdata : { *(.tdata) }"),
+        ("orphans", ""),
+    ];
+    for (name, tls) in &cases {
+        let file = format!("{name}.ld");
+        fs::write(dir.join(&file), script(tls)).unwrap();
+        let args = ["-T", file.as_str(), "a.o"];
+        let (ok, stderr) = qld_only(&dir, &[args.as_slice(), &["-o", "qld.out"]].concat());
+        assert!(ok, "{name}: {stderr}");
+        let summary = summarize(&dir, "qld.out");
+        let tdata = summary
+            .sections
+            .iter()
+            .find(|line| line.starts_with(".tdata "))
+            .unwrap_or_else(|| panic!("{name}: {summary:?}"));
+        let expected = match *name {
+            "plain" | "absent" | "orphans" => Some("align=64"),
+            "align" => Some("align=128"),
+            "subalign" => Some("align=16"),
+            "subalign-first" => Some("align=1"),
+            "address" => Some("addr=0000000000012344"),
+            "address-128" => Some("align=64"),
+            _ => None,
+        };
+        if let Some(expected) = expected {
+            assert!(tdata.contains(expected), "{name}: {tdata}");
+        }
+        compare(&dir, &args);
+    }
+    // The same limit for a section that is not thread-local.
+    fs::write(
+        dir.join("odd.ld"),
+        "SECTIONS { . = 0x10000; .text : { *(.text) } .data 0x12342 : { *(.data) } }\n",
+    )
+    .unwrap();
+    compare(&dir, &["-T", "odd.ld", "a.o"]);
+}
+
+/// `_GLOBAL_OFFSET_TABLE_` in a link with no GOT is where `.got.plt` would
+/// be, as in the built-in layout, and not 0.
+#[test]
+fn global_offset_table_symbol_without_a_got() {
+    require_tools!();
+    let dir = scratch("no-got");
+    // The assembler adds an undefined `_GLOBAL_OFFSET_TABLE_` for the
+    // GOT-relative reference, which the linker relaxes away.
+    assemble(
+        &dir,
+        "a",
+        r#"
+.text
+.globl _start
+_start: mov value@GOTPCREL(%rip), %rax
+ret
+.data
+.globl value
+.hidden value
+value: .quad 1
+"#,
+    );
+    fs::write(
+        dir.join("got.ld"),
+        "SECTIONS {\n  . = 0x10000;\n  .text : { *(.text) }\n  . = ALIGN(0x1000);\n  \
+         .got : { *(.got) }\n  . = . + 0x100;\n  got_plt = .;\n  \
+         .got.plt : { *(.got.plt) }\n  .data : { *(.data) }\n}\n",
+    )
+    .unwrap();
+    let (ok, stderr) = qld_only(&dir, &["-T", "got.ld", "a.o", "-o", "qld.out"]);
+    assert!(ok, "{stderr}");
+    let summary = summarize(&dir, "qld.out");
+    assert!(
+        !summary.sections.iter().any(|line| line.starts_with(".got")),
+        "{summary:?}"
+    );
+    assert!(
+        summary
+            .symbols
+            .contains(&"0000000000011100 got_plt".to_owned()),
+        "{summary:?}"
+    );
+    assert!(
+        summary
+            .symbols
+            .contains(&"0000000000011100 _GLOBAL_OFFSET_TABLE_".to_owned()),
+        "{summary:?}"
+    );
+}

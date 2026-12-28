@@ -452,6 +452,34 @@ fn verbose_script_round_trips() {
             );
         }
         assert_eq!(symbols(&dir, &scripted), expected, "{name}: symbols");
+
+        // GNU ld links with the script too, and lays a static link out
+        // the same way up to the end of the RELRO region, where it adds
+        // the `.got.plt` it always reserves.
+        if *name == "static" && tool("ld.bfd").is_some() {
+            let by_gnu = format!("{name}.gnu");
+            let output = run(
+                &dir,
+                "ld.bfd",
+                &["-static", "-T", &script, "program.o", "-o", &by_gnu],
+            );
+            assert!(
+                output.status.success(),
+                "GNU ld does not link with qld's script: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let through_got = |file: &str| -> Vec<Vec<String>> {
+                let mut list = sections(&dir, file);
+                let got = list.iter().position(|fields| fields[0] == ".got");
+                list.truncate(got.expect("a .got") + 1);
+                list
+            };
+            assert_eq!(
+                through_got(&by_gnu),
+                through_got(&scripted),
+                "{name}: GNU ld"
+            );
+        }
     }
 
     // The program runs, linked either way: its constructor ran once (it
@@ -463,6 +491,112 @@ fn verbose_script_round_trips() {
         let status = run(&dir, file, &[]).status;
         assert_eq!(status.code(), Some(1), "{file}");
     }
+}
+
+/// The round trip for links the compiler drives, with the C runtime's
+/// start files and the C library: `crtbegin.o` brings an empty
+/// `.tm_clone_table` with an alignment, which must not move `.bss`, and
+/// static links bring thread-local data and no GOT.
+#[test]
+#[cfg(unix)]
+fn verbose_script_round_trips_with_crt_files() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        println!("SKIPPED: host is not x86-64 Linux");
+        return;
+    }
+    for name in ["cc", "readelf", "nm"] {
+        if tool(name).is_none() {
+            println!("SKIPPED: {name} not found");
+            return;
+        }
+    }
+    let dir = scratch("round-trip-crt");
+    // The compiler runs the `ld` it finds in a `-B` directory.
+    fs::create_dir(dir.join("shim")).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_qld"), dir.join("shim/ld")).unwrap();
+    fs::write(
+        dir.join("main.c"),
+        "#include <stdio.h>\n\
+         __thread int tl = 5;\n\
+         int counter;\n\
+         int lib(void) { return tl + counter; }\n\
+         int main(void) { printf(\"hi %d\\n\", lib()); return 0; }\n",
+    )
+    .unwrap();
+    let cc = |extra: &[&str]| {
+        let mut args = vec!["-B", "shim", "-fPIC", "main.c"];
+        args.extend_from_slice(extra);
+        run(&dir, "cc", &args)
+    };
+    let variants: &[(&str, &[&str], bool)] = &[
+        ("pie", &[], true),
+        ("no-pie", &["-no-pie"], true),
+        ("static", &["-static"], true),
+        ("static-pie", &["-static-pie"], true),
+        ("shared", &["-shared"], false),
+    ];
+    let mut linked = 0;
+    for (name, options, runs) in variants {
+        let default = format!("{name}.default");
+        let scripted = format!("{name}.scripted");
+        let script = format!("{name}.ld");
+        let mut args = options.to_vec();
+        args.extend(["-o", &default]);
+        if !cc(&args).status.success() {
+            // No static C library, for instance.
+            println!("SKIPPED: {name}: cc cannot link it");
+            continue;
+        }
+        let mut args = options.to_vec();
+        args.extend(["-Wl,--verbose", "-o", &default]);
+        let output = cc(&args);
+        assert!(output.status.success(), "{name}");
+        fs::write(
+            dir.join(&script),
+            script_of(&String::from_utf8_lossy(&output.stdout)),
+        )
+        .unwrap();
+        let with_script = format!("-Wl,-T,{script}");
+        let mut args = options.to_vec();
+        args.extend([with_script.as_str(), "-o", &scripted]);
+        let output = cc(&args);
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        assert_eq!(
+            sections(&dir, &scripted),
+            sections(&dir, &default),
+            "{name}: sections"
+        );
+        assert_eq!(
+            segments(&dir, &scripted),
+            segments(&dir, &default),
+            "{name}: segments"
+        );
+        // `__TMC_END__` is a symbol of the empty `.tm_clone_table`: under
+        // the script it has the address the section would have, aligned,
+        // as in GNU ld; the built-in layout does not align it.
+        let symbols = |file: &str| -> Vec<(String, String)> {
+            symbols(&dir, file)
+                .into_iter()
+                .filter(|(name, _)| name != "__TMC_END__")
+                .collect()
+        };
+        let expected = symbols(&default);
+        assert!(expected.len() > 10, "{name}: {expected:?}");
+        assert_eq!(symbols(&scripted), expected, "{name}: symbols");
+        if *runs {
+            for file in [&default, &scripted] {
+                let output = run(&dir, &format!("./{file}"), &[]);
+                assert_eq!(printed(&output), ("hi 5\n".to_owned(), true), "{file}");
+            }
+        }
+        linked += 1;
+    }
+    assert!(linked > 0, "cc links nothing through the shim");
 }
 
 /// The frame of `--verbose` output is GNU ld's: the version line, the

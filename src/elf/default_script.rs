@@ -497,14 +497,7 @@ impl<'o> Writer<'o> {
         } else {
             ""
         };
-        // `PT_TLS` starts on a boundary of its own alignment, which is
-        // `.tbss`'s when that is the larger one.
-        let align = if rule.name == ".tdata" {
-            " ALIGN(MAX(ALIGNOF(.tbss), 1))"
-        } else {
-            ""
-        };
-        let head = format!("{:<15}{address}{kind} :{align}", rule.name);
+        let head = format!("{:<15}{address}{kind} :", rule.name);
         if body.len() <= 1 {
             self.line(&format!("{head} {{ {} }}", body.join(" ")));
         } else {
