@@ -34,6 +34,9 @@ parts of M4, M5 and M9.
   splitting for `--gc-sections`, taking an IFUNC's address,
   `.gnu.attributes` merging, `.toc` folded into `.got`, the save/restore
   routines.
+- **s390x:** with GNU `as` objects, a shared object linked from `-r`
+  output places some data four bytes away from a direct link's (seen in
+  CI; `tests/s390x.rs` compares the code without those addresses).
 - **m68k:** range thunks, dynamic output, TLS beyond local-exec, IFUNC.
 - `-l` should skip libraries for another machine in every case GNU ld does.
 - A range-extension thunk for a branch to a linker-defined symbol
@@ -45,6 +48,10 @@ parts of M4, M5 and M9.
 its linker.
 
 ### AmigaOS Hunk output
+
+- The `hunk` CI job cannot build its oracle any more: vasm's and vlink's
+  authors withdrew the public source archives (2026-11), and send them by
+  email on request only. Needs a decision on where the tools come from.
 
 - A Hunk-specific section→hunk placement rule (vlink gives each input
   section name its own hunk).

@@ -573,7 +573,16 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                 None => {
                     let base = orphan_name(name);
                     let flags = section.header.characteristics;
-                    let at = build.orphan(base, orphan_rank(base, flags));
+                    // `.rsrc` from the inputs is no orphan: it goes into the
+                    // section that closes the image, wherever its flags
+                    // would have put an orphan.
+                    let rank = match TRAILING.iter().position(|known| *known == base) {
+                        Some(offset) => {
+                            RANK_TRAILING.saturating_add(u32::try_from(offset).unwrap_or(0))
+                        }
+                        None => orphan_rank(base, flags),
+                    };
+                    let at = build.orphan(base, rank);
                     // An orphan's flags are the union of its inputs', as
                     // GNU ld makes them: a writable one must stay writable.
                     if build.orphans.get(at) == Some(&true)

@@ -869,7 +869,14 @@ fn print_requests() {
 
     // --print-output-format waits for the end of the command line, and
     // links when there is something to link.
-    assert_eq!(text(&["--print-output-format"]), "elf64-x86-64\n");
+    // Without `-m` the emulation is the host's.
+    if cfg!(target_arch = "x86_64") {
+        assert_eq!(text(&["--print-output-format"]), "elf64-x86-64\n");
+    }
+    assert_eq!(
+        text(&["--print-output-format", "-m", "elf_x86_64"]),
+        "elf64-x86-64\n"
+    );
     assert_eq!(
         text(&["--print-output-format", "-m", "elf_i386"]),
         "elf32-i386\n"

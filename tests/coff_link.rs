@@ -1350,6 +1350,23 @@ fn windres_resources() {
         return;
     };
     assert!(sections.contains(".rsrc"), "{sections}");
+    // `.rsrc` closes the image, with only `.reloc` after it, as in GNU ld's
+    // layout: it is not placed as an orphan after `.rdata`.
+    let names: Vec<&str> = sections
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Name: "))
+        .map(|name| name.split_whitespace().next().unwrap_or(""))
+        .collect();
+    let rsrc = names.iter().position(|name| *name == ".rsrc");
+    let idata = names.iter().position(|name| *name == ".idata");
+    assert!(rsrc > idata, "{names:?}");
+    assert!(
+        names
+            .iter()
+            .skip(rsrc.unwrap_or(0) + 1)
+            .all(|name| *name == ".reloc"),
+        "{names:?}"
+    );
 }
 
 const DEF_LIBRARY: &str = r#"

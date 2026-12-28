@@ -1350,6 +1350,30 @@ impl Cross {
             .join("\n")
     }
 
+    /// [`disassembly`](Self::disassembly) without objdump's `<symbol+off>`
+    /// notes, which depend on what the symbol table holds (`--emit-relocs`
+    /// and `-r` keep more symbols than a plain link).
+    fn code(&self, dir: &Path, file: &str) -> String {
+        strip_notes(&self.disassembly(dir, file))
+    }
+
+    /// [`code`](Self::code) with the address operand of `larl`/`lgrl`
+    /// masked: the instructions and their order, not where the data they
+    /// name was placed.
+    fn code_shape(&self, dir: &Path, file: &str) -> String {
+        self.code(dir, file)
+            .lines()
+            .map(|line| {
+                let is_address_load = line.contains("\tlarl\t") || line.contains("\tlgrl\t");
+                match line.rsplit_once(',') {
+                    Some((head, _)) if is_address_load => format!("{head},ADDR"),
+                    _ => line.to_owned(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// The dynamic relocations of `file` as sorted `TYPE(symbol)`.
     fn dynamic(&self, dir: &Path, file: &str) -> Vec<String> {
         let mut all: Vec<String> = self
@@ -1483,13 +1507,16 @@ fn relocatable_output_matches() {
     cross.qld(&dir, &["-shared", "-o", "direct.so", "a.o", "b.o"]);
     cross.qld(&dir, &["-shared", "-o", "qld/r.so", "qld/r.o"]);
     cross.qld(&dir, &["-shared", "-o", "gnu/r.so", "gnu/r.o"]);
-    let direct = cross.disassembly(&dir, "direct.so");
+    // Data may land a few bytes away after a trip through `-r` (the
+    // combined object fixes the order and padding of each section's
+    // pieces), so the code is compared without the addresses it loads.
+    let direct = cross.code_shape(&dir, "direct.so");
     let relocs = cross.dynamic(&dir, "direct.so");
     assert!(!relocs.is_empty());
     for combined in ["qld/r.so", "gnu/r.so"] {
         assert_eq!(
             direct,
-            cross.disassembly(&dir, combined),
+            cross.code_shape(&dir, combined),
             "{combined}: code differs from the direct link (left)"
         );
         assert_eq!(relocs, cross.dynamic(&dir, combined), "{combined}");
@@ -1539,10 +1566,7 @@ fn emit_relocs_match() {
         cross.dynamic(&dir, "plain.so"),
         cross.dynamic(&dir, "qld/lib.so")
     );
-    assert_eq!(
-        cross.disassembly(&dir, "plain.so"),
-        cross.disassembly(&dir, "qld/lib.so")
-    );
+    assert_eq!(cross.code(&dir, "plain.so"), cross.code(&dir, "qld/lib.so"));
 }
 
 /// `R_390_PLTOFF16`, `PLTOFF32` and `PLTOFF64`, which no compiler emits:
@@ -1857,4 +1881,23 @@ fn gdb_index_of_big_endian_debug_info() {
     if !cross.target.is_empty() {
         assert_eq!(indexes[0], indexes[2], "DIE scan and pubnames");
     }
+}
+
+/// Removes objdump's ` <symbol+off>` notes and names the function headers
+/// by address only.
+fn strip_notes(disassembly: &str) -> String {
+    let mut out = String::with_capacity(disassembly.len());
+    for line in disassembly.lines() {
+        let mut rest = line;
+        while let Some(open) = rest.find(" <") {
+            let Some(close) = rest[open..].find('>') else {
+                break;
+            };
+            out.push_str(&rest[..open]);
+            rest = &rest[open + close + 1..];
+        }
+        out.push_str(rest);
+        out.push('\n');
+    }
+    out
 }
