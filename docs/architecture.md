@@ -80,7 +80,7 @@ cheap; the expensive work is in the next stages.
 
 ### 3. Mapping and identification
 
-All inputs are mapped in parallel (`memmap2`; small files may be read into a
+All inputs are mapped in parallel (`oscall::mem`; small files may be read into a
 buffer instead). Each file's format is identified by its magic: ELF, COFF,
 Mach-O, fat, `!<arch>`, `!<thin>`, LLVM bitcode, GCC LTO IR (an ELF with
 `.gnu.lto_*` sections), or text (a linker script or `.tbd`). A target mismatch,
@@ -300,7 +300,7 @@ modules follow the pipeline above.
 
 ```
 qld/
-├── Cargo.toml              # rust-version = "1.89", edition = "2024"
+├── Cargo.toml              # rust-version = "1.95", edition = "2024"
 ├── src/
 │   ├── lib.rs              # public API, module tree, `link()`
 │   ├── main.rs             # the `qld` binary: a thin wrapper over the library

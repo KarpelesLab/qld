@@ -7,13 +7,12 @@
 
 use super::build_id::{self, BlockHasher, build_id_size};
 use super::chunks::{self, ChunkRange, LayoutError};
-use super::mmap::map_output;
+use super::mmap::{MmapMut, map_output};
 use super::positional;
 use super::stats::{Backing, WritePhase, WriteStats};
 use super::written::{self, HashPlan, Precomputed};
 use crate::args::{BuildId, CancelToken, LinkOptions, OutputBuffer};
 use crate::error::{Error, Result};
-use memmap2::MmapMut;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -988,7 +987,7 @@ fn zeroed(len: usize) -> io::Result<Vec<u8>> {
 fn open_options(mode: FileMode) -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(match mode {
@@ -998,7 +997,7 @@ fn open_options(mode: FileMode) -> OpenOptions {
             FileMode::Exact(_) => 0o600,
         });
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, target_os = "fullrust")))]
     let _ = mode;
     options
 }
@@ -1006,7 +1005,8 @@ fn open_options(mode: FileMode) -> OpenOptions {
 /// Whether `path` names a special location whose directory entry must never
 /// be replaced, such as `/dev/stdout` or `/proc/self/fd/1`.
 fn is_system_path(path: &Path) -> bool {
-    cfg!(unix) && (path.starts_with("/dev") || path.starts_with("/proc"))
+    cfg!(any(unix, target_os = "fullrust"))
+        && (path.starts_with("/dev") || path.starts_with("/proc"))
 }
 
 /// Creates a new, uniquely named temporary file next to `path`.
@@ -1043,7 +1043,7 @@ fn commit_file(file: &File, storage: Storage, options: &OutputOptions) -> io::Re
     match storage {
         Storage::Mapped(map) => {
             if options.sync {
-                map.flush()?;
+                map.flush(file)?;
             }
             drop(map);
         }
@@ -1060,7 +1060,7 @@ fn commit_file(file: &File, storage: Storage, options: &OutputOptions) -> io::Re
         // Everything is already in the file.
         Storage::Positional(_) => {}
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     if let FileMode::Exact(mode) = options.mode {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -1073,7 +1073,7 @@ fn commit_file(file: &File, storage: Storage, options: &OutputOptions) -> io::Re
 
 /// Opens the existing output so that its last reference can be dropped on
 /// a background thread after its directory entry is replaced.
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 fn hold_old_output(path: &Path, threshold: Option<u64>) -> Option<File> {
     use std::os::unix::fs::MetadataExt;
     let threshold = threshold?;
@@ -1087,7 +1087,7 @@ fn hold_old_output(path: &Path, threshold: Option<u64>) -> Option<File> {
 
 /// On Windows an open handle can prevent the file from being replaced, so
 /// the old output is released synchronously.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "fullrust")))]
 fn hold_old_output(_path: &Path, _threshold: Option<u64>) -> Option<File> {
     None
 }

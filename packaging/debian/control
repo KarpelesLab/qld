@@ -4,8 +4,8 @@ Section: devel
 Priority: optional
 Maintainer: qld packagers <packaging@qld.invalid>
 Build-Depends: debhelper-compat (= 13),
-               cargo (>= 1.89),
-               rustc (>= 1.89),
+               cargo (>= 1.95),
+               rustc (>= 1.95),
 Standards-Version: 4.7.0
 Homepage: https://github.com/KarpelesLab/qld
 Vcs-Git: https://github.com/KarpelesLab/qld.git

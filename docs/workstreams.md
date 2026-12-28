@@ -14,10 +14,10 @@ can work at the same time without colliding.
    the integrator only. If your workstream needs a change there — a new
    dependency, a new `Error` variant, a new module — say so in your report and
    work around it meanwhile; do not edit the file.
-3. **The dependency set is fixed:** `rayon`, `memmap2`, `hashbrown`,
+3. **The dependency set is fixed:** `rayon`, `oscall`, `hashbrown`,
    `foldhash`. Pure Rust, no `-sys` crates, no C build steps. Ask before
    adding anything.
-4. **Follow `docs/development.md`**: MSRV 1.89, edition 2024, no panics on
+4. **Follow `docs/development.md`**: MSRV 1.95, edition 2024, no panics on
    malformed input, checked arithmetic, deterministic results, `&[u8]` for
    symbol names, rustdoc on every `pub` item.
 5. **`unsafe` is confined** to `src/input/` and `src/output/`, and needs a
@@ -28,7 +28,7 @@ can work at the same time without colliding.
    cargo fmt --all
    cargo clippy --all-targets --all-features -- -D warnings
    cargo test --all-features
-   cargo +1.89 check --all-targets --all-features
+   cargo +1.95 check --all-targets --all-features
    ```
 7. **Tests come with the code.** Unit tests go beside the code. A workstream
    may also add one integration test file, `tests/<area>.rs`, and data under
@@ -141,7 +141,7 @@ every table entry has a test, and `qld --help` lists what works.
 
 **Build:**
 
-- A file table that maps inputs with `memmap2`, holds them for the link, and
+- A file table that maps inputs with `oscall`, holds them for the link, and
   hands out `&'a [u8]`. Fall back to reading for small or unmappable files.
   `unsafe` allowed here, with `SAFETY` comments.
 - Format identification from magic: ELF, COFF, Mach-O, fat, `!<arch>`,

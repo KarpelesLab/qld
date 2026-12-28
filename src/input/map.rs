@@ -2,9 +2,10 @@
 //! in-memory data.
 //!
 //! This is the only place in `input` that uses `unsafe`: creating a read-only
-//! file mapping. `memmap2` marks mapping as unsafe because the bytes behind a
-//! mapping can change, or disappear (`SIGBUS`), if another process modifies or
-//! truncates the file while it is mapped. Like every mmap-based linker, qld
+//! file mapping (`oscall::mem`, which makes system calls directly: no libc on
+//! Linux). Reading a mapping is unsafe because the bytes behind it can change,
+//! or disappear (`SIGBUS`), if another process modifies or truncates the file
+//! while it is mapped. Like every mmap-based linker, qld
 //! accepts that risk and documents it (`docs/development.md`, "`unsafe`
 //! policy"): input files are treated as immutable for the duration of a link.
 
@@ -13,7 +14,48 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-use memmap2::Mmap;
+use oscall::mem::{Mapping, Protection, Sharing};
+
+/// A read-only, private mapping of a whole file.
+pub(crate) struct Mmap(Mapping);
+
+impl Mmap {
+    /// Maps all `len` bytes of `file`, which must be its current length and
+    /// not zero.
+    ///
+    /// # Safety
+    ///
+    /// The bytes are handed out as `&[u8]` for as long as the value lives:
+    /// nothing may modify or truncate the file meanwhile.
+    pub(crate) unsafe fn map(file: &File, len: u64) -> io::Result<Self> {
+        let len = usize::try_from(len).map_err(|_| io::ErrorKind::FileTooLarge)?;
+        Ok(Self(Mapping::file(
+            file,
+            0,
+            len,
+            Protection::READ,
+            Sharing::Private,
+        )?))
+    }
+}
+
+impl std::ops::Deref for Mmap {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the mapping is readable and exactly as long as the file
+        // was when it was made; that the file does not change under it is
+        // what the caller of `map` promised.
+        unsafe { self.0.as_slice() }
+    }
+}
+
+impl std::fmt::Debug for Mmap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mmap").field("len", &self.0.len()).finish()
+    }
+}
 
 /// Files smaller than this are read into a heap buffer instead of mapped.
 ///
@@ -66,7 +108,7 @@ pub(crate) fn load(path: &Path) -> io::Result<Backing> {
         // while it is mapped, is accepted and documented for all inputs (see
         // the module comment). The `Mmap` owns the mapping and is only ever
         // exposed as `&[u8]` borrowed from it, so no reference outlives it.
-        if let Ok(map) = unsafe { Mmap::map(&file) } {
+        if let Ok(map) = unsafe { Mmap::map(&file, metadata.len()) } {
             return Ok(Backing::Mapped(map));
         }
         // Mapping can fail on some file systems; reading still works.
@@ -101,7 +143,7 @@ mod tests {
 
         let loaded = load(&large).unwrap();
         assert_eq!(loaded.bytes(), &big[..]);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "fullrust"))]
         assert!(loaded.is_mapped());
         // Windows cannot delete a mapped file.
         drop(loaded);

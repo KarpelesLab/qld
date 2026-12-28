@@ -63,19 +63,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "libc"
-version = "0.2.189"
+name = "oscall"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
-
-[[package]]
-name = "memmap2"
-version = "0.9.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
-dependencies = [
- "libc",
-]
+checksum = "562d7c988d449d7535a8a892a0cf2bec4a5ad9e56298ae797f98c8504e9ab2a5"
 
 [[package]]
 name = "qld"
@@ -83,7 +74,7 @@ version = "0.1.1"
 dependencies = [
  "foldhash",
  "hashbrown",
- "memmap2",
+ "oscall",
  "rayon",
 ]
 

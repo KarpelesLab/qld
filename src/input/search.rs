@@ -203,7 +203,7 @@ fn strip_sysroot_prefix(path: &Path) -> Option<OsString> {
     strip_prefix_bytes(os)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 fn strip_prefix_bytes(os: &std::ffi::OsStr) -> Option<OsString> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = os.as_bytes();
@@ -213,7 +213,7 @@ fn strip_prefix_bytes(os: &std::ffi::OsStr) -> Option<OsString> {
     Some(std::ffi::OsStr::from_bytes(rest).to_os_string())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "fullrust")))]
 fn strip_prefix_bytes(os: &std::ffi::OsStr) -> Option<OsString> {
     let text = os.to_string_lossy();
     let rest = text

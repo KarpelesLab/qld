@@ -1819,13 +1819,13 @@ pub fn sysroot_relative(path: &Path) -> Option<&std::ffi::OsStr> {
     split_after_ascii_prefix(path.as_os_str(), prefix_len)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 fn split_after_ascii_prefix(s: &std::ffi::OsStr, len: usize) -> Option<&std::ffi::OsStr> {
     use std::os::unix::ffi::OsStrExt;
     s.as_bytes().get(len..).map(std::ffi::OsStr::from_bytes)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "fullrust")))]
 fn split_after_ascii_prefix(s: &std::ffi::OsStr, len: usize) -> Option<&std::ffi::OsStr> {
     s.to_str()
         .and_then(|s| s.get(len..))

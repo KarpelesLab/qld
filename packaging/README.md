@@ -104,7 +104,8 @@ or with gcc: `-C link-arg=-B/usr/libexec/qld -C linker-features=-lld`.
 
 `.github/workflows/release.yml` runs on `v*` tags (and by hand, see the
 comment at its top). For each target it builds with
-`packaging/release-build.sh`, packages with `packaging/dist.sh`, smoke-tests
+`packaging/release-build.sh` (the Linux targets: with the
+[fullrust](https://github.com/KarpelesLab/fullrust) action), packages with `packaging/dist.sh`, smoke-tests
 the archive, and the `publish` job attaches every archive, its `.sha256` and
 a combined `SHA256SUMS` to the GitHub release for the tag, which it creates
 as a draft and publishes once everything is uploaded. 0.x versions are marked
@@ -112,25 +113,29 @@ as pre-releases.
 
 | Target | Runner | Notes |
 | --- | --- | --- |
-| `x86_64-unknown-linux-gnu` | ubuntu-22.04 | glibc 2.35 or later; linked by qld |
-| `x86_64-unknown-linux-musl` | ubuntu-22.04 | static; linked by qld; **no LTO** |
-| `aarch64-unknown-linux-gnu` | ubuntu-22.04-arm | as x86_64 |
-| `aarch64-unknown-linux-musl` | ubuntu-22.04-arm | as x86_64 |
+| `x86_64-unknown-linux-fullrust` | ubuntu-latest | static, no libc: runs on any Linux; **no LTO** |
+| `aarch64-unknown-linux-fullrust` | ubuntu-latest | as x86_64; cross-compiled, run under qemu-user |
 | `x86_64-apple-darwin` | macos-latest | cross-compiled; run under Rosetta |
 | `aarch64-apple-darwin` | macos-latest | |
 | `universal-apple-darwin` | macos-latest | `lipo` of the two above |
 | `x86_64-pc-windows-msvc` | windows-latest | |
 | `aarch64-pc-windows-msvc` | windows-latest | cross-compiled, not run |
 
-- **musl binaries cannot do LTO.** They are static, and a static musl
-  program cannot `dlopen` the compiler's LTO plugin: `gcc -flto` fails with
-  `liblto_plugin.so: Dynamic loading not supported`. Use the gnu build for
-  LTO links.
-- **Dogfooding.** On Linux, `release-build.sh --dogfood` builds qld, then
-  builds it again with the first build as the linker (`gcc -B`). The second
-  build ships only if its `.comment` says `Linker: qld`, it runs, and it
-  links a working hello world; otherwise the job warns and ships the first
-  build.
+- **The Linux binaries are fullrust builds.** fullrust is a Rust toolchain
+  whose standard library makes system calls itself: the binaries are
+  static, link no libc and have no interpreter, so one per architecture
+  runs on any Linux. There are no glibc or musl builds any more.
+- **The Linux binaries cannot do LTO.** A static program without libc
+  cannot `dlopen` the compiler's LTO plugin, so the plugin host is compiled
+  out and an IR input is reported as needing a plugin-capable qld. For LTO
+  links, build qld from source for a glibc target (`cargo install qld`, or
+  a distribution package).
+- **Dogfooding.** `release-build.sh --dogfood` (Linux gnu and musl targets)
+  builds qld, then builds it again with the first build as the linker
+  (`gcc -B`), and keeps the second build only if its `.comment` says
+  `Linker: qld`, it runs, and it links a working hello world. The release
+  workflow no longer uses it: the fullrust binaries are linked by the
+  fullrust toolchain's linker.
 - The shipped binaries have no debug information
   (`CARGO_PROFILE_RELEASE_DEBUG=0`, `CARGO_PROFILE_RELEASE_STRIP=symbols`):
   5 MB instead of 60 MB.
@@ -176,7 +181,7 @@ libexec files under `/usr/lib`: use `gcc -B/usr/lib/qld`.
 
 ```sh
 cp -r packaging/debian debian
-dpkg-buildpackage -b -us -uc       # with Debian's cargo and rustc >= 1.89
+dpkg-buildpackage -b -us -uc       # with Debian's cargo and rustc >= 1.95
 dpkg-buildpackage -b -us -uc -d    # with a rustup toolchain (skips Build-Depends)
 ```
 
@@ -184,7 +189,7 @@ Crates are downloaded from crates.io. For builders without network access
 (Launchpad PPAs), vendor them first: `cargo vendor --locked debian/vendor`;
 `debian/rules` then builds with `--offline` against it (and
 `debian/copyright` then needs stanzas for the vendored crates). Debian 13
-ships rustc 1.85, older than qld's 1.89 minimum, so the distribution's
+ships rustc 1.85, older than qld's 1.95 minimum, so the distribution's
 toolchain only works on newer releases. This is a packaging skeleton for
 local and PPA builds, not a Debian-policy package: the archive's Rust team
 packages each crate separately (`dh-cargo`, `librust-*-dev`).

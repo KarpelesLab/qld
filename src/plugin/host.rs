@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use memmap2::Mmap;
+use crate::input::Mmap;
 
 use super::abi::{
     self, ClaimFileFn, ClaimFileV2Fn, NewInputFn, OnloadFn, RawInputFile, RawSection, RawSymbol,
@@ -161,7 +161,8 @@ impl OpenFile {
             // mmap-based linker accepts for its inputs (docs/development.md,
             // "`unsafe` policy"). The `Mmap` lives in `self.bytes` until the
             // session ends, which outlives every view handed to a plugin.
-            let bytes = match unsafe { Mmap::map(&self.file) } {
+            let len = self.file.metadata()?.len();
+            let bytes = match unsafe { Mmap::map(&self.file, len) } {
                 Ok(map) => Bytes::Mapped(map),
                 Err(_) => {
                     let mut buffer = Vec::new();

@@ -1252,12 +1252,12 @@ struct Parser<'r> {
 fn os(bytes: &[u8]) -> OsString {
     // The bytes came from `as_encoded_bytes` or a response file; either way
     // they are what the platform's `OsString` holds.
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     {
         use std::os::unix::ffi::OsStringExt;
         OsString::from_vec(bytes.to_vec())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, target_os = "fullrust")))]
     {
         OsString::from(String::from_utf8_lossy(bytes).into_owned())
     }

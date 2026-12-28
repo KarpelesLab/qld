@@ -567,13 +567,13 @@ fn scan_archive(path: &Path, data: &[u8], wanted: &FastSet<'_>, scan: &mut Scan)
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "fullrust")))]
 fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }

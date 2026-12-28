@@ -4,7 +4,7 @@
 //! `docs/architecture.md`: it turns input specifications into bytes, and the
 //! bytes into a format identity.
 //!
-//! - [`FileTable`] maps input files (`memmap2`), falling back to reading for
+//! - [`FileTable`] maps input files (`oscall::mem`), falling back to reading for
 //!   small or unmappable files, and keeps them alive for the whole link. It
 //!   hands out `&[u8]` borrowed from the table, accepts in-memory inputs, and
 //!   loads many files in parallel while assigning [`FileId`]s in input order.
@@ -48,7 +48,10 @@ pub mod table;
 pub use archive::{
     Archive, ArchiveKind, ArchiveSymbol, Member, MemberData, SymbolIndex, SymbolIndexKind,
 };
+// The plugin host maps the files it hands to plugins the same way.
 pub use identify::{FileFormat, GccLtoProbe, identify, identify_with};
+#[cfg(all(feature = "plugin", unix))]
+pub(crate) use map::Mmap;
 pub use search::{FileSystem, LibraryNaming, RealFileSystem, SearchContext, SearchedLibrary};
 pub use source::{InputProvider, MemoryFiles};
 pub use table::{FileTable, InputFile, MemberEntry, Source};

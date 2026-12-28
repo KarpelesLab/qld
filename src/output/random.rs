@@ -38,7 +38,7 @@ pub fn random_uuid() -> [u8; 16] {
     bytes
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 fn fill_from_os(buf: &mut [u8; 16]) -> bool {
     use std::io::Read;
     std::fs::File::open("/dev/urandom")
@@ -46,7 +46,7 @@ fn fill_from_os(buf: &mut [u8; 16]) -> bool {
         .is_ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "fullrust")))]
 fn fill_from_os(_buf: &mut [u8; 16]) -> bool {
     false
 }

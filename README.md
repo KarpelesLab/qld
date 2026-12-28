@@ -144,7 +144,7 @@ gcc -B/opt/qld/bin hello.c
 
 ## Requirements
 
-- Rust **1.89** or newer (MSRV), edition 2024
+- Rust **1.95** or newer (MSRV), edition 2024
 
 ## License
 

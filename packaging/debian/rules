@@ -2,7 +2,7 @@
 # A debhelper build of qld with the cargo and rustc on PATH. Copy this
 # directory to the top of the source tree as debian/, then:
 #
-#   dpkg-buildpackage -b -us -uc       # Debian's rustc must be >= 1.89
+#   dpkg-buildpackage -b -us -uc       # Debian's rustc must be >= 1.95
 #   dpkg-buildpackage -b -us -uc -d    # a rustup toolchain instead (-d skips
 #                                      # the Build-Depends check)
 #

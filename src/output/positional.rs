@@ -9,16 +9,16 @@ use std::io;
 
 /// Whether this platform supports positional I/O. Where it does not, the
 /// write backing is never selected.
-pub(super) const SUPPORTED: bool = cfg!(any(unix, windows));
+pub(super) const SUPPORTED: bool = cfg!(any(unix, windows, target_os = "fullrust"));
 
 /// Writes all of `buf` at `offset`.
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 pub(super) fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
 }
 
 /// Fills `buf` from `offset`; a short file is an `UnexpectedEof` error.
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 pub(super) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
 }
@@ -60,13 +60,13 @@ pub(super) fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) ->
 }
 
 /// Positional I/O is not available on this platform.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(unix, windows, target_os = "fullrust")))]
 pub(super) fn write_all_at(_file: &File, _buf: &[u8], _offset: u64) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Positional I/O is not available on this platform.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(unix, windows, target_os = "fullrust")))]
 pub(super) fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

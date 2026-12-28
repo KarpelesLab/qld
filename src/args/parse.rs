@@ -319,12 +319,12 @@ fn spell(def: &OptionDef) -> String {
 
 /// Converts argument bytes back to an `OsString`, losslessly on Unix.
 pub(crate) fn bytes_to_os(bytes: Vec<u8>) -> OsString {
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     {
         use std::os::unix::ffi::OsStringExt;
         OsString::from_vec(bytes)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, target_os = "fullrust")))]
     {
         match String::from_utf8(bytes) {
             Ok(text) => OsString::from(text),

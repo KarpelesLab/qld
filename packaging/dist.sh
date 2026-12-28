@@ -13,8 +13,8 @@
 # format is written next to the archive.
 #
 # Usage: packaging/dist.sh BINARY TARGET VERSION OUTDIR
-#   e.g. packaging/dist.sh target/x86_64-unknown-linux-musl/release/qld \
-#          x86_64-unknown-linux-musl 0.1.0 dist
+#   e.g. packaging/dist.sh target/x86_64-unknown-linux-fullrust/release/qld \
+#          x86_64-unknown-linux-fullrust 0.1.0 dist
 # Prints the archive's path.
 
 set -eu

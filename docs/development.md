@@ -2,13 +2,13 @@
 
 ## Toolchain
 
-- **MSRV: Rust 1.89**, **edition 2024**, set in `Cargo.toml`.
-- Do not use language or standard library features stabilized after 1.89.
-  Check with `cargo +1.89 check --all-targets --all-features`.
-- Edition 2024 features that 1.89 supports and that we use freely: let chains
+- **MSRV: Rust 1.95**, **edition 2024**, set in `Cargo.toml`.
+- Do not use language or standard library features stabilized after 1.95.
+  Check with `cargo +1.95 check --all-targets --all-features`.
+- Edition 2024 features that 1.95 supports and that we use freely: let chains
   (`if let Some(x) = a && cond`), `unsafe extern` blocks, and the new RPIT
   lifetime capture rules.
-- Dependencies must also build on 1.89. CI checks this with a
+- Dependencies must also build on 1.95. CI checks this with a
   `Cargo.lock` resolved for MSRV (`resolver = "3"`, MSRV-aware resolution).
 
 ## Common commands
@@ -16,7 +16,7 @@
 ```sh
 cargo build --release                        # release build of qld
 cargo test --all-features                    # unit + integration tests
-cargo +1.89 check --all-targets --all-features   # MSRV check
+cargo +1.95 check --all-targets --all-features   # MSRV check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 cargo fuzz run elf_object                    # fuzz a parser (nightly)
@@ -34,7 +34,7 @@ See [architecture.md](architecture.md#module-layout) for the layout and
 - Keep the dependency set small. Every new dependency needs a reason in the PR.
   Current dependencies:
   - `rayon` (parallelism)
-  - `memmap2` (file mapping)
+  - `oscall` (file mapping, by direct system calls: no libc on Linux)
   - `hashbrown` + `foldhash` (hash tables)
   Algorithms qld needs are implemented in-crate rather than pulled in as
   dependencies: MD5, SHA-1 and xxHash64 (`output::hash`), and zlib/DEFLATE and

@@ -16,11 +16,15 @@ Mach-O (including fat binaries) and raw binary output.
 
 - **One crate.** qld is a single crate (one lib + one bin) with a module per
   pipeline stage. Do not split it into a workspace.
-- **Rust 1.89 MSRV, edition 2024.** Do not use APIs stabilized after 1.89.
-  Verify with `cargo +1.89 check --all-targets --all-features` (the `1.89`
+- **Rust 1.95 MSRV, edition 2024.** Do not use APIs stabilized after 1.95.
+  Verify with `cargo +1.95 check --all-targets --all-features` (the `1.95`
   toolchain is installed locally).
 - **Pure Rust.** No C build steps or `-sys` crates. The only FFI is
   `dlopen` of LTO plugins, in `src/plugin/` behind the `plugin` feature.
+- **No libc.** System calls qld makes itself go through the `oscall` crate,
+  not `libc`, `memmap2`, `rustix` or `nix`. Gate Unix code on
+  `any(unix, target_os = "fullrust")`: the Linux release binaries are
+  fullrust builds, where `cfg(unix)` is false.
 - **Frozen shared files.** `Cargo.toml`, `src/lib.rs`, `src/main.rs`,
   `src/error.rs`, `src/diag.rs`, `src/ids.rs`, `src/target.rs` change only by
   agreement, because parallel work depends on them.

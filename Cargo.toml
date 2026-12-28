@@ -3,7 +3,7 @@ name = "qld"
 description = "A fast, parallel linker compatible with GNU ld, gold, lld and mold"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/KarpelesLab/qld"
 authors = ["Karpelès Lab Inc."]
@@ -27,15 +27,19 @@ plugin = []
 
 [dependencies]
 # Kept deliberately small; see docs/development.md for the policy. Pure Rust
-# only: no -sys crates, no C build steps.
+# only: no -sys crates, no C build steps. System calls qld makes itself
+# (file mapping) go through oscall, never libc.
 foldhash = "0.2"
 hashbrown = "0.16"
-memmap2 = "0.9"
+oscall = "0.1.13"
 rayon = "1.11"
 
 [dev-dependencies]
 
 [lints.rust]
+# fullrust (libc-free static Rust, the Linux release binaries) reports
+# target_os = "fullrust", and is not in the `unix` family.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fullrust"))'] }
 missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"
 

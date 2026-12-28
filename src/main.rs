@@ -38,7 +38,7 @@ use qld::diag::{Diagnostic, DiagnosticSink, Stderr};
 fn main() -> ExitCode {
     tune_allocator();
     let args: Vec<OsString> = std::env::args_os().collect();
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     if let Some(child) = fork::Child::from_env() {
         let code = run(&args, Launch::Child(child));
         // A failed link, or a backend that finished without the hook
@@ -108,7 +108,7 @@ enum Launch {
     MayFork,
     /// Here, as the child process of `--fork`, telling the parent once the
     /// output is complete.
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     Child(fork::Child),
 }
 
@@ -122,7 +122,7 @@ fn run(args: &[OsString], launch: Launch) -> u8 {
     // ends the relay.
     let hook = match launch {
         Launch::MayFork => None,
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "fullrust"))]
         Launch::Child(child) => {
             let sink = Arc::clone(&diagnostics);
             Some(OutputCompleteHook::new(move || {
@@ -173,7 +173,7 @@ fn run_link(
     diagnostics.configure(&options);
     match hook {
         None => {
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "fullrust"))]
             if options.fork
                 && fork::allowed(args, &options)
                 && let Some(code) = fork::link_in_child(args)
@@ -240,7 +240,7 @@ fn run_link(
 /// - Paths under `/dev/` or `/proc/` on the command line (`-o /dev/stdout`,
 ///   an input read from `/dev/stdin`) name the parent's standard streams,
 ///   which the child does not have: such links run in the parent.
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 mod fork {
     use std::ffi::OsString;
     use std::fs::File;
@@ -376,7 +376,7 @@ mod fork {
         // (qld linking a new qld over itself), `/proc/self/exe` still names
         // this executable. It is not the first choice because the child's
         // process name would be `exe`.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "fullrust"))]
         {
             let id = |path: &std::path::Path| {
                 std::fs::metadata(path)
