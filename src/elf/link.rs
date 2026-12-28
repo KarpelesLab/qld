@@ -337,14 +337,9 @@ fn check_supported(options: &LinkOptions) -> Result<()> {
                 "-r and --debug-names may not be used together".into(),
             ));
         }
-        if options.symbol_ordering_file.is_some()
-            || options.call_graph_ordering_file.is_some()
-            || options
-                .call_graph_profile_sort
-                .is_some_and(|s| s != crate::args::options::CallGraphSort::None)
-        {
-            return unimplemented("section ordering with -r", "M5");
-        }
+        // `--symbol-ordering-file` and the call graph options order
+        // nothing in relocatable output, as with lld: the final link
+        // orders the sections.
     }
     if options.separate_debug_file.is_some()
         && (options.kind == OutputKind::Relocatable

@@ -1287,3 +1287,60 @@ fn relocatable_output_drops_the_fdes_of_discarded_functions() {
         assert_eq!(output.status.code(), Some(0), "{name}: unwinding failed");
     }
 }
+
+/// Section ordering options do nothing with `-r`, as with lld: the
+/// members of an output section stay in input order, for the final link
+/// to order.
+#[test]
+fn relocatable_output_ignores_section_ordering() {
+    let Some(suite) = suite() else { return };
+    let dir = scratch("ordering");
+    let mut objects = Vec::new();
+    for n in 1..=3 {
+        let (source, object) = (format!("s{n}.c"), format!("s{n}.o"));
+        fs::write(
+            dir.join(&source),
+            format!("int f{n}(void) {{ return {n}; }}\nint d{n} = {n};\n"),
+        )
+        .unwrap();
+        run_ok(
+            &dir,
+            &suite.cc,
+            &["--target=x86_64-linux-gnu", "-c", "-o", &object, &source],
+        );
+        objects.push(object);
+    }
+    fs::write(dir.join("order.txt"), "f3\nd2\nf1\n").unwrap();
+    fs::write(dir.join("calls.txt"), "f3 f1 100\n").unwrap();
+    let symbols = |path: &str| {
+        let output = run_ok(&dir, &suite.objdump, &["-t", path]);
+        let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|l| l.contains(" g "))
+            .map(|l| {
+                let mut fields = l.split_whitespace();
+                let value = fields.next().unwrap_or("").to_owned();
+                format!("{} {value}", fields.next_back().unwrap_or(""))
+            })
+            .collect();
+        lines.sort();
+        lines
+    };
+    let inputs: Vec<&str> = objects.iter().map(String::as_str).collect();
+    qld(&dir, &[&["-r", "-o", "plain.o"][..], &inputs].concat());
+    let plain = symbols("plain.o");
+    assert_eq!(plain.len(), 6, "{plain:?}");
+    for option in [
+        "--symbol-ordering-file=order.txt",
+        "--call-graph-ordering-file=calls.txt",
+    ] {
+        qld(&dir, &[&["-r", option, "-o", "q.o"][..], &inputs].concat());
+        run_ok(
+            &dir,
+            &suite.lld,
+            &[&["-r", option, "-o", "l.o"][..], &inputs].concat(),
+        );
+        assert_eq!(symbols("q.o"), plain, "{option}");
+        assert_eq!(symbols("l.o"), plain, "{option}");
+    }
+}
