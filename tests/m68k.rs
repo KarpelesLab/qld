@@ -698,6 +698,11 @@ fn static_executable_fills_its_tls_got_entries() {
     let tls = image.segment(elf::PT_TLS).expect("PT_TLS");
     assert_eq!((tls.filesz, tls.memsz), (8, 16));
     let got = image.symbol("_GLOBAL_OFFSET_TABLE_").value;
+    // As in GNU ld, the GOT pointer names three reserved words even
+    // without a dynamic linker to use them; `_DYNAMIC` is then 0.
+    let got_plt = image.section(".got.plt");
+    assert_eq!((got_plt.addr, got_plt.size), (got, 12));
+    assert_eq!(image.long(got), 0);
     let (gd, ldm, ie_var, ie_loc) = tls_entries(&image, got);
     // glibc's m68k TLS layout: the thread pointer is 0x7000 past the start
     // of the block, and module-relative offsets are biased by 0x8000.

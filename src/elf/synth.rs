@@ -356,9 +356,10 @@ impl Synth {
             || self.tlsld
             || scan.uses_got_base();
         // A static executable has no dynamic linker to use the reserved
-        // `.got.plt` words; GNU ld's i386 and s390x backends still reserve
-        // them, and `_GLOBAL_OFFSET_TABLE_` points at them.
-        let reserve = (dynamic || matches!(self.arch, Arch::I386 | Arch::S390x)) && has_got_plt;
+        // `.got.plt` words; GNU ld's i386, s390x and m68k backends still
+        // reserve them, and `_GLOBAL_OFFSET_TABLE_` points at them.
+        let reserve =
+            (dynamic || matches!(self.arch, Arch::I386 | Arch::S390x | Arch::M68k)) && has_got_plt;
         self.got_plt_reserved = if reserve {
             self.arch.got_plt_reserved()
         } else {

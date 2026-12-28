@@ -877,7 +877,8 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   offsets of ordinary entries are therefore negative. GNU ld's script puts
   `.got.plt` first inside one `.got` output section, so its offsets are
   positive. Both are what `(d16,%a5)` code and glibc expect: the GOT
-  pointer is `_GLOBAL_OFFSET_TABLE_`, whose first word is `_DYNAMIC`.
+  pointer is `_GLOBAL_OFFSET_TABLE_`, whose first word is `_DYNAMIC` (0
+  in a static executable, which keeps the three words, as GNU ld does).
 - **One GOT.** GNU ld's `--got=negative` and `--got=multigot`, which keep
   `-fpic` code linkable when the GOT outgrows a 16-bit offset, are not
   implemented: such a link reports `R_68K_GOT16O` out of range, and
