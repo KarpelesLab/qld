@@ -35,7 +35,7 @@ use std::path::PathBuf;
 
 use crate::args::InputKind;
 use crate::args::darwin::PlatformVersion;
-use crate::diag::DiagnosticSink;
+use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::error::{Error, Result};
 use crate::input::FileTable;
 use crate::macho::read::consts::{
@@ -364,6 +364,13 @@ fn link_arch_once(
     }
     let filter = ExportFilter::new(options)?;
     let synthetic = scan::scan(&link, options, &filter)?;
+    if !synthetic.lazy.is_empty() && synthetic.stub_binder.is_none() {
+        diagnostics.emit(
+            Diagnostic::error("undefined symbol: dyld_stub_binder")
+                .detail("referenced by lazy binding (normally in libSystem.dylib)"),
+        );
+        return Err(Error::Reported { errors: 1 });
+    }
 
     let entry_id = config
         .entry
@@ -385,6 +392,7 @@ fn link_arch_once(
     let unwind_plan = super::unwind::plan(&link, unwind_entries);
     let sizes = SyntheticSizes {
         stubs: to_u64(synthetic.stubs.len()),
+        lazy: to_u64(synthetic.lazy.len()),
         got: to_u64(synthetic.got_slots()),
         auth_got: to_u64(synthetic.auth_got.len()),
         thread_ptrs: to_u64(synthetic.thread_ptrs.len()),
@@ -521,7 +529,26 @@ fn link_arch_once(
     options.check_cancelled()?;
     let linkedit_start = layout.segment(b"__LINKEDIT").map_or(0, |s| s.fileoff);
     let mut image = vec![0u8; to_usize(linkedit_start)];
-    let pointer_fixups = sections::write(&addresses, &sectcreate_data, &mut image)?;
+    // The lazy binding stream: `__stub_helper` holds the offsets into it.
+    let lazy_slots: Vec<(u64, &scan::Import)> = synthetic
+        .lazy
+        .iter()
+        .filter_map(|&id| {
+            let import = *synthetic.import_index.get(id.index())?;
+            Some((
+                addresses.lazy_pointer(id)?,
+                synthetic.imports.get(to_usize(u64::from(import)))?,
+            ))
+        })
+        .collect();
+    if lazy_slots.len() != synthetic.lazy.len() {
+        return Err(Error::Internal(
+            "lazily bound stub without an import".into(),
+        ));
+    }
+    let (lazy_bind, lazy_bind_offsets) = fixups::lazy_bind(&layout, &lazy_slots)?;
+    let pointer_fixups =
+        sections::write(&addresses, &sectcreate_data, &lazy_bind_offsets, &mut image)?;
     super::unwind::write(&layout, &unwind_info, &mut image)?;
     super::eh_frame::write(&addresses, &eh_frame_plan, &mut image)?;
 
@@ -554,6 +581,7 @@ fn link_arch_once(
         linkedit.rebase = opcodes.rebase;
         linkedit.bind = opcodes.bind;
         linkedit.weak_bind = opcodes.weak_bind;
+        linkedit.lazy_bind = lazy_bind;
     }
     let tables = symtab::build(&addresses, options, &filter, config.debug_map);
     linkedit.exports = trie::build(&tables.exports);
@@ -650,6 +678,10 @@ fn fill_section_indices(layout: &mut Layout, synthetic: &scan::Synthetic) {
             layout::SectionKind::AuthGot => got,
             layout::SectionKind::ThreadPtrs => got.saturating_add(auth_got),
             layout::SectionKind::Stubs => got.saturating_add(auth_got).saturating_add(tlv),
+            layout::SectionKind::LazyPointers => got
+                .saturating_add(auth_got)
+                .saturating_add(tlv)
+                .saturating_add(u32::try_from(synthetic.stubs.len()).unwrap_or(0)),
             _ => section.reserved1,
         };
     }

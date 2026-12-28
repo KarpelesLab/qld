@@ -26,8 +26,12 @@
 //!
 //! The legacy form keeps plain pointers in the image (unslid addresses for
 //! rebases, zero for binds) and describes them with the opcode streams of
-//! `LC_DYLD_INFO_ONLY`. qld binds everything at load time, so the lazy
-//! binding stream is empty. A pointer to an exported weak definition (a
+//! `LC_DYLD_INFO_ONLY`. Stubs bind lazily, as ld64 and lld make them: each
+//! loads a `__la_symbol_ptr` slot that first points (a rebase) at the
+//! symbol's `__stub_helper` entry, which has `dyld_stub_binder` run the
+//! symbol's record of the lazy binding stream ([`lazy_bind`]). Stubs of
+//! weak definitions, and every stub with `-bind_at_load`, load from `__got`
+//! and are bound at load time. A pointer to an exported weak definition (a
 //! weak-lookup import) is rebased to the image's own definition and also
 //! listed, sorted by symbol name, in the weak binding stream, so that dyld
 //! can redirect it to the definition that wins across images.
@@ -487,18 +491,7 @@ pub fn opcodes(
                     .ok_or_else(|| Error::Internal("import index out of range".into()))?;
                 let same_symbol = current_bind.is_some_and(|(_, i, _)| i == import);
                 if current_bind.map(|(o, _, _)| o) != Some(entry.ordinal) {
-                    match entry.ordinal {
-                        ordinal @ 0..=15 => {
-                            bind.push(BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | ordinal as u8);
-                        }
-                        ordinal if ordinal > 15 => {
-                            bind.push(BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB);
-                            push_uleb(&mut bind, ordinal as u64);
-                        }
-                        special => {
-                            bind.push(BIND_OPCODE_SET_DYLIB_SPECIAL_IMM | (special as u8 & 0x0f));
-                        }
-                    }
+                    push_ordinal(&mut bind, entry.ordinal);
                 }
                 if !same_symbol {
                     let flags = if entry.weak {
@@ -537,6 +530,60 @@ pub fn opcodes(
         bind,
         weak_bind: weak_bind_opcodes(weak),
     })
+}
+
+/// The lazy binding stream of `LC_DYLD_INFO_ONLY`: one record per lazily
+/// bound symbol, each ending with `BIND_OPCODE_DONE`, since
+/// `dyld_stub_binder` runs one record at a time. `slots` gives the
+/// `__la_symbol_ptr` slot and the import of each symbol. Returns the
+/// stream (padded to 8 bytes) and the offset of each record, which the
+/// symbol's `__stub_helper` entry passes to the binder.
+///
+/// # Errors
+///
+/// [`Error::Internal`] for a slot outside the image and [`Error::Limit`]
+/// for a stream past 4 GiB.
+pub fn lazy_bind(layout: &Layout, slots: &[(u64, &Import)]) -> Result<(Vec<u8>, Vec<u32>)> {
+    let mut out = Vec::new();
+    let mut offsets = Vec::with_capacity(slots.len());
+    for &(address, import) in slots {
+        offsets.push(
+            u32::try_from(out.len())
+                .map_err(|_| Error::Limit("lazy binding information past 4 GiB".into()))?,
+        );
+        let (segment, offset, _) = locate(layout, address)?;
+        let segment = u8::try_from(segment)
+            .ok()
+            .filter(|&s| s < 16)
+            .ok_or_else(|| Error::Limit("fixup in segment 16 or later".into()))?;
+        out.push(BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | segment);
+        push_uleb(&mut out, offset);
+        push_ordinal(&mut out, import.ordinal);
+        let flags = if import.weak {
+            BIND_SYMBOL_FLAGS_WEAK_IMPORT
+        } else {
+            0
+        };
+        out.push(BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM | flags);
+        out.extend_from_slice(&import.name);
+        out.push(0);
+        out.push(BIND_OPCODE_DO_BIND);
+        out.push(BIND_OPCODE_DONE);
+    }
+    pad_to(&mut out, 8);
+    Ok((out, offsets))
+}
+
+/// The opcode that selects the dylib `ordinal` (or a special lookup).
+fn push_ordinal(out: &mut Vec<u8>, ordinal: i32) {
+    match ordinal {
+        ordinal @ 0..=15 => out.push(BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | ordinal as u8),
+        ordinal if ordinal > 15 => {
+            out.push(BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB);
+            push_uleb(out, ordinal as u64);
+        }
+        special => out.push(BIND_OPCODE_SET_DYLIB_SPECIAL_IMM | (special as u8 & 0x0f)),
+    }
 }
 
 /// The weak binding stream: entries sorted by symbol name, as dyld walks

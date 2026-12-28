@@ -201,6 +201,10 @@ pub struct DarwinArgs {
     /// `-force_flat_namespace`: an executable that makes dyld bind every
     /// image it loads with flat lookup (`MH_FORCE_FLAT`).
     pub force_flat_namespace: bool,
+    /// `-bind_at_load`: an `LC_DYLD_INFO_ONLY` image binds every import
+    /// when it is loaded (stubs load from `__got`) instead of binding
+    /// stubs lazily through `__la_symbol_ptr` and `dyld_stub_binder`.
+    pub bind_at_load: bool,
     /// `-objc_relative_method_lists` (`Some(true)`) /
     /// `-no_objc_relative_method_lists` (`Some(false)`). `None` chooses from
     /// the deployment target.
@@ -255,6 +259,7 @@ impl Default for DarwinArgs {
             keep_private_externs: false,
             flat_namespace: false,
             force_flat_namespace: false,
+            bind_at_load: false,
             objc_relative_method_lists: None,
             objc_category_merging: false,
         }
@@ -384,6 +389,7 @@ enum Act {
     RelativeMethodLists(bool),
     CategoryMerging(bool),
     ForceFlat,
+    BindAtLoad,
     Init,
     DeadStrippableDylib,
     OsoPrefix,
@@ -949,7 +955,12 @@ pub const DARWIN_OPTIONS: &[DarwinOption] = &[
     // Behavior qld has anyway.
     ignored("no_deduplicate", Flag),
     ignored("deduplicate", Flag),
-    ignored("bind_at_load", Flag),
+    opt(
+        "bind_at_load",
+        Flag,
+        Act::BindAtLoad,
+        "Bind every import at load time (no lazy binding)",
+    ),
     ignored("no_implicit_dylibs", Flag),
     opt(
         "objc_category_merging",
@@ -1505,6 +1516,7 @@ impl Parser<'_> {
                 darwin.flat_namespace = true;
                 darwin.force_flat_namespace = true;
             }
+            Act::BindAtLoad => darwin.bind_at_load = true,
             Act::AliasList => self.alias_list(first)?,
             Act::RelativeMethodLists(on) => darwin.objc_relative_method_lists = Some(on),
             Act::CategoryMerging(on) => darwin.objc_category_merging = on,
@@ -1905,6 +1917,8 @@ mod tests {
 
         let options = parse_ok(&["-force_flat_namespace", "a.o"]);
         assert!(options.darwin.flat_namespace && options.darwin.force_flat_namespace);
+        assert!(!options.darwin.bind_at_load);
+        assert!(parse_ok(&["-bind_at_load", "a.o"]).darwin.bind_at_load);
         let options = parse_ok(&["-force_flat_namespace", "-twolevel_namespace", "a.o"]);
         assert!(!options.darwin.flat_namespace && !options.darwin.force_flat_namespace);
         assert!(parse_err(&["-force_flat_namespace", "-dylib", "a.o"]).contains("executables"));

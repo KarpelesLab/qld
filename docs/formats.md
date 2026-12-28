@@ -182,7 +182,8 @@ path carries no run-time checks.
 
 - **Dynamic info:** chained fixups (pointer format `DYLD_CHAINED_PTR_64`)
   are used when the deployment target is at least macOS 12, iOS/tvOS 15 or
-  watchOS 8, as ld64 does; older targets get `LC_DYLD_INFO_ONLY`.
+  watchOS 8, as ld64 does; older targets get `LC_DYLD_INFO_ONLY`, with
+  lazily bound stubs (`__la_symbol_ptr`, `__stub_helper`).
   `-fixup_chains` and `-no_fixup_chains` override the choice.
 - **arm64 thunks:** a code section larger than 120 MiB gets islands every
   100 MiB. A branch beyond `bl` range (±128 MiB) goes through an

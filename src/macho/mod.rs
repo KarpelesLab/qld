@@ -17,7 +17,7 @@
 //! | [`object`] | Objects with their atoms and global symbols |
 //! | [`resolve`] | Symbol precedence and duplicate reports |
 //! | [`state`] | Resolved symbols, atom numbering, coalescing, dead stripping |
-//! | [`scan`] | Stubs, `__got`, `__thread_ptrs`, imports, dylib ordinals |
+//! | [`scan`] | Stubs, lazy pointers, `__got`, `__thread_ptrs`, imports, dylib ordinals |
 //! | [`layout`] | Output sections, segments, addresses |
 //! | [`reloc`] | Relocation decoding and application (arm64, x86_64) |
 //! | [`relocatable`] | `-r`: relocatable `MH_OBJECT` output |

@@ -43,6 +43,8 @@ use qld::output::hash::Sha256;
 
 #[path = "macho_link/arm64e.rs"]
 mod arm64e;
+#[path = "macho_link/lazy_binding.rs"]
+mod lazy_binding;
 #[path = "macho_link/library.rs"]
 mod library;
 #[path = "macho_link/namespace.rs"]
@@ -431,12 +433,8 @@ fn summarize(file: &Path) -> Option<Summary> {
             let mut parts = l.split_whitespace();
             let _index = parts.next()?.parse::<u32>().ok()?;
             let name = parts.next()?;
-            // Linker-specific extras: lld's lazy binding for legacy
-            // (`LC_DYLD_INFO_ONLY`) outputs, which qld binds at load time.
-            if matches!(
-                name,
-                "__unwind_info" | "__eh_frame" | "__stub_helper" | "__la_symbol_ptr"
-            ) {
+            // Linker-specific extras.
+            if matches!(name, "__unwind_info" | "__eh_frame") {
                 return None;
             }
             // lld merges the literal sections into one `__literals`; ld64
@@ -1263,7 +1261,9 @@ fn legacy_dyld_info() {
         let exe = scratch("legacy").join(format!("hello-{arch}"));
         std::fs::write(&exe, &bytes).unwrap();
         make_executable(&exe);
-        if let Some(tables) = objdump(&["--macho", "--bind", "--rebase"], &exe) {
+        // `_printf` binds lazily (see `lazy_binding`); `answer_ptr` is a
+        // rebase.
+        if let Some(tables) = objdump(&["--macho", "--lazy-bind", "--rebase"], &exe) {
             assert!(tables.contains("_printf"), "{arch}: {tables}");
             assert!(
                 tables

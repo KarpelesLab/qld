@@ -972,8 +972,15 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   `arch:` and `object.o:` prefixes, `#` comments.
 - Known differences:
   - unused CIEs in `__eh_frame` are dropped;
-  - legacy (`LC_DYLD_INFO_ONLY`) output binds every non-lazy import at load
-    time, and it does write the weak binding stream.
+  - legacy (`LC_DYLD_INFO_ONLY`) output binds stubs lazily, as ld64 and
+    lld do (`__la_symbol_ptr`, `__stub_helper`, `dyld_stub_binder` and the
+    lazy binding stream), except the stubs of weak definitions: those load
+    from `__got` and are bound at load time, where ld64 and lld give them
+    a lazy pointer that is bound at load time;
+  - `-bind_at_load` makes every stub load from `__got`, bound at load
+    time, with no lazy binding sections and no reference to
+    `dyld_stub_binder`. ld64 only sets `MH_BINDATLOAD`, which dyld ignores,
+    and lld ignores the option.
 - With `-dead_strip`, only undefined symbols that live code reaches are
   errors, as in ld64. Symbols named on the command line are always reported:
   the entry point, `-u`, and `-alias` targets.

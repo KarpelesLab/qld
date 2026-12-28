@@ -371,6 +371,16 @@ impl<'a> Link<'a> {
                 self.config.undefined
             };
             let internal = self.referenced_internally(id);
+            // Only lazily bound stubs need `dyld_stub_binder`: it is
+            // looked for once it is known that there are some.
+            if name == super::inputs::STUB_BINDER
+                && self.config.lazy_binding
+                && treatment == UndefinedTreatment::Error
+                && internal
+                && self.referencing_files(id).len() <= 1
+            {
+                continue;
+            }
             match treatment {
                 UndefinedTreatment::Error if self.config.dead_strip && !internal => {
                     pending.push(id);

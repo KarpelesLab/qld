@@ -193,6 +193,9 @@ enum Entry {
 }
 
 /// The linker-defined and linker-referenced names.
+/// The function lazily bound stubs call to bind themselves, in libSystem.
+pub const STUB_BINDER: &[u8] = b"dyld_stub_binder";
+
 #[derive(Debug, Default)]
 pub struct InternalNames {
     /// Name and use of each.
@@ -234,6 +237,10 @@ impl InternalNames {
                     aux: 0,
                 },
             ));
+        }
+        // Lazily bound stubs call `dyld_stub_binder` (in libSystem).
+        if config.lazy_binding {
+            names.push((STUB_BINDER.to_vec(), reference));
         }
         let header = match config.output_type {
             MachOutputType::Execute => b"__mh_execute_header".as_slice(),

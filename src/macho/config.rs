@@ -30,6 +30,10 @@ pub struct Config {
     pub page_size: u64,
     /// `LC_DYLD_CHAINED_FIXUPS` rather than `LC_DYLD_INFO_ONLY`.
     pub chained_fixups: bool,
+    /// Stubs bind lazily (`__la_symbol_ptr`, `__stub_helper` and
+    /// `dyld_stub_binder`): `LC_DYLD_INFO_ONLY` images, unless
+    /// `-bind_at_load`.
+    pub lazy_binding: bool,
     /// The chained pointer format (`DYLD_CHAINED_PTR_*`): `_64`, or on
     /// arm64e `_ARM64E` or `_ARM64E_USERLAND24` (from macOS 12, iOS 15,
     /// as ld64 chooses).
@@ -226,6 +230,7 @@ impl Config {
             platform,
             page_size,
             chained_fixups,
+            lazy_binding: !chained_fixups && !relocatable && !darwin.bind_at_load,
             pointer_format,
             data_const: data_const_by_default(&platform),
             pagezero,
@@ -280,6 +285,19 @@ impl Config {
     #[must_use]
     pub fn is_arm64e(&self) -> bool {
         self.arch == Arch::ARM64E
+    }
+
+    /// Size of the code that starts `__stub_helper`, which calls
+    /// `dyld_stub_binder`.
+    #[must_use]
+    pub fn stub_helper_header_size(&self) -> u64 {
+        if self.is_arm64() { 24 } else { 16 }
+    }
+
+    /// Size of the `__stub_helper` entry of one lazily bound symbol.
+    #[must_use]
+    pub fn stub_helper_entry_size(&self) -> u64 {
+        if self.is_arm64() { 12 } else { 10 }
     }
 
     /// Size of `__stubs` (arm64e: `__auth_stubs`) entries.

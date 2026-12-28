@@ -31,9 +31,9 @@ use crate::error::{Error, Result};
 use crate::macho::read::consts::{
     S_4BYTE_LITERALS, S_8BYTE_LITERALS, S_16BYTE_LITERALS, S_ATTR_DEBUG, S_ATTR_EXT_RELOC,
     S_ATTR_LOC_RELOC, S_ATTR_NO_DEAD_STRIP, S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS,
-    S_CSTRING_LITERALS, S_NON_LAZY_SYMBOL_POINTERS, S_REGULAR, S_SYMBOL_STUBS,
-    S_THREAD_LOCAL_REGULAR, S_THREAD_LOCAL_VARIABLE_POINTERS, S_THREAD_LOCAL_VARIABLES,
-    S_THREAD_LOCAL_ZEROFILL, S_ZEROFILL, SECTION_TYPE,
+    S_CSTRING_LITERALS, S_LAZY_SYMBOL_POINTERS, S_NON_LAZY_SYMBOL_POINTERS, S_REGULAR,
+    S_SYMBOL_STUBS, S_THREAD_LOCAL_REGULAR, S_THREAD_LOCAL_VARIABLE_POINTERS,
+    S_THREAD_LOCAL_VARIABLES, S_THREAD_LOCAL_ZEROFILL, S_ZEROFILL, SECTION_TYPE,
 };
 
 use super::buf::align_up;
@@ -49,6 +49,10 @@ pub enum SectionKind {
     Input,
     /// `__stubs`.
     Stubs,
+    /// `__stub_helper`: what lazily bound stubs run first.
+    StubHelper,
+    /// `__la_symbol_ptr`: the pointers lazily bound stubs load.
+    LazyPointers,
     /// `__got`.
     Got,
     /// `__auth_got` (arm64e): the signed pointers `__auth_stubs` load.
@@ -163,6 +167,9 @@ pub struct Layout {
     pub members: Vec<Vec<usize>>,
     /// Range-extension thunk islands: space reserved inside code sections.
     pub islands: Vec<Island>,
+    /// The word `__stub_helper` hands to `dyld_stub_binder` (ld64's
+    /// `__dyld_private`): its section and its offset there.
+    pub dyld_private: Option<(usize, u64)>,
 }
 
 /// Space for range-extension thunks inside a code section.
@@ -181,6 +188,8 @@ pub struct Island {
 pub struct SyntheticSizes {
     /// `__stubs` entries.
     pub stubs: u64,
+    /// Lazily bound stubs: `__la_symbol_ptr` and `__stub_helper` entries.
+    pub lazy: u64,
     /// `__got` entries.
     pub got: u64,
     /// `__auth_got` entries (arm64e).
@@ -672,6 +681,41 @@ pub fn plan(
             section.reserved2 = u32::try_from(config.stub_size()).unwrap_or(0);
         }
     }
+    let mut dyld_private = None;
+    if synthetic.lazy > 0 {
+        synthetic_section(
+            &mut builder,
+            input_sections,
+            b"__TEXT",
+            b"__stub_helper",
+            S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
+            SectionKind::StubHelper,
+            config.stub_helper_header_size().saturating_add(
+                synthetic
+                    .lazy
+                    .saturating_mul(config.stub_helper_entry_size()),
+            ),
+            2,
+        );
+        synthetic_section(
+            &mut builder,
+            input_sections,
+            b"__DATA",
+            b"__la_symbol_ptr",
+            S_LAZY_SYMBOL_POINTERS,
+            SectionKind::LazyPointers,
+            synthetic.lazy.saturating_mul(8),
+            3,
+        );
+        // `__dyld_private` ends `__DATA,__data`, as in ld64 and lld.
+        let index = builder.get(b"__DATA", b"__data", S_REGULAR, SectionKind::Input);
+        if let Some(section) = builder.sections.get_mut(index) {
+            let offset = align_up(section.size, 8);
+            section.size = offset.saturating_add(8);
+            section.align = section.align.max(3);
+            dyld_private = Some((index, offset));
+        }
+    }
     if synthetic.got > 0 {
         synthetic_section(
             &mut builder,
@@ -851,6 +895,8 @@ pub fn plan(
         .iter()
         .map(|&old| ordered.get(old).cloned().unwrap_or_default())
         .collect();
+    let dyld_private =
+        dyld_private.and_then(|(old, offset)| remap.get(old).map(|&section| (section, offset)));
 
     Ok(Layout {
         sections,
@@ -861,6 +907,7 @@ pub fn plan(
         header_size: 0,
         members,
         islands: Vec::new(),
+        dyld_private,
     })
 }
 
@@ -1003,6 +1050,13 @@ impl Layout {
         }
         let section = self.sections.get(usize::try_from(section).ok()?)?;
         Some(section.addr.saturating_add(*self.atom_offset.get(atom)?))
+    }
+
+    /// The address of `__dyld_private`.
+    #[must_use]
+    pub fn dyld_private_address(&self) -> Option<u64> {
+        let (section, offset) = self.dyld_private?;
+        Some(self.sections.get(section)?.addr.saturating_add(offset))
     }
 
     /// The first section of `kind`.

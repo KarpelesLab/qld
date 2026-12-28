@@ -88,7 +88,6 @@ for every benchmark.
 
 ## Mach-O leftovers
 
-- Legacy dyld-info output binds everything at load time.
 - Relative method lists add a second link attempt when a method name has no
   selector reference. arm64_32.
 

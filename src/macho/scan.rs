@@ -53,6 +53,14 @@ pub struct Synthetic {
     pub auth_got: Vec<SymbolId>,
     /// `__auth_got` index of each symbol, or [`NONE`].
     pub auth_got_index: Vec<u32>,
+    /// Symbols whose stubs bind lazily, in `__la_symbol_ptr` (and
+    /// `__stub_helper`) order.
+    pub lazy: Vec<SymbolId>,
+    /// `__la_symbol_ptr` index of each symbol, or [`NONE`].
+    pub lazy_index: Vec<u32>,
+    /// `dyld_stub_binder`, when there are lazily bound stubs and it is
+    /// defined: it has a `__got` slot.
+    pub stub_binder: Option<SymbolId>,
     /// Common symbols, in `__common` order.
     pub commons: Vec<SymbolId>,
     /// Imports.
@@ -255,7 +263,33 @@ pub fn scan(
         }
     }
 
+    // A stub binds lazily when dyld can look its symbol up in one dylib (or
+    // by flat lookup). Weak definitions are bound at load time, since they
+    // also take part in weak binding.
+    let lazy = |index: usize| {
+        link.config.lazy_binding
+            && wants.get(index).is_some_and(|w| w.stub)
+            && matches!(
+                link.defs.get(index),
+                Some(SymbolDef::Dylib { weak: false, .. } | SymbolDef::DynamicLookup)
+            )
+    };
+    let stub_binder = if (0..count).any(lazy) {
+        link.symbols
+            .lookup(&crate::symbols::SymbolName::new(super::inputs::STUB_BINDER))
+            .filter(|id| !matches!(link.defs.get(id.index()), None | Some(SymbolDef::Undefined)))
+    } else {
+        None
+    };
+    let lazy: Vec<bool> = (0..count).map(lazy).collect();
+    if let Some(slot) = stub_binder.and_then(|id| wants.get_mut(id.index())) {
+        slot.got = true;
+        slot.used = true;
+    }
+
     let mut synthetic = Synthetic {
+        stub_binder,
+        lazy_index: vec![NONE; count],
         stub_index: vec![NONE; count],
         got_index: vec![NONE; count],
         tlv_index: vec![NONE; count],
@@ -280,9 +314,15 @@ pub fn scan(
             synthetic.thread_ptrs.push(id);
         }
         // Stubs load their target from `__got`, or on arm64e from
-        // `__auth_got`, whose pointers dyld signs.
+        // `__auth_got`, whose pointers dyld signs; lazily bound ones from
+        // `__la_symbol_ptr`.
         let arm64e = link.config.is_arm64e();
-        if want.got || (want.stub && !arm64e) {
+        let lazy = lazy.get(index).copied().unwrap_or(false);
+        if lazy {
+            synthetic.lazy_index[index] = to_u32(synthetic.lazy.len());
+            synthetic.lazy.push(id);
+        }
+        if want.got || (want.stub && !arm64e && !lazy) {
             synthetic.got_index[index] = to_u32(synthetic.got.len());
             synthetic.got.push(id);
         }

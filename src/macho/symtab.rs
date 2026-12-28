@@ -251,6 +251,20 @@ pub fn build(
         }
     }
 
+    // What `__stub_helper` hands to `dyld_stub_binder`, named as ld64 and
+    // lld name it.
+    if options.discard != DiscardMode::All
+        && let Some(address) = layout.dyld_private_address()
+    {
+        locals.push(Nlist {
+            name: b"__dyld_private".to_vec(),
+            n_type: N_SECT,
+            n_sect: section_ordinal(sections, address),
+            n_desc: 0,
+            n_value: address,
+        });
+    }
+
     // Globals.
     for index in 0..link.symbols.len() {
         let id = SymbolId::new(index);
@@ -494,7 +508,8 @@ pub fn build(
     pad_to(&mut strings, 8);
     tables.strings = strings;
 
-    // Indirect symbols: __got, __auth_got, __thread_ptrs, __stubs.
+    // Indirect symbols: __got, __auth_got, __thread_ptrs, __stubs,
+    // __la_symbol_ptr.
     let indirect_entry = |id: SymbolId| -> u32 {
         let bound = link.is_imported(id)
             || addresses
@@ -534,7 +549,7 @@ pub fn build(
     tables.stubs_first = tables
         .tlv_first
         .saturating_add(u32::try_from(synthetic.thread_ptrs.len()).unwrap_or(0));
-    for &id in &synthetic.stubs {
+    for &id in synthetic.stubs.iter().chain(&synthetic.lazy) {
         push32(&mut tables.indirect, indirect_entry(id));
     }
     tables.indirect_count = u32::try_from(tables.indirect.len() / 4).unwrap_or(0);

@@ -76,6 +76,33 @@ impl Addresses<'_, '_> {
         }
     }
 
+    /// The `__la_symbol_ptr` slot of a lazily bound symbol.
+    #[must_use]
+    pub fn lazy_pointer(&self, id: SymbolId) -> Option<u64> {
+        slot(
+            self.layout.find(SectionKind::LazyPointers),
+            *self.synthetic.lazy_index.get(id.index())?,
+            8,
+        )
+    }
+
+    /// The `__stub_helper` entry of lazily bound symbol number `index`.
+    #[must_use]
+    pub fn stub_helper_entry(&self, index: usize) -> Option<u64> {
+        let config = self.link.config;
+        let section = self.layout.find(SectionKind::StubHelper)?;
+        Some(
+            section
+                .addr
+                .saturating_add(config.stub_helper_header_size())
+                .saturating_add(
+                    config
+                        .stub_helper_entry_size()
+                        .saturating_mul(u64::try_from(index).ok()?),
+                ),
+        )
+    }
+
     /// The `__auth_got` slot of a symbol (arm64e stubs).
     #[must_use]
     pub fn auth_got(&self, id: SymbolId) -> Option<u64> {

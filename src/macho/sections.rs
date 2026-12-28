@@ -53,6 +53,7 @@ fn split<'i>(sections: &[OutSection], image: &'i mut [u8]) -> Result<Vec<(usize,
 pub fn write(
     addresses: &Addresses<'_, '_>,
     sectcreate: &[Vec<u8>],
+    lazy_bind_offsets: &[u32],
     image: &mut [u8],
 ) -> Result<Vec<Fixup>> {
     let layout = addresses.layout;
@@ -66,6 +67,11 @@ pub fn write(
             match section.kind {
                 SectionKind::Input => write_input(addresses, index, section, out),
                 SectionKind::Stubs => write_stubs(addresses, section, out).map(|()| Vec::new()),
+                SectionKind::StubHelper => {
+                    write_stub_helper(addresses, section, lazy_bind_offsets, out)
+                        .map(|()| Vec::new())
+                }
+                SectionKind::LazyPointers => write_lazy_pointers(addresses, section, out),
                 SectionKind::Got => {
                     let mut fixups =
                         write_pointers(addresses, section, &addresses.synthetic.got, None, out)?;
@@ -271,7 +277,7 @@ fn write_stubs(addresses: &Addresses<'_, '_>, section: &OutSection, out: &mut [u
         let got = if arm64e {
             addresses.auth_got(id)
         } else {
-            addresses.got(id)
+            addresses.lazy_pointer(id).or_else(|| addresses.got(id))
         }
         .ok_or_else(|| Error::Internal("stub without a GOT slot".into()))?;
         let at = to_usize(stub.saturating_sub(section.addr));
@@ -314,6 +320,123 @@ fn write_stubs(addresses: &Addresses<'_, '_>, section: &OutSection, out: &mut [u
         }
     }
     Ok(())
+}
+
+/// `__stub_helper`: the code a lazily bound stub runs the first time. Each
+/// symbol's entry passes the offset of its record in the lazy binding
+/// stream to the common code at the start, which calls `dyld_stub_binder`
+/// (through `__got`) with it and the address of `__dyld_private`.
+fn write_stub_helper(
+    addresses: &Addresses<'_, '_>,
+    section: &OutSection,
+    lazy_bind_offsets: &[u32],
+    out: &mut [u8],
+) -> Result<()> {
+    let config = addresses.link.config;
+    let outside = || Error::Internal("code outside __stub_helper".into());
+    let far = || Error::Limit("__stub_helper out of range of its data".into());
+    let private = addresses
+        .layout
+        .dyld_private_address()
+        .ok_or_else(|| Error::Internal("lazy binding without __dyld_private".into()))?;
+    let binder = addresses
+        .synthetic
+        .stub_binder
+        .and_then(|id| addresses.got(id))
+        .ok_or_else(|| Error::Internal("lazy binding without dyld_stub_binder".into()))?;
+    let header = section.addr;
+    let header_size = to_usize(config.stub_helper_header_size());
+    let entry_size = to_usize(config.stub_helper_entry_size());
+    if config.is_arm64() {
+        //   adrp x17, private@PAGE; add x17, x17, private@PAGEOFF
+        //   stp x16, x17, [sp, #-16]!
+        //   adrp x16, binder@GOTPAGE; ldr x16, [x16, binder@GOTPAGEOFF]
+        //   br x16
+        let page =
+            |target: u64, at: u64| ((target & !0xfff) as i64).wrapping_sub((at & !0xfff) as i64);
+        let adrp_private = aarch64::Field::Adrp21
+            .encode(aarch64::adrp(17), page(private, header))
+            .map_err(|_| far())?;
+        let add = 0x9100_0231 | (u32::try_from(private & 0xfff).unwrap_or(0) << 10);
+        let adrp_binder = aarch64::Field::Adrp21
+            .encode(aarch64::adrp(16), page(binder, header.saturating_add(12)))
+            .map_err(|_| far())?;
+        let ldr = 0xf940_0210 | (u32::try_from((binder & 0xfff) >> 3).unwrap_or(0) << 10);
+        for (i, insn) in [
+            adrp_private,
+            add,
+            0xa9bf_47f0,
+            adrp_binder,
+            ldr,
+            aarch64::BR_X16,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            aarch64::write_insn(out, i.saturating_mul(4), insn).ok_or_else(outside)?;
+        }
+        for (index, &offset) in lazy_bind_offsets.iter().enumerate() {
+            //   ldr w16, 1f; b header; 1: .long offset
+            let at = header_size.saturating_add(index.saturating_mul(entry_size));
+            let back = 0i64.wrapping_sub(i64::try_from(at.saturating_add(4)).unwrap_or(0));
+            let branch = aarch64::Field::Branch26
+                .encode(0x1400_0000, back)
+                .map_err(|_| far())?;
+            aarch64::write_insn(out, at, 0x1800_0050).ok_or_else(outside)?;
+            aarch64::write_insn(out, at.saturating_add(4), branch).ok_or_else(outside)?;
+            super::buf::put32(out, at.saturating_add(8), offset).ok_or_else(outside)?;
+        }
+    } else {
+        //   lea r11, [rip + private]; push r11
+        //   jmp *[rip + binder@GOT]; nop
+        let rel = |target: u64, next: u64| {
+            i32::try_from(target.wrapping_sub(next) as i64).map_err(|_| far())
+        };
+        let code = out.get_mut(..header_size).ok_or_else(outside)?;
+        code[..3].copy_from_slice(&[0x4c, 0x8d, 0x1d]);
+        code[3..7].copy_from_slice(&rel(private, header.saturating_add(7))?.to_le_bytes());
+        code[7..11].copy_from_slice(&[0x41, 0x53, 0xff, 0x25]);
+        code[11..15].copy_from_slice(&rel(binder, header.saturating_add(15))?.to_le_bytes());
+        code[15] = 0x90;
+        for (index, &offset) in lazy_bind_offsets.iter().enumerate() {
+            //   push offset; jmp header
+            let at = header_size.saturating_add(index.saturating_mul(entry_size));
+            let code = out
+                .get_mut(at..at.saturating_add(entry_size))
+                .ok_or_else(outside)?;
+            let back = 0i64.wrapping_sub(i64::try_from(at.saturating_add(entry_size)).unwrap_or(0));
+            code[0] = 0x68;
+            code[1..5].copy_from_slice(&offset.to_le_bytes());
+            code[5] = 0xe9;
+            code[6..10].copy_from_slice(&i32::try_from(back).map_err(|_| far())?.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// `__la_symbol_ptr`: each slot starts out pointing at its symbol's
+/// `__stub_helper` entry, and dyld replaces it on the first call.
+fn write_lazy_pointers(
+    addresses: &Addresses<'_, '_>,
+    section: &OutSection,
+    out: &mut [u8],
+) -> Result<Vec<Fixup>> {
+    let count = addresses.synthetic.lazy.len();
+    let mut fixups = Vec::with_capacity(count);
+    for index in 0..count {
+        let offset = index.saturating_mul(8);
+        let target = addresses
+            .stub_helper_entry(index)
+            .ok_or_else(|| Error::Internal("lazy pointer without __stub_helper".into()))?;
+        put64(out, offset, target)
+            .ok_or_else(|| Error::Internal("pointer outside its section".into()))?;
+        fixups.push(Fixup {
+            address: section.addr.saturating_add(offset as u64),
+            kind: FixupKind::Rebase(target),
+            auth: None,
+        });
+    }
+    Ok(fixups)
 }
 
 /// The `__got` slots of local symbols, after the global ones.

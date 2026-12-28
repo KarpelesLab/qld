@@ -665,6 +665,7 @@ fn plan(link: &Link<'_>) -> Result<(Layout, Vec<bool>)> {
             header_size: 0,
             members: Vec::new(),
             islands: Vec::new(),
+            dyld_private: None,
         },
         canonical,
     ))
