@@ -66,9 +66,12 @@ pub const DEFAULT_ERROR_LIMIT: u64 = 20;
 
 /// How serious a diagnostic is.
 ///
-/// The three levels GNU tools use; the set is closed, so a `match` on it
-/// needs no wildcard arm. Levels order by seriousness:
-/// `Note < Warning < Error`.
+/// The three levels GNU tools use. Levels order by seriousness:
+/// `Note < Warning < Error`; compare with `>=` to select by level.
+///
+/// The enum is `#[non_exhaustive]`: a later version may add a level (a
+/// remark below `Note`, say), so a `match` on it needs a wildcard arm.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
     /// Informational; attached to a preceding warning or error.

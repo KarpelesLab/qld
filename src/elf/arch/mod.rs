@@ -16,9 +16,9 @@
 //! - [`Width`] says how the result is stored: a data field (in the
 //!   output's byte order, [`write_value_as`]), or an AArch64, RISC-V,
 //!   LoongArch, PowerPC64 or s390x instruction field
-//!   ([`crate::arch::aarch64::Field`], [`crate::arch::riscv::Field`],
-//!   [`crate::arch::loongarch::Field`], [`crate::arch::ppc64::Field`],
-//!   [`crate::arch::s390x::Field`]);
+//!   (`crate::arch::aarch64::Field`, `crate::arch::riscv::Field`,
+//!   `crate::arch::loongarch::Field`, `crate::arch::ppc64::Field`,
+//!   `crate::arch::s390x::Field`);
 //! - [`DynKind`] names the dynamic relocation a GOT slot, a PLT slot or a
 //!   copy needs, without naming its number.
 

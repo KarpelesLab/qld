@@ -2,7 +2,7 @@
 //!
 //! s390x is big-endian, uses `SHT_RELA`, and counts PC-relative offsets of
 //! instructions in halfwords (`R_390_PC32DBL`, `R_390_PLT32DBL`, …; see
-//! [`crate::arch::s390x`]). Everything follows GNU ld's `elf64-s390.c`,
+//! `crate::arch::s390x`). Everything follows GNU ld's `elf64-s390.c`,
 //! the reference.
 //!
 //! **The GOT pointer** (`_GLOBAL_OFFSET_TABLE_`, which PIC code keeps in

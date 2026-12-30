@@ -8,7 +8,7 @@
 //!
 //! Arm objects use `SHT_REL`: a relocation's addend is in the field it
 //! patches, which for most relocations is an instruction field
-//! ([`implicit_addend`], [`crate::arch::arm::Field::decode`]); dynamic
+//! ([`implicit_addend`], `crate::arch::arm::Field::decode`); dynamic
 //! relocations are `SHT_REL` too, as on i386.
 //!
 //! Code comes in two instruction sets, A32 ("Arm") and Thumb, which call
@@ -32,7 +32,7 @@
 //!   as in GNU ld.
 //! - **Group relocations** (`ALU_PC_G0` … `LDC_SB_G2`) build an address
 //!   one instruction at a time, each taking the most significant eight
-//!   bits of what is left ([`crate::arch::arm::group_residual`]): from the
+//!   bits of what is left (`crate::arch::arm::group_residual`): from the
 //!   PC, or from a static base register ([`is_static_base`]). Only the GNU
 //!   assembler writes them.
 //! - **RWPI** (`SBREL32`, `MOVW_BREL`): a symbol's offset from the start
@@ -746,7 +746,7 @@ pub fn is_tls_descriptor(r_type: u32) -> bool {
 
 /// 32-bit Thumb instruction `word` (first halfword in the high half) of
 /// an inline TLS descriptor sequence (`R_ARM_THM_TLS_DESCSEQ32`), relaxed
-/// as the 16-bit forms are ([`insn::relax_thumb_tls_descseq`]). The one
+/// as the 16-bit forms are (`insn::relax_thumb_tls_descseq`). The one
 /// instruction of the sequence with a 32-bit form is the load of the
 /// resolver, `ldr.w rX, [rY, #4]`, needed when a register is above `r7`:
 /// it becomes `ldr.w rX, [rY]` for initial-exec, which loads the offset
@@ -918,7 +918,7 @@ const THUNK_BIG_CODE: u32 = 34;
 const THUNK_TLS_TRAMPOLINE: u32 = 35;
 
 /// The thunk key of the TLS descriptor trampoline
-/// ([`insn::TLS_TRAMPOLINE`]), which every unrelaxed `bl sym(tlscall)`
+/// (`insn::TLS_TRAMPOLINE`), which every unrelaxed `bl sym(tlscall)`
 /// near a pool shares. It is A32; Thumb callers reach it with `blx`.
 #[must_use]
 pub fn tls_trampoline_key(code: Order) -> u64 {

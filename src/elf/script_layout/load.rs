@@ -398,7 +398,7 @@ fn binary_input(
         crate::elf::read::format::with_format!(crate::elf::link::input_kind(options), |F| {
             crate::elf::binary_input::convert::<F>(name, data)?
         });
-    let mut attrs = spec.attrs;
+    let mut attrs = spec.attrs.clone();
     attrs.format = InputFormat::Auto;
     Ok(InputSpec {
         kind: InputKind::Bytes {

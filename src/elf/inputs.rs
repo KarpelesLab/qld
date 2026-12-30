@@ -576,7 +576,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
                 let source = search.resolve(spec)?;
                 pending.push(Pending {
                     source,
-                    attrs: spec.attrs,
+                    attrs: spec.attrs.clone(),
                     what: format!("-T {}", path.display()),
                     found_as: Vec::new(),
                     searched: None,
@@ -593,7 +593,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
                 let searched = SearchedLibrary::of(kind, spec.attrs.static_only);
                 pending.push(Pending {
                     source,
-                    attrs: spec.attrs,
+                    attrs: spec.attrs.clone(),
                     what: String::new(),
                     found_as,
                     searched,
@@ -661,7 +661,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         let added = id.and_then(|id| {
             walker.add_found(
                 id,
-                entry.attrs,
+                entry.attrs.clone(),
                 &entry.what,
                 &entry.found_as,
                 members.take(),
@@ -687,7 +687,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         };
         for (name, object) in super::arch::ppc64::save_restore_objects::<F>()? {
             let id = table.add_bytes(name, std::sync::Arc::from(object))?;
-            walker.add(id, lazy, "", b"", None)?;
+            walker.add(id, lazy.clone(), "", b"", None)?;
         }
     }
     walker.finish()?;
@@ -1357,10 +1357,11 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
                 }
             };
             for entry in list {
-                let mut entry_attrs = attrs;
+                let mut entry_attrs = attrs.clone();
                 entry_attrs.lazy |= lazy;
                 entry_attrs.as_needed |= entry.as_needed;
-                let source = self.resolve_script_input(&entry.name, file.path(), entry_attrs)?;
+                let source =
+                    self.resolve_script_input(&entry.name, file.path(), entry_attrs.clone())?;
                 let found_as = match (&entry.name, &source) {
                     (InputName::Library(_), Source::Path(path)) => base_name_of(path),
                     (InputName::Path(path), _) => path.clone(),
@@ -1504,7 +1505,7 @@ pub fn add_after_lto<'a, F: crate::elf::read::ElfFormat>(
     let mut attrs = options
         .inputs
         .last()
-        .map(|spec| spec.attrs)
+        .map(|spec| spec.attrs.clone())
         .unwrap_or_default();
     attrs.whole_archive = false;
     attrs.lazy = false;
@@ -1542,7 +1543,7 @@ pub fn add_after_lto<'a, F: crate::elf::read::ElfFormat>(
     let result = (|| -> Result<()> {
         for &id in objects {
             let found_as = table.get(id).map(|f| base_name_of(f.path()));
-            walker.add(id, attrs, "", &found_as.unwrap_or_default(), None)?;
+            walker.add(id, attrs.clone(), "", &found_as.unwrap_or_default(), None)?;
         }
         if options.kind == crate::args::OutputKind::Relocatable {
             // Undefined symbols stay undefined in relocatable output.
@@ -1573,7 +1574,7 @@ pub fn add_after_lto<'a, F: crate::elf::read::ElfFormat>(
                     index = index.saturating_add(1);
                     continue;
                 }
-                walker.add(id, attrs, "", &base_name_of(&path), None)?;
+                walker.add(id, attrs.clone(), "", &base_name_of(&path), None)?;
                 break;
             }
         }

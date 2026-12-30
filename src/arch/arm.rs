@@ -620,7 +620,7 @@ pub fn thumb_set_blx(insn: u32, blx: bool) -> u32 {
 /// Arm objects are little-endian or big-endian throughout: a big-endian
 /// object holds its A32 words and Thumb halfwords most significant byte
 /// first, like its data. A BE8 output (`--be8`) is linked that way and
-/// has its code swapped to little-endian at the end ([`swap_code`]).
+/// has its code swapped to little-endian at the end (`swap_code`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Order {
     /// Least significant byte first.

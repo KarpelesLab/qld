@@ -4,7 +4,7 @@
 //! `link.exe` read it: the `adrp`/`adr` immediate is a byte offset added
 //! to the symbol, the `add`/`ldr` immediate is added to the low 12 bits of
 //! the (scaled) offset, and a branch immediate is added to the destination.
-//! Instruction fields are packed with [`crate::arch::aarch64`], which the
+//! Instruction fields are packed with `crate::arch::aarch64`, which the
 //! ELF backend shares.
 //!
 //! # Thunks

@@ -103,21 +103,67 @@
 //!
 //! The documented API is this crate root and the modules [`args`],
 //! [`diag`], [`error`] and [`target`]; semantic versioning covers exactly
-//! that. Until 1.0 it can still change between minor versions.
+//! that. Until 1.0, a release that breaks it raises the minor version
+//! (0.2 to 0.3), and a patch release never does. The bytes a given link
+//! produces may change in any minor release (layout improvements); that
+//! they do not depend on the thread count is a promise.
 //!
-//! Structs and enums that will grow are `#[non_exhaustive]`: build
-//! [`LinkOptions`] with [`LinkOptions::new`] and assign fields, build a
-//! [`Diagnostic`] or a [`Target`] with its constructor, and give a `match`
-//! on such an enum a wildcard arm. Adding a field or a variant is then a
-//! minor change; changing a field's type or default is a major one. The
-//! bytes a given link produces may change in a minor release (layout
-//! improvements).
+//! **What may grow in a compatible release:**
 //!
-//! Every other module (`elf`, `coff`, `macho`, `hunk`, `input`, `output`,
-//! `symbols`, `passes`, `script`, `debug`, `demangle`, `hints`, `arch`,
-//! `ids`, `plugin`) is public for qld's own tests and tools, hidden from
-//! this documentation, and may change in any release. They follow the link
-//! pipeline described in `docs/architecture.md`.
+//! - Fields of the `#[non_exhaustive]` structs ([`LinkOptions`],
+//!   [`InputSpec`], [`InputAttrs`], [`Parsed`], [`Target`], [`Diagnostic`],
+//!   [`diag::Location`], [`diag::SourceLocation`], [`ScriptError`], the
+//!   option structs of [`args`]). Build them with their constructors
+//!   ([`LinkOptions::new`], [`Target::new`], [`Diagnostic::error`],
+//!   [`ScriptError::new`], `Default::default()`, …) and assign fields; a
+//!   struct literal does not compile outside the crate. Changing a field's
+//!   type or its default is a breaking change.
+//! - Variants of every public enum except [`Endianness`], and fields of
+//!   [`Error`]'s struct variants: a `match` needs a wildcard arm, or `..`
+//!   in a struct variant. [`Error`]'s tuple variants (`Option`, `NotFound`,
+//!   `Limit`, `Plugin`, `Internal`, `Unimplemented`) carry only a message
+//!   and keep that shape; more detail comes as a new variant.
+//! - Methods of the traits callers implement ([`DiagnosticSink`],
+//!   [`InputProvider`], [`args::FileReader`]): a method added later has a
+//!   default body.
+//! - New functions, types, methods and trait implementations.
+//!
+//! **What is promised and stays:** every public type is `Send`, `Sync`
+//! and `Unpin`, and the three traits above require `Send + Sync`, so a
+//! link can run on any thread with options shared between threads.
+//! `Copy` is kept by the types that are plain values and will stay so:
+//! [`Target`] and its parts, [`Severity`], [`diag::Relation`], the
+//! option enums of [`args`] whose variants carry no data, the flag structs
+//! ([`args::DynamicFlags`], [`args::X86Features`],
+//! [`args::Aarch64Features`], [`args::PeExplicit`]), and
+//! [`args::PlatformVersion`], [`args::Arch`] and [`args::PackedVersion`].
+//! Types that may hold text one day are not `Copy` ([`InputAttrs`],
+//! [`args::InputFormat`], [`args::OutputFormat`], [`args::BuildId`]).
+//! Only [`Endianness`] (a byte order is little- or big-endian) and three
+//! encodings with public fields ([`args::PlatformVersion`], the operands
+//! of `-platform_version`; [`args::Arch`], a Mach-O CPU type and subtype;
+//! [`args::PackedVersion`], a packed `xxxx.yy.zz`) are exhaustive, along
+//! with the stateless readers [`args::FsReader`] and [`args::NoFiles`].
+//! `UnwindSafe` is not promised: options can hold callbacks.
+//!
+//! **Exempt from semantic versioning**, hidden from this documentation and
+//! free to change in any release: the modules `elf`, `coff`, `macho`,
+//! `hunk`, `input`, `output`, `symbols`, `passes`, `script`, `debug`,
+//! `demangle`, `hints`, `ids` and `plugin`, which are public for qld's own
+//! tests and follow the link pipeline described in `docs/architecture.md`
+//! (only [`InputProvider`], [`MemoryFiles`] and [`ScriptError`], defined
+//! there, are API, through their re-exports here); and the
+//! `#[doc(hidden)]` items of the documented modules, which the `qld`
+//! binary uses for `--fork` (`args::OutputCompleteHook`,
+//! `LinkOptions::{fork, exit_on_plugin_fatal, on_output_complete}` and
+//! `LinkOptions::output_complete`).
+//!
+//! **Public dependencies:** the standard library, and [`rayon`]: a link
+//! joins the rayon pool it is called in, so the rayon major version is
+//! part of the API, and it is re-exported as [`qld::rayon`](crate::rayon)
+//! for callers that build pools. No other dependency (`oscall`,
+//! `hashbrown`, `foldhash`) appears in the API; changing them is not a
+//! breaking change.
 //!
 //! # Features
 //!
@@ -171,6 +217,14 @@ pub use error::{Error, Result};
 pub use input::source::{InputProvider, MemoryFiles};
 pub use script::ScriptError;
 pub use target::{Architecture, BinaryFormat, Endianness, OperatingSystem, PointerWidth, Target};
+
+/// The rayon this crate runs its parallel stages on.
+///
+/// A link called inside [`ThreadPool::install`](rayon::ThreadPool::install)
+/// runs in that pool only if the pool comes from this rayon (the same major
+/// version); this re-export names it.
+#[doc(no_inline)]
+pub use rayon;
 
 /// Program name used to prefix diagnostics: what
 /// [`diag::Stderr::new`] and [`Diagnostic::render`] are given by the `qld`

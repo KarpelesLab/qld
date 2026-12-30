@@ -2,7 +2,7 @@
 //!
 //! [`parse_gnu`] selects the flavor from `argv[0]` or a leading `-flavor`,
 //! expands `@response` files and then interprets the GNU ld / gold / lld /
-//! mold command line using the option table in [`crate::args::table`].
+//! mold command line using the option table in `crate::args::table`.
 //!
 //! The rules — single- versus double-dash long options, the `-o` exception,
 //! joined and separate values, `-z` keywords, response files, `=`/`$SYSROOT`
@@ -664,7 +664,8 @@ impl GnuParser {
             self.options.pe.def_file = Some(path);
             return Ok(());
         }
-        self.options.push_input(InputKind::File(path), self.attrs);
+        self.options
+            .push_input(InputKind::File(path), self.attrs.clone());
         Ok(())
     }
 
@@ -748,16 +749,16 @@ impl GnuParser {
                     Some(exact) => InputKind::LibraryExact(exact.to_owned()),
                     None => InputKind::Library(name),
                 };
-                o.push_input(kind, self.attrs);
+                o.push_input(kind, self.attrs.clone());
             }
             Action::LibraryPath => o.search_paths.push(path(m)?),
             Action::Script => {
                 let script = path(m)?;
-                o.push_input(InputKind::Script(script), self.attrs);
+                o.push_input(InputKind::Script(script), self.attrs.clone());
             }
             Action::JustSymbols => {
                 let file = path(m)?;
-                o.push_input(InputKind::JustSymbols(file), self.attrs);
+                o.push_input(InputKind::JustSymbols(file), self.attrs.clone());
             }
             Action::Sysroot => o.sysroot = Some(path(m)?),
             Action::Nostdlib => o.nostdlib = true,
@@ -802,7 +803,7 @@ impl GnuParser {
                 }
                 self.attrs.lazy = false;
             }
-            Action::PushState => self.saved.push(self.attrs),
+            Action::PushState => self.saved.push(self.attrs.clone()),
             Action::PopState => {
                 let Some(saved) = self.saved.pop() else {
                     return Err(Error::Option("--pop-state without --push-state".into()));

@@ -2,7 +2,7 @@
 //!
 //! A `bl` reaches ±128 MiB. When a code section is larger than that,
 //! branches to far targets go through a thunk (`adrp x16; add x16; br x16`,
-//! from [`crate::arch::aarch64`], which reaches ±4 GiB) placed in an island
+//! from `crate::arch::aarch64`, which reaches ±4 GiB) placed in an island
 //! near the caller. Islands are reserved in each large code section every
 //! [`ISLAND_SPACING`] bytes, so every caller has one within reach; each
 //! holds one thunk per far target branched to by its nearest callers.

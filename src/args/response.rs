@@ -17,9 +17,14 @@ const MAX_DEPTH: usize = 64;
 /// Reads the contents of a response file.
 ///
 /// The parser does all of its reading through this trait, so tests can supply
-/// response files from memory. Any `Fn(&Path) -> io::Result<Vec<u8>>` closure
-/// implements it.
-pub trait FileReader {
+/// response files from memory. Any `Fn(&Path) -> io::Result<Vec<u8>>`
+/// closure that is `Send + Sync` implements it.
+///
+/// Readers are `Send + Sync`, like [`InputProvider`](crate::InputProvider)
+/// and [`DiagnosticSink`](crate::DiagnosticSink), so that a later version
+/// may keep one in the options it returns or read from several threads.
+/// A method added to the trait later comes with a default body.
+pub trait FileReader: Send + Sync {
     /// Returns the bytes of the file at `path`.
     ///
     /// # Errors
@@ -30,7 +35,7 @@ pub trait FileReader {
 
 impl<F> FileReader for F
 where
-    F: Fn(&Path) -> io::Result<Vec<u8>>,
+    F: Fn(&Path) -> io::Result<Vec<u8>> + Send + Sync,
 {
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
         self(path)

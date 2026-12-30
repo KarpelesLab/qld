@@ -5,7 +5,7 @@
 //! every live input section, as lld (843419) and GNU ld (835769) do, and
 //! return the instructions to move into a patch: the last load or store of
 //! an 843419 sequence, and the multiply-accumulate of an 835769 one. The
-//! instruction tests are in [`crate::arch::aarch64`].
+//! instruction tests are in `crate::arch::aarch64`.
 //!
 //! Only code is scanned: the `$x` and `$d` mapping symbols of each section
 //! delimit its code and data, as in both linkers, and a section without

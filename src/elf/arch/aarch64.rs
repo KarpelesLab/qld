@@ -3,7 +3,7 @@
 //!
 //! [`classify`] turns a relocation type into a [`Class`]: what the ABI says
 //! to compute ([`Kind`]), which GOT entry it reads ([`GotKind`]) and which
-//! instruction field holds the result ([`Field`]). The relocation scan and
+//! instruction field holds the result (`Field`). The relocation scan and
 //! the writer both use it, so they always agree.
 //!
 //! TLS follows the psABI and GNU ld: in an executable, general-dynamic,

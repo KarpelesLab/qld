@@ -42,7 +42,7 @@
 //! they take part in the same fixpoint.
 //!
 //! PowerPC64 uses the same machinery: its `bl` reaches ±32 MiB, and its
-//! thunks ([`crate::arch::ppc64::thunk`]) also serve calls from code
+//! thunks (`crate::arch::ppc64::thunk`) also serve calls from code
 //! without a TOC pointer to functions that need one or through the PLT,
 //! and calls to functions that clobber the TOC pointer. The architecture
 //! decides which branches need a thunk and what its key is
@@ -50,7 +50,7 @@
 //!
 //! LoongArch64 uses it too: `b`/`bl` (`R_LARCH_B26`) reach ±128 MiB, and a
 //! thunk is `pcaddu18i $t0; jirl $zero, $t0`
-//! ([`crate::arch::loongarch::thunk`]), which reaches ±128 GiB. Its code
+//! (`crate::arch::loongarch::thunk`), which reaches ±128 GiB. Its code
 //! also shrinks ([`super::shrink`]), and that fixpoint runs around this
 //! one: each relaxation pass lays out with the bytes the pass before it
 //! deleted ([`LayoutInput::relax`]) and plans thunks for those addresses,

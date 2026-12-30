@@ -1,7 +1,7 @@
 //! PowerPC64 big-endian, the ELFv1 ABI (`elf64ppc`).
 //!
 //! The relocations, the TOC and the instruction encodings are those of
-//! [`super::ppc64`], read and written big-endian ([`crate::arch::ppc64`] is
+//! [`super::ppc64`], read and written big-endian (`crate::arch::ppc64` is
 //! generic over the byte order). What ELFv1 adds is **function
 //! descriptors**: a global function symbol does not name its code but a
 //! three-doubleword record in `.opd` holding the entry point, the TOC
@@ -52,7 +52,7 @@
 //!
 //! Relocation offsets differ too: a relocation whose field is 16 bits names
 //! that halfword, which is the second half of a big-endian instruction
-//! (GNU ld's `d_offset`, [`crate::arch::ppc64::d_offset`]).
+//! (GNU ld's `d_offset`, `crate::arch::ppc64::d_offset`).
 
 #![deny(clippy::arithmetic_side_effects)]
 

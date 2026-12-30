@@ -71,7 +71,9 @@ pub enum Architecture {
     M68k,
 }
 
-/// Byte order. The set is closed: a `match` on it needs no wildcard arm.
+/// Byte order. The set is closed (a byte order is little- or big-endian;
+/// mixed orders such as the PDP-11's are not linked by anyone), so a
+/// `match` on it needs no wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Endianness {
     /// Least significant byte first.
@@ -80,8 +82,12 @@ pub enum Endianness {
     Big,
 }
 
-/// Native pointer size. The set is closed: a `match` on it needs no
+/// Native pointer size.
+///
+/// The enum is `#[non_exhaustive]`: a target with 16-bit pointers or
+/// 128-bit capabilities would add a variant, so a `match` on it needs a
 /// wildcard arm.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PointerWidth {
     /// 32-bit pointers.

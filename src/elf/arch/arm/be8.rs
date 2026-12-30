@@ -11,7 +11,7 @@
 //! the very end, after relocation, as in GNU ld and lld: the mapping
 //! symbols of each input section (`$a`, `$t`, `$d`) say what is A32 code
 //! (4-byte words), Thumb code (2-byte halfwords) and data, and the code is
-//! byte-swapped in place ([`CodeMap`], [`crate::arch::arm::swap_code`]).
+//! byte-swapped in place ([`CodeMap`], `crate::arch::arm::swap_code`).
 //! The output's `e_flags` then carry `EF_ARM_BE8`.
 //!
 //! The code qld generates itself is written little-endian by the shared

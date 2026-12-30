@@ -422,8 +422,11 @@ impl OutputFormat {
 }
 
 /// How the inputs that follow `-b` / `--format` are interpreted.
+///
+/// Not `Copy`: like [`OutputFormat`], a later version may keep the BFD
+/// target an ELF or PE name selects as text.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InputFormat {
     /// Identify the format from the file contents (default).
     #[default]
@@ -438,9 +441,10 @@ pub enum InputFormat {
 ///
 /// Build one with [`InputAttrs::default`] and set the fields you need: the
 /// struct is `#[non_exhaustive]`, because later milestones keep adding
-/// positional options.
+/// positional options. It is not `Copy`, so that one of those may carry
+/// text (and [`InputFormat`] is not `Copy` either).
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct InputAttrs {
     /// `--whole-archive` was in effect. On a Mach-O link this is
     /// `-force_load`, which `-all_load` sets for every input.

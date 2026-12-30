@@ -4,7 +4,7 @@
 //! Both widths share this backend. RV32 differs only where the word size
 //! shows: 4-byte GOT, `.got.plt` and TLS entries, 32-bit dynamic
 //! relocations (no `R_RISCV_64`), a PLT that loads with `lw`, `lui`/`auipc`
-//! pairs whose arithmetic wraps at 32 bits ([`insn::wrap32_hi`]), and the
+//! pairs whose arithmetic wraps at 32 bits (`insn::wrap32_hi`), and the
 //! `ilp32*` dynamic linkers. The ELF class, and so the word size, is fixed
 //! per link ([`crate::elf::read::ElfFormat`]); the functions here that
 //! depend on it take the word size in bytes.

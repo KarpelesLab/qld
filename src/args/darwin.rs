@@ -1,7 +1,7 @@
 //! The Apple ld64 command line.
 //!
-//! [`DARWIN_OPTIONS`] lists every ld64 option qld recognizes, with the same
-//! [`Status`] policy as the GNU table (`docs/compatibility.md`): implemented
+//! `DARWIN_OPTIONS` lists every ld64 option qld recognizes, with the same
+//! `Status` policy as the GNU table (`docs/compatibility.md`): implemented
 //! options fill [`DarwinArgs`] (and the flavor-neutral fields of
 //! [`LinkOptions`]), ignored options have no effect on the output, and
 //! unsupported ones are rejected by name.
@@ -333,7 +333,7 @@ pub(crate) struct DarwinOption {
     /// Whether qld implements, ignores or rejects it.
     pub status: Status,
     /// One-line description for `-help`; empty for aliases.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by darwin_usage"))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by darwin_usage"))]
     pub help: &'static str,
     action: Act,
 }

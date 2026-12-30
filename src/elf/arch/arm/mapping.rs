@@ -90,7 +90,7 @@ pub fn plt(dynamic: bool) -> &'static [(u64, u32)] {
 
 /// The marks of the thunk of key `key` at offset 0: its instruction set,
 /// and `$d` for the zeros after its instructions, since every thunk
-/// occupies [`THUNK_SIZE`] bytes and only the position-independent A32
+/// occupies `THUNK_SIZE` bytes and only the position-independent A32
 /// form fills them.
 pub fn thunk(key: u64) -> impl Iterator<Item = (u64, u32)> {
     let thumb = key & (1 << 32) != 0;

@@ -7,7 +7,7 @@
 //! architecture computes, [`page_delta`]), the `addi`/`ld`/`st` that
 //! completes it a [`Kind::PageOff`], the DWARF and `.eh_frame` label
 //! differences [`Kind::Add`]/[`Kind::Sub`], and the instruction fields
-//! [`Field`]s of [`crate::arch::loongarch`].
+//! `Field`s of `crate::arch::loongarch`.
 //!
 //! **What is rewritten**, following lld (the reference for these rules):
 //!
@@ -375,7 +375,7 @@ pub fn is_thunk_branch(r_type: u32) -> bool {
 /// The key of the range-extension thunk `branch` goes through, when it
 /// cannot reach its target: the target's address, so that every branch of
 /// a pool's reach to one address shares a thunk
-/// ([`crate::arch::loongarch::thunk`]).
+/// (`crate::arch::loongarch::thunk`).
 ///
 /// lld and GNU ld report such a branch as out of range (mold links it the
 /// same way); compilers reach farther with `-mcmodel=medium`, which calls

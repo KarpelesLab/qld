@@ -3,7 +3,7 @@
 //!
 //! [`classify`] turns a relocation type into a [`Class`]: what the ABI
 //! says to compute ([`Kind`]), which GOT entry it reads ([`GotKind`]) and
-//! which instruction field holds the result ([`Field`]). The relocation
+//! which instruction field holds the result (`Field`). The relocation
 //! scan and the writer both use it, so they always agree.
 //!
 //! **The TOC.** Code addresses data relative to `r2`, the TOC pointer,
@@ -13,7 +13,7 @@
 //! is what [`Kind::GotRel`] and [`Kind::GotSlotRel`] compute on this
 //! architecture, whose GOT base is the TOC pointer. As in GNU ld and lld,
 //! an `addis rT, r2, x@ha` whose `#ha` is zero becomes a `nop`, and the
-//! instruction that used `rT` uses `r2` instead ([`Field::HaToc`] and its
+//! instruction that used `rT` uses `r2` instead (`Field::HaToc` and its
 //! companions). An access through a compiler-generated `.toc` entry that
 //! holds the address of a non-preemptible symbol reads the symbol's address
 //! TOC-relative instead of loading it ([`toc_indirection`]).
@@ -598,7 +598,7 @@ pub fn is_thunk_branch(r_type: u32) -> bool {
 }
 
 /// The key of the thunk a branch needs, if it needs one
-/// ([`crate::arch::ppc64::thunk`]): a branch out of range; a call from
+/// (`crate::arch::ppc64::thunk`): a branch out of range; a call from
 /// code without a TOC pointer to a function that needs one, which the
 /// thunk enters at its global entry point with `r12` set, or through the
 /// PLT, which it reaches by loading the PLT word PC-relatively; or a call
@@ -849,7 +849,7 @@ pub fn toc_indirection<F: crate::elf::read::ElfFormat>(
 }
 
 /// The out-of-line register save and restore routines
-/// ([`insn::save_restore_routines`]), each family wrapped in a relocatable
+/// (`insn::save_restore_routines`), each family wrapped in a relocatable
 /// object of format `F` that defines its entry points: `(name, object)`.
 ///
 /// The linker provides these, as GNU ld and lld do, when something calls

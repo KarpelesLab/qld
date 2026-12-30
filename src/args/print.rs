@@ -10,7 +10,7 @@
 //! - `--print-sysroot` prints the sysroot and exits as soon as GNU ld
 //!   reads the option, whatever follows; the sysroot is the last
 //!   `--sysroot=DIR` anywhere on the (response-file-expanded) command line,
-//!   since GNU ld scans for it before parsing ([`sysroot_text`]).
+//!   since GNU ld scans for it before parsing (`sysroot_text`).
 //! - `--print-output-format` prints the BFD name of the output format once
 //!   the command line is parsed, and then links if there are inputs, or
 //!   exits successfully if there are none ([`output_format_name`],

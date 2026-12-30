@@ -524,58 +524,395 @@ fn output_buffers_and_tokens_compare_by_identity() {
 // The shape of the 1.0 surface
 // ---------------------------------------------------------------------------
 
-/// What a caller may assume of the types it holds across threads and keeps
-/// in its own data structures. Removing one of these is a breaking change.
-#[test]
-fn the_public_types_keep_their_auto_and_derived_traits() {
-    fn send_sync<T: Send + Sync>() {}
-    fn clone_debug<T: Clone + std::fmt::Debug>() {}
-    fn value<T: Copy + Eq + std::hash::Hash + std::fmt::Debug>() {}
+/// What a caller may assume of the public types: every one is `Send`,
+/// `Sync` and `Unpin`, and keeps the standard traits it implements today.
+/// Removing one of these is a breaking change, so losing one fails the
+/// build of this file rather than a test. `UnwindSafe` is not promised.
+const _: () = {
+    const fn send_sync<T: Send + Sync + Unpin + 'static>() {}
+    const fn clone<T: Clone>() {}
+    const fn copy<T: Copy>() {}
+    const fn debug<T: std::fmt::Debug>() {}
+    const fn default<T: Default>() {}
+    const fn eq<T: Eq>() {}
+    const fn ord<T: Ord>() {}
+    const fn hash<T: std::hash::Hash>() {}
+    const fn display<T: std::fmt::Display>() {}
+    const fn error<T: std::error::Error + Send + Sync + 'static>() {}
 
-    send_sync::<LinkOptions>();
-    send_sync::<qld::ParseOutcome>();
-    send_sync::<qld::args::Parsed>();
+    // Every public type.
+    send_sync::<qld::Architecture>();
+    send_sync::<qld::BinaryFormat>();
+    send_sync::<qld::CancelToken>();
+    send_sync::<qld::Diagnostic>();
+    send_sync::<qld::Endianness>();
     send_sync::<qld::Error>();
+    send_sync::<qld::InputAttrs>();
+    send_sync::<qld::InputKind>();
+    send_sync::<qld::InputSpec>();
+    send_sync::<qld::LinkOptions>();
+    send_sync::<qld::MemoryFiles>();
+    send_sync::<qld::OperatingSystem>();
+    send_sync::<qld::OutputBuffer>();
+    send_sync::<qld::OutputKind>();
+    send_sync::<qld::ParseOutcome>();
+    send_sync::<qld::Parsed>();
+    send_sync::<qld::PointerWidth>();
     send_sync::<qld::ScriptError>();
-    send_sync::<Diagnostic>();
-    send_sync::<Collect>();
-    send_sync::<qld::diag::Stderr>();
-    send_sync::<MemoryFiles>();
-    send_sync::<CancelToken>();
-    send_sync::<OutputBuffer>();
+    send_sync::<qld::Severity>();
+    send_sync::<qld::Target>();
     send_sync::<qld::TextOutput>();
-    send_sync::<Arc<dyn InputProvider>>();
-    send_sync::<Box<dyn DiagnosticSink>>();
+    send_sync::<qld::args::Aarch64Features>();
+    send_sync::<qld::args::Arch>();
+    send_sync::<qld::args::AutoImageBase>();
+    send_sync::<qld::args::BuildId>();
+    send_sync::<qld::args::CallGraphSort>();
+    send_sync::<qld::args::ColorChoice>();
+    send_sync::<qld::args::DarwinArgs>();
+    send_sync::<qld::args::DarwinLto>();
+    send_sync::<qld::args::DebugCompression>();
+    send_sync::<qld::args::DiscardMode>();
+    send_sync::<qld::args::DynamicFlags>();
+    send_sync::<qld::args::ExecStack>();
+    send_sync::<qld::args::Flavor>();
+    send_sync::<qld::args::FsReader>();
+    send_sync::<qld::args::HashStyle>();
+    send_sync::<qld::args::IcfMode>();
+    send_sync::<qld::args::InputFormat>();
+    send_sync::<qld::args::LoadMode>();
+    send_sync::<qld::args::MachOutputType>();
+    send_sync::<qld::args::MagicMode>();
+    send_sync::<qld::args::NoFiles>();
+    send_sync::<qld::args::OrphanHandling>();
+    send_sync::<qld::args::OutputBacking>();
+    send_sync::<qld::args::OutputFormat>();
+    send_sync::<qld::args::PackedVersion>();
+    send_sync::<qld::args::PeArgs>();
+    send_sync::<qld::args::PeExplicit>();
+    send_sync::<qld::args::PlatformVersion>();
+    send_sync::<qld::args::PrintRequest>();
+    send_sync::<qld::args::ReportLevel>();
+    send_sync::<qld::args::SeparateCode>();
+    send_sync::<qld::args::SortSection>();
+    send_sync::<qld::args::StripMode>();
+    send_sync::<qld::args::SymbolicMode>();
+    send_sync::<qld::args::UndefinedTreatment>();
+    send_sync::<qld::args::UnresolvedSymbols>();
+    send_sync::<qld::args::UuidMode>();
+    send_sync::<qld::args::Visibility>();
+    send_sync::<qld::args::X86Features>();
+    send_sync::<qld::diag::Collect>();
+    send_sync::<qld::diag::Location>();
+    send_sync::<qld::diag::Relation>();
+    send_sync::<qld::diag::SourceLocation>();
+    send_sync::<qld::diag::Stderr>();
+    // The traits a caller implements require `Send + Sync`, so the
+    // objects that hold them are too.
+    send_sync::<Arc<dyn qld::InputProvider>>();
+    send_sync::<Box<dyn qld::DiagnosticSink>>();
+    send_sync::<&dyn qld::args::FileReader>();
 
-    clone_debug::<LinkOptions>();
-    clone_debug::<qld::ParseOutcome>();
-    clone_debug::<qld::args::Parsed>();
-    clone_debug::<qld::InputSpec>();
-    clone_debug::<InputKind>();
-    clone_debug::<Diagnostic>();
-    clone_debug::<qld::diag::Location>();
-    clone_debug::<qld::diag::SourceLocation>();
-    clone_debug::<MemoryFiles>();
-    clone_debug::<CancelToken>();
-    clone_debug::<OutputBuffer>();
-    clone_debug::<qld::TextOutput>();
-    clone_debug::<qld::ScriptError>();
-
-    value::<qld::Target>();
-    value::<qld::BinaryFormat>();
-    value::<qld::Architecture>();
-    value::<qld::Endianness>();
-    value::<qld::PointerWidth>();
-    value::<qld::OperatingSystem>();
-    value::<Severity>();
-    value::<qld::diag::Relation>();
-    value::<InputAttrs>();
-
-    // `Error` is an error other libraries can box and carry.
-    fn error<T: std::error::Error + Send + Sync + 'static>() {}
+    // Clone.
+    clone::<qld::Architecture>();
+    clone::<qld::BinaryFormat>();
+    clone::<qld::CancelToken>();
+    clone::<qld::Diagnostic>();
+    clone::<qld::Endianness>();
+    clone::<qld::InputAttrs>();
+    clone::<qld::InputKind>();
+    clone::<qld::InputSpec>();
+    clone::<qld::LinkOptions>();
+    clone::<qld::MemoryFiles>();
+    clone::<qld::OperatingSystem>();
+    clone::<qld::OutputBuffer>();
+    clone::<qld::OutputKind>();
+    clone::<qld::ParseOutcome>();
+    clone::<qld::Parsed>();
+    clone::<qld::PointerWidth>();
+    clone::<qld::ScriptError>();
+    clone::<qld::Severity>();
+    clone::<qld::Target>();
+    clone::<qld::TextOutput>();
+    clone::<qld::args::Aarch64Features>();
+    clone::<qld::args::Arch>();
+    clone::<qld::args::AutoImageBase>();
+    clone::<qld::args::BuildId>();
+    clone::<qld::args::CallGraphSort>();
+    clone::<qld::args::ColorChoice>();
+    clone::<qld::args::DarwinArgs>();
+    clone::<qld::args::DarwinLto>();
+    clone::<qld::args::DebugCompression>();
+    clone::<qld::args::DiscardMode>();
+    clone::<qld::args::DynamicFlags>();
+    clone::<qld::args::ExecStack>();
+    clone::<qld::args::Flavor>();
+    clone::<qld::args::FsReader>();
+    clone::<qld::args::HashStyle>();
+    clone::<qld::args::IcfMode>();
+    clone::<qld::args::InputFormat>();
+    clone::<qld::args::LoadMode>();
+    clone::<qld::args::MachOutputType>();
+    clone::<qld::args::MagicMode>();
+    clone::<qld::args::NoFiles>();
+    clone::<qld::args::OrphanHandling>();
+    clone::<qld::args::OutputBacking>();
+    clone::<qld::args::OutputFormat>();
+    clone::<qld::args::PackedVersion>();
+    clone::<qld::args::PeArgs>();
+    clone::<qld::args::PeExplicit>();
+    clone::<qld::args::PlatformVersion>();
+    clone::<qld::args::PrintRequest>();
+    clone::<qld::args::ReportLevel>();
+    clone::<qld::args::SeparateCode>();
+    clone::<qld::args::SortSection>();
+    clone::<qld::args::StripMode>();
+    clone::<qld::args::SymbolicMode>();
+    clone::<qld::args::UndefinedTreatment>();
+    clone::<qld::args::UnresolvedSymbols>();
+    clone::<qld::args::UuidMode>();
+    clone::<qld::args::Visibility>();
+    clone::<qld::args::X86Features>();
+    clone::<qld::diag::Location>();
+    clone::<qld::diag::Relation>();
+    clone::<qld::diag::SourceLocation>();
+    // Copy.
+    copy::<qld::Architecture>();
+    copy::<qld::BinaryFormat>();
+    copy::<qld::Endianness>();
+    copy::<qld::OperatingSystem>();
+    copy::<qld::OutputKind>();
+    copy::<qld::PointerWidth>();
+    copy::<qld::Severity>();
+    copy::<qld::Target>();
+    copy::<qld::args::Aarch64Features>();
+    copy::<qld::args::Arch>();
+    copy::<qld::args::AutoImageBase>();
+    copy::<qld::args::CallGraphSort>();
+    copy::<qld::args::ColorChoice>();
+    copy::<qld::args::DebugCompression>();
+    copy::<qld::args::DiscardMode>();
+    copy::<qld::args::DynamicFlags>();
+    copy::<qld::args::ExecStack>();
+    copy::<qld::args::Flavor>();
+    copy::<qld::args::FsReader>();
+    copy::<qld::args::HashStyle>();
+    copy::<qld::args::IcfMode>();
+    copy::<qld::args::LoadMode>();
+    copy::<qld::args::MachOutputType>();
+    copy::<qld::args::MagicMode>();
+    copy::<qld::args::NoFiles>();
+    copy::<qld::args::OrphanHandling>();
+    copy::<qld::args::OutputBacking>();
+    copy::<qld::args::PackedVersion>();
+    copy::<qld::args::PeExplicit>();
+    copy::<qld::args::PlatformVersion>();
+    copy::<qld::args::ReportLevel>();
+    copy::<qld::args::SeparateCode>();
+    copy::<qld::args::SortSection>();
+    copy::<qld::args::StripMode>();
+    copy::<qld::args::SymbolicMode>();
+    copy::<qld::args::UndefinedTreatment>();
+    copy::<qld::args::UnresolvedSymbols>();
+    copy::<qld::args::UuidMode>();
+    copy::<qld::args::Visibility>();
+    copy::<qld::args::X86Features>();
+    copy::<qld::diag::Relation>();
+    // Debug.
+    debug::<qld::Architecture>();
+    debug::<qld::BinaryFormat>();
+    debug::<qld::CancelToken>();
+    debug::<qld::Diagnostic>();
+    debug::<qld::Endianness>();
+    debug::<qld::Error>();
+    debug::<qld::InputAttrs>();
+    debug::<qld::InputKind>();
+    debug::<qld::InputSpec>();
+    debug::<qld::LinkOptions>();
+    debug::<qld::MemoryFiles>();
+    debug::<qld::OperatingSystem>();
+    debug::<qld::OutputBuffer>();
+    debug::<qld::OutputKind>();
+    debug::<qld::ParseOutcome>();
+    debug::<qld::Parsed>();
+    debug::<qld::PointerWidth>();
+    debug::<qld::ScriptError>();
+    debug::<qld::Severity>();
+    debug::<qld::Target>();
+    debug::<qld::TextOutput>();
+    debug::<qld::args::Aarch64Features>();
+    debug::<qld::args::Arch>();
+    debug::<qld::args::AutoImageBase>();
+    debug::<qld::args::BuildId>();
+    debug::<qld::args::CallGraphSort>();
+    debug::<qld::args::ColorChoice>();
+    debug::<qld::args::DarwinArgs>();
+    debug::<qld::args::DarwinLto>();
+    debug::<qld::args::DebugCompression>();
+    debug::<qld::args::DiscardMode>();
+    debug::<qld::args::DynamicFlags>();
+    debug::<qld::args::ExecStack>();
+    debug::<qld::args::Flavor>();
+    debug::<qld::args::FsReader>();
+    debug::<qld::args::HashStyle>();
+    debug::<qld::args::IcfMode>();
+    debug::<qld::args::InputFormat>();
+    debug::<qld::args::LoadMode>();
+    debug::<qld::args::MachOutputType>();
+    debug::<qld::args::MagicMode>();
+    debug::<qld::args::NoFiles>();
+    debug::<qld::args::OrphanHandling>();
+    debug::<qld::args::OutputBacking>();
+    debug::<qld::args::OutputFormat>();
+    debug::<qld::args::PackedVersion>();
+    debug::<qld::args::PeArgs>();
+    debug::<qld::args::PeExplicit>();
+    debug::<qld::args::PlatformVersion>();
+    debug::<qld::args::PrintRequest>();
+    debug::<qld::args::ReportLevel>();
+    debug::<qld::args::SeparateCode>();
+    debug::<qld::args::SortSection>();
+    debug::<qld::args::StripMode>();
+    debug::<qld::args::SymbolicMode>();
+    debug::<qld::args::UndefinedTreatment>();
+    debug::<qld::args::UnresolvedSymbols>();
+    debug::<qld::args::UuidMode>();
+    debug::<qld::args::Visibility>();
+    debug::<qld::args::X86Features>();
+    debug::<qld::diag::Collect>();
+    debug::<qld::diag::Location>();
+    debug::<qld::diag::Relation>();
+    debug::<qld::diag::SourceLocation>();
+    debug::<qld::diag::Stderr>();
+    // Default.
+    default::<qld::CancelToken>();
+    default::<qld::InputAttrs>();
+    default::<qld::LinkOptions>();
+    default::<qld::MemoryFiles>();
+    default::<qld::OutputBuffer>();
+    default::<qld::OutputKind>();
+    default::<qld::Parsed>();
+    default::<qld::args::Aarch64Features>();
+    default::<qld::args::AutoImageBase>();
+    default::<qld::args::BuildId>();
+    default::<qld::args::CallGraphSort>();
+    default::<qld::args::ColorChoice>();
+    default::<qld::args::DarwinArgs>();
+    default::<qld::args::DarwinLto>();
+    default::<qld::args::DebugCompression>();
+    default::<qld::args::DiscardMode>();
+    default::<qld::args::DynamicFlags>();
+    default::<qld::args::ExecStack>();
+    default::<qld::args::Flavor>();
+    default::<qld::args::FsReader>();
+    default::<qld::args::HashStyle>();
+    default::<qld::args::IcfMode>();
+    default::<qld::args::InputFormat>();
+    default::<qld::args::LoadMode>();
+    default::<qld::args::MachOutputType>();
+    default::<qld::args::MagicMode>();
+    default::<qld::args::NoFiles>();
+    default::<qld::args::OrphanHandling>();
+    default::<qld::args::PackedVersion>();
+    default::<qld::args::PeArgs>();
+    default::<qld::args::PeExplicit>();
+    default::<qld::args::ReportLevel>();
+    default::<qld::args::SortSection>();
+    default::<qld::args::StripMode>();
+    default::<qld::args::SymbolicMode>();
+    default::<qld::args::UndefinedTreatment>();
+    default::<qld::args::UuidMode>();
+    default::<qld::args::Visibility>();
+    default::<qld::args::X86Features>();
+    default::<qld::diag::Collect>();
+    default::<qld::diag::Location>();
+    default::<qld::diag::Relation>();
+    // Eq.
+    eq::<qld::Architecture>();
+    eq::<qld::BinaryFormat>();
+    eq::<qld::CancelToken>();
+    eq::<qld::Diagnostic>();
+    eq::<qld::Endianness>();
+    eq::<qld::InputAttrs>();
+    eq::<qld::InputKind>();
+    eq::<qld::InputSpec>();
+    eq::<qld::OperatingSystem>();
+    eq::<qld::OutputBuffer>();
+    eq::<qld::OutputKind>();
+    eq::<qld::PointerWidth>();
+    eq::<qld::ScriptError>();
+    eq::<qld::Severity>();
+    eq::<qld::Target>();
+    eq::<qld::args::Aarch64Features>();
+    eq::<qld::args::Arch>();
+    eq::<qld::args::AutoImageBase>();
+    eq::<qld::args::BuildId>();
+    eq::<qld::args::CallGraphSort>();
+    eq::<qld::args::ColorChoice>();
+    eq::<qld::args::DarwinArgs>();
+    eq::<qld::args::DarwinLto>();
+    eq::<qld::args::DebugCompression>();
+    eq::<qld::args::DiscardMode>();
+    eq::<qld::args::DynamicFlags>();
+    eq::<qld::args::ExecStack>();
+    eq::<qld::args::Flavor>();
+    eq::<qld::args::HashStyle>();
+    eq::<qld::args::IcfMode>();
+    eq::<qld::args::InputFormat>();
+    eq::<qld::args::LoadMode>();
+    eq::<qld::args::MachOutputType>();
+    eq::<qld::args::MagicMode>();
+    eq::<qld::args::OrphanHandling>();
+    eq::<qld::args::OutputBacking>();
+    eq::<qld::args::OutputFormat>();
+    eq::<qld::args::PackedVersion>();
+    eq::<qld::args::PeArgs>();
+    eq::<qld::args::PeExplicit>();
+    eq::<qld::args::PlatformVersion>();
+    eq::<qld::args::ReportLevel>();
+    eq::<qld::args::SeparateCode>();
+    eq::<qld::args::SortSection>();
+    eq::<qld::args::StripMode>();
+    eq::<qld::args::SymbolicMode>();
+    eq::<qld::args::UndefinedTreatment>();
+    eq::<qld::args::UnresolvedSymbols>();
+    eq::<qld::args::UuidMode>();
+    eq::<qld::args::Visibility>();
+    eq::<qld::args::X86Features>();
+    eq::<qld::diag::Location>();
+    eq::<qld::diag::Relation>();
+    eq::<qld::diag::SourceLocation>();
+    // Ord.
+    ord::<qld::Severity>();
+    ord::<qld::args::Arch>();
+    ord::<qld::args::PackedVersion>();
+    ord::<qld::args::StripMode>();
+    // Hash.
+    hash::<qld::Architecture>();
+    hash::<qld::BinaryFormat>();
+    hash::<qld::Endianness>();
+    hash::<qld::InputAttrs>();
+    hash::<qld::InputKind>();
+    hash::<qld::OperatingSystem>();
+    hash::<qld::PointerWidth>();
+    hash::<qld::Severity>();
+    hash::<qld::Target>();
+    hash::<qld::args::Arch>();
+    hash::<qld::args::InputFormat>();
+    hash::<qld::args::LoadMode>();
+    hash::<qld::args::PackedVersion>();
+    hash::<qld::diag::Relation>();
+    // Display.
+    display::<qld::Error>();
+    display::<qld::ScriptError>();
+    display::<qld::Severity>();
+    display::<qld::Target>();
+    display::<qld::args::Arch>();
+    display::<qld::args::PackedVersion>();
+    display::<qld::diag::Location>();
+    // Error.
     error::<qld::Error>();
     error::<qld::ScriptError>();
-}
+};
 
 /// `Diagnostic`, `Location`, `SourceLocation` and `Target` are
 /// `#[non_exhaustive]`: everything a struct literal could say, the

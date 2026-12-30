@@ -253,7 +253,7 @@ pub fn collect<'a>(
             }
             kind => pending.push(Pending {
                 source: search.resolve(spec)?,
-                attrs: spec.attrs,
+                attrs: spec.attrs.clone(),
                 searched: SearchedLibrary::of(kind, spec.attrs.static_only),
             }),
         }
@@ -285,7 +285,7 @@ pub fn collect<'a>(
         ordinal: 0,
     };
     for (entry, id) in pending.iter().zip(loaded) {
-        walker.add_found(id?, entry.attrs, entry.searched.as_ref())?;
+        walker.add_found(id?, entry.attrs.clone(), entry.searched.as_ref())?;
     }
     walker.add_generated_imports()?;
     Ok(Inputs {
