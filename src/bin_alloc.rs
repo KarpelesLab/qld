@@ -24,33 +24,29 @@
 //!
 //! - **Arena.** One large reservation of address space (64 GiB on 64-bit
 //!   targets, smaller ones if that is refused), committed 64 MiB at a time
-//!   as it is used: a few dozen system calls for a whole link. Blocks are
-//!   carved from it in order and never returned to it. When it is full,
-//!   another reservation is made; the ranges of all of them are kept in a
-//!   fixed table, which is how [`Allocator`] tells its blocks from the
+//!   as it is used: a few dozen system calls for a whole link. When it is
+//!   full, another reservation is made; the ranges of all of them are kept
+//!   in a fixed table, which is how [`Allocator`] tells its blocks from the
 //!   system allocator's.
-//! - **Small blocks** (up to 256 KiB) are sorted into 52 size classes:
-//!   multiples of 16 bytes up to 128, then four classes per power of two.
+//! - **Large blocks** (above 256 KiB) are whole pages of the arena. Freed,
+//!   they become free ranges, kept by address and merged with their
+//!   neighbours, that later blocks are cut from by best fit before fresh
+//!   memory is used. A large block shrinks where it is, and grows where it
+//!   is into a free range right after it, or into fresh memory if it is the
+//!   last block carved, so a growing vector is rarely copied.
+//! - **Small blocks** (up to 256 KiB) are sorted into 96 size classes:
+//!   multiples of 16 bytes up to 128, then eight classes per power of two.
 //!   Each of 64 shards has a free list per class and a 2 MiB piece of the
-//!   arena to carve new blocks from. A thread uses the shard its stack
-//!   address hashes to (no thread-local storage, which could allocate on
-//!   some targets), or the next free one if that is busy, so threads
-//!   rarely meet on a lock. A block of a class is aligned to the largest
-//!   power of two dividing the class size (at most 4 KiB): a request with a
-//!   larger alignment takes a larger class.
-//! - **Large blocks** come from the arena directly, page aligned, their
-//!   length rounded up to the same four classes per power of two (the
-//!   untouched tail of a block costs address space only). Freed, they go
-//!   to a free list per class. Beyond 512 MiB of free large blocks, the
-//!   pages of a freed block but its first are decommitted, and committed
-//!   again when the block is reused, so that memory freed early can serve
-//!   later allocations of other sizes and peak memory does not grow
-//!   without bound.
-//! - A block that grows (`realloc`) stays where it is if its class still
-//!   holds it, or if it is the last block carved from the arena.
+//!   arena (taken as a large block) to cut new blocks from. A thread uses
+//!   the shard its stack address hashes to (no thread-local storage, which
+//!   could allocate on some targets), or the next free one if that is
+//!   busy, so threads rarely meet on a lock. A block of a class is aligned
+//!   to the largest power of two dividing the class size (at most 4 KiB): a
+//!   request with a larger alignment takes a larger class. A small block
+//!   that grows within its class stays where it is.
 //!
-//! Every class is computed from the `Layout` alone, so a block needs no
-//! header. Nothing here depends on addresses in a way the link could
+//! A block's class or length is computed from its `Layout` alone, so a
+//! block needs no header. Nothing here depends on addresses in a way the link could
 //! observe: the output does not change with the allocator.
 //!
 //! When the system refuses memory (no reservation can be made, the table
@@ -160,10 +156,10 @@ mod pool {
     use oscall::mem::{self, Protection};
 
     /// Size classes up to 256 KiB, served from the shards.
-    const SMALL_CLASSES: usize = 52;
-    /// All the classes a `Layout` can need: four per power of two up to
+    const SMALL_CLASSES: usize = 96;
+    /// All the classes a `Layout` can need: eight per power of two up to
     /// `2^(BITS - 1)`.
-    const CLASSES: usize = 8 + 4 * (usize::BITS as usize - 8);
+    const CLASSES: usize = 8 + 8 * (usize::BITS as usize - 8);
     /// The largest alignment a small block is carved at.
     const SMALL_ALIGN_MAX: usize = 4096;
     /// What a shard takes from the arena at a time.
@@ -188,7 +184,7 @@ mod pool {
     const MAX_RESERVATIONS: usize = 64;
 
     /// The size class of a block of `size` bytes: `(size - 1) / 16` up to
-    /// 128 bytes, then four classes per power of two. Never more than
+    /// 128 bytes, then eight classes per power of two. Never more than
     /// `CLASSES - 1` for a size up to `2^(BITS - 1)`.
     pub(super) fn class_of(size: usize) -> usize {
         let size = size.max(1);
@@ -198,9 +194,9 @@ mod pool {
         // `size - 1 >= 128`, so `k >= 7`, and `size` is in `(2^k, 2^(k+1)]`.
         let k = (usize::BITS - 1 - (size - 1).leading_zeros()) as usize;
         let base = 1usize << k;
-        let step = base >> 2;
+        let step = base >> 3;
         let index = (size - base).div_ceil(step);
-        8 + (k - 7) * 4 + index - 1
+        8 + (k - 7) * 8 + index - 1
     }
 
     /// The size of the blocks of a class, or `None` past the last class.
@@ -211,9 +207,9 @@ mod pool {
         if class >= CLASSES {
             return None;
         }
-        let k = 7 + (class - 8) / 4;
-        let index = (class - 8) % 4 + 1;
-        (1usize << k).checked_add(index << (k - 2))
+        let k = 7 + (class - 8) / 8;
+        let index = (class - 8) % 8 + 1;
+        (1usize << k).checked_add(index << (k - 3))
     }
 
     /// The alignment of the blocks of a small class.
@@ -837,14 +833,14 @@ mod tests {
     #[test]
     fn classes() {
         let mut previous = 0;
-        for class in 0..60 {
+        for class in 0..120 {
             let size = pool::class_size(class).unwrap();
             assert!(size > previous);
             assert_eq!(pool::class_of(size), class, "size {size}");
             assert_eq!(pool::class_of(previous + 1), class, "size {}", previous + 1);
             previous = size;
         }
-        assert_eq!(pool::class_size(51), Some(256 << 10));
+        assert_eq!(pool::class_size(95), Some(256 << 10));
         let last = pool::class_of(isize::MAX as usize);
         assert!(pool::class_size(last).is_some());
         assert!(pool::class_size(last + 1).is_none());

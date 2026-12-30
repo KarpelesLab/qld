@@ -741,9 +741,8 @@ still compared byte for byte.
   `.ARM.exidx`, BE8). `-l` should skip libraries for another machine, as GNU
   ld does. Big-endian output has not been exercised end to end yet. The
   second pipeline copy grows the release binary.
-- **W28 (resolution):** `mallopt(M_TOP_PAD)` at startup is worth ~3 ms on
-  clang but needs an `unsafe extern` call and a frozen-file change; slimmer
-  `ObjectInput`/`InputSection`; COMDAT slots keyed by symbol ID.
+- **W28 (resolution):** slimmer `ObjectInput`/`InputSection`; COMDAT slots
+  keyed by symbol ID.
 - **W29 (debug indexes):** `.debug_names` built from DIEs for objects with no
   index. (Section ordering with `-r` is settled: ignored, as lld does.)
 - **W38 (scripts):** a built-in `-r`

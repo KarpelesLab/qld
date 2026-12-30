@@ -308,6 +308,7 @@ qld/
 ├── src/
 │   ├── lib.rs              # public API, module tree, `link()`
 │   ├── main.rs             # the `qld` binary: a thin wrapper over the library
+│   ├── bin_alloc.rs        # the binary's global allocator (not the library's)
 │   ├── error.rs            # fatal errors
 │   ├── diag.rs             # diagnostics and sinks
 │   ├── ids.rs              # FileId / SectionId / SymbolId
@@ -400,6 +401,35 @@ ELF driver runs once the output is renamed into place, the map is written
 and LTO cleanup has run, before it frees its data and unmaps the inputs;
 `qld::link` runs the hook on success if the driver did not. The library
 never forks.
+
+### The binary's allocator
+
+The `qld` binary sets its own global allocator (`src/bin_alloc.rs`, a
+module of the binary only: the library allocates with whatever allocator
+its caller's process has). It takes memory from the system through
+`oscall` in large steps and never gives it back before exit, which is
+what a linker's burst of allocations from every thread wants and what
+glibc's defaults are not made for (each thread's arena growing 128 KiB at
+a time, one `mprotect` per step, and freed memory returned to the
+kernel):
+
+- one reservation of address space (64 GiB on 64-bit targets, smaller if
+  refused), committed 64 MiB at a time; more reservations when it is
+  full, kept in a fixed table so that a pointer's owner is known by its
+  address;
+- blocks above 256 KiB are whole pages of it; freed, they become free
+  ranges merged with their neighbours and reused by best fit, and a
+  growing block extends into the free range after it where it can;
+- smaller blocks come from 96 size classes in 64 sharded free lists, a
+  thread picking its shard by a hash of its stack address (no
+  thread-local storage, which may allocate on some targets).
+
+Blocks need no header: class and length come from the `Layout`. When the
+system refuses memory, or on a target `oscall` cannot reserve memory on,
+the request goes to `std::alloc::System`, and blocks go back to whichever
+allocator made them. `QLD_SYSTEM_ALLOC=1` sends every allocation made
+after `main` starts to `System`, for debugging and comparison. Output
+does not depend on the allocator (allocation addresses never reach it).
 
 ## Concurrency toolkit
 
