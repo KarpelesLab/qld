@@ -10,6 +10,11 @@ be done without a new breaking change; see
 
 **Update (breaking pass):** the open decisions that were breaking changes
 are made; see [What the breaking pass changed](#what-the-breaking-pass-changed).
+
+**Update (semver pass):** every promise a later release could not
+withdraw (auto traits, derives, exhaustiveness, trait bounds, public
+dependencies) is decided; see
+[What the semver pass changed](#what-the-semver-pass-changed).
 What remains is listed in [Open decisions](#open-decisions). The tables
 below are the original review and are not updated row by row.
 
@@ -459,6 +464,76 @@ breaking (`feat(...)!`, with a `BREAKING CHANGE:` footer).
    `macho::link`, `macho::link_to_bytes` and `hunk::link`. The tests call
    `qld::link` and `qld::link_to_memory` instead.
 
+## What the semver pass changed
+
+The aim: a 0.2.x or 0.3 release can add what it needs without a semver
+break. Listed with `cargo public-api --simplified` (with all features and
+with none, which give the same list: the `plugin` feature adds no
+documented item) and checked against the source for the re-exports of
+hidden-module items, which that tool does not expand.
+
+1. **Crate-private where nothing outside needs it:** `arch` (no user
+   outside the crate; its dead encodings are gone), `args::table` and
+   `args::emulation` (the table walk of `tests/args.rs` is the unit test
+   `src/args/table/coverage.rs`; `tests/args_print.rs` takes the emulation
+   list from `--verbose`), `args::response::{Quoting, tokenize, expand,
+   quoting_from_args}`, `args::darwin::{DarwinOption, DarwinArg,
+   DARWIN_OPTIONS, find_option, darwin_usage, parse}`,
+   `args::print::sysroot_text` and `args::options::sysroot_relative`.
+2. **What stays public but is not API** (all `#[doc(hidden)]`, named in
+   the Stability section of the crate docs as exempt from semver):
+   - the backend and pass modules (`elf`, `coff`, `macho`, `hunk`,
+     `input`, `output`, `symbols`, `passes`, `script`, `debug`, `hints`,
+     `demangle`, `ids`, `plugin`), which the reader, layout and
+     resolution tests reach into by design. Moving them under a
+     `__private` path would rename every module path in those tests and
+     in every workstream's code for no gain over the documented
+     exemption. `coff::link_with` and `coff::PeOptions` are among them:
+     carrying the import-library buffers and SafeSEH in `PeArgs` would be
+     new, additive API, not a visibility change.
+   - `OutputCompleteHook` and `LinkOptions::{fork, exit_on_plugin_fatal,
+     on_output_complete, output_complete}`, which `src/main.rs` (another
+     crate) uses for `--fork`.
+   - The five items defined in hidden modules and re-exported as API
+     (`InputProvider`, `MemoryFiles`, `ScriptError`, `args::Arch`,
+     `args::PackedVersion`) carry a comment saying so where they are
+     defined.
+3. **Exhaustiveness.** `Severity` and `PointerWidth` are
+   `#[non_exhaustive]`: neither set is closed by nature (a remark level;
+   16-bit pointers, 128-bit capabilities). `Endianness` stays exhaustive.
+   Exhaustive structs: `PlatformVersion`, `Arch` and `PackedVersion`
+   mirror a fixed encoding with public fields; `FsReader` and `NoFiles`
+   hold no state and are passed as `&NoFiles`. `Error`'s tuple variants
+   carry a message only; more detail comes as a new variant. The other
+   structs with private fields (`Collect`, `Stderr`, `OutputBuffer`,
+   `CancelToken`, `TextOutput`, `PrintRequest`, `MemoryFiles`) cannot be
+   built with a literal anyway.
+4. **`Copy`.** `InputAttrs` and `InputFormat` lost it: `-b` may come to
+   keep a BFD name as text, as `OutputFormat::Bfd` does. It stays, as a
+   commitment, on `Target` and its parts, `Severity`, `Relation`, the
+   option enums whose variants carry no data, the flag structs
+   (`DynamicFlags`, `X86Features`, `Aarch64Features`, `PeExplicit`),
+   `PlatformVersion`, `Arch`, `PackedVersion`, `FsReader` and `NoFiles`.
+5. **Traits.** All three public traits are implemented by callers, so
+   none is sealed; each new method gets a default body.
+   `DiagnosticSink` and `InputProvider` already required `Send + Sync`;
+   `FileReader` now does too (and its closure blanket impl requires it),
+   because the bound cannot be added later and nothing in qld or its
+   tests needed a reader that is not `Sync`. Stored callbacks
+   (`TextOutput`, `OutputCompleteHook`) were already `Send + Sync`.
+6. **Public dependencies.** No foreign type appears in a public
+   signature or impl apart from `std`. `rayon` is public by behavior (a
+   link joins the caller's pool only if it comes from the same rayon), so
+   it is re-exported as `qld::rayon`; `oscall`, `hashbrown` and `foldhash`
+   are private.
+7. **`const fn`.** `Target::new`, `Target::is_64bit`, `Relation::label`
+   and `Arch::new` stay `const`: each builds or reads plain fields.
+8. **Guard.** `tests/api.rs` asserts at compile time, for each of the 65
+   public types, `Send + Sync + Unpin` and every standard trait it
+   implements today; the crate docs' Stability section says what may
+   grow, what is promised, what is exempt and which dependencies are
+   public.
+
 ## Open decisions
 
 - **Printing left in the library:** `src/plugin/host.rs` prints a plugin
@@ -466,23 +541,10 @@ breaking (`feat(...)!`, with a `BREAKING CHANGE:` footer).
   send it to, and `-v` on a Mach-O link (`print_version` in
   `src/macho/link.rs`) writes the search directories to standard error
   itself, as ld64 does, rather than to a `TextOutput`.
-- **Kept exhaustive on purpose:** `Severity`, `Endianness`, `PointerWidth`
-  (the review's decision), `PlatformVersion` (it mirrors the three
-  operands of `-platform_version`). `FileReader` has no `Send + Sync`
-  bound, which cannot be added later; the parsers do not need one.
-- **Still public only for the tests** (all `#[doc(hidden)]`, outside
-  semver):
-  - `coff::link_with` and `coff::PeOptions`: the COFF tests set PE options
-    `LinkOptions` does not carry (the import library and `.def` buffers,
-    SafeSEH, the import library's DLL name). Folding them into `PeArgs`
-    is new public API, not a visibility change.
-  - `args::table` (`tests/args.rs` walks every option and `-z` keyword
-    in every spelling) and `args::emulation`.
-  - The backend and pass modules (`elf`, `coff`, `macho`, `hunk`,
-    `input`, `output`, `symbols`, `passes`, `script`, `debug`, `hints`,
-    `demangle`, `arch`, `ids`, `plugin`): the readers, layout and
-    resolution tests reach into them by design. Moving those tests into
-    unit tests is a rewrite of thousands of lines.
+- **ld64 `-help`:** `ParseOutcome::Help` does not say which flavor asked,
+  so the binary prints the GNU `usage()` for `ld64.qld -help`, and the
+  crate-private `darwin_usage` text is never printed. A flavor-aware
+  `usage` (a new function, or a field on a new variant) is additive.
 
 ## Semver policy to adopt at 1.0
 

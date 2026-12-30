@@ -189,6 +189,9 @@ pub struct DysymtabCommand {
     pub nlocrel: u32,
 }
 
+// Public API, although this module is hidden: re-exported as `qld::args::PackedVersion`,
+// so changes here follow semantic versioning (the Stability section of
+// src/lib.rs).
 /// A version packed as `xxxx.yy.zz` (16, 8 and 8 bits), as in dylib
 /// versions and `LC_BUILD_VERSION`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]

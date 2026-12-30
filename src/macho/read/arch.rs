@@ -12,6 +12,9 @@ use super::consts::{
 };
 use crate::target::Architecture;
 
+// Public API, although this module is hidden: re-exported as `qld::args::Arch`,
+// so changes here follow semantic versioning (the Stability section of
+// src/lib.rs).
 /// A Mach-O architecture: `cputype` plus `cpusubtype` without its
 /// capability bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

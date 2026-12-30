@@ -8,11 +8,16 @@ doctests.
 
 **Status:**
 - **Documented surface:** the crate root, `args`, `diag`, `error` and
-  `target`. Every other module is `#[doc(hidden)]`: it is public for qld's own
-  tests and tools, and is not covered by semantic versioning. So are the
-  parts of `args` only the `qld` binary and the tests use (`args::table`,
-  `args::emulation`, the ld64 option table, the response-file tokenizer,
-  `LinkOptions::fork` and the output-complete hook).
+  `target`. Every other module (`elf`, `coff`, `macho`, `hunk`, `input`,
+  `output`, `symbols`, `passes`, `script`, `debug`, `demangle`, `hints`,
+  `ids`, `plugin`) is `#[doc(hidden)]`: it is public for qld's own tests,
+  and is not covered by semantic versioning. So are the items of `args`
+  only the `qld` binary uses for `--fork` (`OutputCompleteHook`,
+  `LinkOptions::{fork, exit_on_plugin_fatal, on_output_complete}`,
+  `LinkOptions::output_complete`). What nothing outside the crate needs is
+  crate-private: `arch`, `args::table`, `args::emulation`, the ld64
+  option table and the response-file tokenizer. The crate docs' Stability
+  section is the policy; it is summarized below.
 - **One way to build options:** `LinkOptions::default()` is
   `LinkOptions::new()`.
 - **Room to grow:** every struct and enum that will gain fields or variants
@@ -24,8 +29,22 @@ doctests.
   `Diagnostic::error`, `Location::file`, `Target::new`,
   `Error::reported`, `ScriptError::new`, …) and field assignment or
   builder methods, never with a struct literal, and a `match` on such an
-  enum or variant has a wildcard arm or `..`. `Severity`, `Endianness`
-  and `PointerWidth` are closed sets.
+  enum or variant has a wildcard arm or `..`. Every public enum is
+  `#[non_exhaustive]` except `Endianness`, a closed set; the structs
+  that stay exhaustive mirror a fixed encoding (`PlatformVersion`, `Arch`,
+  `PackedVersion`) or hold no state (`FsReader`, `NoFiles`). `Error`'s
+  tuple variants carry only a message and keep that shape.
+- **Auto traits and derives are promises:** every public type is `Send`,
+  `Sync` and `Unpin`; the traits callers implement (`DiagnosticSink`,
+  `InputProvider`, `FileReader`) require `Send + Sync`, and a method added
+  to one later has a default body. `Copy` stays on the plain values
+  (`Target` and its parts, `Severity`, `Relation`, the data-free option
+  enums, the flag structs, `PlatformVersion`, `Arch`, `PackedVersion`);
+  `InputAttrs` and `InputFormat` are not `Copy`, so that they can hold
+  text later. `UnwindSafe` is not promised.
+- **Public dependencies:** only `std` and `rayon` (a link joins the rayon
+  pool it is called in; re-exported as `qld::rayon`). `oscall`,
+  `hashbrown` and `foldhash` appear nowhere in the API.
 - **No hidden types in the option model:** the Mach-O `Arch` and
   `PackedVersion` that `DarwinArgs` holds are re-exported from `args`.
 - **Parse results beside the options:** `ParseOutcome::Link` carries a
@@ -66,8 +85,10 @@ doctests.
 - **Review:** [tests/projects/api-review.md](../tests/projects/api-review.md)
   lists every public item, the semver policy, and the decisions still open
   before 1.0.
-- **Pinned by tests:** `tests/api.rs` checks that the public types stay
-  `Send + Sync`, `Clone` and `Debug`, and exercises every constructor.
+- **Pinned by tests:** `tests/api.rs` asserts at compile time that every
+  public type stays `Send + Sync + Unpin` and keeps each standard trait it
+  implements (`Clone`, `Copy`, `Debug`, `Default`, `Eq`, `Ord`, `Hash`,
+  `Display`, `Error`), and exercises every constructor.
 
 ## Requirements
 

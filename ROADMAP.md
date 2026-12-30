@@ -92,8 +92,8 @@ for every benchmark.
 
 - What [api-review.md](tests/projects/api-review.md) still lists under
   "Open decisions": the plugin message printed after its session is gone,
-  `-v` on a Mach-O link printing the search paths itself, and the hidden
-  items still public for the tests.
+  `-v` on a Mach-O link printing the search paths itself, and ld64
+  `-help` printing the GNU usage.
 - **Exit criteria:** every milestone's exit criteria still pass, and the API
   has had no breaking changes for one release cycle.
 

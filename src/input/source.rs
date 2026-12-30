@@ -32,6 +32,9 @@ use std::sync::Arc;
 use super::search::{FileSystem, RealFileSystem};
 use super::table::FileTable;
 
+// Public API, although this module is hidden: re-exported as `qld::InputProvider`,
+// so changes here follow semantic versioning (the Stability section of
+// src/lib.rs).
 /// Answers for paths before the file system does, set in
 /// [`LinkOptions::input_provider`](crate::args::LinkOptions::input_provider).
 ///
@@ -88,6 +91,9 @@ pub trait InputProvider: Send + Sync + fmt::Debug {
     }
 }
 
+// Public API, although this module is hidden: re-exported as `qld::MemoryFiles`,
+// so changes here follow semantic versioning (the Stability section of
+// src/lib.rs).
 /// An [`InputProvider`] holding files in memory, keyed by path.
 ///
 /// # Example

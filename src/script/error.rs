@@ -3,6 +3,9 @@
 use std::fmt;
 use std::path::PathBuf;
 
+// Public API, although this module is hidden: re-exported as `qld::ScriptError`,
+// so changes here follow semantic versioning (the Stability section of
+// src/lib.rs).
 /// A fatal problem in a linker script, with the position it was found at.
 ///
 /// Line and column numbers are 1-based; the column counts bytes. The offset is
