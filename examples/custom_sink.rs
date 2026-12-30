@@ -101,7 +101,7 @@ fn main() {
     print!("{}", sink.render());
     match result {
         Ok(()) => println!("linked"),
-        Err(qld::Error::Reported { errors }) => {
+        Err(qld::Error::Reported { errors, .. }) => {
             println!("the link failed with {errors} error(s) reported above");
         }
         Err(error) => println!("the link failed: {error}"),

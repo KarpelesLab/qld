@@ -814,7 +814,7 @@ mod linux {
                 .load_plugin(&plugin, &strings(&["fatal-onload"]), &diagnostics)
                 .unwrap_err();
             assert!(
-                matches!(error, qld::Error::Reported { errors: 1 }),
+                matches!(error, qld::Error::Reported { errors: 1, .. }),
                 "{error}"
             );
             let fatal = diagnostics

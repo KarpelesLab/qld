@@ -16,8 +16,14 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// A fatal linker error.
 ///
 /// The enum is `#[non_exhaustive]`: a `match` on it needs a wildcard arm,
-/// because later versions add variants. The [`Display`](fmt::Display) text
-/// is what the `qld` binary prints after `qld: error: `.
+/// because later versions add variants. Its struct variants
+/// ([`Malformed`](Self::Malformed), [`Io`](Self::Io),
+/// [`Reported`](Self::Reported)) are `#[non_exhaustive]` too, so that
+/// fields can be added: match them with `..`, and build them with
+/// [`Error::malformed`], [`Error::malformed_member`], [`Error::io`],
+/// `From<std::io::Error>` and [`Error::reported`]. The
+/// [`Display`](fmt::Display) text is what the `qld` binary prints after
+/// `qld: error: `.
 ///
 /// ```no_run
 /// use qld::diag::Collect;
@@ -27,11 +33,11 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// match qld::link(&options, &diagnostics) {
 ///     Ok(()) => {}
 ///     // The errors are in the sink; this only says how many there were.
-///     Err(qld::Error::Reported { errors }) => {
+///     Err(qld::Error::Reported { errors, .. }) => {
 ///         eprintln!("link failed with {errors} error(s)");
 ///     }
 ///     Err(qld::Error::Cancelled) => eprintln!("cancelled"),
-///     Err(qld::Error::Io { path: Some(path), source }) => {
+///     Err(qld::Error::Io { path: Some(path), source, .. }) => {
 ///         eprintln!("{}: {source}", path.display());
 ///     }
 ///     Err(error) => eprintln!("qld: error: {error}"),
@@ -41,6 +47,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug)]
 pub enum Error {
     /// An input file could not be parsed.
+    #[non_exhaustive]
     Malformed {
         /// The file the problem was found in.
         file: PathBuf,
@@ -55,6 +62,7 @@ pub enum Error {
     /// `file:line:column: message`, the form GNU tools use.
     Script(Box<crate::script::ScriptError>),
     /// An I/O operation failed.
+    #[non_exhaustive]
     Io {
         /// The path being operated on, if any.
         path: Option<PathBuf>,
@@ -76,6 +84,7 @@ pub enum Error {
     Internal(String),
     /// The link failed because of errors already reported to the diagnostic
     /// sink (for example undefined symbols).
+    #[non_exhaustive]
     Reported {
         /// How many errors were reported.
         errors: usize,
@@ -121,6 +130,45 @@ impl Error {
             offset,
             what: what.into(),
         }
+    }
+
+    /// Creates an [`Error::Malformed`] for a member of an archive.
+    ///
+    /// ```
+    /// let error = qld::Error::malformed_member("libx.a", "a.o", 0x40, "symbol table");
+    /// assert_eq!(
+    ///     error.to_string(),
+    ///     "libx.a(a.o): malformed symbol table at offset 0x40",
+    /// );
+    /// ```
+    #[must_use]
+    pub fn malformed_member(
+        path: impl Into<PathBuf>,
+        member: impl Into<String>,
+        offset: u64,
+        what: impl Into<String>,
+    ) -> Self {
+        Self::Malformed {
+            file: path.into(),
+            member: Some(member.into()),
+            offset,
+            what: what.into(),
+        }
+    }
+
+    /// Creates an [`Error::Reported`]: the link failed because of `errors`
+    /// errors already reported to the diagnostic sink. A
+    /// [`DiagnosticSink`](crate::DiagnosticSink) wrapper or a caller that
+    /// reports parse warnings as errors returns it.
+    ///
+    /// ```
+    /// let error = qld::Error::reported(2);
+    /// assert!(matches!(error, qld::Error::Reported { errors: 2, .. }));
+    /// assert_eq!(error.to_string(), "2 errors");
+    /// ```
+    #[must_use]
+    pub fn reported(errors: usize) -> Self {
+        Self::Reported { errors }
     }
 }
 

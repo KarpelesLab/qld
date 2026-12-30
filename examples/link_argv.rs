@@ -69,9 +69,7 @@ fn link(args: &[std::ffi::OsString], diagnostics: &dyn DiagnosticSink) -> qld::R
         }
     }
     if options.fatal_warnings && !warnings.is_empty() {
-        return Err(qld::Error::Reported {
-            errors: warnings.len(),
-        });
+        return Err(qld::Error::reported(warnings.len()));
     }
     qld::link(options, diagnostics)
 }

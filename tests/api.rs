@@ -287,7 +287,7 @@ fn a_custom_sink_receives_the_errors() {
     let sink = Counting::default();
     let error = qld::link(&options, &sink).unwrap_err();
     assert!(
-        matches!(error, qld::Error::Reported { errors: 1 }),
+        matches!(error, qld::Error::Reported { errors: 1, .. }),
         "{error}"
     );
     assert_eq!(sink.error_count(), 1);
@@ -588,7 +588,7 @@ fn a_sink_needs_only_emit() {
     // The link counts its own errors; it does not ask the sink.
     let error = qld::link(&options, &sink).unwrap_err();
     assert!(
-        matches!(error, qld::Error::Reported { errors: 1 }),
+        matches!(error, qld::Error::Reported { errors: 1, .. }),
         "{error}"
     );
     assert_eq!(sink.error_count(), 0);
