@@ -2195,6 +2195,19 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 put(out, size.wrapping_add_signed(a))
             }
             Kind::Addend => put(out, rel.addend as u64),
+            Kind::PltSlotRel | Kind::PltSlot => {
+                super::values::plt_slot_address(addresses.synth, addresses.layout, owner)
+                    .ok_or(ApplyError::BadInstruction)
+                    .and_then(|slot| {
+                        let base = if class.kind == Kind::PltSlot {
+                            place
+                        } else {
+                            addresses.got_base()
+                        };
+                        put(out, slot.wrapping_add_signed(a).wrapping_sub(base))
+                    })
+            }
+            Kind::PltNop => arch.nop_inline_plt(out, at, rel.r_type),
             // An undefined (weak) TLS symbol has no thread pointer offset;
             // GNU ld and lld write the addend, as for an absolute value.
             Kind::TpOff if matches!(target.def, super::refs::Def::Undefined { .. }) => {

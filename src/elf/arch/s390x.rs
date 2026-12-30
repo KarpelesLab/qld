@@ -627,6 +627,7 @@ mod tests {
             tls_ld: tls,
             code: true,
             tls_symbol: false,
+            through_plt: false,
         }
     }
 

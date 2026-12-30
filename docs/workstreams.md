@@ -709,9 +709,8 @@ still compared byte for byte.
   and are the first thing to look at there. Dead `.opd` entries are zeroed,
   not removed.
 
-- **W52/W59 (PowerPC64 LE):** still open: inline PLT
-  (`PLTSEQ`/`PLTCALL`/`PLT16_*`, needs `powerpc64le-*-ld` as the oracle),
-  multi-TOC.
+- **W52/W59 (PowerPC64 LE):** inline PLT calls are in (`tests/ppc64.rs`,
+  the `ppc64le-inline-plt` fixture). Still open: multi-TOC.
 
 - **W44 (RV32):** 
   `tests/riscv32.rs` duplicates ~600 lines of the RV64 symbolizer.

@@ -214,6 +214,7 @@ fn classify_context_of(context: &Context, p: &Props) -> ClassifyContext {
         },
         code: false,
         tls_symbol: p.tls,
+        through_plt: p.preemptible || p.local_ifunc,
     }
 }
 
@@ -345,6 +346,13 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
                 decision.flags |= SymbolFlags::NEEDS_PLT;
             }
             decision.flags |= SymbolFlags::ADDRESS_TAKEN;
+        }
+        // An inline PLT call loads the word the PLT entry would jump
+        // through, so it needs the entry.
+        Kind::PltSlotRel | Kind::PltSlot => {
+            if p.preemptible {
+                decision.flags |= SymbolFlags::NEEDS_PLT;
+            }
         }
         Kind::Abs => {
             // An absolute value packed into an instruction is the low half

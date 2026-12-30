@@ -627,6 +627,7 @@ impl<F: crate::elf::read::ElfFormat> Pass<'_, '_, '_, F> {
                 tls_ld: TlsMode::Dynamic,
                 code: true,
                 tls_symbol: false,
+                through_plt: false,
             };
         };
         let flags = target

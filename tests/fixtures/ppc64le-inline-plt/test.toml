@@ -1,0 +1,22 @@
+# M4: inline PLT calls on PowerPC64 LE. GCC's -fno-plt and -mlongcall load
+# the PLT entry's word and call through ctr (R_PPC64_PLT16_*, PLTSEQ,
+# PLTCALL). The calls into the library stay so; the one to a function of the
+# executable becomes a bl.
+description = "PowerPC64 LE inline PLT calls (-fno-plt, -mlongcall)"
+compile = [
+  "cc -O2 -fPIC -fno-plt -c lib.c",
+  "cc -O2 -fPIE -fno-plt -mlongcall -fno-inline -c main.c",
+]
+driver = "cc"
+link = [
+  "-shared -o libinline.so lib.o",
+  "-pie -o out main.o -L. -linline -Wl,-rpath,$ORIGIN",
+]
+run = "./out"
+expect.stdout = """
+hello, inline plt
+total=83 local=84
+"""
+expect.readelf = ["PowerPC64", "R_PPC64_JMP_SLOT"]
+targets = ["powerpc64le-linux-gnu"]
+determinism = true

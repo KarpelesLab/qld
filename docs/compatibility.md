@@ -1099,6 +1099,10 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 - A `bl` to an undefined weak symbol becomes a `nop`, as in GNU ld (lld
   branches to itself).
 - Thunks never use Power10 instructions (no `--power10-stubs`).
+- Inline PLT calls (`-fno-plt`, `-mlongcall`) to a function of the output
+  always become a `bl`, through a range-extension thunk when it is far;
+  GNU ld keeps the indirect call when a `bl` may not reach. ELFv1 objects
+  with such relocations are rejected (GCC emits them for ELFv2).
 - In dynamic outputs, IFUNC `IRELATIVE` relocations go to `.rela.dyn`, as
   GNU ld does: glibc's loader does not apply them from `.rela.plt`.
 - `.toc` goes into the output `.got`, as GNU ld's `elf64lppc` script does

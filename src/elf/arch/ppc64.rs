@@ -36,6 +36,13 @@
 //! function gets its own PLT slot (no `.plt.got`), and a dynamic output's
 //! `IRELATIVE` relocations go to `.rela.dyn`, as with GNU ld.
 //!
+//! **Inline PLT calls.** `-fno-plt` and `-mlongcall` code saves `r2`, loads
+//! the function's PLT word itself and calls through `ctr`; relocations on
+//! each instruction say so ([`is_inline_plt`]). The sequence stays for a
+//! function reached through the PLT, reading its `.got.plt` slot. For any
+//! other it becomes a direct call, as with GNU ld: the `bctrl` a `bl`, the
+//! rest `nop`s, whatever the distance, since thunks serve the `bl`.
+//!
 //! **The PLT.** `.plt` is the lazy-binding code the ABI calls `.glink`: a
 //! 60-byte resolver, then one `b` back to it per PLT slot. `.got.plt` holds
 //! the slots after two words the dynamic linker fills (the resolver and the
@@ -99,9 +106,9 @@ fn is_pld<E: Endian>(data: &[u8], offset: u64) -> bool {
 /// # Errors
 ///
 /// [`ClassifyError::Unsupported`] for types qld does not link: the
-/// dynamic-only types, the inline PLT sequences (`PLTSEQ`, `PLTCALL`,
-/// `PLT16_*`, `PLT_PCREL34`), and the section-relative and 34-bit
-/// absolute forms; [`ClassifyError::BadTlsInstruction`] for a TLS access
+/// dynamic-only types, the section-relative and 34-bit absolute forms,
+/// and, in ELFv1 code, the inline PLT sequences, which compilers emit only
+/// for ELFv2; [`ClassifyError::BadTlsInstruction`] for a TLS access
 /// in a form that cannot be relaxed (the `_HI` halves).
 #[allow(clippy::too_many_lines)]
 // Out of line: large, and not to be inlined into the other architectures'
@@ -318,8 +325,57 @@ pub fn classify<E: Endian>(
             _ => Class::new(K::None, Width::None),
         },
 
+        // Inline PLT calls, which ELFv1 compilers do not emit.
+        _ if is_inline_plt(r_type)
+            && matches!(E::ENDIANNESS, crate::target::Endianness::Little) =>
+        {
+            classify_inline_plt(r_type, context.through_plt)
+        }
+
         _ => return Err(ClassifyError::Unsupported),
     })
+}
+
+/// Whether `r_type` marks an instruction of an inline PLT call.
+#[must_use]
+pub const fn is_inline_plt(r_type: u32) -> bool {
+    matches!(
+        r_type,
+        R_PPC64_PLT16_LO
+            | R_PPC64_PLT16_HI
+            | R_PPC64_PLT16_HA
+            | R_PPC64_PLT16_LO_DS
+            | R_PPC64_PLT_PCREL34
+            | R_PPC64_PLT_PCREL34_NOTOC
+            | R_PPC64_PLTSEQ
+            | R_PPC64_PLTSEQ_NOTOC
+            | R_PPC64_PLTCALL
+            | R_PPC64_PLTCALL_NOTOC
+    )
+}
+
+/// [`classify`] for the relocations of an inline PLT call
+/// ([`is_inline_plt`]): when the callee is reached `through_plt`, the
+/// sequence stays and loads the PLT entry's word; otherwise the `bctrl` is
+/// classified as the `bl` it becomes ([`finish_call`]) and the rest as
+/// no-ops.
+fn classify_inline_plt(r_type: u32, through_plt: bool) -> Class {
+    let field = match r_type {
+        R_PPC64_PLTCALL | R_PPC64_PLTCALL_NOTOC if !through_plt => {
+            return class(Kind::Pc, Field::Rel24);
+        }
+        _ if !through_plt => return relax(Kind::PltNop),
+        R_PPC64_PLT16_HA => Field::Ha,
+        R_PPC64_PLT16_HI => Field::Hi,
+        R_PPC64_PLT16_LO => Field::Lo,
+        R_PPC64_PLT16_LO_DS => Field::LoDs,
+        R_PPC64_PLT_PCREL34 | R_PPC64_PLT_PCREL34_NOTOC => {
+            return class(Kind::PltSlot, Field::Prefixed34);
+        }
+        // The markers on the `std r2`, the `mtctr` and the `bctrl`.
+        _ => return relax(Kind::None),
+    };
+    class(Kind::PltSlotRel, field)
 }
 
 fn at(offset: u64) -> Result<usize, ApplyError> {
@@ -376,26 +432,40 @@ pub const ABI_VERSION: u32 = 2;
 /// (`R_PPC64_REL24_NOTOC`): that call has no `nop` after it to rewrite.
 pub const PCREL_CALL_HINT: u32 = 1 << 31;
 
-/// The type without [`PCREL_CALL_HINT`].
+/// Set in the type of such a marker on an instruction before the `bctrl`
+/// of an inline PLT call of `__tls_get_addr`: relaxing the access removes
+/// the instruction.
+pub const PLT_INSN_HINT: u32 = 1 << 30;
+
+/// [`PLT_INSN_HINT`] for a prefixed instruction (the `pld` of
+/// `R_PPC64_PLT_PCREL34`).
+pub const PLT_PREFIXED_HINT: u32 = 1 << 29;
+
+/// The type without the hints [`annotate`] sets.
 #[must_use]
 pub const fn base_type(r_type: u32) -> u32 {
-    r_type & !PCREL_CALL_HINT
+    r_type & !(PCREL_CALL_HINT | PLT_INSN_HINT | PLT_PREFIXED_HINT)
 }
 
-/// `rel` with [`PCREL_CALL_HINT`] set when it is a `__tls_get_addr` marker
-/// on a PC-relative call, which the relocation that follows (`next`)
-/// tells.
+/// `rel` with, when it is a `__tls_get_addr` marker, a hint about the
+/// instruction it is on, which the relocation that follows (`next`)
+/// tells: [`PCREL_CALL_HINT`], [`PLT_INSN_HINT`] or [`PLT_PREFIXED_HINT`].
 #[must_use]
 pub fn annotate(rel: Relocation, next: Option<&Relocation>) -> Relocation {
-    if matches!(rel.r_type, R_PPC64_TLSGD | R_PPC64_TLSLD)
-        && next.is_some_and(|next| next.r_type == R_PPC64_REL24_NOTOC)
-    {
-        return Relocation {
-            r_type: rel.r_type | PCREL_CALL_HINT,
-            ..rel
-        };
+    if !matches!(rel.r_type, R_PPC64_TLSGD | R_PPC64_TLSLD) {
+        return rel;
     }
-    rel
+    let hint = match next.map(|next| next.r_type) {
+        Some(R_PPC64_REL24_NOTOC | R_PPC64_PLTCALL_NOTOC) => PCREL_CALL_HINT,
+        Some(R_PPC64_PLT_PCREL34 | R_PPC64_PLT_PCREL34_NOTOC) => PLT_PREFIXED_HINT,
+        Some(R_PPC64_PLTCALL) | None => 0,
+        Some(next) if is_inline_plt(next) => PLT_INSN_HINT,
+        _ => 0,
+    };
+    Relocation {
+        r_type: rel.r_type | hint,
+        ..rel
+    }
 }
 
 /// Rewrites one instruction of a relaxed TLS sequence.
@@ -418,6 +488,16 @@ pub fn relax_tls<E: Endian>(
     // [`d_offset`] bytes earlier; the markers on a `bl` or on an X-form
     // access name the whole instruction and need no adjustment.
     let half = offset.wrapping_sub(d_offset::<E>());
+    // The instructions that set up an inline PLT call go; the marker on the
+    // `bctrl` is handled as one on a `bl` is, since the `ld r2, 24(r1)`
+    // after it is where the `nop` after a `bl` is.
+    if r_type & PLT_INSN_HINT != 0 {
+        return put::<E>(out, offset, NOP);
+    }
+    if r_type & PLT_PREFIXED_HINT != 0 {
+        put::<E>(out, offset, NOP)?;
+        return put::<E>(out, offset.wrapping_add(4), NOP);
+    }
     match (kind, base_type(r_type)) {
         (Kind::GdToLe, R_PPC64_GOT_TLSGD16_HA)
         | (Kind::LdToLe, R_PPC64_GOT_TLSLD16_HA)
@@ -546,11 +626,22 @@ pub fn relax_pcrel_opt<E: Endian>(
     put::<E>(out, access_at, NOP)
 }
 
+/// The type of the direct call an inline PLT call becomes when its callee
+/// is not reached through the PLT: that of the `bl` to it. Other types stay.
+#[must_use]
+pub const fn call_type(r_type: u32) -> u32 {
+    match r_type {
+        R_PPC64_PLTCALL => R_PPC64_REL24,
+        R_PPC64_PLTCALL_NOTOC => R_PPC64_REL24_NOTOC,
+        _ => r_type,
+    }
+}
+
 /// The address a direct branch jumps to: a `bl` from code that keeps the
 /// TOC pointer enters a function of this output at its local entry point.
 #[must_use]
 pub fn branch_destination(branch: Branch) -> u64 {
-    if branch.r_type == R_PPC64_REL24 && !branch.via_stub {
+    if call_type(branch.r_type) == R_PPC64_REL24 && !branch.via_stub {
         return branch
             .target
             .wrapping_add(insn::local_entry_offset(branch.st_other));
@@ -566,7 +657,7 @@ pub fn branch_destination(branch: Branch) -> u64 {
 /// also counts calls that only need a thunk for their range.
 #[must_use]
 pub fn multi_toc_call(r_type: u32, via_plt: bool, st_other: u8) -> bool {
-    r_type == R_PPC64_REL24_NOTOC && (via_plt || insn::local_entry_offset(st_other) != 0)
+    call_type(r_type) == R_PPC64_REL24_NOTOC && (via_plt || insn::local_entry_offset(st_other) != 0)
 }
 
 /// What an absolute relocation of type `r_type` adds to the address of a
@@ -594,7 +685,7 @@ pub fn binds_locally(r_type: u32) -> bool {
 /// serve.
 #[must_use]
 pub fn is_thunk_branch(r_type: u32) -> bool {
-    matches!(r_type, R_PPC64_REL24 | R_PPC64_REL24_NOTOC)
+    matches!(call_type(r_type), R_PPC64_REL24 | R_PPC64_REL24_NOTOC)
 }
 
 /// The key of the thunk a branch needs, if it needs one
@@ -609,7 +700,11 @@ pub fn branch_thunk(branch: Branch) -> Option<u64> {
     if !is_thunk_branch(branch.r_type) {
         return None;
     }
-    let notoc = branch.r_type == R_PPC64_REL24_NOTOC;
+    // An inline PLT call that stays one branches through `ctr`.
+    if branch.via_stub && is_inline_plt(branch.r_type) {
+        return None;
+    }
+    let notoc = call_type(branch.r_type) == R_PPC64_REL24_NOTOC;
     if notoc && branch.via_stub {
         return branch.slot.map(|slot| slot | insn::THUNK_VIA_SLOT);
     }
@@ -630,16 +725,23 @@ pub fn branch_thunk(branch: Branch) -> Option<u64> {
 /// those and the function is not really preempted in practice (lld does
 /// the same).
 ///
+/// An inline PLT call to a function of this output becomes a direct one
+/// first ([`direct_call`]).
+///
 /// # Errors
 ///
 /// [`ApplyError::BadInstruction`] for a PLT call from code without a TOC
-/// pointer whose PLT word is unknown.
+/// pointer whose PLT word is unknown, and for an inline PLT call that is
+/// not a `bctrl` or `bctr`.
 pub fn finish_call<E: Endian>(
     out: &mut [u8],
     offset: u64,
     branch: Branch,
 ) -> Result<(), ApplyError> {
-    match branch.r_type {
+    if is_inline_plt(branch.r_type) {
+        direct_call::<E>(out, offset, branch.r_type)?;
+    }
+    match call_type(branch.r_type) {
         R_PPC64_REL24 if branch.via_stub || insn::clobbers_toc(branch.st_other) => {
             let next = offset.wrapping_add(4);
             if get::<E>(out, next).ok() == Some(NOP) {
@@ -651,6 +753,45 @@ pub fn finish_call<E: Endian>(
             Err(ApplyError::BadInstruction)
         }
         _ => Ok(()),
+    }
+}
+
+/// Turns the `bctrl` of an inline PLT call (`R_PPC64_PLTCALL`) into a `bl`,
+/// or a `bctr` into a `b`, as GNU ld does, and the `ld r2, 24(r1)` after it
+/// into the `nop` an ordinary call has there: the `std r2, 24(r1)` before
+/// the call is gone ([`nop_inline_plt`]), and a direct call that needs `r2`
+/// restored gets the load back from [`finish_call`].
+fn direct_call<E: Endian>(out: &mut [u8], offset: u64, r_type: u32) -> Result<(), ApplyError> {
+    let insn = get::<E>(out, offset)?;
+    if insn & !1 != insn::BCTR {
+        return Err(ApplyError::BadInstruction);
+    }
+    put::<E>(out, offset, insn::B | (insn & 1))?;
+    let next = offset.wrapping_add(4);
+    if r_type == R_PPC64_PLTCALL && get::<E>(out, next).ok() == Some(LD_R2_24_R1) {
+        put::<E>(out, next, NOP)?;
+    }
+    Ok(())
+}
+
+/// Turns the instruction relocation `r_type` marks in an inline PLT call
+/// into a `nop`: the call is direct ([`direct_call`]).
+///
+/// # Errors
+///
+/// [`ApplyError::OutOfBounds`] when the instruction is outside the section.
+pub fn nop_inline_plt<E: Endian>(
+    out: &mut [u8],
+    offset: u64,
+    r_type: u32,
+) -> Result<(), ApplyError> {
+    match r_type {
+        R_PPC64_PLT_PCREL34 | R_PPC64_PLT_PCREL34_NOTOC => {
+            put::<E>(out, offset, NOP)?;
+            put::<E>(out, offset.wrapping_add(4), NOP)
+        }
+        R_PPC64_PLTSEQ | R_PPC64_PLTSEQ_NOTOC => put::<E>(out, offset, NOP),
+        _ => put::<E>(out, offset.wrapping_sub(d_offset::<E>()), NOP),
     }
 }
 
@@ -667,6 +808,9 @@ pub fn nop_undefined_branch<E: Endian>(
 ) -> Result<bool, ApplyError> {
     if !is_thunk_branch(r_type) {
         return Ok(false);
+    }
+    if is_inline_plt(r_type) {
+        direct_call::<E>(out, offset, r_type)?;
     }
     put::<E>(out, offset, NOP)?;
     Ok(true)
@@ -1047,6 +1191,7 @@ mod tests {
             tls_ld: TlsMode::Dynamic,
             code: true,
             tls_symbol: false,
+            through_plt: false,
         }
     }
 
@@ -1060,6 +1205,41 @@ mod tests {
 
     fn bytes(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// An inline PLT call stays when the callee is reached through the PLT,
+    /// and becomes a direct one otherwise.
+    #[test]
+    fn inline_plt_calls_are_classified() {
+        let classify_with = |r_type, through_plt| {
+            let context = ClassifyContext {
+                through_plt,
+                ..exec()
+            };
+            classify::<Little>(r_type, &[0; 8], 0, context).unwrap()
+        };
+        assert_eq!(
+            classify_with(R_PPC64_PLT16_LO_DS, true).kind,
+            Kind::PltSlotRel
+        );
+        assert_eq!(classify_with(R_PPC64_PLTCALL, true).kind, Kind::None);
+        assert_eq!(classify_with(R_PPC64_PLT16_LO_DS, false).kind, Kind::PltNop);
+        assert_eq!(classify_with(R_PPC64_PLTCALL, false).kind, Kind::Pc);
+        // Only a `bctr` or `bctrl` can become a branch.
+        let mut code = [0u8; 8];
+        assert_eq!(
+            direct_call::<Little>(&mut code, 0, R_PPC64_PLTCALL),
+            Err(ApplyError::BadInstruction)
+        );
+        code[..4].copy_from_slice(&0x4e80_0420u32.to_le_bytes());
+        code[4..].copy_from_slice(&LD_R2_24_R1.to_le_bytes());
+        direct_call::<Little>(&mut code, 0, R_PPC64_PLTCALL).unwrap();
+        assert_eq!(code[..4], 0x4800_0000u32.to_le_bytes());
+        assert_eq!(code[4..], NOP.to_le_bytes());
+        // Truncated after the call: the missing `ld r2` is no error.
+        code[..4].copy_from_slice(&0x4e80_0421u32.to_le_bytes());
+        direct_call::<Little>(&mut code[..4], 0, R_PPC64_PLTCALL).unwrap();
+        assert!(nop_inline_plt::<Little>(&mut code, 6, R_PPC64_PLT_PCREL34).is_err());
     }
 
     #[test]
@@ -1084,7 +1264,7 @@ mod tests {
         );
         assert_eq!(entry_offset(R_PPC64_ADDR64_LOCAL, 3 << 5), 8);
         assert_eq!(entry_offset(R_PPC64_ADDR64, 3 << 5), 0);
-        for r_type in [R_PPC64_JMP_SLOT, R_PPC64_PLTCALL, 0xdead] {
+        for r_type in [R_PPC64_JMP_SLOT, R_PPC64_PLT32, 0xdead] {
             assert_eq!(
                 classify::<Little>(r_type, &[], 0, exec()),
                 Err(ClassifyError::Unsupported),

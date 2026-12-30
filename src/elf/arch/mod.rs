@@ -172,6 +172,14 @@ pub enum Kind {
     /// `A` alone: a hint whose addend locates a related instruction
     /// (PowerPC64 `R_PPC64_PCREL_OPT`).
     Addend,
+    /// `L + A - GOT`, `L` being the address of the word the symbol's PLT
+    /// entry jumps through (PowerPC64 inline PLT calls, `R_PPC64_PLT16_*`).
+    PltSlotRel,
+    /// `L + A - P` for that word (PowerPC64 `R_PPC64_PLT_PCREL34`).
+    PltSlot,
+    /// An instruction of an inline PLT call that became a direct one: it
+    /// becomes a no-op ([`Arch::nop_inline_plt`]).
+    PltNop,
 }
 
 /// What a GOT entry holds.
@@ -296,6 +304,7 @@ impl Class {
                 | Kind::GotBase
                 | Kind::GotPageOff
                 | Kind::GotRelax
+                | Kind::PltSlotRel
         )
     }
 
@@ -357,6 +366,9 @@ pub struct ClassifyContext {
     /// ordinary address for a general-dynamic access, and only the symbol
     /// tells the two apart.
     pub tls_symbol: bool,
+    /// Calls to the symbol go through a PLT entry: it is preemptible, or
+    /// an IFUNC. PowerPC64's inline PLT calls become direct ones otherwise.
+    pub through_plt: bool,
 }
 
 impl ClassifyContext {
@@ -370,6 +382,7 @@ impl ClassifyContext {
             tls_ld: TlsMode::LocalExec,
             code: false,
             tls_symbol: false,
+            through_plt: false,
         }
     }
 }
@@ -1263,6 +1276,25 @@ impl Arch {
         }
     }
 
+    /// Turns an instruction of an inline PLT call that became a direct one
+    /// into a no-op ([`Kind::PltNop`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ApplyError`] when the instruction is outside the section, or the
+    /// architecture has no such calls.
+    pub fn nop_inline_plt(
+        self,
+        out: &mut [u8],
+        offset: u64,
+        r_type: u32,
+    ) -> Result<(), ApplyError> {
+        match self {
+            Self::Ppc64 => ppc64::nop_inline_plt::<Little>(out, offset, r_type),
+            _ => Err(ApplyError::BadInstruction),
+        }
+    }
+
     /// Whether `-z separate-code` is the default, as it is for GNU ld's
     /// x86 targets but not for AArch64.
     #[must_use]
@@ -1605,7 +1637,13 @@ impl Arch {
             Self::X86_64 => false, // answered above
             Self::X32 => matches!(r_type, x64::R_X86_64_PLT32 | x64::R_X86_64_PLT32_BND),
             Self::Ppc64 | Self::Ppc64Be => {
-                matches!(r_type, p64::R_PPC64_REL24 | p64::R_PPC64_REL24_NOTOC)
+                matches!(
+                    r_type,
+                    p64::R_PPC64_REL24
+                        | p64::R_PPC64_REL24_NOTOC
+                        | p64::R_PPC64_PLTCALL
+                        | p64::R_PPC64_PLTCALL_NOTOC
+                )
             }
             Self::AArch64 => matches!(
                 r_type,

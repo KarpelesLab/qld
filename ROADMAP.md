@@ -15,12 +15,9 @@ parts of M4, M5 and M9.
 ## M4: More ELF architectures
 
 - **ARM (32-bit):** nothing big-endian has been run under qemu yet.
-- **PowerPC64 LE:** inline PLT sequences (`-fno-plt`/`-mlongcall`:
-  `PLTSEQ`/`PLTCALL`/`PLT16_*`; GNU ld is the only oracle), multi-TOC.
-- **PowerPC64 BE (ELFv1):** running the dynamic output under qemu and
-  comparing it with `powerpc64-linux-gnu-ld` (CI's `ppc64be` job does; no
-  ELFv1 toolchain was at hand when it was written), removing dead `.opd`
-  entries rather than zeroing them.
+- **PowerPC64 LE:** multi-TOC.
+- **PowerPC64 BE (ELFv1):** removing dead `.opd` entries rather than zeroing
+  them.
 - **s390x:** with GNU `as` objects, a shared object linked from `-r`
   output places some data four bytes away from a direct link's (seen in
   CI; `tests/s390x.rs` compares the code without those addresses).

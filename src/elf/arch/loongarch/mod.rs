@@ -819,6 +819,7 @@ mod tests {
             tls_ld: TlsMode::Dynamic,
             code: true,
             tls_symbol: false,
+            through_plt: false,
         }
     }
 

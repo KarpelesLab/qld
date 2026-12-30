@@ -2107,3 +2107,304 @@ _start:
 _savegpr0_31:
 	trap
 "#;
+
+/// Assembly of the inline PLT calls GCC emits for `-fno-plt` and
+/// `-mlongcall`. LLVM knows neither the operators nor the relocation
+/// names, so the relocations are written as types it does know and no
+/// other code here uses, which [`compile_inline_plt`] then replaces.
+const INLINE_PLT_TYPES: [(&str, u32, u32); 10] = [
+    // (placeholder, its number, type): PLT16_LO, PLT16_HI, PLT16_HA, PLT16_LO_DS,
+    ("R_PPC64_ADDR16_HIGHER", 39, 29),
+    ("R_PPC64_ADDR16_HIGHERA", 40, 30),
+    ("R_PPC64_ADDR16_HIGHEST", 41, 31),
+    ("R_PPC64_ADDR16_HIGHESTA", 42, 60),
+    // PLTSEQ, PLTCALL, PLTSEQ_NOTOC, PLTCALL_NOTOC,
+    ("R_PPC64_TPREL16_HIGHER", 97, 119),
+    ("R_PPC64_TPREL16_HIGHERA", 98, 120),
+    ("R_PPC64_TPREL16_HIGHEST", 99, 121),
+    ("R_PPC64_TPREL16_HIGHESTA", 100, 122),
+    // PLT_PCREL34, PLT_PCREL34_NOTOC.
+    ("R_PPC64_DTPREL16_HIGHER", 103, 134),
+    ("R_PPC64_DTPREL16_HIGHERA", 104, 135),
+];
+
+/// The placeholder for relocation type `r_type` ([`INLINE_PLT_TYPES`]).
+fn placeholder(r_type: u32) -> &'static str {
+    INLINE_PLT_TYPES
+        .iter()
+        .find(|&&(_, _, t)| t == r_type)
+        .unwrap()
+        .0
+}
+
+/// An inline PLT call of `callee`, with `marker` (a `__tls_get_addr`
+/// marker's type and symbol) on each of its instructions.
+fn inline_plt_call(callee: &str, marker: Option<(&str, &str)>) -> String {
+    let mark = marker.map_or_else(String::new, |(r_type, symbol)| {
+        format!("\t.reloc ., {r_type}, {symbol}\n")
+    });
+    let step = |r_type: u32, insn: &str| {
+        format!(
+            "{mark}\t.reloc ., {}, {callee}\n\t{insn}\n",
+            placeholder(r_type)
+        )
+    };
+    [
+        step(119, "std 2, 24(1)"),
+        step(31, "addis 12, 2, 0"),
+        step(60, "ld 12, 0(12)"),
+        step(119, "mtctr 12"),
+        step(120, "bctrl"),
+        "\tld 2, 24(1)\n".to_string(),
+    ]
+    .concat()
+}
+
+/// The same call from PC-relative code.
+fn inline_plt_call_notoc(callee: &str) -> String {
+    format!(
+        "\t.p2align 3\n\t.reloc ., {}, {callee}\n\t.long 0x04100000, 0xe5800000\n\
+         \t.reloc ., {}, {callee}\n\tmtctr 12\n\t.reloc ., {}, {callee}\n\tbctrl\n",
+        placeholder(135),
+        placeholder(121),
+        placeholder(122),
+    )
+}
+
+/// Assembles `source` into `<stem>.o` and gives its placeholder
+/// relocations their real types.
+fn compile_inline_plt(tools: &Tools, dir: &Path, name: &str, source: &str) {
+    compile(tools, dir, name, source, &[]);
+    let path = dir.join(name.replace(".s", ".o"));
+    let types: BTreeMap<u32, u32> = INLINE_PLT_TYPES
+        .iter()
+        .map(|&(_, assembled, real)| (assembled, real))
+        .collect();
+    let mut data = fs::read(&path).unwrap();
+    let object = elf::Elf::read(&path);
+    let mut patched = 0;
+    for section in object.sections.iter().filter(|s| s.sh_type == 4) {
+        for entry in 0..section.size / 24 {
+            let at = (section.offset + entry * 24 + 8) as usize;
+            let r_type = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            if let Some(real) = types.get(&r_type) {
+                data[at..at + 4].copy_from_slice(&real.to_le_bytes());
+                patched += 1;
+            }
+        }
+    }
+    assert!(patched > 0, "{name}: no placeholder relocation");
+    fs::write(path, data).unwrap();
+}
+
+/// A function `name` with a frame and a TOC pointer, around `body`.
+fn framed(name: &str, body: &str) -> String {
+    format!(
+        "\t.globl {name}\n\t.type {name}, @function\n{name}:\n\
+         0:\taddis 2, 12, .TOC.-0b@ha\n\taddi 2, 2, .TOC.-0b@l\n\
+         \t.localentry {name}, .-{name}\n\tmflr 0\n\tstd 0, 16(1)\n\tstdu 1, -32(1)\n\
+         {body}\taddi 1, 1, 32\n\tld 0, 16(1)\n\tmtlr 0\n\tblr\n\t.size {name}, .-{name}\n"
+    )
+}
+
+/// The words of function `name`.
+fn words_of(elf: &elf::Elf, name: &str) -> Vec<u32> {
+    let symbol = elf.symbols.iter().find(|s| s.name == name).unwrap();
+    (symbol.value..symbol.value + symbol.size)
+        .step_by(4)
+        .map(|at| elf.word(at).unwrap())
+        .collect()
+}
+
+const PPC_NOP: u32 = 0x6000_0000;
+const PPC_BCTRL: u32 = 0x4e80_0421;
+
+/// An inline PLT call to a function of the output becomes the direct call
+/// it would have been without `-fno-plt`: what lld makes of the same code
+/// with a `bl`. That holds for a function with and without a TOC pointer
+/// setup, for an undefined weak one, for one out of reach of a `bl`, and
+/// for a `__tls_get_addr` whose access is relaxed.
+#[test]
+fn inline_plt_calls_to_local_functions_become_direct() {
+    let tools = require!();
+    let dir = scratch("inline-plt-local");
+    // As many no-ops as the sequence has instructions before the call.
+    let nops = "\tnop\n".repeat(4);
+    let direct = |callee: &str| format!("{nops}\tbl {callee}\n\tnop\n");
+    let tls = |call: String| {
+        format!("\taddis 3, 2, tls_var@got@tlsgd@ha\n\taddi 3, 3, tls_var@got@tlsgd@l\n{call}")
+    };
+    let source = |inline: bool| {
+        let call = |callee: &str| {
+            if inline {
+                inline_plt_call(callee, None)
+            } else {
+                direct(callee)
+            }
+        };
+        let resolver = if inline {
+            inline_plt_call("__tls_get_addr", Some(("R_PPC64_TLSGD", "tls_var")))
+        } else {
+            format!("{nops}\tbl __tls_get_addr(tls_var@tlsgd)\n\tnop\n")
+        };
+        let notoc = if inline {
+            inline_plt_call_notoc("plain")
+        } else {
+            "\t.p2align 3\n\tnop\n\tnop\n\tnop\n\tbl plain@notoc\n".to_string()
+        };
+        [
+            "\t.abiversion 2\n\t.text\n\t.weak absent\n".to_string(),
+            framed("_start", &(call("near") + &call("plain"))),
+            framed("calls_far", &call("far")),
+            framed("reads_tls", &tls(resolver)),
+            framed("calls_notoc", &notoc),
+            framed("near", "\tnop\n"),
+            "\t.globl plain\n\t.type plain, @function\nplain:\n\tli 3, 1\n\tblr\n\t.size plain, .-plain\n"
+                .to_string(),
+            "\t.section .far, \"ax\", @progbits\n\t.skip 0x2100000\n".to_string(),
+            framed("far", "\tnop\n"),
+            "\t.section .tbss, \"awT\", @nobits\n\t.p2align 2\n\t.globl tls_var\n\t.type tls_var, @object\ntls_var:\n\t.long 0\n\t.size tls_var, 4\n".to_string(),
+        ]
+        .concat()
+    };
+    compile_inline_plt(tools, &dir, "inline.s", &source(true));
+    compile(tools, &dir, "direct.s", &source(false), &[]);
+    // lld branches to the next instruction instead of dropping the call of
+    // an undefined weak function, so that one is compared with qld alone.
+    let weak = |call: String| {
+        "\t.abiversion 2\n\t.text\n\t.weak absent\n".to_string() + &framed("_start", &call)
+    };
+    compile_inline_plt(
+        tools,
+        &dir,
+        "weak-inline.s",
+        &weak(inline_plt_call("absent", None)),
+    );
+    compile(tools, &dir, "weak-direct.s", &weak(direct("absent")), &[]);
+    for prefix in ["", "weak-"] {
+        let mut text = Vec::new();
+        for kind in ["inline", "direct"] {
+            let (out, object) = (format!("{prefix}{kind}"), format!("{prefix}{kind}.o"));
+            qld_ok(&dir, &["-o", &out, "-static", &object]);
+            text.push(words_of(&elf::Elf::read(&dir.join(&out)), "_start"));
+        }
+        assert_eq!(text[0], text[1], "{prefix}inline.o and {prefix}direct.o");
+    }
+    // In a PIE, lld's thunk to `far` loads an address that only a dynamic
+    // relocation fills, which the comparison does not follow; there the
+    // direct calls qld makes are the reference.
+    for flags in ["-static", "-pie"] {
+        qld_ok(&dir, &["-o", "inline", flags, "inline.o"]);
+        qld_ok(&dir, &["-o", "direct", flags, "direct.o"]);
+        let inline = elf::Elf::read(&dir.join("inline"));
+        let direct = elf::Elf::read(&dir.join("direct"));
+        for name in ["_start", "calls_far", "reads_tls", "calls_notoc"] {
+            let words = words_of(&inline, name);
+            assert!(
+                !words.contains(&PPC_BCTRL),
+                "{flags}: {name} stayed indirect"
+            );
+            assert_eq!(words, words_of(&direct, name), "{flags}: {name}");
+        }
+        if flags == "-pie" {
+            continue;
+        }
+        for (name, linker) in &tools.references {
+            run_ok(&dir, linker, &["-o", "reference", flags, "direct.o"]);
+            canon::assert_equivalent(name, &elf::Elf::read(&dir.join("reference")), &inline);
+        }
+    }
+}
+
+/// An inline PLT call to a function of a shared library stays, and loads
+/// the word the function's PLT entry jumps through; so does one to an
+/// IFUNC.
+#[test]
+fn inline_plt_calls_load_the_plt_slot() {
+    let tools = require!();
+    let dir = scratch("inline-plt-dynamic");
+    let library = framed("lib_func", "\tnop\n");
+    compile(
+        tools,
+        &dir,
+        "lib.s",
+        &format!("\t.abiversion 2\n\t.text\n{library}"),
+        &[],
+    );
+    qld_ok(&dir, &["-shared", "-o", "lib.so", "lib.o"]);
+    let source = [
+        "\t.abiversion 2\n\t.text\n".to_string(),
+        framed("_start", &inline_plt_call("lib_func", None)),
+        framed("calls_ifunc", &inline_plt_call("chosen", None)),
+        framed("calls_notoc", &inline_plt_call_notoc("lib_func")),
+        "\t.globl resolver\n\t.type resolver, @function\nresolver:\n\tli 3, 0\n\tblr\n\t.size resolver, .-resolver\n\t.globl chosen\n\t.type chosen, @gnu_indirect_function\n\t.set chosen, resolver\n".to_string(),
+    ]
+    .concat();
+    compile_inline_plt(tools, &dir, "main.s", &source);
+    for (out, flags) in [("exe", "-no-pie"), ("pie", "-pie"), ("main.so", "-shared")] {
+        qld_ok(&dir, &["-o", out, flags, "main.o", "lib.so"]);
+        let elf = elf::Elf::read(&dir.join(out));
+        let toc = elf.toc();
+        let sequence = |name: &str| -> u64 {
+            let words = words_of(&elf, name);
+            let at = words
+                .windows(2)
+                .position(|pair| pair[0] >> 16 == 0x3d82 && pair[1] >> 16 == 0xe98c)
+                .unwrap_or_else(|| panic!("{out}: no sequence in {name}: {words:x?}"));
+            assert_eq!(words[at - 1], 0xf841_0018, "{out}: std r2, 24(r1)");
+            assert_eq!(words[at + 2], 0x7d89_03a6, "{out}: mtctr r12");
+            assert_eq!(words[at + 3], PPC_BCTRL, "{out}: bctrl");
+            assert_eq!(words[at + 4], 0xe841_0018, "{out}: ld r2, 24(r1)");
+            let high = i64::from(words[at] as u16 as i16) << 16;
+            let low = i64::from((words[at + 1] & 0xfffc) as u16 as i16);
+            toc.wrapping_add_signed(high + low)
+        };
+        let slot = |r_type: u32, symbol: Option<&str>| {
+            elf.relocs
+                .iter()
+                .find(|r| r.r_type == r_type && r.symbol.as_deref() == symbol)
+                .unwrap_or_else(|| panic!("{out}: no relocation {r_type} for {symbol:?}"))
+                .offset
+        };
+        let lib_slot = slot(21, Some("lib_func"));
+        assert_eq!(sequence("_start"), lib_slot, "{out}: lib_func");
+        let ifunc_slot = if flags == "-shared" {
+            slot(21, Some("chosen"))
+        } else {
+            slot(248, None)
+        };
+        assert_eq!(sequence("calls_ifunc"), ifunc_slot, "{out}: chosen");
+        // The PC-relative form: `pld r12, slot@pcrel`.
+        let words = words_of(&elf, "calls_notoc");
+        let at = words
+            .iter()
+            .position(|w| w >> 18 == 0x0410_0000 >> 18)
+            .unwrap();
+        let start = elf
+            .symbols
+            .iter()
+            .find(|s| s.name == "calls_notoc")
+            .unwrap();
+        let place = start.value + at as u64 * 4;
+        let value = (i64::from(words[at] & 0x3ffff) << 16) | i64::from(words[at + 1] & 0xffff);
+        assert_eq!(
+            place.wrapping_add_signed((value << 30) >> 30),
+            lib_slot,
+            "{out}: pld"
+        );
+        assert_eq!(words[at + 3], PPC_BCTRL, "{out}: NOTOC bctrl");
+    }
+    // A static executable has a slot for the IFUNC only.
+    qld_ok(&dir, &["-static", "-o", "static", "main.o", "lib.o"]);
+    let elf = elf::Elf::read(&dir.join("static"));
+    assert!(!words_of(&elf, "_start").contains(&PPC_BCTRL));
+    assert_eq!(
+        words_of(&elf, "_start")
+            .iter()
+            .filter(|&&w| w == PPC_NOP)
+            .count(),
+        5,
+        "the sequence becomes no-ops around the bl"
+    );
+    assert!(words_of(&elf, "calls_ifunc").contains(&PPC_BCTRL));
+}
