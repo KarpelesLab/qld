@@ -495,6 +495,8 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     let files = &inputs.files;
 
     if relocatable {
+        let arch = super::arch::Arch::of(options, files);
+        errors = errors.saturating_add(check_flags(arch, false, files, diagnostics));
         if errors > 0 && !options.noinhibit_exec {
             return Err(Error::Reported { errors });
         }
@@ -616,9 +618,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
             arch.emulation()
         )));
     }
-    if let Some(what) = arch.unsupported_output(mode.dynamic, files) {
-        return Err(Error::Unimplemented(what));
-    }
+    errors = errors.saturating_add(check_flags(arch, mode.dynamic, files, diagnostics));
     let context = reloc::Context {
         mode,
         relax: options.relax,
@@ -742,6 +742,8 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     let mut synth = Synth {
         arch: context.arch,
         bind_now: options.bind_now,
+        got_type: options.got_type,
+        m68k_plt: arch.plt_form(files),
         ..Synth::default()
     };
     // The live `.eh_frame` records, the GOT/PLT entries and the non-empty
@@ -1180,6 +1182,24 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     // Freeing the link's data and unmapping the inputs come after this.
     options.output_complete();
     Ok(())
+}
+
+/// Reports the problems with the processors `files` are for
+/// ([`super::arch::Arch::check_flags`]), and returns how many are errors.
+fn check_flags<F: crate::elf::read::ElfFormat>(
+    arch: super::arch::Arch,
+    dynamic: bool,
+    files: &[inputs::ElfInput<'_, F>],
+    diagnostics: &dyn DiagnosticSink,
+) -> usize {
+    let mut errors = 0usize;
+    for problem in arch.check_flags(dynamic, files) {
+        if problem.severity == crate::diag::Severity::Error {
+            errors = errors.saturating_add(1);
+        }
+        diagnostics.emit(problem);
+    }
+    errors
 }
 
 /// The rest of a relocatable (`-r`) link: `--gc-sections` when asked (GNU

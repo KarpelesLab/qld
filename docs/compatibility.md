@@ -919,13 +919,18 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
 
 GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 
-- **PLT:** the 68020 form only (20-byte header and entries, all
-  PC-relative). GNU ld picks one of four forms from the inputs' `e_flags`;
-  the CPU32 and ColdFire (ISA A+, ISA B/C) forms are not implemented, so
-  dynamic output for objects flagged CPU32, Fido or ColdFire is refused
-  ("only the 68020 form of the PLT is implemented") rather than given
-  entries those processors cannot execute. Static output of such objects
-  links as before.
+- **PLT:** the inputs' merged `e_flags` pick one of GNU ld's four forms:
+  the 68020's (20-byte entries), and 24-byte ones for CPU32, ColdFire
+  ISA B and ColdFire ISA C. Two processor families differ from GNU ld:
+  - **Fido** gets the CPU32 form. GNU ld gives it the 68020 one, whose
+    memory-indirect `jmp` a Fido, which runs CPU32 code, does not have.
+  - **ColdFire ISA A and A+** get the 68020 form, as in GNU ld, but qld
+    warns ("cannot execute the PLT"): neither linker has a form that
+    these can run.
+- **Mixed processors:** `e_flags` are merged by GNU ld's rules, for `-r`
+  too, and objects that no processor covers (CPU32 or 68000 code with
+  ColdFire code, ISA B with ISA A+ or ISA C, MAC with EMAC) are an error.
+  GNU ld's warning for CPU32 code linked with Fido code is not given.
 - **GOT layout:** `.got` (symbol and TLS entries) comes before `.got.plt`
   (three reserved words, then the PLT's slots), and
   `_GLOBAL_OFFSET_TABLE_` is the start of `.got.plt`, as on i386; `GOT*O`
@@ -934,18 +939,25 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   positive. Both are what `(d16,%a5)` code and glibc expect: the GOT
   pointer is `_GLOBAL_OFFSET_TABLE_`, whose first word is `_DYNAMIC` (0
   in a static executable, which keeps the three words, as GNU ld does).
-- **One GOT.** GNU ld's `--got=negative` and `--got=multigot`, which keep
-  `-fpic` code linkable when the GOT outgrows a 16-bit offset, are not
-  implemented: such a link reports `R_68K_GOT16O` out of range, and
-  `-fPIC` is the remedy.
+- **`--got=`** has GNU ld's `single` (the default, also called `target`),
+  `negative` and `multigot` models. An object that overflows its GOT is
+  reported per relocation (`R_68K_GOT16O … out of range`) rather than
+  once. Within a GOT, qld puts the entries that 8- and 16-bit offsets
+  name nearest to the GOT pointer, on both sides of it in the last two
+  models, without the holes GNU ld leaves. With `multigot`, objects join
+  the current GOT in link order; GNU ld takes them in the order of a hash
+  table, so the two may group them differently.
 - **`_GLOBAL_OFFSET_TABLE_@GOTPC`** (`R_68K_GOT32/16/8` against that
-  symbol) is the PC-relative address of the table, as in GNU ld, which
+  symbol) is the PC-relative address of the table (of the object's own
+  GOT with `--got=negative` or `multigot`), as in GNU ld, which
   also goes by the symbol's name; against any other symbol those types
   are the PC-relative address of its GOT entry. `GOT*O` add their addend
   to the entry's offset; GNU ld ignores it (compilers emit none).
-- **`R_68K_PLT32O/16O/8O`** (the offset of a PLT entry in `.plt`) are
-  refused as unsupported; neither GCC nor GAS-assembled libraries use
-  them.
+- **`R_68K_PLT32O/16O/8O`** hold the offset of the symbol's PLT entry in
+  `.plt`; the addend is ignored, as in GNU ld. A symbol the output binds
+  itself has no PLT entry in qld, so such a relocation against it is an
+  error ("which has no PLT entry in this output"), where GNU ld makes an
+  entry in a dynamic output and fails an assertion in a static one.
 - **TLS** is not relaxed, as in GNU ld: general-dynamic, local-dynamic and
   initial-exec accesses keep their GOT entries in every output, and an
   executable's entries are filled at link time (module 1, offsets biased

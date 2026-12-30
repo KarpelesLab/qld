@@ -936,40 +936,319 @@ fn ifunc_symbols_are_refused() {
     }
 }
 
-#[test]
-fn cpu32_and_coldfire_plt_forms_are_refused() {
-    // GNU ld writes other PLT entries for these processors, which cannot
-    // execute the 68020 form; qld has only that one.
-    let dir = scratch("cpu");
-    let sections = [elf::text("4e75", Vec::new())];
-    let symbols = [elf::global("_start", ".text", 0, 2, STT_FUNC)];
-    // EF_M68K_CPU32, and ColdFire ISA A (EF_M68K_CF_ISA_A).
-    for (name, flags, what) in [("cpu32.o", 0x0081_0000, "CPU32"), ("cf.o", 2, "ColdFire")] {
-        fs::write(dir.join(name), elf::object(&sections, &symbols, flags)).expect("object");
-        let message = link_error(&dir, &["-shared", name]);
-        assert!(
-            message.contains(what) && message.contains("68020"),
-            "{name}: {message}"
+/// `e_flags` values, by processor.
+const CPU32: u32 = 0x0081_0000;
+const FIDO: u32 = 0x0200_0000;
+const M68000: u32 = 0x0100_0000;
+const CF_ISA_A: u32 = 0x02;
+const CF_ISA_A_PLUS: u32 = 0x03;
+const CF_ISA_B: u32 = 0x05;
+const CF_ISA_C: u32 = 0x06;
+
+/// Writes a library object for the processor of `flags`: a function that
+/// calls `bar` and `baz` through the PLT and asks for the offset of their
+/// PLT entries in `.plt`, in every width.
+///
+/// ```text
+/// foo:  bsr.l bar@PLTPC
+///       bsr.l baz@PLTPC
+///       rts
+///       .long bar@PLT ; .word baz@PLT ; .byte bar@PLT, 0
+/// ```
+fn plt_object(dir: &Path, name: &str, flags: u32) {
+    let sections = [elf::text(
+        "61ff 00000000  61ff 00000000  4e75  00000000 0000 0000",
+        vec![
+            (2, elf::R_68K_PLT32, "bar", 0),
+            (8, elf::R_68K_PLT32, "baz", 0),
+            (14, elf::R_68K_PLT32O, "bar", 0),
+            (18, elf::R_68K_PLT16O, "baz", 0),
+            (20, elf::R_68K_PLT8O, "bar", 0),
+        ],
+    )];
+    let symbols = [
+        elf::global("foo", ".text", 0, 22, STT_FUNC),
+        elf::undefined("bar"),
+        elf::undefined("baz"),
+    ];
+    fs::write(dir.join(name), elf::object(&sections, &symbols, flags)).expect("object");
+}
+
+/// Checks that the code of [`plt_object`] in `image` calls the PLT entry
+/// of the function it names, and that the offsets are those of the
+/// entries. The PLT has entries of `size` bytes, and `slot_field` and
+/// `slot_bias` say where an entry holds the displacement of its slot and
+/// how far that place is from what the displacement is counted from.
+fn check_plt_object(image: &Image, size: u32, slot_field: u32, slot_bias: u32) {
+    let plt = image.section(".plt");
+    assert_eq!(plt.entsize, size, ".plt entry size");
+    assert_eq!(plt.size, 3 * size, ".plt size");
+    let text = image.section(".text").addr;
+    let entry_of = |field: u32| field.wrapping_add(image.long(field));
+    let (bar, baz) = (entry_of(text + 2), entry_of(text + 8));
+    for (entry, symbol) in [(bar, "bar"), (baz, "baz")] {
+        assert_eq!((entry - plt.addr) % size, 0);
+        let field = entry + slot_field;
+        let slot = (field - slot_bias).wrapping_add(image.long(field));
+        assert_eq!(
+            image.reloc_at(slot),
+            Some(rela(slot, elf::R_68K_JMP_SLOT, symbol, 0))
         );
-        // Static output has no PLT, so the processor does not matter.
-        link(&dir, "static", &["-static", name]);
+    }
+    assert_eq!(image.long(text + 14), bar - plt.addr);
+    assert_eq!(u32::from(image.word(text + 18)), baz - plt.addr);
+    assert_eq!(u32::from(image.word(text + 20) >> 8), bar - plt.addr);
+}
+
+/// Every processor with the PLT it gets: the size of an entry, and the
+/// arguments of [`check_plt_object`].
+const PLT_FORMS: [(&str, u32, u32, u32, u32); 8] = [
+    ("68020", 0, 20, 4, 2),
+    ("68000", M68000, 20, 4, 2),
+    ("cpu32", CPU32, 24, 4, 2),
+    ("isaa", CF_ISA_A, 20, 4, 2),
+    ("isaaplus", CF_ISA_A_PLUS, 20, 4, 2),
+    ("isab", CF_ISA_B, 24, 2, 0),
+    ("isac", CF_ISA_C, 24, 2, 0),
+    ("fido", FIDO, 24, 4, 2),
+];
+
+#[test]
+fn the_processor_chooses_the_plt() {
+    let dir = scratch("cpu");
+    for (name, flags, size, field, bias) in PLT_FORMS {
+        let object = format!("{name}.o");
+        plt_object(&dir, &object, flags);
+        let result = link_raw(&dir, name, &["-shared", &object]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{name}: {stderr}");
+        // No PLT form is code for these two, GNU ld's included.
+        let warned = stderr.contains("cannot execute the PLT");
+        assert_eq!(warned, name.starts_with("isaa"), "{name}: {stderr}");
+        let image = Image::parse(fs::read(dir.join(name)).expect("output"));
+        assert_eq!(image.flags, flags, "{name}: e_flags");
+        check_plt_object(&image, size, field, bias);
+        // The lazy half of the first entry, which its slot points at,
+        // pushes the offset of its relocation and goes to the header.
+        let plt = image.section(".plt").addr;
+        let lazy = image.long(image.section(".got.plt").addr + 12);
+        assert_eq!(image.word(lazy), 0x2f3c, "{name}");
+        assert_eq!(image.long(lazy + 2), 0, "{name}");
+        let branch = if name == "isac" { 0x61ff } else { 0x60ff };
+        assert_eq!(image.word(lazy + 6), branch, "{name}");
+        assert_eq!((lazy + 8).wrapping_add(image.long(lazy + 8)), plt, "{name}");
     }
 }
 
 #[test]
-fn plt_offset_relocations_are_refused() {
+fn objects_for_different_processors_combine_or_are_refused() {
+    let dir = scratch("mixed-cpus");
+    let symbols = [elf::local("f", ".text", 0, 2, STT_FUNC)];
+    let write = |name: &str, flags: u32| {
+        let sections = [elf::text("4e75", Vec::new())];
+        fs::write(dir.join(name), elf::object(&sections, &symbols, flags)).expect("object");
+    };
+    for (name, flags) in [
+        ("any.o", 0),
+        ("cpu32.o", CPU32),
+        ("fido.o", FIDO),
+        ("isaa.o", CF_ISA_A),
+        ("isab.o", CF_ISA_B),
+        ("isac.o", CF_ISA_C),
+    ] {
+        write(name, flags);
+    }
+    for (inputs, flags) in [
+        (["any.o", "cpu32.o"], CPU32),
+        (["cpu32.o", "fido.o"], FIDO),
+        (["isab.o", "isaa.o"], CF_ISA_B),
+        (["isaa.o", "isac.o"], CF_ISA_C),
+    ] {
+        for mode in ["-r", "-shared"] {
+            let image = link(&dir, "out", &[mode, inputs[0], inputs[1]]);
+            assert_eq!(image.flags, flags, "{mode} {inputs:?}");
+        }
+    }
+    for (inputs, names) in [
+        (["cpu32.o", "isab.o"], ["CPU32", "ColdFire ISA B"]),
+        (["isab.o", "isac.o"], ["ColdFire ISA B", "ColdFire ISA C"]),
+    ] {
+        for mode in ["-r", "-shared", "-static"] {
+            let message = link_error(&dir, &[mode, inputs[0], inputs[1]]);
+            assert!(
+                message.contains(inputs[1]) && names.iter().all(|n| message.contains(n)),
+                "{mode} {inputs:?}: {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn plt_offsets_need_a_plt_entry() {
     let dir = scratch("plto");
     write_object(
         &dir,
         "plto.o",
         &[elf::text(
             "4eb5 0000  4e75",
-            vec![(2, elf::R_68K_PLT32O, "_start", 0)],
+            vec![(2, elf::R_68K_PLT16O, "_start", 0)],
         )],
         &[elf::global("_start", ".text", 0, 6, STT_FUNC)],
     );
-    let message = link_error(&dir, &["-static", "plto.o"]);
-    assert!(message.contains("R_68K_PLT32O"), "{message}");
+    // Nothing binds the symbol at run time in these.
+    for mode in ["-static", "-pie"] {
+        let message = link_error(&dir, &[mode, "plto.o"]);
+        assert!(
+            message.contains("R_68K_PLT16O") && message.contains("no PLT entry"),
+            "{mode}: {message}"
+        );
+    }
+}
+
+/// The number of variables each [`got_object`] reads.
+const GOT_ENTRIES: u32 = 40;
+
+/// Writes object `name` whose code reads [`GOT_ENTRIES`] undefined
+/// variables, from number `first` on, through 8-bit GOT offsets, and the
+/// variable `far` through a 32-bit one:
+///
+/// ```text
+/// lea   (_GLOBAL_OFFSET_TABLE_@GOTPC,%pc),%a5
+/// move.l far@GOT(%a5),%a0          | 32-bit
+/// move.l (v<n>@GOT,%a5,%d0),%a0    | 8-bit, repeated
+/// rts
+/// ```
+fn got_object(dir: &Path, name: &str, first: u32) {
+    let names: Vec<&'static str> = (first..first + GOT_ENTRIES)
+        .map(|n| &*format!("v{n}").leak())
+        .collect();
+    let mut code = String::from("4bfb0170 00000000  20750170 00000000");
+    let mut relocs = vec![
+        (4, elf::R_68K_GOT32, "_GLOBAL_OFFSET_TABLE_", 2),
+        (12, elf::R_68K_GOT32O, "far", 0),
+    ];
+    for (index, &name) in (0u32..).zip(&names) {
+        code.push_str(" 20750000");
+        relocs.push((16 + 4 * index + 3, elf::R_68K_GOT8O, name, 0));
+    }
+    code.push_str(" 4e75");
+    let mut symbols: Vec<elf::Symbol> = names.iter().map(|&n| elf::undefined(n)).collect();
+    symbols.push(elf::undefined("far"));
+    symbols.push(elf::undefined("_GLOBAL_OFFSET_TABLE_"));
+    write_object(dir, name, &[elf::text(&code, relocs)], &symbols);
+}
+
+/// Checks the code [`got_object`] made for variables from `first` on,
+/// which is at `text` in `image`: every load reads a word that the dynamic
+/// linker fills with the variable's address. Returns the GOT pointer.
+fn check_got_object(image: &Image, text: u32, first: u32) -> u32 {
+    let got = (text + 2).wrapping_add(image.long(text + 4));
+    let check = |entry: u32, symbol: &str| {
+        assert_eq!(
+            image.reloc_at(entry),
+            Some(rela(entry, elf::R_68K_GLOB_DAT, symbol, 0)),
+            "{symbol}"
+        );
+    };
+    check(got.wrapping_add(image.long(text + 12)), "far");
+    for index in 0..GOT_ENTRIES {
+        let offset = image.word(text + 16 + 4 * index + 2) as u8 as i8;
+        check(
+            got.wrapping_add(i32::from(offset) as u32),
+            &format!("v{}", first + index),
+        );
+    }
+    got
+}
+
+/// The size of [`got_object`]'s code, padded to its alignment.
+const GOT_OBJECT_SIZE: u32 = (16 + 4 * GOT_ENTRIES + 2).next_multiple_of(4);
+
+#[test]
+fn got_models_reach_short_entries() {
+    let dir = scratch("got-models");
+    got_object(&dir, "a.o", 0);
+    got_object(&dir, "b.o", 20);
+    got_object(&dir, "c.o", 100);
+    // 40 words are more than a signed byte reaches in one direction.
+    let message = link_error(&dir, &["-shared", "a.o"]);
+    assert!(
+        message.contains("R_68K_GOT8O") && message.contains("out of range"),
+        "{message}"
+    );
+    for now in ["lazy", "now"] {
+        let image = link(
+            &dir,
+            "negative.so",
+            &["-shared", "-z", now, "--got=negative", "a.o"],
+        );
+        let got = check_got_object(&image, image.section(".text").addr, 0);
+        // The symbol stays where the dynamic linker expects it.
+        let symbol = image.symbol("_GLOBAL_OFFSET_TABLE_").value;
+        assert_ne!(got, symbol);
+        assert_eq!(image.dynamic_tag(elf::DT_PLTGOT), Some(symbol));
+        // 60 different words do not leave room for 40 more.
+        let message = link_error(
+            &dir,
+            &["-shared", "-z", now, "--got=negative", "a.o", "b.o", "c.o"],
+        );
+        assert!(message.contains("out of range"), "{message}");
+        let image = link(
+            &dir,
+            "multi.so",
+            &["-shared", "-z", now, "--got=multigot", "a.o", "b.o", "c.o"],
+        );
+        let text = image.section(".text").addr;
+        let a = check_got_object(&image, text, 0);
+        let b = check_got_object(&image, text + GOT_OBJECT_SIZE, 20);
+        let c = check_got_object(&image, text + 2 * GOT_OBJECT_SIZE, 100);
+        assert_eq!(a, b, "two objects that fit in one GOT");
+        assert_ne!(a, c);
+        // `far` is in both.
+        let relocs = image.relocs(".rela.dyn");
+        assert_eq!(relocs.len(), 61 + 41);
+        assert_eq!(relocs.iter().filter(|r| r.symbol == "far").count(), 2);
+    }
+    let message = link_error(&dir, &["-shared", "--got=both", "a.o"]);
+    assert!(message.contains("both"), "{message}");
+}
+
+#[test]
+fn local_dynamic_tls_and_short_entries_share_a_got() {
+    // The TLS object reads entries of every kind; each model must keep
+    // them all working, and link to the same bytes with any thread count.
+    let dir = scratch("got-tls");
+    let object = tls_object(&dir, "tls.o", false);
+    tls_get_addr_object(&dir);
+    link(&dir, "libtlsget.so", &["-shared", "tlsget.o"]);
+    let sum = |image: &Image| {
+        let mut all: Vec<(u32, String, i32)> = image
+            .dynamic_relocs()
+            .into_iter()
+            .map(|r| (r.r_type, r.symbol, r.addend))
+            .collect();
+        all.sort();
+        all
+    };
+    let object = object.to_str().expect("a UTF-8 path");
+    let single = link(&dir, "single.so", &["-shared", object, "libtlsget.so"]);
+    for model in ["--got=negative", "--got=multigot"] {
+        let args = ["-shared", model, object, "libtlsget.so"];
+        let image = link(&dir, "model.so", &args);
+        assert_eq!(sum(&image), sum(&single), "{model}");
+        assert_eq!(image.section(".got").size, single.section(".got").size);
+        let text = image.section(".text").addr;
+        let got = (text + 2).wrapping_add(image.long(text + 4));
+        let table = image.section(".got");
+        assert!(got > table.addr && got < table.addr + table.size, "{model}");
+        tls_entries(&image, got);
+        let again = link(
+            &dir,
+            "model1.so",
+            &[&["--threads=1"][..], &args[..]].concat(),
+        );
+        assert_eq!(image.bytes, again.bytes, "{model}: thread count");
+    }
 }
 
 #[test]

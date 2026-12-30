@@ -104,6 +104,21 @@ pub enum HashStyle {
     Both,
 }
 
+/// `--got=`: how an m68k output arranges its GOT around the GOT pointer,
+/// from which code has offsets of 8, 16 or 32 bits.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GotType {
+    /// `single` (default): one GOT, whose pointer is
+    /// `_GLOBAL_OFFSET_TABLE_`.
+    #[default]
+    Single,
+    /// `negative`: one GOT, whose pointer is in its middle.
+    Negative,
+    /// `multigot`: as many GOTs with such a pointer as the inputs need.
+    MultiGot,
+}
+
 /// `-Bsymbolic` and its variants: which default-visibility definitions in a
 /// shared library bind locally.
 #[non_exhaustive]
@@ -1393,6 +1408,8 @@ pub struct LinkOptions {
     /// Arm `--be8`: a big-endian output has its code in little-endian
     /// byte order (ARMv6 and later's BE8); data stays big-endian.
     pub be8: bool,
+    /// m68k `--got=`: how the GOT is arranged around the GOT pointer.
+    pub got_type: GotType,
     /// RISC-V `--relax-gp`: relax absolute accesses within 2 KiB of
     /// `__global_pointer$` to `gp`-relative ones (off by default, as in
     /// lld).
@@ -1711,6 +1728,7 @@ impl LinkOptions {
             merge_exidx_entries: Default::default(),
             opd_optimize: Default::default(),
             be8: Default::default(),
+            got_type: Default::default(),
             relax_gp: Default::default(),
             image_base: Default::default(),
             section_starts: Default::default(),

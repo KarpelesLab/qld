@@ -191,6 +191,8 @@ pub(crate) enum Action {
     NoOpdOptimize,
     /// Arm `--be8`.
     Be8,
+    /// m68k `--got=`.
+    Got,
     ImageBase,
     SectionStart,
     SectionStartNamed(&'static str),
@@ -1520,6 +1522,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     uns("fix-arm1176", F, NOT_YET),
     uns("pic-veneer", F, NOT_YET),
     uns("long-plt", F, NOT_YET),
+    imp(
+        "got",
+        V,
+        A::Got,
+        "TYPE",
+        "m68k: arrange the GOT as single (default), negative or multigot",
+    ),
     imp(
         "merge-exidx-entries",
         F,

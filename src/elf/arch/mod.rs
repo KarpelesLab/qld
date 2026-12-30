@@ -29,6 +29,7 @@ pub mod arm;
 pub mod i386;
 pub mod loongarch;
 pub mod m68k;
+pub mod m68k_got;
 pub mod overflow;
 pub mod ppc64;
 pub mod ppc64_attributes;
@@ -170,6 +171,9 @@ pub enum Kind {
     /// `S + A` and the place ([`Arch::relax`]; LoongArch: a GOT load turned
     /// into an address computation, or linker relaxation to `pcaddi`).
     Relax,
+    /// `L - .plt`: the offset of the symbol's PLT entry in `.plt` (m68k
+    /// `R_68K_PLT*O`). GNU ld ignores the addend.
+    PltOff,
     /// `A` alone: a hint whose addend locates a related instruction
     /// (PowerPC64 `R_PPC64_PCREL_OPT`).
     Addend,
@@ -494,6 +498,18 @@ pub struct PltFlags {
     /// PowerPC64 ELFv2 with several TOC groups ([`ppc64_toc`]): call stubs
     /// address their slot PC-relatively, not from the caller's `r2`.
     pub pc_relative: bool,
+    /// m68k: the form the output's processor executes.
+    pub m68k: m68k::PltForm,
+}
+
+/// The m68k objects of `files`, with their `e_flags`.
+fn m68k_flags<'f, 'd, F: crate::elf::read::ElfFormat>(
+    files: &'f [super::inputs::ElfInput<'d, F>],
+) -> impl Iterator<Item = (&'f super::inputs::ElfInput<'d, F>, u32)> {
+    files.iter().filter_map(|file| {
+        let header = file.object.as_ref()?.elf.elf().header();
+        (header.e_machine == crate::elf::read::consts::EM_68K).then_some((file, header.e_flags))
+    })
 }
 
 impl Arch {
@@ -679,31 +695,58 @@ impl Arch {
         matches!(self, Self::Ppc64 | Self::Ppc64Be)
     }
 
-    /// Why this architecture cannot produce the output being linked, if it
-    /// cannot.
+    /// Problems with the processors the link's objects are for, judged for
+    /// all of them at once (m68k: `e_flags` that no processor covers, and a
+    /// PLT that the output's processor cannot execute).
     #[must_use]
-    pub fn unsupported_output<F: crate::elf::read::ElfFormat>(
+    pub fn check_flags<F: crate::elf::read::ElfFormat>(
         self,
         dynamic: bool,
         files: &[super::inputs::ElfInput<'_, F>],
-    ) -> Option<String> {
-        if self != Self::M68k || !dynamic {
-            return None;
+    ) -> Vec<crate::diag::Diagnostic> {
+        use crate::diag::Diagnostic;
+        if self != Self::M68k {
+            return Vec::new();
         }
-        // GNU ld picks one of four PLT forms from the inputs' `e_flags`;
-        // qld writes the 68020 one only.
-        files.iter().find_map(|file| {
-            let header = file.object.as_ref()?.elf.elf().header();
-            if header.e_machine != crate::elf::read::consts::EM_68K {
-                return None;
-            }
-            let cpu = m68k::unsupported_cpu(header.e_flags)?;
-            Some(format!(
-                "dynamic output for m68k {cpu} objects ({}): only the 68020 form of the \
-                 PLT is implemented. Static output (-static) works.",
-                file.display()
-            ))
-        })
+        let objects: Vec<_> = m68k_flags(files).collect();
+        let (merged, conflicts) = m68k::merge_all(objects.iter().map(|&(_, flags)| flags));
+        let mut problems: Vec<Diagnostic> = conflicts
+            .into_iter()
+            .filter_map(|(index, before)| {
+                let &(file, flags) = objects.get(index)?;
+                Some(
+                    Diagnostic::error(format!(
+                        "{}: {} code cannot be linked with the {} code of the inputs before it",
+                        file.display(),
+                        m68k::cpu_name(flags),
+                        m68k::cpu_name(before),
+                    ))
+                    .order(file.position.raw()),
+                )
+            })
+            .collect();
+        if problems.is_empty() && dynamic && m68k::has_no_plt_form(merged) {
+            problems.push(Diagnostic::warning(format!(
+                "{} processors cannot execute the PLT of a dynamic output, which is the 68020 \
+                 form, as in GNU ld",
+                m68k::cpu_name(merged)
+            )));
+        }
+        problems
+    }
+
+    /// The PLT form of an output with `files`
+    /// ([`PltFlags::m68k`]; other architectures have no such choice).
+    #[must_use]
+    pub fn plt_form<F: crate::elf::read::ElfFormat>(
+        self,
+        files: &[super::inputs::ElfInput<'_, F>],
+    ) -> m68k::PltForm {
+        if self == Self::M68k {
+            m68k::plt_form(self.output_flags(files))
+        } else {
+            m68k::PltForm::default()
+        }
     }
 
     /// The symbol whose GOT relocations name the GOT itself rather than an
@@ -956,6 +999,9 @@ impl Arch {
         }
         if self.is_arm() {
             return arm::output_flags(arm::attributes::hard_float(files));
+        }
+        if self == Self::M68k {
+            return m68k::merge_all(m68k_flags(files).map(|(_, flags)| flags)).0;
         }
         if self.is_riscv() {
             return riscv::output_flags(
@@ -1792,7 +1838,7 @@ impl Arch {
             Self::Ppc64 => crate::arch::ppc64::GLINK_HEADER_SIZE,
             Self::Ppc64Be => ppc64_elfv1::GLINK_HEADER_SIZE,
             Self::S390x => s390x::PLT_HEADER_SIZE,
-            Self::M68k => m68k::PLT_ENTRY_SIZE,
+            Self::M68k => flags.m68k.entry_size(),
         }
     }
 
@@ -1810,7 +1856,7 @@ impl Arch {
             // From PLT index 0x8000 on, 12 ([`Arch::plt_entries_size`]).
             Self::Ppc64Be => ppc64_elfv1::GLINK_ENTRY_SIZE,
             Self::S390x => s390x::PLT_ENTRY_SIZE,
-            Self::M68k => m68k::PLT_ENTRY_SIZE,
+            Self::M68k => flags.m68k.entry_size(),
         }
     }
 
@@ -1836,7 +1882,7 @@ impl Arch {
             Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
             // No `.plt.got` (see `uses_plt_got`).
             Self::S390x => s390x::PLT_ENTRY_SIZE,
-            Self::M68k => m68k::PLT_ENTRY_SIZE,
+            Self::M68k => flags.m68k.entry_size(),
         }
     }
 
@@ -1876,7 +1922,7 @@ impl Arch {
             Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
             Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
             Self::S390x => s390x::PLT_ENTRY_SIZE,
-            Self::M68k => m68k::PLT_ENTRY_SIZE,
+            Self::M68k => flags.m68k.entry_size(),
         }
     }
 
@@ -1910,7 +1956,7 @@ impl Arch {
             // The second half of the entry.
             Self::S390x => entry.wrapping_add(crate::arch::s390x::PLT_LAZY_OFFSET),
             // The `move.l #offset,-(%sp)` after the jump.
-            Self::M68k => entry.wrapping_add(m68k::PLT_LAZY_OFFSET),
+            Self::M68k => entry.wrapping_add(flags.m68k.lazy_offset()),
         }
     }
 
@@ -1940,7 +1986,7 @@ impl Arch {
             Self::Ppc64Be => ppc64_elfv1::write_glink_header(out, plt, got_plt),
             // `got_plt` is the GOT pointer on s390x (see `write_plt`).
             Self::S390x => s390x::write_plt_header(out, plt, got_plt),
-            Self::M68k => m68k::write_plt_header(out, plt, got_plt),
+            Self::M68k => m68k::write_plt_header(out, plt, got_plt, flags.m68k),
         }
     }
 
@@ -1987,7 +2033,7 @@ impl Arch {
             Self::Ppc64 => ppc64::write_plt_entry::<Little>(out, entry, plt),
             Self::Ppc64Be => ppc64_elfv1::write_glink_entry(out, entry, plt, u64::from(index)),
             Self::S390x => s390x::write_plt_entry(out, entry, slot, index, plt),
-            Self::M68k => m68k::write_plt_entry(out, entry, slot, index, plt),
+            Self::M68k => m68k::write_plt_entry(out, entry, slot, index, plt, flags.m68k),
         }
     }
 

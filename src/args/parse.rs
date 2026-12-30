@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::args::emulation;
 use crate::args::options::{
-    AutoImageBase, BuildId, ColorChoice, DebugCompression, HashStyle, IcfMode, InputAttrs,
+    AutoImageBase, BuildId, ColorChoice, DebugCompression, GotType, HashStyle, IcfMode, InputAttrs,
     InputFormat, InputKind, LinkOptions, OrphanHandling, OutputFormat, OutputKind, ReportLevel,
     SortSection, UnresolvedSymbols, Visibility,
 };
@@ -998,6 +998,16 @@ impl GnuParser {
             Action::MergeExidx(on) => o.merge_exidx_entries = on,
             Action::NoOpdOptimize => o.opd_optimize = false,
             Action::Be8 => o.be8 = true,
+            Action::Got => {
+                let value = text(m)?;
+                o.got_type = match value.as_str() {
+                    // The linker's own default for the target.
+                    "target" | "single" => GotType::Single,
+                    "negative" => GotType::Negative,
+                    "multigot" => GotType::MultiGot,
+                    other => return Err(bad_value(m, other)),
+                };
+            }
             Action::ImageBase => o.image_base = Some(integer(m)?),
             Action::SectionStart => {
                 let spec = text(m)?;

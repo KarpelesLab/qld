@@ -83,6 +83,7 @@ fn sample(name: &str) -> &'static str {
         "build-id" => "md5",
         "hash-style" => "both",
         "icf" => "all",
+        "got" => "multigot",
         "O" | "lto-O" | "lto-CGO" => "2",
         "threads" | "thread-count" | "error-limit" | "spare-dynamic-tags" => "4",
         "image-base" => "0x400000",

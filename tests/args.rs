@@ -1717,3 +1717,19 @@ fn help_names_supported_targets_for_libtool() {
     assert!(line.contains("pei-x86-64"), "{line}");
     assert!(help.contains("i386pep"));
 }
+
+#[test]
+fn m68k_got_models() {
+    use qld::args::GotType;
+    assert_eq!(link(&["a.o"]).got_type, GotType::Single);
+    for (value, expected) in [
+        ("target", GotType::Single),
+        ("single", GotType::Single),
+        ("negative", GotType::Negative),
+        ("multigot", GotType::MultiGot),
+    ] {
+        let option = format!("--got={value}");
+        assert_eq!(link(&[&option, "a.o"]).got_type, expected);
+        assert_eq!(link(&["--got", value, "a.o"]).got_type, expected);
+    }
+}

@@ -63,6 +63,10 @@ pub enum Problem {
     LocalExecTls,
     /// A copy relocation is needed but `-z nocopyreloc` was given.
     NoCopyReloc,
+    /// The offset of a PLT entry (m68k `R_68K_PLT*O`) of a symbol that is
+    /// defined in the output or has no dynamic linker to bind it, so that
+    /// nothing gives it such an entry.
+    NoPltEntry,
 }
 
 /// What a local symbol needs from the GOT.
@@ -413,6 +417,13 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
                 decision.problem = Some(Problem::NeedsPic);
             }
             decision.text = decision.dynamic != Dynamic::None && !writable;
+        }
+        Kind::PltOff => {
+            if p.preemptible {
+                decision.flags |= SymbolFlags::NEEDS_PLT;
+            } else {
+                decision.problem = Some(Problem::NoPltEntry);
+            }
         }
         // The GOT base (PowerPC64 `R_PPC64_TOC`) is an address of the
         // output: relative in position-independent output.

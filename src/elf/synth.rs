@@ -170,6 +170,14 @@ pub struct Synth {
     /// `-z now`, which puts `.got.plt` at the start of `.got` (so on
     /// s390x the dynamic linker's words go there, not into `.got`).
     pub bind_now: bool,
+    /// m68k `--got=`: the shape of the GOT.
+    pub got_type: crate::args::GotType,
+    /// m68k: where each GOT entry is, which there depends on the code that
+    /// uses it ([`super::arch::m68k_got`]). The lists above still say what
+    /// entries there are.
+    pub m68k_got: Option<Box<super::arch::m68k_got::Plan>>,
+    /// m68k: the PLT form of the output's processor.
+    pub m68k_plt: super::arch::m68k::PltForm,
     /// Dynamic relocations in `.rela.dyn` that come from GOT entries and
     /// copy relocations, `(relative, other)`.
     pub got_dyn_relocs: (u64, u64),
@@ -255,6 +263,7 @@ impl Synth {
             authenticate: self.pac_plt && self.arch == Arch::AArch64,
             pic: self.mode.is_some_and(|m| m.pic),
             pc_relative: !self.toc.is_empty(),
+            m68k: self.m68k_plt,
         }
     }
 
@@ -389,6 +398,13 @@ impl Synth {
         }
         if self.arch.one_gnu_attributes() {
             self.gnu_attributes = super::arch::ppc64_attributes::collect(refs);
+        }
+        if self.arch == Arch::M68k {
+            self.m68k_got = Some(Box::new(super::arch::m68k_got::Plan::new(
+                scan.files.iter().map(|file| file.m68k_got.as_slice()),
+                self.got_type,
+                self.bind_now,
+            )));
         }
         self.section_dyn_relocs = scan.section_dyn_relocs();
         self.section_packable = scan.section_packable();
@@ -568,19 +584,16 @@ impl Synth {
             SlotReloc::Relative => relative = relative.saturating_add(1),
             SlotReloc::Symbolic(_) | SlotReloc::Module(_) => other = other.saturating_add(1),
         };
-        for (list, kind) in [
-            (&self.got, GotKind::Address),
-            (&self.tlsgd, GotKind::TlsGd),
-            (&self.gottpoff, GotKind::TpOff),
-            (&self.tlsdesc, GotKind::TlsDesc),
-            (&self.gotdtpoff, GotKind::DtpOff),
-        ] {
-            for owner in list.iter() {
-                let [first, second] = got_slot_relocs(refs, mode, owner, kind);
-                add(first);
+        self.for_each_got_entry(&mut |_, owner, kind| {
+            // The module-local pair: only a shared object does not know
+            // its module ID (an executable is module 1), and the pair's
+            // second word is zero.
+            let [first, second] = got_slot_relocs(refs, mode, owner, kind);
+            add(first);
+            if kind != GotKind::TlsLd {
                 add(second);
             }
-        }
+        });
         // The copies a PowerPC64 TOC group has of its own.
         for (_, group) in self.toc.iter() {
             for (kind, owner, _) in group.entries() {
@@ -589,22 +602,44 @@ impl Synth {
                 add(second);
             }
         }
-        // The module-local pair: only a shared object does not know its
-        // module ID (an executable is module 1).
-        if self.tlsld {
-            add(got_slot_relocs(
-                refs,
-                mode,
-                Owner::Local { file: 0, symbol: 0 },
-                GotKind::TlsLd,
-            )[0]);
-        }
         other = other.saturating_add(u64_len(self.copies.len()));
         // IFUNC slots whose IRELATIVE relocations go to `.rela.dyn`.
         if !self.arch.irelative_in_rela_plt() {
             other = other.saturating_add(u64_len(self.iplt.len()));
         }
         (relative, other)
+    }
+
+    /// Calls `visit` with the GOT word, owner and kind of every GOT entry.
+    /// The module-local pair's owner is no symbol: local symbol 0 of
+    /// file 0.
+    pub fn for_each_got_entry(&self, visit: &mut dyn FnMut(u64, Owner, GotKind)) {
+        if let Some(plan) = &self.m68k_got {
+            for (word, owner, kind) in plan.iter() {
+                visit(word, owner, kind);
+            }
+            return;
+        }
+        for (list, kind, width) in [
+            (&self.got, GotKind::Address, 1u64),
+            (&self.tlsgd, GotKind::TlsGd, 2),
+            (&self.gottpoff, GotKind::TpOff, 1),
+            (&self.tlsdesc, GotKind::TlsDesc, 2),
+            (&self.gotdtpoff, GotKind::DtpOff, 1),
+        ] {
+            let mut word = self.got_base_word(kind);
+            for owner in list.iter() {
+                visit(word, owner, kind);
+                word = word.saturating_add(width);
+            }
+        }
+        if self.tlsld {
+            visit(
+                self.got_base_word(GotKind::TlsLd),
+                Owner::Local { file: 0, symbol: 0 },
+                GotKind::TlsLd,
+            );
+        }
     }
 
     /// Number of `.rela.dyn` entries.
@@ -642,6 +677,9 @@ impl Synth {
     /// Number of words the GOT occupies.
     #[must_use]
     pub fn got_words(&self) -> u64 {
+        if let Some(plan) = &self.m68k_got {
+            return self.got_header.saturating_add(plan.words());
+        }
         self.got_header
             .saturating_add(u64_len(self.got.len()))
             .saturating_add(u64_len(self.tlsgd.len()).saturating_mul(2))
@@ -673,6 +711,9 @@ impl Synth {
     /// The GOT word of `owner`'s entry of `kind`.
     #[must_use]
     pub fn got_word(&self, owner: Owner, kind: GotKind) -> Option<u64> {
+        if let Some(plan) = &self.m68k_got {
+            return plan.word(None, owner, kind);
+        }
         let (list, width) = match kind {
             GotKind::Address => (&self.got, 1u64),
             GotKind::TlsGd => (&self.tlsgd, 2),

@@ -32,6 +32,7 @@ use crate::elf::read::consts::SHF_ALLOC;
 use crate::ids::SymbolId;
 use crate::symbols::SymbolFlags;
 
+use super::arch::m68k_got::GotUse;
 use super::arch::{Arch, ClassifyError, Kind};
 use super::object::SectionKind;
 use super::refs::{Def, Refs};
@@ -111,6 +112,8 @@ pub struct FileScan {
     /// PowerPC64: code without a TOC pointer calls a function that needs
     /// one, or the PLT ([`super::arch::Arch::multi_toc_call`]).
     pub multi_toc: bool,
+    /// m68k: the GOT entries the file uses, one use of each.
+    pub m68k_got: Vec<GotUse>,
 }
 
 /// The scan result, per file.
@@ -426,6 +429,11 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
                          or remove '-z nocopyreloc'",
                         type_name(context.arch, rel.r_type)
                     ),
+                    Problem::NoPltEntry => format!(
+                        "relocation {} against symbol '{name}', which has no PLT entry in this \
+                         output",
+                        type_name(context.arch, rel.r_type)
+                    ),
                 };
                 result.errors.push(
                     Diagnostic::error(what)
@@ -451,6 +459,10 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
                 let via_plt = decision.flags.contains(SymbolFlags::NEEDS_PLT) || target.is_ifunc();
                 let st_other = || target.raw.map_or(0, |raw| raw.st_other);
                 result.multi_toc = context.arch.multi_toc_call(rel.r_type, via_plt, st_other);
+            }
+            if F::WORD_SIZE == 4 && context.arch == Arch::M68k && class.needs_got() {
+                let owner = super::values::Addresses::<F>::owner(&target, file_index, rel.symbol);
+                result.m68k_got.push(GotUse::new(class, owner));
             }
             match target.global {
                 Some(id) => {
@@ -495,5 +507,6 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
         list.sort_unstable();
         list.dedup();
     }
+    super::arch::m68k_got::normalize(&mut result.m68k_got);
     result
 }

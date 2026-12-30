@@ -24,9 +24,13 @@ pub const STT_GNU_IFUNC: u8 = 10;
 pub const R_68K_32: u32 = 1;
 pub const R_68K_PC16: u32 = 5;
 pub const R_68K_GOT32: u32 = 7;
+pub const R_68K_GOT32O: u32 = 10;
 pub const R_68K_GOT16O: u32 = 11;
+pub const R_68K_GOT8O: u32 = 12;
 pub const R_68K_PLT32: u32 = 13;
 pub const R_68K_PLT32O: u32 = 16;
+pub const R_68K_PLT16O: u32 = 17;
+pub const R_68K_PLT8O: u32 = 18;
 pub const R_68K_COPY: u32 = 19;
 pub const R_68K_GLOB_DAT: u32 = 20;
 pub const R_68K_JMP_SLOT: u32 = 21;
@@ -436,6 +440,7 @@ pub struct Image {
     pub bytes: Vec<u8>,
     pub e_type: u16,
     pub machine: u16,
+    pub flags: u32,
     pub entry: u32,
     pub sections: Vec<SectionHeader>,
     pub segments: Vec<Segment>,
@@ -498,6 +503,7 @@ impl Image {
         Self {
             e_type: half(16),
             machine: half(18),
+            flags: word(36),
             entry: word(24),
             sections,
             segments,

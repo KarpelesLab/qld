@@ -428,6 +428,35 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
         base.checked_add(word.checked_mul(self.synth.arch.got_entry_size())?)
     }
 
+    /// The address of `owner`'s GOT entry of `kind` for the code of `file`:
+    /// as [`Addresses::got_entry_address`], but an m68k output can have an
+    /// entry in several GOTs ([`super::arch::m68k_got`]).
+    #[must_use]
+    pub fn got_entry_address_in(&self, file: usize, owner: Owner, kind: GotKind) -> Option<u64> {
+        let Some(plan) = &self.synth.m68k_got else {
+            return self.got_entry_address(owner, kind);
+        };
+        let (base, ..) = self.layout.synthetic(Synthetic::Got)?;
+        let word = plan.word(Some(file), owner, kind)?;
+        base.checked_add(word.checked_mul(self.synth.arch.got_entry_size())?)
+    }
+
+    /// The GOT pointer the code of `file` uses: [`Addresses::got_base`],
+    /// or on m68k with `--got=negative` or `--got=multigot` the middle of
+    /// the file's own GOT.
+    #[must_use]
+    pub fn got_base_in(&self, file: usize) -> u64 {
+        self.synth
+            .m68k_got
+            .as_ref()
+            .and_then(|plan| plan.pointer(file))
+            .and_then(|word| {
+                let (base, ..) = self.layout.synthetic(Synthetic::Got)?;
+                base.checked_add(word.checked_mul(self.synth.arch.got_entry_size())?)
+            })
+            .unwrap_or_else(|| self.got_base())
+    }
+
     /// The address of the `.got.plt` slot of PLT entry `index` (for a
     /// static executable, IFUNC entry `index`).
     #[must_use]
@@ -462,14 +491,14 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
     }
 
     /// The TOC pointer the code of `file` runs with: `.TOC.` in that file.
-    /// This is [`Addresses::got_base`] unless a PowerPC64 link has several
+    /// This is [`Addresses::got_base_in`] unless a PowerPC64 link has several
     /// TOC groups ([`super::arch::ppc64_toc`]).
     #[inline]
     #[must_use]
     pub fn toc_base(&self, file: usize) -> u64 {
         let toc = &self.synth.toc;
         if toc.is_empty() {
-            return self.got_base();
+            return self.got_base_in(file);
         }
         let number = toc.group_of(file);
         let Some(group) = toc.group(number) else {
@@ -501,7 +530,7 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
         {
             return self.toc_got_address(number)?.checked_add(offset);
         }
-        self.got_entry_address(owner, kind)
+        self.got_entry_address_in(file, owner, kind)
     }
 
     /// The owner key of a relocation target in `file`.

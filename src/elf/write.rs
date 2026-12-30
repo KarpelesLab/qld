@@ -1004,34 +1004,17 @@ fn write_got<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]) {
         };
         put(base, first);
     }
-    let mut entry = |owner: Owner, kind: GotKind| {
-        let Some(address) = addresses.got_entry_address(owner, kind) else {
-            return;
-        };
-        let words = got_words(addresses, owner, kind);
+    synth.for_each_got_entry(&mut |word, owner, kind| {
+        let address = base.wrapping_add(word.wrapping_mul(size64));
         for (address, value) in [address, address.wrapping_add(size64)]
             .into_iter()
-            .zip(words)
+            .zip(got_words(addresses, owner, kind))
         {
             if let Some(value) = value {
                 put(address, value);
             }
         }
-    };
-    for (list, kind) in [
-        (&synth.got, GotKind::Address),
-        (&synth.tlsgd, GotKind::TlsGd),
-        (&synth.gottpoff, GotKind::TpOff),
-        (&synth.tlsdesc, GotKind::TlsDesc),
-        (&synth.gotdtpoff, GotKind::DtpOff),
-    ] {
-        for owner in list.iter() {
-            entry(owner, kind);
-        }
-    }
-    if synth.tlsld {
-        entry(Owner::Local { file: 0, symbol: 0 }, GotKind::TlsLd);
-    }
+    });
 }
 
 fn write_got_plt<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]) {
@@ -1311,28 +1294,14 @@ fn collect_dyn_relocs<F: crate::elf::read::ElfFormat>(
             }
         }
     };
-    for (list, kind) in [
-        (&synth.got, GotKind::Address),
-        (&synth.tlsgd, GotKind::TlsGd),
-        (&synth.gottpoff, GotKind::TpOff),
-        (&synth.tlsdesc, GotKind::TlsDesc),
-        (&synth.gotdtpoff, GotKind::DtpOff),
-    ] {
-        for owner in list.iter() {
-            if let Some(address) = addresses.got_entry_address(owner, kind) {
-                entry(owner, kind, address);
-            }
-        }
-    }
-    // The module-local TLS pair, which needs a relocation only in a shared
-    // object: an executable is module 1, which the writer puts there
-    // (GNU ld and lld do the same).
-    let module = Owner::Local { file: 0, symbol: 0 };
-    if synth.tlsld
-        && let Some(address) = addresses.got_entry_address(module, GotKind::TlsLd)
-    {
-        entry(module, GotKind::TlsLd, address);
-    }
+    let got = addresses
+        .layout
+        .synthetic(Synthetic::Got)
+        .map_or(0, |(addr, ..)| addr);
+    synth.for_each_got_entry(&mut |word, owner, kind| {
+        let address = got.wrapping_add(word.wrapping_mul(arch.got_entry_size()));
+        entry(owner, kind, address);
+    });
     // The copies a PowerPC64 TOC group has of its own.
     for (number, group) in synth.toc.iter() {
         let start = addresses.toc_got_address(number).unwrap_or(0);
@@ -1908,8 +1877,8 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
     let Some(targets) = refs.for_file(file_index) else {
         return Ok(());
     };
-    // The GOT base; in a PowerPC64 link with several TOC pointers, this
-    // file's.
+    // The GOT base; in a PowerPC64 link with several TOC pointers or an
+    // m68k link with several GOTs, this file's.
     let got_base = || addresses.toc_base(file_index);
     let many_tocs = !addresses.synth.toc.is_empty();
     let mut skip = false;
@@ -2258,6 +2227,11 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 let size = target.raw.map_or(0, |r| r.st_size);
                 put(out, size.wrapping_add_signed(a))
             }
+            Kind::PltOff => addresses
+                .plt_address(owner)
+                .zip(addresses.layout.synthetic(Synthetic::Plt))
+                .ok_or(ApplyError::BadInstruction)
+                .and_then(|(entry, (plt, ..))| put(out, entry.wrapping_sub(plt))),
             Kind::Addend => put(out, rel.addend as u64),
             Kind::PltSlotRel | Kind::PltSlot => {
                 super::values::plt_slot_address(addresses.synth, addresses.layout, owner)

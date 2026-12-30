@@ -324,3 +324,173 @@ fn programs_link_and_run_like_gnu_ld() {
     );
     run_all(tools, &dir, "main-static", EXPECTED);
 }
+
+/// Links `args` in `dir` with qld and with GNU ld itself, without a
+/// compiler driver, and returns the two images.
+fn link_both(dir: &Path, ld: &Path, output: &str, args: &[&str]) -> [Image; 2] {
+    let qld = Path::new(env!("CARGO_BIN_EXE_qld"));
+    [("qld", qld), ("gnu", ld)].map(|(linker, program)| {
+        let out = format!("{linker}/{output}");
+        let mut all = vec!["-o", &out];
+        all.extend_from_slice(args);
+        run_ok(dir, program, &all);
+        Image::parse(fs::read(dir.join(&out)).unwrap())
+    })
+}
+
+/// GNU ld for m68k, beside the compiler.
+fn gnu_ld() -> Option<PathBuf> {
+    tools()?;
+    let ld = find(&format!("{TRIPLE}-ld"));
+    assert!(
+        ld.is_some() || !required("QLD_REQUIRE_M68K_TOOLS"),
+        "QLD_REQUIRE_M68K_TOOLS is set but there is no {TRIPLE}-ld"
+    );
+    if ld.is_none() {
+        println!("SKIPPED: no {TRIPLE}-ld");
+    }
+    ld
+}
+
+/// `.plt` with every address-dependent field cleared: what is left is the
+/// instructions, which must be GNU ld's.
+fn plt_code(image: &Image, fields: &[usize]) -> Vec<Vec<u8>> {
+    let size = image.section(".plt").entsize as usize;
+    let mut entries: Vec<Vec<u8>> = image
+        .contents(".plt")
+        .chunks(size)
+        .map(<[u8]>::to_vec)
+        .collect();
+    for (index, entry) in entries.iter_mut().enumerate() {
+        let fields = if index == 0 {
+            &fields[..2]
+        } else {
+            &fields[2..]
+        };
+        for &at in fields {
+            entry[at..at + 4].fill(0);
+        }
+    }
+    entries
+}
+
+#[test]
+fn every_processor_gets_the_plt_of_gnu_ld() {
+    let Some(ld) = gnu_ld() else {
+        return;
+    };
+    let dir = scratch("plt-forms");
+    for (name, flags, size, field, bias) in super::PLT_FORMS {
+        // GNU ld gives Fido the 68020 form, which it cannot execute
+        // (docs/compatibility.md).
+        if name == "fido" {
+            continue;
+        }
+        let object = format!("{name}.o");
+        super::plt_object(&dir, &object, flags);
+        let images = link_both(&dir, &ld, name, &["-shared", &object]);
+        for image in &images {
+            assert_eq!(image.flags, flags, "{name}: e_flags");
+            super::check_plt_object(image, size, field, bias);
+        }
+        // The header's two displacements, then an entry's two.
+        let fields = match (size, field) {
+            (20, _) => [4, 12, 4, 16],
+            (_, 4) => [4, 12, 4, 18],
+            _ => [2, 12, 2, 20],
+        };
+        let [qld, gnu] = images.map(|image| plt_code(&image, &fields));
+        assert_eq!(qld, gnu, "{name}: PLT code");
+    }
+}
+
+#[test]
+fn got_models_work_like_gnu_ld() {
+    let Some(ld) = gnu_ld() else {
+        return;
+    };
+    let dir = scratch("got-models");
+    super::got_object(&dir, "a.o", 0);
+    super::got_object(&dir, "b.o", 20);
+    super::got_object(&dir, "c.o", 100);
+    let [qld, gnu] = link_both(
+        &dir,
+        &ld,
+        "negative.so",
+        &["-shared", "--got=negative", "a.o"],
+    )
+    .map(|image| {
+        let got = super::check_got_object(&image, image.section(".text").addr, 0);
+        // With its own pointer, the table is not where the symbol is.
+        assert_ne!(got, image.symbol("_GLOBAL_OFFSET_TABLE_").value);
+        // GNU ld's script puts `.got.plt` into `.got`.
+        let size: u32 = [".got", ".got.plt"]
+            .iter()
+            .filter_map(|name| image.find(name))
+            .map(|section| section.size)
+            .sum();
+        (size, own_types(&image))
+    });
+    assert_eq!(qld, gnu, "--got=negative: GOT size and relocations");
+    // Which objects share a GOT depends in GNU ld on a hash table's order,
+    // so only the accesses are compared, not the number of entries.
+    for image in link_both(
+        &dir,
+        &ld,
+        "multi.so",
+        &["-shared", "--got=multigot", "a.o", "b.o", "c.o"],
+    ) {
+        let text = image.section(".text").addr;
+        for (index, first) in [(0, 0), (1, 20), (2, 100)] {
+            super::check_got_object(&image, text + index * super::GOT_OBJECT_SIZE, first);
+        }
+    }
+}
+
+/// The dynamic relocations of `image` without their places.
+fn own_types(image: &Image) -> BTreeSet<(u32, String)> {
+    image
+        .dynamic_relocs()
+        .into_iter()
+        .map(|r| (r.r_type, r.symbol))
+        .collect()
+}
+
+#[test]
+fn processors_mix_like_in_gnu_ld() {
+    let Some(ld) = gnu_ld() else {
+        return;
+    };
+    let dir = scratch("mixed-cpus");
+    let processors = super::PLT_FORMS;
+    for (name, flags, ..) in processors {
+        // Of the same code: only the flags are judged.
+        let symbols = [super::elf::local("f", ".text", 0, 2, super::STT_FUNC)];
+        let sections = [super::elf::text("4e75", Vec::new())];
+        fs::write(
+            dir.join(format!("{name}.o")),
+            super::elf::object(&sections, &symbols, flags),
+        )
+        .unwrap();
+    }
+    for (first, ..) in processors {
+        for (second, ..) in processors {
+            let (a, b) = (format!("{first}.o"), format!("{second}.o"));
+            let qld = Path::new(env!("CARGO_BIN_EXE_qld"));
+            let [qld, gnu] = [("qld", qld), ("gnu", ld.as_path())].map(|(linker, program)| {
+                let out = format!("{linker}/mixed");
+                let _ = fs::remove_file(dir.join(&out));
+                let result = run(&dir, program, &["-r", "-o", &out, &a, &b]);
+                result
+                    .status
+                    .success()
+                    .then(|| Image::parse(fs::read(dir.join(&out)).unwrap()).flags)
+            });
+            assert_eq!(
+                qld.map(|f| format!("{f:#x}")),
+                gnu.map(|f| format!("{f:#x}")),
+                "{a} + {b}: e_flags"
+            );
+        }
+    }
+}

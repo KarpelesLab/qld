@@ -79,11 +79,11 @@ pub use darwin::{
 };
 pub use options::{
     Aarch64Features, AutoImageBase, BuildId, CallGraphSort, CancelToken, ColorChoice,
-    DebugCompression, DiscardMode, DynamicFlags, ExecStack, Flavor, HashStyle, IcfMode, InputAttrs,
-    InputFormat, InputKind, InputSpec, LinkOptions, MagicMode, OrphanHandling, OutputBacking,
-    OutputBuffer, OutputCompleteHook, OutputFormat, OutputKind, PeArgs, PeExplicit, ReportLevel,
-    SeparateCode, SortSection, StripMode, SymbolicMode, TextOutput, UnresolvedSymbols, Visibility,
-    X86Features,
+    DebugCompression, DiscardMode, DynamicFlags, ExecStack, Flavor, GotType, HashStyle, IcfMode,
+    InputAttrs, InputFormat, InputKind, InputSpec, LinkOptions, MagicMode, OrphanHandling,
+    OutputBacking, OutputBuffer, OutputCompleteHook, OutputFormat, OutputKind, PeArgs, PeExplicit,
+    ReportLevel, SeparateCode, SortSection, StripMode, SymbolicMode, TextOutput, UnresolvedSymbols,
+    Visibility, X86Features,
 };
 pub use parse::{
     ParseOutcome, Parsed, parse_darwin, parse_darwin_with, parse_gnu, parse_gnu_with,
