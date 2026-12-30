@@ -2247,7 +2247,11 @@ _fini: ret
             "--unresolved-symbols=ignore-all",
         ],
     ];
+    // The `DT_RELR` entries reserved for relocations none of which could
+    // be packed were seen with GNU ld 2.46.
+    let gnu_version = common::fixture::binutils_version(Path::new("ld.bfd"));
     for case in cases {
+        let compare_size = gnu_version >= Some((2, 46)) || !case.contains(&"pack-relative-relocs");
         // Distributions build GNU ld with other default hash styles
         // (Ubuntu's writes both).
         let mut case = case.to_vec();
@@ -2264,7 +2268,9 @@ _fini: ret
         assert!(ours.len() > 8, "{ours:?}");
         assert_eq!(ours, dynamic_tags(&dir, "out-gnu"), "{case:?}");
         let size = section_size(&dir, "out-qld", ".dynamic");
-        assert_eq!(size, section_size(&dir, "out-gnu", ".dynamic"), "{case:?}");
+        if compare_size {
+            assert_eq!(size, section_size(&dir, "out-gnu", ".dynamic"), "{case:?}");
+        }
         assert_eq!(
             relocation_types(&dir, "out-qld"),
             relocation_types(&dir, "out-gnu"),
@@ -2279,11 +2285,13 @@ _fini: ret
             args.extend_from_slice(&["-o", "out-spare-gnu"]);
             run_ok(&dir, "ld.bfd", &args);
             assert_eq!(dynamic_tags(&dir, "out-spare"), ours);
-            assert_eq!(
-                section_size(&dir, "out-spare", ".dynamic"),
-                section_size(&dir, "out-spare-gnu", ".dynamic"),
-                "{case:?} {option}"
-            );
+            if compare_size {
+                assert_eq!(
+                    section_size(&dir, "out-spare", ".dynamic"),
+                    section_size(&dir, "out-spare-gnu", ".dynamic"),
+                    "{case:?} {option}"
+                );
+            }
         }
         // With no spare entries, a null tag still ends the table, where
         // GNU ld leaves it out when `DT_RELACOUNT` takes its place.
