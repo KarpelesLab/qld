@@ -93,11 +93,10 @@ for every benchmark.
 
 ## M9: Library API stabilization and 1.0
 
-- The decisions listed under "Open decisions" in
-  [api-review.md](tests/projects/api-review.md): parse warnings as a parse
-  result rather than a `LinkOptions` field, `InputKind::Bytes::name` as a
-  path, symbol resolution reading `QLD_TIMING` on its own, and the types of
-  hidden modules in the Darwin options.
+- What [api-review.md](tests/projects/api-review.md) still lists under
+  "Open decisions": the plugin message printed after its session is gone,
+  `-v` on a Mach-O link printing the search paths itself, and the hidden
+  items still public for the tests.
 - **Exit criteria:** every milestone's exit criteria still pass, and the API
   has had no breaking changes for one release cycle.
 

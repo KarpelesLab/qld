@@ -381,7 +381,10 @@ warning and the next candidate in search order is loaded.
 
 The file table (`src/input/table.rs`) asks `LinkOptions::input_provider` for
 a path before reading the disk, and `InputKind::Bytes` inputs skip mapping
-entirely. `OutputOptions::for_link` (`src/output/file.rs`) carries the
+entirely. An in-memory input is otherwise a file of that name: the ELF
+driver's script pass (`src/elf/script_layout/load.rs`) reads one that is a
+linker script with layout commands as an implicit script, and wraps one
+under `-b binary` (`InputAttrs::format`) in an object. `OutputOptions::for_link` (`src/output/file.rs`) carries the
 optional `OutputBuffer` capture and the `CancelToken`: with a capture, the
 finished image is handed to the buffer instead of being written to a file.
 `LinkOptions::check_cancelled` runs between stages, per file while loading

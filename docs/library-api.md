@@ -18,19 +18,27 @@ doctests.
 - **Room to grow:** every struct and enum that will gain fields or variants
   is `#[non_exhaustive]`: `LinkOptions`, `InputSpec`, `InputAttrs`,
   `PeArgs`, `DarwinArgs`, `Diagnostic`, `Location`, `SourceLocation`,
-  `Target`, `Error`, `ParseOutcome` and the option enums. They are built
-  with a constructor (`LinkOptions::new`, `Diagnostic::error`,
-  `Location::file`, `Target::new`, …) and field assignment or builder
-  methods, never with a struct literal, and a `match` on such an enum has
-  a wildcard arm. `Severity`, `Endianness` and `PointerWidth` are closed
-  sets.
+  `Target`, `Error` and its struct variants (`Malformed`, `Io`,
+  `Reported`), `ScriptError`, `ParseOutcome`, `Parsed` and the option
+  enums. They are built with a constructor (`LinkOptions::new`,
+  `Diagnostic::error`, `Location::file`, `Target::new`,
+  `Error::reported`, `ScriptError::new`, …) and field assignment or
+  builder methods, never with a struct literal, and a `match` on such an
+  enum or variant has a wildcard arm or `..`. `Severity`, `Endianness`
+  and `PointerWidth` are closed sets.
+- **No hidden types in the option model:** the Mach-O `Arch` and
+  `PackedVersion` that `DarwinArgs` holds are re-exported from `args`.
+- **Parse results beside the options:** `ParseOutcome::Link` carries a
+  `Parsed`: the `LinkOptions`, and the warnings and ignored options of the
+  command line, which the caller reports (`Parsed::warnings`).
 - **Sinks are one method:** `DiagnosticSink::emit`. `error_count` and
   `flush` have bodies.
 - **Typed options:** ICF mode, orphan handling, section sorting, debug
   compression, start-stop visibility and `--oformat` are enums, not strings.
 - **Hermetic by default:** a `LinkOptions::new()` link prints nothing and
   reads no environment variable. Map and `--cref` text goes to
-  `LinkOptions::map_output`, stage timings to `LinkOptions::timing`, and
+  `LinkOptions::map_output`, stage timings (symbol resolution's included)
+  to `LinkOptions::timing`, and
   `env_run_path`, `env_library_path`, `zero_ar_date` and `output_backing`
   carry what the `qld` binary reads from the environment.
   `LinkOptions::use_process_defaults()` is the documented opt-in, applied by
@@ -39,7 +47,10 @@ doctests.
 - **Threading:** a rayon pool you install is used as it is, whatever its
   size; the driver creates none of its own.
 - **In-memory I/O and cancellation (ELF, PE and Mach-O):**
-  - `InputKind::bytes(name, data)` passes an input as bytes.
+  - `InputKind::bytes(name, data)` passes an input as bytes. It is treated
+    as a file of that name would be: `-b binary` (`InputAttrs::format`)
+    applies to it, and a linker script passed this way is read like one
+    named on the command line.
   - `MemoryFiles` / `InputProvider` (`LinkOptions::input_provider`) serve
     files by path, ahead of the disk. This covers `-l` search, scripts and
     thin archive members.
@@ -54,8 +65,7 @@ doctests.
   `rayon_pool`, `cancel` and `link_map`.
 - **Review:** [tests/projects/api-review.md](../tests/projects/api-review.md)
   lists every public item, the semver policy, and the decisions still open
-  before 1.0 (among them: parse warnings are still a `LinkOptions` field,
-  and symbol resolution still reads `QLD_TIMING` on its own).
+  before 1.0.
 - **Pinned by tests:** `tests/api.rs` checks that the public types stay
   `Send + Sync`, `Clone` and `Debug`, and exercises every constructor.
 
@@ -117,9 +127,9 @@ for diagnostic in diagnostics.take_sorted() {
 | Type | Role |
 | --- | --- |
 | `LinkOptions` | All link options. Plain data, no I/O; built by hand or by an argv front end |
-| `ParseOutcome` | What a command line asked for: a link, help, the version, or text to print and then perhaps a link |
+| `ParseOutcome` | What a command line asked for: a link (`Parsed`: the options, the parse warnings and the ignored options), help, the version, or text to print and then perhaps a link |
 | `Target` | Format + architecture + endianness + pointer width + OS; `Target::new` or a constant |
-| `InputKind` | `File`, `Library`, `LibraryExact`, `Framework`, `Script`, `JustSymbols`, or `Bytes` (`Arc<[u8]>`) for in-memory inputs |
+| `InputKind` | `File`, `Library`, `LibraryExact`, `Framework`, `Script`, `JustSymbols`, or `Bytes` (a `PathBuf` name and an `Arc<[u8]>`) for in-memory inputs |
 | `InputAttrs` | Positional state per input: whole-archive, as-needed, static-only, in-group, `-b` format, Mach-O load mode |
 | `MemoryFiles`, `InputProvider` | Files served by path from memory, ahead of the disk |
 | `OutputBuffer` | Receives the output image instead of the output file |

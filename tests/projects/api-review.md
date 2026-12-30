@@ -6,8 +6,11 @@
 
 **Update (M9 pass):** the smaller items W41 left are done where they could
 be done without a new breaking change; see
-[What the M9 pass changed](#what-the-m9-pass-changed). What remains needs a
-decision and is listed in [Open decisions](#open-decisions). The tables
+[What the M9 pass changed](#what-the-m9-pass-changed).
+
+**Update (breaking pass):** the open decisions that were breaking changes
+are made; see [What the breaking pass changed](#what-the-breaking-pass-changed).
+What remains is listed in [Open decisions](#open-decisions). The tables
 below are the original review and are not updated row by row.
 
 This review covers the public surface of the `qld` crate at `65d6536` plus
@@ -224,9 +227,9 @@ they stay `pub` (hidden) rather than `pub(crate)`.
 
 | Requirement | Where it breaks | Recommendation (owner) |
 | --- | --- | --- |
-| No printing | **Done (W41)** for `-M`/`--cref` (`LinkOptions::map_output`) and the `QLD_TIMING` laps of `src/elf/{link,lto}.rs` (`LinkOptions::timing`), both `TextOutput` sinks that are `None` by default. `--print-gc-sections` and `--print-icf-sections` already went to the diagnostic sink. **Remaining:** `src/symbols/resolve.rs:378,405` still reads `QLD_TIMING` and prints its own laps — `resolve_symbols` takes no options, so the flag needs a provided `RoundHook::timing()` (W28's file). `src/plugin/host.rs:1484` prints a plugin message that arrives after the session is gone, when there is no sink to send it to. |
+| No printing | **Done (W41)** for `-M`/`--cref` (`LinkOptions::map_output`) and the `QLD_TIMING` laps of `src/elf/{link,lto}.rs` (`LinkOptions::timing`), both `TextOutput` sinks that are `None` by default. `--print-gc-sections` and `--print-icf-sections` already went to the diagnostic sink. Symbol resolution's laps go to `RoundHook::timing()` (breaking pass). **Remaining:** `src/plugin/host.rs:1484` prints a plugin message that arrives after the session is gone, when there is no sink to send it to. |
 | No `process::exit` | `src/elf/lto.rs:364`, gated by `exit_on_plugin_fatal`, which only the binary sets | Fine as is; keep the flag `#[doc(hidden)]`. |
-| No environment dependence | **Done (W41):** the drivers read no variable. `LinkOptions::{env_run_path, env_library_path, zero_ar_date, output_backing, timing}` carry what used to come from `LD_RUN_PATH`, `LD_LIBRARY_PATH`, `ZERO_AR_DATE`, `QLD_OUTPUT_BACKING` and `QLD_TIMING`, and `LinkOptions::use_process_defaults()` is the documented opt-in that fills them. `parse_gnu` and `parse_darwin` call it, because they describe the link the `qld` binary runs; `parse_gnu_with`, `parse_darwin_with` and `LinkOptions::new` leave a link hermetic. (`src/symbols/resolve.rs` still reads `QLD_TIMING`; see the row above.) |
+| No environment dependence | **Done (W41):** the drivers read no variable. `LinkOptions::{env_run_path, env_library_path, zero_ar_date, output_backing, timing}` carry what used to come from `LD_RUN_PATH`, `LD_LIBRARY_PATH`, `ZERO_AR_DATE`, `QLD_OUTPUT_BACKING` and `QLD_TIMING`, and `LinkOptions::use_process_defaults()` is the documented opt-in that fills them. `parse_gnu` and `parse_darwin` call it, because they describe the link the `qld` binary runs; `parse_gnu_with`, `parse_darwin_with` and `LinkOptions::new` leave a link hermetic. (`src/symbols/resolve.rs` no longer reads `QLD_TIMING` either, since the breaking pass.) |
 | Caller-controlled threading | **Done (W41):** a pool the caller installed is used as it is, whatever its size, and the driver builds none of its own in it. The driver tells the two cases apart by `LinkOptions::threads`: `Some(n)` means the surrounding pool is the one `qld::link` built for this link, which qld may narrow; `None` inside a pool means the caller's. A caller who wants qld's tuned pools sets `threads` instead. No new option was needed. |
 | In-memory inputs and outputs | PE (W33) and Mach-O (W34/W35) now honour `output_buffer`. W41 made `InputKind::Bytes` and `LinkOptions::inputs` work for Mach-O as well. |
 | Cancellation | Resolution (`src/elf/lto.rs`, `src/symbols/resolve.rs`) and the relocation scan do not check the token internally | Measured with `examples/cancel.rs` on the `clang` link (180–190 ms): a token cancelled at t = 30 ms made the link return at 110 ms, and one cancelled later made it return 25–55 ms after cancellation, including freeing the link's data. Resolution is the longest unchecked stage. W28 can add a check between resolution rounds. |
@@ -408,56 +411,78 @@ The audit found nothing missing among `#[must_use]`, `Debug`, `Clone` and
 `Error::{io, malformed}`, `OutputCompleteHook::new`). `Error` is not
 `Clone` because it carries a `std::io::Error`; that is intended.
 
+## What the breaking pass changed
+
+The API was already semver-broken since 0.1.1, so the open decisions that
+were breaking changes were all made at once. Each commit is marked
+breaking (`feat(...)!`, with a `BREAKING CHANGE:` footer).
+
+1. **`Parsed`** (rows 11 and 12). `ParseOutcome::Link` carries a
+   `Box<Parsed>`: the `LinkOptions`, and the warnings and ignored options
+   of the command line, which are results of parsing, not options.
+   `LinkOptions::{warnings, ignored}` are gone. `Parsed` is
+   `#[non_exhaustive]`, with private fields and accessors
+   (`options`, `options_mut`, `into_options`, `warnings`, `ignored`) and
+   `Parsed::new(options)`; it is re-exported from `args` and the crate
+   root. `PrintRequest::into_link` returns a `Box<Parsed>` too. The GNU
+   and ld64 parsers, `src/main.rs`, the examples and the tests use it.
+2. **`InputKind::Bytes::name` is a `PathBuf`**, as `Source::Bytes::name`
+   was; `InputKind::bytes(name, data)` takes `impl Into<PathBuf>`, so a
+   `&str` or `String` still works there.
+3. **No environment reads or printing in symbol resolution.**
+   `RoundHook` has a provided `timing() -> Option<&TextOutput>` (`None` by
+   default); `Steps` writes its `qld-lap:` lines there. The ELF and COFF
+   `ComdatHook`s (`ComdatHook::new(timing)`) and LTO's claim hook return
+   the link's `LinkOptions::timing`, which `parse_gnu` sets to standard
+   error under `QLD_TIMING`, so the binary prints the same lines as
+   before. `tests/api.rs` checks that the laps reach a caller's
+   `TextOutput`.
+4. **`Error`'s struct variants** `Malformed`, `Io` and `Reported` are
+   `#[non_exhaustive]`, with the constructors `Error::reported(n)` and
+   `Error::malformed_member(path, member, offset, what)` beside
+   `Error::malformed`, `Error::io` and `From<std::io::Error>`. Outside
+   the crate they are matched with `..`.
+5. **`ScriptError`** is `#[non_exhaustive]`; `ScriptError::new` builds one.
+6. **Hidden-module types in the option model:** `Arch` and
+   `PackedVersion` are re-exported from `args::darwin` (and `args`) and
+   covered by semver from there. Both are plain values that mirror the
+   Mach-O encoding, with public fields, so re-exporting them was simpler
+   than new field types. `PlatformVersion` stays exhaustive.
+7. **`InputAttrs::format` for `InputKind::Bytes`.** The ELF script pass
+   (`src/elf/script_layout/load.rs`) wraps a `-b binary` in-memory input
+   as data, and reads an in-memory linker script with layout commands
+   (`SECTIONS`, …) as an implicit script, as it does for files. A
+   `-b binary` input no longer chooses the link's ELF class. A script
+   that should replace the built-in layout, as `-T` does, is still passed
+   as `InputKind::Script` through an `InputProvider`.
+8. **Test-only items made crate-private:** `elf::link`, `coff::link`,
+   `macho::link`, `macho::link_to_bytes` and `hunk::link`. The tests call
+   `qld::link` and `qld::link_to_memory` instead.
+
 ## Open decisions
 
-Each of these is a breaking change, or needs code another owner holds, so
-none was made in the M9 pass.
-
-- **`LinkOptions::{warnings, ignored}` are parse results** (rows 11 and
-  12). Moving them into a `Parsed { options, warnings, ignored }` carried
-  by `ParseOutcome::Link` changes the variant's payload, the parsers in
-  `src/args` and the match in `src/main.rs`. `ParseOutcome` being
-  non-exhaustive does not make this additive.
-- **`InputKind::Bytes::name` is a `String`**, while `Source::Bytes::name`
-  and diagnostics treat it as a path. Changing the field to `PathBuf` is a
-  type change in `src/args/options.rs`; `InputKind::bytes(name, data)`
-  could take `impl Into<PathBuf>` at the same time.
-- **`src/symbols/resolve.rs` still reads `QLD_TIMING`** and prints its own
-  laps to standard error (`Steps::new`, `Steps::print`). It is the last
-  place the library reads the environment or prints. `resolve_symbols`
-  takes no options: the fix is a provided `RoundHook::timing() ->
-  Option<&TextOutput>` that `Steps` uses, implemented by the hooks in
-  `src/elf/lto.rs` and `src/coff/link.rs` from `LinkOptions::timing`.
-- **`Error`'s struct variants** (`Malformed`, `Io`, `Reported`) are
-  exhaustive. `#[non_exhaustive]` on them would let a source span or a
-  count of warnings be added later, but stops callers from building them
-  (`examples/link_argv.rs` returns `Error::Reported { errors }`) and from
-  matching without `..` (`tests/api.rs`, `tests/plugin.rs`,
-  `examples/custom_sink.rs`). It would need constructors
-  (`Error::reported(n)`) first.
-- **`ScriptError`** is re-exported at the root as stable, but is an
-  exhaustive struct with five public fields in `src/script/error.rs`.
-  `#[non_exhaustive]` there is safe today (nothing outside the crate
-  builds one with a literal; `ScriptError::new` exists).
-- **Types of hidden modules in the documented option model:**
-  `DarwinArgs::archs` is a `Vec<macho::read::Arch>`, and
-  `PlatformVersion::{min, sdk}`, `DarwinArgs::{current_version,
-  compatibility_version}` are `macho::read::commands::PackedVersion`.
-  Either the two types are re-exported from `args::darwin` and reviewed as
-  stable, or the fields change type. `PlatformVersion` was left exhaustive
-  because it has no constructor and mirrors the three operands of
-  `-platform_version`.
-- **`InputAttrs::format` is honoured only for `InputKind::File`**: a
-  `-b binary` input passed as `InputKind::Bytes` is identified by its
-  contents, and an in-memory linker script with `SECTIONS` passed as
-  `Bytes` is refused (`-T` through an `InputProvider` works). Behaviour,
-  in `src/elf`.
+- **Printing left in the library:** `src/plugin/host.rs` prints a plugin
+  message that arrives after the session is gone, when there is no sink to
+  send it to, and `-v` on a Mach-O link (`print_version` in
+  `src/macho/link.rs`) writes the search directories to standard error
+  itself, as ld64 does, rather than to a `TextOutput`.
 - **Kept exhaustive on purpose:** `Severity`, `Endianness`, `PointerWidth`
-  (the review's decision). `FileReader` has no `Send + Sync` bound, which
-  cannot be added later; the parsers do not need one.
-- **Still public only for the tests:** the hidden modules and items above
-  can become `pub(crate)` as the tests stop reaching them (`elf::link`,
-  `coff::link_with`, `macho::link_to_bytes`, `args::table`).
+  (the review's decision), `PlatformVersion` (it mirrors the three
+  operands of `-platform_version`). `FileReader` has no `Send + Sync`
+  bound, which cannot be added later; the parsers do not need one.
+- **Still public only for the tests** (all `#[doc(hidden)]`, outside
+  semver):
+  - `coff::link_with` and `coff::PeOptions`: the COFF tests set PE options
+    `LinkOptions` does not carry (the import library and `.def` buffers,
+    SafeSEH, the import library's DLL name). Folding them into `PeArgs`
+    is new public API, not a visibility change.
+  - `args::table` (`tests/args.rs` walks every option and `-z` keyword
+    in every spelling) and `args::emulation`.
+  - The backend and pass modules (`elf`, `coff`, `macho`, `hunk`,
+    `input`, `output`, `symbols`, `passes`, `script`, `debug`, `hints`,
+    `demangle`, `arch`, `ids`, `plugin`): the readers, layout and
+    resolution tests reach into them by design. Moving those tests into
+    unit tests is a rewrite of thousands of lines.
 
 ## Semver policy to adopt at 1.0
 
