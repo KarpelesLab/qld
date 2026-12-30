@@ -362,7 +362,12 @@ and Cortex-A53 erratum patches, and the patches' names). AArch64, Arm,
 PowerPC64 and LoongArch64 share the pools (`src/elf/arch/thunk.rs`). On
 LoongArch the thunk fixpoint runs inside each pass of the
 shrinking-relaxation fixpoint (`src/elf/arch/shrink.rs`), so thunks are
-planned from the addresses that pass's deletions give.
+planned from the addresses that pass's deletions give. A branch to a
+linker-defined symbol is planned from the value that symbol has in the
+round being planned for: a script assignment's from the round's
+`script_symbols`, a `--defsym` evaluated against the round's addresses
+(`defined::early_defsym_value`), since symbol values are only final
+after layout.
 
 ### Stages that run side by side
 

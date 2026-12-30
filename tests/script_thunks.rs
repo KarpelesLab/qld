@@ -321,12 +321,28 @@ impl Image {
         self.read(addr, 2) as u16
     }
 
-    /// The global function at `addr` (with the Thumb bit on Arm).
+    /// The global function at `addr` (with the Thumb bit on Arm): the one
+    /// with a size, rather than an alias a linker assignment defined.
     fn function_at(&self, addr: u64) -> Option<&str> {
-        self.symbols
+        let mut at = self
+            .symbols
             .iter()
-            .find(|(_, s)| s.global_func && s.value == addr)
+            .filter(|(_, s)| s.global_func && s.value == addr);
+        let first = at.clone().next();
+        at.find(|(_, s)| s.size != 0)
+            .or(first)
             .map(|(name, _)| name.as_str())
+    }
+
+    /// Whether `name` is a sizeless alias of a function with a size, as a
+    /// linker assignment (`alias = function;`) defines it.
+    fn is_alias(&self, name: &str) -> bool {
+        self.symbols.get(name).is_some_and(|alias| {
+            alias.size == 0
+                && self.symbols.iter().any(|(other, s)| {
+                    other != name && s.global_func && s.value == alias.value && s.size != 0
+                })
+        })
     }
 }
 
@@ -507,7 +523,7 @@ fn reach(image: &Image, arch: Arch, mut dest: u64) -> String {
 fn calls(image: &Image, arch: Arch) -> Vec<(String, u64, String)> {
     let mut out = Vec::new();
     for (name, symbol) in &image.symbols {
-        if !symbol.global_func {
+        if !symbol.global_func || image.is_alias(name) {
             continue;
         }
         let thumb = symbol.value & 1;
@@ -1144,6 +1160,282 @@ fn erratum_patches_use_the_nearest_pool() {
     // one between the two input sections.
     assert!(found[0] < start);
     assert!(found[1] < late && found[1] > start + 0x4000000);
+    drop(image);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// --- Linker-defined destinations. -----------------------------------------
+
+/// Links `args` with qld and lld into `<name>.{qld,lld}` and checks that
+/// every branch reaches the same function in both, whatever the two
+/// layouts put where: for links without a script, whose default layouts
+/// differ.
+fn compare_calls(tools: &Tools, dir: &Path, arch: Arch, name: &str, args: &[&str]) -> Image {
+    let ours = format!("{name}.qld");
+    qld_ok(dir, &[args, &["-o", &ours]].concat());
+    let image = Image::load(dir, &ours);
+    let our_calls = calls(&image, arch);
+    assert!(!our_calls.is_empty(), "{name}: no branches found in {ours}");
+    let file = format!("{name}.lld");
+    run_ok(dir, &tools.lld, &[args, &["-o", &file]].concat());
+    assert_eq!(
+        calls(&Image::load(dir, &file), arch),
+        our_calls,
+        "{name}: branches differ from lld"
+    );
+    image
+}
+
+/// The calls of `function` in `calls`, as `(offset, function reached)`.
+fn calls_of(calls: &[(String, u64, String)], function: &str) -> Vec<(u64, String)> {
+    calls
+        .iter()
+        .filter(|(caller, ..)| caller == function)
+        .map(|(_, offset, reached)| (*offset, reached.clone()))
+        .collect()
+}
+
+/// Branches to symbols the link defines: `--defsym` with a number and
+/// with another symbol, and a script assignment of each kind. Thunk
+/// planning works out their values from the layout it plans for, since
+/// the symbols get theirs only after layout.
+const AARCH64_LINKER_S: &str = r#"
+	.text
+	.globl uses_linker
+	.type uses_linker, %function
+uses_linker:
+	bl def_abs
+	bl def_alias
+	b script_abs
+	bl script_alias
+	ret
+	.size uses_linker, .-uses_linker
+"#;
+
+#[test]
+fn aarch64_calls_to_linker_defined_symbols_match_lld_and_gnu_ld() {
+    let tools = require!();
+    let dir = scratch("aarch64-linker");
+    assemble(&tools, &dir, Arch::AArch64, "calls", AARCH64_S);
+    assemble(&tools, &dir, Arch::AArch64, "linker", AARCH64_LINKER_S);
+    // `far1` starts `.far`, 200 MiB up, and `far2` follows its 8 bytes.
+    let (far1, far2) = (0x10000 + (200 << 20), 0x10000 + (200 << 20) + 8);
+    fs::write(
+        dir.join("link.ld"),
+        format!("{AARCH64_LD}script_abs = {far1:#x};\nscript_alias = far2;\n"),
+    )
+    .unwrap();
+    let def_abs = format!("--defsym=def_abs={far2:#x}");
+    let args = [
+        "-T",
+        "link.ld",
+        "calls.o",
+        "linker.o",
+        "-e",
+        "_start",
+        &def_abs,
+        "--defsym=def_alias=far1",
+    ];
+    let gnu = gnu_aarch64_ld();
+    let image = compare(
+        &tools,
+        &dir,
+        Arch::AArch64,
+        "linker",
+        &args,
+        gnu.as_deref(),
+        &["_etext", "text_end"],
+    );
+    assert_etext(&image);
+    let expected = [(0, "far2"), (4, "far1"), (8, "far1"), (12, "far2")]
+        .map(|(offset, name)| (offset, name.to_string()));
+    assert_eq!(
+        calls_of(&calls(&image, Arch::AArch64), "uses_linker"),
+        expected
+    );
+
+    // The same without a script: `--section-start` puts `.far` out of
+    // reach, and the `--defsym`s are evaluated against the default layout.
+    let far = AARCH64_S.replace(".text.far", ".far");
+    assemble(&tools, &dir, Arch::AArch64, "plain", &far);
+    let start = format!("--section-start=.far={far1:#x}");
+    let image = compare_calls(
+        &tools,
+        &dir,
+        Arch::AArch64,
+        "plain",
+        &[
+            "plain.o",
+            "linker.o",
+            "-e",
+            "_start",
+            &start,
+            &def_abs,
+            "--defsym=def_alias=far1",
+            "--defsym=script_abs=def_alias",
+            "--defsym=script_alias=far1+8",
+        ],
+    );
+    assert_eq!(
+        calls_of(&calls(&image, Arch::AArch64), "uses_linker"),
+        expected
+    );
+    drop(image);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// ARM and Thumb callers: a `--defsym` or an assignment that names a
+/// function is that function, so a branch to it interworks as one to the
+/// function does; a number is not a function, so the branch keeps its
+/// state, and the numbers here are in the state of their callers.
+const ARM_LINKER_S: &str = r#"
+	.syntax unified
+	.text
+	.arm
+	.globl uses_linker
+	.type uses_linker, %function
+uses_linker:
+	bl def_abs
+	bl def_alias
+	b script_abs
+	bl script_alias
+	bx lr
+	.size uses_linker, .-uses_linker
+	.thumb
+	.globl uses_linker_thumb
+	.thumb_func
+	.type uses_linker_thumb, %function
+uses_linker_thumb:
+	bl def_thumb_abs
+	bl def_alias
+	b.w script_arm
+	bl script_alias
+	bx lr
+	.size uses_linker_thumb, .-uses_linker_thumb
+"#;
+
+#[test]
+fn arm_and_thumb_calls_to_linker_defined_symbols_match_lld() {
+    let tools = require!();
+    let dir = scratch("arm-linker");
+    assemble(&tools, &dir, Arch::Arm, "calls", ARM_S);
+    assemble(&tools, &dir, Arch::Arm, "linker", ARM_LINKER_S);
+    // `far_arm` starts the far region and is three instructions long;
+    // `far_thumb` follows it.
+    let (far_arm, far_thumb) = (0x401_0000u64, 0x401_000cu64 | 1);
+    fs::write(
+        dir.join("link.ld"),
+        format!(
+            "{ARM_LD}script_abs = {far_arm:#x};\nscript_alias = far_thumb;\n\
+             script_arm = far_arm;\n"
+        ),
+    )
+    .unwrap();
+    let def_abs = format!("--defsym=def_abs={far_arm:#x}");
+    let def_thumb_abs = format!("--defsym=def_thumb_abs={far_thumb:#x}");
+    let image = compare(
+        &tools,
+        &dir,
+        Arch::Arm,
+        "linker",
+        &[
+            "-T",
+            "link.ld",
+            "calls.o",
+            "linker.o",
+            "-e",
+            "_start",
+            &def_abs,
+            &def_thumb_abs,
+            "--defsym=def_alias=far_thumb",
+        ],
+        None,
+        &["_etext", "text_end"],
+    );
+    assert_etext(&image);
+    let calls = calls(&image, Arch::Arm);
+    let named = |list: &[(u64, &str)]| -> Vec<(u64, String)> {
+        list.iter().map(|&(o, n)| (o, n.to_string())).collect()
+    };
+    assert_eq!(
+        calls_of(&calls, "uses_linker"),
+        named(&[
+            (0, "far_arm"),
+            (4, "far_thumb"),
+            (8, "far_arm"),
+            (12, "far_thumb")
+        ])
+    );
+    assert_eq!(
+        calls_of(&calls, "uses_linker_thumb"),
+        named(&[
+            (0, "far_thumb"),
+            (4, "far_thumb"),
+            (8, "far_arm"),
+            (12, "far_thumb")
+        ])
+    );
+    drop(image);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Calls from PowerPC64 code to symbols the link defines.
+const PPC64_LINKER_S: &str = r#"
+	.text
+	.globl uses_linker
+	.type uses_linker, @function
+uses_linker:
+	bl def_abs
+	nop
+	bl def_alias
+	nop
+	bl script_abs
+	nop
+	bl script_alias
+	nop
+	blr
+	.size uses_linker, .-uses_linker
+"#;
+
+#[test]
+fn ppc64le_calls_to_linker_defined_symbols_match_lld() {
+    let tools = require!();
+    let dir = scratch("ppc64le-linker");
+    assemble(&tools, &dir, Arch::Ppc64, "calls", PPC64_S);
+    assemble(&tools, &dir, Arch::Ppc64, "linker", PPC64_LINKER_S);
+    // `far1` starts `.far`, 64 MiB up, and `far2` follows its 12 bytes.
+    let (far1, far2) = (0x1400_0000u64, 0x1400_000cu64);
+    fs::write(
+        dir.join("link.ld"),
+        format!("{PPC64_LD}script_abs = {far1:#x};\nscript_alias = far2;\n"),
+    )
+    .unwrap();
+    let def_abs = format!("--defsym=def_abs={far2:#x}");
+    let image = compare(
+        &tools,
+        &dir,
+        Arch::Ppc64,
+        "linker",
+        &[
+            "-T",
+            "link.ld",
+            "calls.o",
+            "linker.o",
+            "-e",
+            "_start",
+            &def_abs,
+            "--defsym=def_alias=far1",
+        ],
+        None,
+        &["_etext", "text_end", ".TOC."],
+    );
+    assert_etext(&image);
+    let expected = [(0, "far2"), (8, "far1"), (16, "far1"), (24, "far2")]
+        .map(|(offset, name)| (offset, name.to_string()));
+    assert_eq!(
+        calls_of(&calls(&image, Arch::Ppc64), "uses_linker"),
+        expected
+    );
     drop(image);
     let _ = fs::remove_dir_all(&dir);
 }

@@ -419,7 +419,12 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
                         ))
                     })
             }
-            _ => self.member_offset.get(id.index())?.checked_add(value)?,
+            _ => {
+                // Linker relaxation moves the symbol with its code
+                // (LoongArch, RISC-V).
+                let value = self.input.relax.map_or(value, |relax| relax.map(id, value));
+                self.member_offset.get(id.index())?.checked_add(value)?
+            }
         };
         Some(Value::relative(output, offset))
     }

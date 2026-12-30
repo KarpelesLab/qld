@@ -32,9 +32,6 @@ parts of M4, M5 and M9.
   were checked by decoding qld's own output); the CPU32 and ColdFire PLT
   forms; GNU ld's multi-GOT (`--got=`); `R_68K_PLT*O`.
 - `-l` should skip libraries for another machine in every case GNU ld does.
-- A range-extension thunk for a branch to a linker-defined symbol
-  (`--defsym`, a script assignment), on every architecture with thunks:
-  layout plans them before such symbols have values.
 
 **Exit criteria:** For each architecture, the fixture suite passes under
 `qemu-user`, and a Debian or Alpine userland package set builds with qld as

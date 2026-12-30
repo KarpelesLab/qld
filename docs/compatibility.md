@@ -796,6 +796,12 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   `EXIDX_CANTUNWIND` and aligns to 1.
 - Thunks carry the caller's instruction state, so a Thumb `bl` gets a Thumb
   thunk where lld reuses an A32 thunk through `blx`.
+- A branch to a symbol that is not a function (no `STT_FUNC`: an absolute
+  `--defsym` number, a label without `.type`) keeps the state its
+  instruction has, through a thunk too; GNU ld and lld keep it when the
+  branch reaches, but give a thunk the state bit 0 of the address says.
+  A `--defsym` or script assignment that names a function (`alias =
+  func;`) is a function, as in both.
 - Mapping symbols are written for qld's own code: the PLT is marked
   `$a`/`$d`/`$a` exactly where GNU ld marks the same PLT, and every thunk
   carries its instruction state plus `$d` for its padding. `-x` and `-s`
@@ -1089,9 +1095,6 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   thunk's reach or one that is not word-aligned: those stay errors.
   Compilers reach farther with `-mcmodel=medium`, whose `pcaddu18i` +
   `jirl` calls never need a thunk and are relaxed to `bl` when in reach.
-- A branch to a linker-defined symbol (`--defsym`, a script assignment)
-  that is out of reach gets no thunk, on any architecture: layout does
-  not know such a symbol's value when it plans them.
 - lld 22 reserves an unused initial-exec GOT entry for each thread-local
   symbol in the extreme code model; lld 23 and qld do not. The comparison
   tests tolerate lld's extra entries but never qld's.

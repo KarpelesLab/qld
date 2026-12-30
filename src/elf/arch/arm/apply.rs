@@ -515,9 +515,15 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
         }
         let place = self.section.base.wrapping_add(rel.offset);
         let function = via_stub
-            || target
-                .raw
-                .is_some_and(|raw| matches!(raw.kind(), STT_FUNC | STT_GNU_IFUNC));
+            || match target.def {
+                // An alias of a function interworks as the function does.
+                Def::Linker(id) => {
+                    crate::elf::defined::is_function(&self.addresses().refs, self.input.linker, id)
+                }
+                _ => target
+                    .raw
+                    .is_some_and(|raw| matches!(raw.kind(), STT_FUNC | STT_GNU_IFUNC)),
+            };
         let branch = Branch {
             r_type: rel.r_type,
             insn,

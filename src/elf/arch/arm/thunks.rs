@@ -92,16 +92,25 @@ pub fn destination<F: crate::elf::read::ElfFormat>(
                 .wrapping_add(value)
         }
         Def::Absolute(value) => value,
-        // Anything else (undefined, common, shared, linker-defined) is
-        // not a branch destination a thunk can serve.
+        // A script assignment or `--defsym`, as this round of layout
+        // places it.
+        Def::Linker(id) => crate::elf::arch::thunk::linker_address(input, layout, id)?,
+        // Anything else (undefined, common, shared) is not a branch
+        // destination a thunk can serve.
         _ => return None,
     };
-    let function = target.raw.is_some_and(|raw| {
-        matches!(
-            raw.kind(),
-            crate::elf::read::consts::STT_FUNC | crate::elf::read::consts::STT_GNU_IFUNC
-        )
-    });
+    let function = match target.def {
+        // An alias of a function interworks as the function does.
+        Def::Linker(id) => {
+            crate::elf::defined::is_function_early(refs, input.placement, input.options, id)
+        }
+        _ => target.raw.is_some_and(|raw| {
+            matches!(
+                raw.kind(),
+                crate::elf::read::consts::STT_FUNC | crate::elf::read::consts::STT_GNU_IFUNC
+            )
+        }),
+    };
     Some(Destination {
         address: address.wrapping_add_signed(addend).wrapping_add(bias),
         function,

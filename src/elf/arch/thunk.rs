@@ -579,15 +579,92 @@ fn branch_target<F: crate::elf::read::ElfFormat>(
                 .wrapping_add(value)
         }
         Def::Absolute(value) => value,
+        // A script assignment or `--defsym`, as this round of layout
+        // places it.
+        Def::Linker(id) => linker_address(input, layout, id)?,
         // Symbol 0: the addend is an absolute address (what an assembler
         // makes of a branch to an absolute symbol it resolved itself).
         Def::Undefined { .. } if symbol == 0 => 0,
-        // Common, linker-defined and shared-library symbols are not branch
-        // targets in code qld links; anything left is resolved to zero and
-        // reported by the writer if it really is out of range.
+        // Common and shared-library symbols are not branch targets in
+        // code qld links; anything left is resolved to zero and reported
+        // by the writer if it really is out of range.
         _ => return None,
     };
     Some((address.wrapping_add_signed(addend), None, st_other))
+}
+
+/// The address linker-defined symbol `id` has in `layout`, which is what
+/// a branch to it goes to once symbol values are final: the value a
+/// linker script assignment (or, under a script, a `--defsym`) took in
+/// this round of layout, or a `--defsym` expression evaluated against it.
+/// Thunks are planned before [`crate::elf::values::Addresses`] gives
+/// linker-defined symbols their values, so planning works them out here
+/// itself. `None` for the other linker-defined symbols (section bounds
+/// such as `_end`), which are not branch targets.
+pub fn linker_address<F: crate::elf::read::ElfFormat>(
+    input: &LayoutInput<'_, '_, F>,
+    layout: &Layout<'_>,
+    id: crate::ids::SymbolId,
+) -> Option<u64> {
+    if let Some(value) = script_value(input, layout, id) {
+        return Some(value);
+    }
+    crate::elf::defined::early_defsym_value(&input.refs, layout, input.options, id, &|other| {
+        symbol_address(input, layout, other)
+    })
+}
+
+/// The value a linker script gave symbol `id` in `layout`, if one did.
+fn script_value<F: crate::elf::read::ElfFormat>(
+    input: &LayoutInput<'_, '_, F>,
+    layout: &Layout<'_>,
+    id: crate::ids::SymbolId,
+) -> Option<u64> {
+    if layout.script_symbols.is_empty() {
+        return None;
+    }
+    let name = input.refs.symbols.name(id);
+    layout
+        .script_symbols
+        .iter()
+        .rev()
+        .find(|s| s.defined && s.name.as_slice() == name.bytes())
+        .map(|s| s.value)
+}
+
+/// The address of global symbol `id` in `layout`, for a `--defsym`
+/// expression that reads it; 0 for what layout does not place.
+fn symbol_address<F: crate::elf::read::ElfFormat>(
+    input: &LayoutInput<'_, '_, F>,
+    layout: &Layout<'_>,
+    id: crate::ids::SymbolId,
+) -> u64 {
+    let refs = &input.refs;
+    match refs.global_target(id, true).def {
+        Def::Section {
+            file,
+            section,
+            value,
+        } => {
+            let Some(sid) = refs.sections.id(file, section) else {
+                return 0;
+            };
+            let sid = refs.sections.resolve(sid).unwrap_or(sid);
+            if layout.section_shndx.get(sid.index()).copied().unwrap_or(0) == 0 {
+                return 0;
+            }
+            let value = input.relax.map_or(value, |relax| relax.map(sid, value));
+            layout
+                .section_addr
+                .get(sid.index())
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(value)
+        }
+        Def::Absolute(value) => value,
+        Def::Linker(_) => script_value(input, layout, id).unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Plans the thunks the layout in `layout` needs; `layout` says where the

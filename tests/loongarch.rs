@@ -2516,6 +2516,102 @@ fn thunks_under_a_linker_script() {
     }
 }
 
+/// Branches to symbols the link defines: `--defsym` with a number and
+/// with an expression of another symbol, and script assignments. The code
+/// before them relaxes, so the symbol `def_rel_qld` is assigned from moves.
+const LINKER_CALLS: &str = r#"
+	.text
+	.globl	_start
+	.type	_start,@function
+_start:
+	la.pcrel $a0, near_qld
+	bl	def_abs_qld
+	bl	def_rel_qld
+	b	script_abs_qld
+	bl	script_alias_qld
+	ret
+	.size	_start, .-_start
+	.globl	near_qld
+	.type	near_qld,@function
+near_qld:
+	ret
+	.size	near_qld, .-near_qld
+	.section .text.far,"ax",@progbits
+	.globl	far_qld
+	.type	far_qld,@function
+far_qld:
+	la.pcrel $a0, near_qld
+	ret
+	.size	far_qld, .-far_qld
+"#;
+
+const LINKER_CALLS_LD: &str = "SECTIONS {
+  . = 0x10000;
+  .text : { *(.text) }
+  . = 0x10010000;
+  .far : { *(.text.far) }
+  script_abs_qld = 0x20000000;
+  script_alias_qld = far_qld;
+  /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame) }
+}
+";
+
+/// A branch to a symbol the link defines (`--defsym`, a script
+/// assignment) gets a thunk when it is out of reach, with or without a
+/// script and with or without relaxation: thunk planning evaluates the
+/// symbols against the layout it plans for.
+#[test]
+fn thunks_reach_linker_defined_symbols() {
+    let tools = require!();
+    for (variant, flag) in [("relax", "-mrelax"), ("norelax", "-mno-relax")] {
+        let dir = scratch(&format!("thunks-linker-{variant}"));
+        compile(&tools, &dir, "calls", LINKER_CALLS, &[flag]);
+        fs::write(dir.join("calls.ld"), LINKER_CALLS_LD).unwrap();
+        let defsyms = [
+            "--defsym=def_abs_qld=0x30000000",
+            "--defsym=def_rel_qld=near_qld+0x10000000",
+        ];
+        for script in [true, false] {
+            let mut args = vec!["-o", "out", "-e", "_start", "calls.o"];
+            args.extend_from_slice(&defsyms);
+            if script {
+                args.extend_from_slice(&["-T", "calls.ld"]);
+            } else {
+                args.extend_from_slice(&[
+                    "--defsym=script_abs_qld=0x20000000",
+                    "--defsym=script_alias_qld=def_rel_qld+4",
+                ]);
+            }
+            let output = qld(&dir, &args);
+            assert!(
+                output.status.success(),
+                "{variant} {script}: qld failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let elf = Elf::read(&dir.join("out"));
+            let (start, near) = (symbol(&elf, "_start"), symbol(&elf, "near_qld"));
+            let alias = if script {
+                symbol(&elf, "far_qld")
+            } else {
+                near + 0x1000_0004
+            };
+            let found = branches(&elf, start, near);
+            let targets: Vec<u64> = found.iter().map(|b| b.target).collect();
+            assert_eq!(
+                targets,
+                [0x3000_0000, near + 0x1000_0000, 0x2000_0000, alias],
+                "{variant} {script}"
+            );
+            assert!(
+                found.iter().all(|b| b.thunk.is_some()),
+                "{variant} {script}"
+            );
+            assert_eq!(symbol(&elf, "def_rel_qld"), near + 0x1000_0000);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 /// A call through the PLT from code the PLT is out of reach of: the thunk
 /// goes to the PLT entry.
 #[test]

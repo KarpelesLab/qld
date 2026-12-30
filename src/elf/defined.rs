@@ -642,7 +642,7 @@ pub fn linker_type<F: crate::elf::read::ElfFormat>(
     linker: &LinkerSymbols,
     id: SymbolId,
 ) -> u8 {
-    use crate::elf::read::consts::{STT_NOTYPE, STT_OBJECT, STT_TLS};
+    use crate::elf::read::consts::{STT_OBJECT, STT_TLS};
     // GNU ld's ELF backend defines these as objects.
     if linker
         .entries
@@ -658,13 +658,29 @@ pub fn linker_type<F: crate::elf::read::ElfFormat>(
     {
         return STT_TLS;
     }
+    let source = |id: SymbolId| {
+        let at = linker
+            .type_sources
+            .binary_search_by_key(&id, |(i, _)| *i)
+            .ok()?;
+        linker.type_sources.get(at).map(|&(_, source)| source)
+    };
+    copied_type(refs, &source, id)
+}
+
+/// The type linker-defined symbol `id` copies, following `source` (the
+/// symbol a linker-defined symbol's assignment reads) down a chain of
+/// copies to an input's symbol; `STT_NOTYPE` when there is none.
+fn copied_type<F: crate::elf::read::ElfFormat>(
+    refs: &super::refs::Refs<'_, '_, F>,
+    source: &dyn Fn(SymbolId) -> Option<SymbolId>,
+    id: SymbolId,
+) -> u8 {
+    use crate::elf::read::consts::STT_NOTYPE;
     let mut id = id;
     // A chain of copies ends at an input's symbol; cycles stop.
     for _ in 0..8 {
-        let Ok(at) = linker.type_sources.binary_search_by_key(&id, |(i, _)| *i) else {
-            return STT_NOTYPE;
-        };
-        let Some(&(_, source)) = linker.type_sources.get(at) else {
+        let Some(source) = source(id) else {
             return STT_NOTYPE;
         };
         let target = refs.global_target(source, true);
@@ -674,6 +690,55 @@ pub fn linker_type<F: crate::elf::read::ElfFormat>(
         }
     }
     STT_NOTYPE
+}
+
+/// Whether linker-defined symbol `id` is a function: assigned from one
+/// (`alias = func;`, `--defsym alias=func`), so it has the function's type
+/// ([`linker_type`]) and a 32-bit Arm branch to it interworks as one to
+/// the function does.
+#[must_use]
+pub fn is_function<F: crate::elf::read::ElfFormat>(
+    refs: &super::refs::Refs<'_, '_, F>,
+    linker: &LinkerSymbols,
+    id: SymbolId,
+) -> bool {
+    use crate::elf::read::consts::{STT_FUNC, STT_GNU_IFUNC};
+    matches!(linker_type(refs, linker, id), STT_FUNC | STT_GNU_IFUNC)
+}
+
+/// [`is_function`] before the [`LinkerSymbols`] are at hand, as
+/// range-extension thunk planning needs it: the symbol an assignment
+/// copies is found by name, among the linker script's assignments
+/// (`placement`) and the `--defsym` options, which is where [`register`]
+/// finds it.
+#[must_use]
+pub fn is_function_early<F: crate::elf::read::ElfFormat>(
+    refs: &super::refs::Refs<'_, '_, F>,
+    placement: &Placement<'_>,
+    options: &LinkOptions,
+    id: SymbolId,
+) -> bool {
+    use crate::elf::read::consts::{STT_FUNC, STT_GNU_IFUNC};
+    let source = |id: SymbolId| -> Option<SymbolId> {
+        let name = refs.symbols.name(id).bytes();
+        let source_name = if refs.symbols.definition(id).file == LINKER_FILE {
+            let script = placement.script.as_deref()?;
+            let slot = script
+                .symbol_names
+                .iter()
+                .position(|n| n.as_slice() == name)?;
+            script.type_sources.get(slot)?.clone()?
+        } else {
+            let (defsym, expr) = options.defsym.iter().find(|(n, _)| n.as_bytes() == name)?;
+            defsym_assignment(defsym, expr)
+                .ok()?
+                .expr
+                .type_source()?
+                .to_vec()
+        };
+        refs.symbols.lookup(&SymbolName::new(&source_name))
+    };
+    matches!(copied_type(refs, &source, id), STT_FUNC | STT_GNU_IFUNC)
 }
 
 /// A section handle for defsym evaluation: an output section by position
@@ -686,23 +751,24 @@ enum DefsymSection {
 }
 
 /// What `--defsym` expressions read after layout.
-struct DefsymContext<'c, 'x, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le> {
+struct DefsymContext<'c, 'x, 'a, 'l, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le> {
     refs: &'c super::refs::Refs<'x, 'a, F>,
-    layout: &'c super::layout::Layout<'a>,
+    layout: &'c super::layout::Layout<'l>,
     options: &'c LinkOptions,
-    globals: &'c [u64],
+    /// The address of a symbol that is not a `--defsym` being evaluated.
+    address: &'c dyn Fn(SymbolId) -> u64,
     /// Defsym results so far (this pass, else the previous one).
     values: &'c [(SymbolId, ExprValue<DefsymSection>)],
 }
 
-impl<F: crate::elf::read::ElfFormat> DefsymContext<'_, '_, '_, F> {
+impl<F: crate::elf::read::ElfFormat> DefsymContext<'_, '_, '_, '_, F> {
     fn position_named(&self, name: &[u8]) -> Option<u32> {
         let position = self.layout.sections.iter().position(|s| s.name == name)?;
         u32::try_from(position).ok()
     }
 }
 
-impl<F: crate::elf::read::ElfFormat> EvalContext for DefsymContext<'_, '_, '_, F> {
+impl<F: crate::elf::read::ElfFormat> EvalContext for DefsymContext<'_, '_, '_, '_, F> {
     type Section = DefsymSection;
 
     fn section_vma(&self, section: DefsymSection) -> u64 {
@@ -728,7 +794,7 @@ impl<F: crate::elf::read::ElfFormat> EvalContext for DefsymContext<'_, '_, '_, F
         if let Some((_, value)) = self.values.iter().find(|(i, _)| *i == id) {
             return Ok(*value);
         }
-        let address = self.globals.get(id.index()).copied().unwrap_or(0);
+        let address = (self.address)(id);
         let target = self.refs.global_target(id, true);
         Ok(match target.def {
             Def::Section { file, section, .. } => {
@@ -828,6 +894,83 @@ pub fn evaluate_defsyms<'a, F: crate::elf::read::ElfFormat>(
     options: &LinkOptions,
     defsyms: &[(SymbolId, usize)],
 ) {
+    let resolved = {
+        let snapshot: &[u64] = globals;
+        let address = |id: SymbolId| snapshot.get(id.index()).copied().unwrap_or(0);
+        defsym_values(refs, layout, options, defsyms, &address)
+    };
+    for (id, address, absolute) in resolved {
+        if absolute {
+            refs.symbols.set_flags(id, ABSOLUTE);
+        } else {
+            refs.symbols.clear_flags(id, ABSOLUTE);
+        }
+        if let Some(slot) = globals.get_mut(id.index()) {
+            *slot = address;
+        }
+    }
+}
+
+/// The `--defsym` symbols of a link without a linker script, as
+/// `(symbol, index in the options)` in command-line order: the symbols the
+/// internal file still defines, which [`register`] gave a
+/// [`Value::Defsym`] slot.
+fn defsym_symbols<F: crate::elf::read::ElfFormat>(
+    refs: &super::refs::Refs<'_, '_, F>,
+    options: &LinkOptions,
+) -> Vec<(SymbolId, usize)> {
+    options
+        .defsym
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (name, _))| {
+            let id = refs.symbols.lookup(&SymbolName::new(name.as_bytes()))?;
+            let linker = matches!(
+                refs.global_target(id, true).def,
+                super::refs::Def::Linker(_)
+            );
+            (linker && refs.symbols.definition(id).file.index() == 0).then_some((id, index))
+        })
+        .collect()
+}
+
+/// The value `--defsym` gives symbol `id` in `layout`, when it defines it
+/// and there is no linker script (under one, the script engine evaluates
+/// `--defsym` with the script's assignments): what range-extension thunk
+/// planning branches to before symbol values are final. `address` gives
+/// every other symbol's address in `layout`.
+#[must_use]
+pub fn early_defsym_value<F: crate::elf::read::ElfFormat>(
+    refs: &super::refs::Refs<'_, '_, F>,
+    layout: &super::layout::Layout<'_>,
+    options: &LinkOptions,
+    id: SymbolId,
+    address: &dyn Fn(SymbolId) -> u64,
+) -> Option<u64> {
+    if options.defsym.is_empty() {
+        return None;
+    }
+    let defsyms = defsym_symbols(refs, options);
+    if !defsyms.iter().any(|(i, _)| *i == id) {
+        return None;
+    }
+    defsym_values(refs, layout, options, &defsyms, address)
+        .into_iter()
+        .rev()
+        .find(|(i, ..)| *i == id)
+        .map(|(_, value, _)| value)
+}
+
+/// The values of the `--defsym` expressions of `defsyms`, evaluated as
+/// [`evaluate_defsyms`] says, with `address` giving the address of every
+/// symbol that is not one of them: `(symbol, value, absolute)`.
+fn defsym_values<F: crate::elf::read::ElfFormat>(
+    refs: &super::refs::Refs<'_, '_, F>,
+    layout: &super::layout::Layout<'_>,
+    options: &LinkOptions,
+    defsyms: &[(SymbolId, usize)],
+    address: &dyn Fn(SymbolId) -> u64,
+) -> Vec<(SymbolId, u64, bool)> {
     let assignments: Vec<(SymbolId, Option<Assignment>)> = defsyms
         .iter()
         .map(|&(id, index)| {
@@ -855,7 +998,7 @@ pub fn evaluate_defsyms<'a, F: crate::elf::read::ElfFormat>(
                         refs,
                         layout,
                         options,
-                        globals,
+                        address,
                         values: &seen,
                     };
                     eval_symbol_assignment(assignment, &mut context)
@@ -876,26 +1019,16 @@ pub fn evaluate_defsyms<'a, F: crate::elf::read::ElfFormat>(
         refs,
         layout,
         options,
-        globals,
+        address,
         values: &[],
     };
-    let resolved: Vec<(SymbolId, u64, bool)> = values
+    values
         .iter()
         .map(|(id, value)| {
             let absolute = !matches!(value.section, ValueSection::Relative(_));
             (*id, value.resolve(&context), absolute)
         })
-        .collect();
-    for (id, address, absolute) in resolved {
-        if absolute {
-            refs.symbols.set_flags(id, ABSOLUTE);
-        } else {
-            refs.symbols.clear_flags(id, ABSOLUTE);
-        }
-        if let Some(slot) = globals.get_mut(id.index()) {
-            *slot = address;
-        }
-    }
+        .collect()
 }
 
 /// Whether a `--defsym` expression gives an absolute value, decided before
