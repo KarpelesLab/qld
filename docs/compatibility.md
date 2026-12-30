@@ -1005,7 +1005,17 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 - A library found through `-l`, `-l:` or a script's `GROUP(-l…)` that was
   built for another machine, class or byte order is skipped with
   `skipping incompatible <path> when searching for -l<name>` and the search
-  continues, as in GNU ld. Differences in the detail:
+  continues, as in GNU ld. As there, an archive is judged by its first
+  member alone (one that starts with a text member is not skipped), and a
+  linker script found by the search (a multilib `libc.so`) is skipped
+  when an `OUTPUT_FORMAT` in it, as `-EB`/`-EL` choose, names another
+  target. Differences in the detail:
+  - GNU ld compares a script's `OUTPUT_FORMAT` name with its output
+    target's; qld compares the class, byte order and architecture the
+    name stands for, and a name it does not know as an ELF target (an OS
+    variant such as `elf64-x86-64-freebsd`) does not skip the script.
+  - `--no-warn-search-mismatch` is accepted and ignored: the message is
+    always printed (`-w` silences it).
   - qld prefixes it `warning:`, and `-w` suppresses it; GNU ld has no `-w`.
   - GNU ld replays the whole search after `cannot find -lfoo`, repeating
     every message, and prints the message twice for `-l:name`; qld prints

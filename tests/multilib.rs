@@ -474,3 +474,122 @@ fn thin_archives_are_checked_like_regular_ones() {
     assert!(!ours.status.success(), "qld linked it");
     assert!(stderr(&ours).contains(message), "qld: {}", stderr(&ours));
 }
+
+/// A linker script found by the search whose `OUTPUT_FORMAT` names
+/// another target is skipped like a library for another machine: how
+/// GNU `ld` passes over a multilib `libc.so` script for the other word
+/// size. One that names the link's target is used.
+#[test]
+fn searched_scripts_for_another_format_are_skipped() {
+    let fixtures = fixtures!();
+    for (sub, script) in [
+        (
+            "script32",
+            "OUTPUT_FORMAT(elf32-i386)\nGROUP ( lib32/libpick.a )\n",
+        ),
+        (
+            "script64",
+            "OUTPUT_FORMAT(\"elf64-x86-64\", \"elf64-x86-64\", \"elf64-x86-64\")\n\
+             GROUP ( lib64/libpick.a )\n",
+        ),
+    ] {
+        fs::create_dir_all(fixtures.dir.join(sub)).unwrap();
+        fs::write(fixtures.dir.join(sub).join("libscript.so"), script).unwrap();
+    }
+    for (emulation, object, first, then, skipped_dir) in [
+        ("elf_x86_64", "u.o", "-Lscript32", "-Lscript64", "script32"),
+        ("elf_i386", "u32.o", "-Lscript64", "-Lscript32", "script64"),
+    ] {
+        let args = [
+            "-m",
+            emulation,
+            "-e",
+            "main",
+            "-o",
+            "out-script",
+            object,
+            first,
+            then,
+            "-lscript",
+        ];
+        let ours = fixtures.qld(&args);
+        let theirs = fixtures.gnu(&args);
+        assert!(ours.status.success(), "qld said: {}", stderr(&ours));
+        assert!(theirs.status.success(), "GNU ld said: {}", stderr(&theirs));
+        assert_eq!(
+            skipped(&ours),
+            vec![format!(
+                "skipping incompatible {skipped_dir}/libscript.so when searching for -lscript"
+            )]
+        );
+        assert_eq!(skipped(&ours), skipped(&theirs));
+    }
+}
+
+/// Only an archive's first member says whether it is for another
+/// machine, as in GNU `ld`: one that starts with a 32-bit object is
+/// skipped even though a 64-bit one follows, and one that starts with a
+/// text file is not, so its 32-bit member is an error once extracted.
+#[test]
+fn an_archive_is_judged_by_its_first_member() {
+    let fixtures = fixtures!();
+    let Some(ar) = in_path("ar") else {
+        println!("SKIPPED: no ar");
+        return;
+    };
+    fs::write(fixtures.dir.join("note.txt"), b"not an object\n").unwrap();
+    for (sub, members) in [
+        ("mixed", ["helper32.o", "helper64.o"]),
+        ("texts", ["note.txt", "helper32.o"]),
+    ] {
+        fs::create_dir_all(fixtures.dir.join(sub)).unwrap();
+        let archive = format!("{sub}/libfirst.a");
+        let _ = fs::remove_file(fixtures.dir.join(&archive));
+        let output = run(
+            &fixtures.dir,
+            &ar,
+            &["rc", &archive, members[0], members[1]],
+        );
+        assert!(output.status.success(), "ar: {}", stderr(&output));
+    }
+    let args = |dir: &'static str| {
+        [
+            "-m",
+            "elf_x86_64",
+            "-e",
+            "main",
+            "-o",
+            "out-first",
+            "u.o",
+            dir,
+            "-Llib64",
+            "-lfirst",
+        ]
+    };
+    // Skipped, and nothing else is found.
+    let ours = fixtures.qld(&args("-Lmixed"));
+    let theirs = fixtures.gnu(&args("-Lmixed"));
+    assert!(!ours.status.success() && !theirs.status.success());
+    assert_eq!(
+        skipped(&ours),
+        vec!["skipping incompatible mixed/libfirst.a when searching for -lfirst".to_string()]
+    );
+    assert_eq!(skipped(&ours), skipped(&theirs));
+    // Not skipped: the member is reported.
+    let ours = fixtures.qld(&args("-Ltexts"));
+    let theirs = fixtures.gnu(&args("-Ltexts"));
+    assert!(!ours.status.success() && !theirs.status.success());
+    assert!(skipped(&ours).is_empty() && skipped(&theirs).is_empty());
+    let message = "i386 architecture of input file `texts/libfirst.a(helper32.o)' is \
+                   incompatible with i386:x86-64 output";
+    assert!(
+        stderr(&theirs).contains(message),
+        "GNU ld said: {}",
+        stderr(&theirs)
+    );
+    assert!(
+        stderr(&ours).contains(message),
+        "qld said: {}",
+        stderr(&ours)
+    );
+}

@@ -645,6 +645,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         files,
         ordinal: 0,
         target: options.target,
+        endian: options.endian,
         depth: 0,
         sonames: Vec::new(),
         static_output: matches!(
@@ -733,6 +734,40 @@ fn mismatch<F: ElfFormat>(ident: &ElfIdent, target: Option<Target>) -> bool {
     ident.architecture() != Some(target.arch) || ident.endian != target.endian
 }
 
+/// The architecture, class and byte order of the ELF target that BFD
+/// calls `name` (`elf32-i386`, `elf64-littleaarch64`), as a linker script's
+/// `OUTPUT_FORMAT` names it; `None` for any other name.
+fn elf_format(
+    name: &[u8],
+) -> Option<(
+    crate::target::Architecture,
+    crate::target::PointerWidth,
+    crate::target::Endianness,
+)> {
+    use crate::target::Architecture as A;
+    use crate::target::Endianness::{Big, Little};
+    use crate::target::PointerWidth::{Bits32, Bits64};
+    Some(match name {
+        b"elf64-x86-64" => (A::X86_64, Bits64, Little),
+        b"elf32-x86-64" => (A::X86_64X32, Bits32, Little),
+        b"elf32-i386" | b"elf32-iamcu" => (A::X86, Bits32, Little),
+        b"elf64-littleaarch64" => (A::Aarch64, Bits64, Little),
+        b"elf64-bigaarch64" => (A::Aarch64, Bits64, Big),
+        b"elf32-littlearm" => (A::Arm, Bits32, Little),
+        b"elf32-bigarm" => (A::Arm, Bits32, Big),
+        b"elf64-littleriscv" => (A::Riscv64, Bits64, Little),
+        b"elf64-bigriscv" => (A::Riscv64, Bits64, Big),
+        b"elf32-littleriscv" => (A::Riscv32, Bits32, Little),
+        b"elf32-bigriscv" => (A::Riscv32, Bits32, Big),
+        b"elf64-powerpcle" => (A::PowerPc64, Bits64, Little),
+        b"elf64-powerpc" => (A::PowerPc64, Bits64, Big),
+        b"elf64-loongarch" => (A::LoongArch64, Bits64, Little),
+        b"elf64-s390" => (A::S390x, Bits64, Big),
+        b"elf32-m68k" => (A::M68k, Bits32, Big),
+        _ => return None,
+    })
+}
+
 /// The error for an input built for another architecture than `target`,
 /// worded as GNU `ld` words it.
 ///
@@ -775,6 +810,8 @@ struct Walker<'a, 's, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le
     files: Vec<ElfInput<'a, F>>,
     ordinal: u32,
     target: Option<Target>,
+    /// `-EB`/`-EL`, which choose among a script's `OUTPUT_FORMAT` names.
+    endian: Option<crate::target::Endianness>,
     depth: u32,
     /// `DT_NEEDED` names of the shared objects added so far.
     sonames: Vec<Vec<u8>>,
@@ -935,11 +972,19 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
     }
 
     /// Whether a file found by searching the library path is built for
-    /// another architecture and so must be skipped: an ELF file whose header
-    /// disagrees with the link's, or an archive whose first ELF member does.
+    /// another architecture and so must be skipped, as GNU `ld` decides it
+    /// (`ldfile_try_open_bfd`): an ELF file whose header disagrees with the
+    /// link's, an archive whose first member does, or a linker script
+    /// whose `OUTPUT_FORMAT` names another ELF target
+    /// ([`Walker::script_mismatch`]) — how a multilib `libc.so` script
+    /// for the other word size is passed over.
     ///
-    /// Anything else (a linker script named `libc.so`, an import library,
-    /// bitcode) is left to the walk, which reports its own errors.
+    /// Only an archive's first member counts, whatever the others are: an
+    /// archive that starts with something other than an ELF file (a text
+    /// member, bitcode) is not skipped, and its incompatible members are
+    /// reported when they are loaded. Anything else (an import library,
+    /// bitcode, a script without `OUTPUT_FORMAT`) is left to the walk,
+    /// which reports its own errors.
     fn searched_mismatch(&self, id: FileId, file: &InputFile) -> bool {
         let elf = |format| match format {
             FileFormat::Elf(ident) | FileFormat::GccLtoIr(ident) => Some(ident),
@@ -947,28 +992,70 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
         };
         match file.format() {
             FileFormat::Elf(ident) | FileFormat::GccLtoIr(ident) => self.mismatch(&ident),
-            // As GNU `ld` does, the first member speaks for the archive.
             FileFormat::Archive => file.archive().ok().is_some_and(|archive| {
                 archive
                     .members()
-                    .filter_map(core::result::Result::ok)
-                    .find_map(|member| elf(crate::input::identify(member.bytes()?)))
+                    .next()
+                    .and_then(core::result::Result::ok)
+                    .and_then(|member| elf(crate::input::identify(member.bytes()?)))
                     .is_some_and(|ident| self.mismatch(&ident))
             }),
-            // A thin archive's members are separate files: they are looked
-            // at here without being added to the table.
+            // A thin archive's members are separate files: the first is
+            // looked at here without being added to the table.
             FileFormat::ThinArchive => file.archive().ok().is_some_and(|archive| {
                 archive
                     .members()
-                    .filter_map(core::result::Result::ok)
-                    .find_map(|member| {
+                    .next()
+                    .and_then(core::result::Result::ok)
+                    .and_then(|member| {
                         let entry = self.table.member_entry(id, &member).ok()?;
                         elf(entry.format())
                     })
                     .is_some_and(|ident| self.mismatch(&ident))
             }),
+            FileFormat::Text(crate::input::identify::TextKind::Other) => {
+                self.script_mismatch(file.data())
+            }
             _ => false,
         }
+    }
+
+    /// Whether linker script `data` names, in an `OUTPUT_FORMAT`, an ELF
+    /// target other than the link's: another class or byte order, or once
+    /// the link's architecture is known, another architecture. The name
+    /// taken is the one `-EB` or `-EL` chooses, as in GNU `ld`.
+    ///
+    /// GNU `ld` compares the name with its output target's; qld compares
+    /// what the name stands for ([`elf_format`]), so a name it does not
+    /// know (a non-ELF format, an OS variant) does not skip the script. A
+    /// script that does not parse is not skipped either: the walk reports
+    /// its error.
+    fn script_mismatch(&self, data: &[u8]) -> bool {
+        let mut reader = script::NoIncludes;
+        let Ok(parsed) = script::parse_script(data, Path::new(""), &mut reader) else {
+            return false;
+        };
+        parsed.commands.iter().any(|command| {
+            let CommandKind::OutputFormat {
+                default,
+                big,
+                little,
+            } = &command.kind
+            else {
+                return false;
+            };
+            let chosen = match self.endian {
+                Some(crate::target::Endianness::Big) => big.as_ref().unwrap_or(default),
+                Some(crate::target::Endianness::Little) => little.as_ref().unwrap_or(default),
+                None => default,
+            };
+            let Some((arch, class, endian)) = elf_format(chosen) else {
+                return false;
+            };
+            class != F::KIND.pointer_width()
+                || endian != F::KIND.endianness()
+                || self.target.is_some_and(|target| target.arch != arch)
+        })
     }
 
     /// Adds `id`, which `searched` describes when it came out of the library
@@ -1446,6 +1533,7 @@ pub fn add_after_lto<'a, F: crate::elf::read::ElfFormat>(
         // What the first walk found; if nothing named a target, the
         // generated objects and libraries do.
         target,
+        endian: options.endian,
         depth: 0,
         static_output,
         lto: LtoMode::AfterLto,

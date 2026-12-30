@@ -29,7 +29,6 @@ parts of M4, M5 and M9.
   no m68k toolchain was at hand when it was written, so the PLT and TLS
   were checked by decoding qld's own output); the CPU32 and ColdFire PLT
   forms; GNU ld's multi-GOT (`--got=`); `R_68K_PLT*O`.
-- `-l` should skip libraries for another machine in every case GNU ld does.
 
 **Exit criteria:** For each architecture, the fixture suite passes under
 `qemu-user`, and a Debian or Alpine userland package set builds with qld as

@@ -380,8 +380,9 @@ batch insertion; and `ehframe::split` joins the relocation scan unless
 `--gc-sections` needs the records first.
 
 The input walk may re-enter the search: when a `-l` candidate turns out to
-be for another architecture, class or byte order, it is skipped with a
-warning and the next candidate in search order is loaded.
+be for another architecture, class or byte order (an archive by its
+first member, a linker script by its `OUTPUT_FORMAT`), it is skipped with
+a warning and the next candidate in search order is loaded.
 
 ## In-memory inputs and outputs
 
