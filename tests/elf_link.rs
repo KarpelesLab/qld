@@ -2223,7 +2223,13 @@ _fini: ret
         ],
     ];
     for case in cases {
-        let mut args = case.to_vec();
+        // Distributions build GNU ld with other default hash styles
+        // (Ubuntu's writes both).
+        let mut case = case.to_vec();
+        if !case.iter().any(|arg| arg.starts_with("--hash-style")) {
+            case.push("--hash-style=gnu");
+        }
+        let mut args = case.clone();
         args.extend_from_slice(&["-o", "out-qld"]);
         qld_ok(&dir, &args);
         let mut args = case.to_vec();
