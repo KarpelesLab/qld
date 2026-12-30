@@ -8,7 +8,17 @@ use std::path::PathBuf;
 /// Line and column numbers are 1-based; the column counts bytes. The offset is
 /// the byte offset in the file named by [`ScriptError::file`], which is the
 /// included file when the problem is inside an `INCLUDE`d script.
+///
+/// The struct is `#[non_exhaustive]`, so that fields (a span, say) can be
+/// added: read its fields, and build one with [`ScriptError::new`].
+///
+/// ```
+/// let error = qld::ScriptError::new("link.ld", 3, 5, 42, "syntax error");
+/// assert_eq!(error.to_string(), "link.ld:3:5: syntax error");
+/// assert_eq!((error.line, error.column, error.offset), (3, 5, 42));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScriptError {
     /// The script file the problem was found in.
     pub file: PathBuf,
@@ -23,7 +33,9 @@ pub struct ScriptError {
 }
 
 impl ScriptError {
-    /// Creates an error at a known position.
+    /// Creates an error at a known position: `line` and `column` are
+    /// 1-based, or 0 when no position applies.
+    #[must_use]
     pub fn new(
         file: impl Into<PathBuf>,
         line: u32,
