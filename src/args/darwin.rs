@@ -11,6 +11,13 @@
 //! 14.0`), and only the library and search path options take a joined value
 //! (`-lSystem`, `-L/usr/lib`, `-weak-lfoo`). Anything not starting with `-`
 //! is an input file, and `@file` expands a response file.
+//!
+//! [`Arch`] (a Mach-O CPU type and subtype) and [`PackedVersion`] (an
+//! `xxxx.yy.zz` version) are the value types of the Mach-O reader, which is
+//! not part of the documented API. They are re-exported here, and covered by
+//! semantic versioning from here, because [`DarwinArgs`] and
+//! [`PlatformVersion`] hold them: both are plain values that mirror the
+//! Mach-O encoding, with public fields.
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -20,8 +27,12 @@ use crate::args::parse::{ParseOutcome, Parsed};
 use crate::args::response::{self, FileReader, Quoting};
 use crate::args::table::Status;
 use crate::error::{Error, Result};
-use crate::macho::read::Arch;
-use crate::macho::read::commands::PackedVersion;
+/// A Mach-O architecture, as `-arch` names it: see
+/// [`DarwinArgs::archs`].
+pub use crate::macho::read::Arch;
+/// A Mach-O version (`xxxx.yy.zz`), as `-platform_version` and
+/// `-current_version` give it.
+pub use crate::macho::read::commands::PackedVersion;
 use crate::macho::read::consts;
 use crate::target::{BinaryFormat, Endianness, OperatingSystem, PointerWidth, Target};
 

@@ -663,6 +663,37 @@ fn parse_results_are_beside_the_options() {
     assert!(parsed.warnings().is_empty() && parsed.ignored().is_empty());
 }
 
+/// The Mach-O value types the option model holds are reachable from
+/// `qld::args`, without the hidden `macho` module.
+#[test]
+fn darwin_option_types_are_in_args() {
+    use qld::args::{Arch, NoFiles, PackedVersion, ParseOutcome, parse_darwin_with};
+
+    let argv = [
+        "ld64.qld",
+        "-arch",
+        "arm64",
+        "-platform_version",
+        "macos",
+        "14.0",
+        "14.2",
+        "-dylib",
+        "-current_version",
+        "1.2.3",
+        "a.o",
+    ];
+    let Ok(ParseOutcome::Link(parsed)) = parse_darwin_with(&argv, &NoFiles) else {
+        panic!("a link");
+    };
+    let darwin = &parsed.options().darwin;
+    assert_eq!(darwin.archs, [Arch::ARM64]);
+    assert_eq!(Arch::from_name("x86_64"), Some(Arch::X86_64));
+    let platform = darwin.platform.expect("-platform_version");
+    assert_eq!(platform.min, PackedVersion::new(14, 0, 0));
+    assert_eq!(platform.sdk.to_string(), "14.2");
+    assert_eq!(darwin.current_version, PackedVersion::parse("1.2.3"));
+}
+
 /// A sink is one method: `error_count` and `flush` have bodies.
 #[test]
 fn a_sink_needs_only_emit() {

@@ -80,7 +80,8 @@ pub mod response;
 pub mod table;
 
 pub use darwin::{
-    DarwinArgs, DarwinLto, LoadMode, MachOutputType, PlatformVersion, UndefinedTreatment, UuidMode,
+    Arch, DarwinArgs, DarwinLto, LoadMode, MachOutputType, PackedVersion, PlatformVersion,
+    UndefinedTreatment, UuidMode,
 };
 pub use options::{
     Aarch64Features, AutoImageBase, BuildId, CallGraphSort, CancelToken, ColorChoice,
