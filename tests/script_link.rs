@@ -1068,7 +1068,7 @@ fn corrupted_scripts_never_panic() {
         for (name, bytes) in &objects {
             options.push_input(
                 InputKind::Bytes {
-                    name: name.clone(),
+                    name: name.into(),
                     data: Arc::clone(bytes),
                 },
                 InputAttrs::default(),

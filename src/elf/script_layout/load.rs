@@ -433,7 +433,7 @@ pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
                 if let Some(text) = loader.absorb(&script, true)? {
                     loader.out.inputs.push(InputSpec {
                         kind: InputKind::Bytes {
-                            name: found.to_string_lossy().into_owned(),
+                            name: found.clone(),
                             data: Arc::from(text),
                         },
                         ..spec.clone()
@@ -452,7 +452,7 @@ pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
                 );
                 loader.out.inputs.push(InputSpec {
                     kind: InputKind::Bytes {
-                        name: path.to_string_lossy().into_owned(),
+                        name: path.clone(),
                         data: Arc::from(object),
                     },
                     ..spec.clone()
@@ -476,7 +476,7 @@ pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
                 if let Some(text) = loader.absorb(&script, false)? {
                     loader.out.inputs.push(InputSpec {
                         kind: InputKind::Bytes {
-                            name: path.to_string_lossy().into_owned(),
+                            name: path.clone(),
                             data: Arc::from(text),
                         },
                         ..spec.clone()

@@ -741,7 +741,7 @@ pub fn missing_linker_options(
 fn resolve_source(search: &SearchPaths, input: &DarwinInput) -> Result<Source> {
     Ok(match &input.kind {
         ArgInputKind::Bytes { name, data } => Source::Bytes {
-            name: PathBuf::from(name),
+            name: name.clone(),
             data: Arc::clone(data),
         },
         _ => Source::Path(resolve_spec(search, input)?),

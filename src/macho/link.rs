@@ -160,7 +160,7 @@ fn named_file(options: &LinkOptions, kind: &InputKind) -> Option<(Vec<u8>, PathB
             let data = inputs::read_input(options.input_provider.as_deref(), path).ok()?;
             Some((data, path.clone()))
         }
-        InputKind::Bytes { name, data } => Some((data.to_vec(), PathBuf::from(name))),
+        InputKind::Bytes { name, data } => Some((data.to_vec(), name.clone())),
         _ => None,
     }
 }

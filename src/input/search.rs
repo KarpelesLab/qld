@@ -326,7 +326,7 @@ impl SearchContext<'_> {
                 .map(Source::Path)
                 .ok_or_else(|| not_found(format!("cannot find script {}", path.display()))),
             InputKind::Bytes { name, data } => Ok(Source::Bytes {
-                name: PathBuf::from(name),
+                name: name.clone(),
                 data: data.clone(),
             }),
             #[allow(unreachable_patterns)]

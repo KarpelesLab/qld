@@ -490,8 +490,9 @@ pub enum InputKind {
     JustSymbols(PathBuf),
     /// In-memory input, used by library callers.
     Bytes {
-        /// Name to show in diagnostics.
-        name: String,
+        /// Name to show in diagnostics, as the path of a file would be. It
+        /// names no file: nothing is read from it.
+        name: PathBuf,
         /// File contents.
         data: std::sync::Arc<[u8]>,
     },
@@ -513,7 +514,7 @@ impl InputKind {
     /// assert!(matches!(input, InputKind::Bytes { .. }));
     /// ```
     #[must_use]
-    pub fn bytes(name: impl Into<String>, data: impl Into<std::sync::Arc<[u8]>>) -> Self {
+    pub fn bytes(name: impl Into<PathBuf>, data: impl Into<std::sync::Arc<[u8]>>) -> Self {
         Self::Bytes {
             name: name.into(),
             data: data.into(),

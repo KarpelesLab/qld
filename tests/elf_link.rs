@@ -661,7 +661,7 @@ int _start(void) { return helper((int)(size_t)table[1][0]); }
         }
         options.push_input(
             InputKind::Bytes {
-                name: format!("corrupt{round}.o"),
+                name: format!("corrupt{round}.o").into(),
                 data: Arc::from(data),
             },
             InputAttrs::default(),
@@ -1573,7 +1573,7 @@ fn corrupted_shared_objects_never_panic() {
         );
         options.push_input(
             InputKind::Bytes {
-                name: format!("corrupt{round}.so"),
+                name: format!("corrupt{round}.so").into(),
                 data: Arc::from(data),
             },
             InputAttrs::default(),
