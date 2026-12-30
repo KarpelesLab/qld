@@ -8,7 +8,7 @@
 //!   files with atomization for dead stripping, compact unwind and
 //!   `__eh_frame` records, dylibs with their export tries and chained-fixup
 //!   imports, and text-based stubs (`.tbd` v3–v5).
-//! - The linker (workstream W25), driven by [`link()`](fn@link):
+//! - The linker (workstream W25), driven by `link()`:
 //!
 //! | Module | Role |
 //! | --- | --- |

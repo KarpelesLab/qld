@@ -71,13 +71,14 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
 
 /// Links with explicit PE options.
 ///
-/// [`LinkOptions`] does not carry the MinGW PE options yet (see
-/// [`PeOptions`]), so library callers that need `--subsystem`,
-/// `--out-implib` or the `DllCharacteristics` flags pass them here.
+/// [`LinkOptions::pe`] carries most of the MinGW PE options, from which
+/// [`crate::link`] derives the [`PeOptions`]; the rest (the import library
+/// and `.def` buffers, SafeSEH, the import library's DLL name) are set
+/// here, which qld's own tests do.
 ///
 /// # Errors
 ///
-/// As for [`link`].
+/// As for [`crate::link`].
 pub fn link_with(
     options: &LinkOptions,
     pe: &PeOptions,
