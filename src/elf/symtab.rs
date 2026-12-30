@@ -10,7 +10,9 @@
 //! locals (without visibility), after an unnamed `STT_FILE` symbol: the
 //! linker's and linker scripts' hidden symbols, and in shared objects every
 //! hidden symbol; other hidden symbols stay global. The other globals come
-//! last, by symbol ID. Section symbols and assembler temporaries (`.L*`)
+//! last, by symbol ID, and after them one absolute `STT_OBJECT` symbol per
+//! version a version script defines, as GNU ld writes them (they are in
+//! `.dynsym` too). Section symbols and assembler temporaries (`.L*`)
 //! are dropped; `-x` drops every local and `-s` the whole table.
 
 #![deny(clippy::arithmetic_side_effects)]
@@ -63,6 +65,13 @@ pub struct SymtabPlan {
     pub first_global: usize,
     /// String table offset where global names start.
     global_names: usize,
+    /// Names of the version definitions, each of which gets an absolute
+    /// symbol after the globals.
+    versions: Vec<Vec<u8>>,
+    /// Index of the first version symbol.
+    version_base: usize,
+    /// String table offset where the version names start.
+    version_names: usize,
     /// Total number of entries, including the null symbol.
     pub count: usize,
     /// String table size.
@@ -190,12 +199,16 @@ fn live_import(flags: SymbolFlags) -> bool {
 }
 
 /// Plans the symbol table. Returns an empty plan for `-s`.
+///
+/// `versions` names the version definitions of the output
+/// (`.gnu.version_d`, without the base one).
 #[must_use]
 pub fn plan<F: crate::elf::read::ElfFormat>(
     refs: &Refs<'_, '_, F>,
     linker: &LinkerSymbols,
     options: &LinkOptions,
     kind: ElfKind,
+    versions: Vec<Vec<u8>>,
 ) -> SymtabPlan {
     if options.strip == StripMode::All {
         return SymtabPlan {
@@ -380,6 +393,13 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
             offset = offset.saturating_add(len);
         }
     }
+    plan.version_base = index;
+    plan.version_names = offset;
+    for name in &versions {
+        index = index.saturating_add(1);
+        offset = offset.saturating_add(name.len()).saturating_add(1);
+    }
+    plan.versions = versions;
     plan.count = index;
     plan.strtab_size = offset;
     plan
@@ -638,7 +658,22 @@ fn write_symtab_as<F: ElfFormat>(
     for entry in hidden_file.chunks_exact_mut(entry_size) {
         put_sym::<F>(entry, 0, (STB_LOCAL << 4) | STT_FILE, 0, SHN_ABS, 0, 0);
     }
-    let (hidden, globals) = split::<F>(rest, plan.hidden.len());
+    let (hidden, rest) = split::<F>(rest, plan.hidden.len());
+    let (globals, versions) = split::<F>(rest, plan.globals.len());
+    // A version definition's symbol: GNU ld's `OBJECT GLOBAL DEFAULT ABS`.
+    let mut name = plan.version_names;
+    for (entry, version) in versions.chunks_exact_mut(entry_size).zip(&plan.versions) {
+        put_sym::<F>(
+            entry,
+            name,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            STV_DEFAULT,
+            SHN_ABS,
+            0,
+            0,
+        );
+        name = name.saturating_add(version.len()).saturating_add(1);
+    }
 
     // File locals, per file in parallel.
     let mut slices = Vec::with_capacity(plan.locals.len());
@@ -847,6 +882,8 @@ pub fn write_strtab<F: crate::elf::read::ElfFormat>(
         Locals(usize),
         /// Consecutive hidden or global names.
         Globals(&'p [SymbolId]),
+        /// The names of the version definitions.
+        Versions,
     }
     // Every task writes into its own slice of `out`, which starts at its
     // first name's offset; the plan's offsets increase in this order.
@@ -866,6 +903,9 @@ pub fn write_strtab<F: crate::elf::read::ElfFormat>(
                 starts.push((start, Task::Globals(chunk)));
             }
         }
+    }
+    if !plan.versions.is_empty() {
+        starts.push((plan.version_names, Task::Versions));
     }
     let mut tasks: Vec<(Task<'_>, &mut [u8])> = Vec::with_capacity(starts.len());
     let mut rest: &mut [u8] = out;
@@ -903,6 +943,12 @@ pub fn write_strtab<F: crate::elf::read::ElfFormat>(
                     .get_raw(index as usize)
                     .and_then(|raw| symbols.name(index as usize, &raw).ok())
                     .unwrap_or_default();
+                cursor = put_name(slice, cursor, name);
+            }
+        }
+        Task::Versions => {
+            let mut cursor = 0usize;
+            for name in &plan.versions {
                 cursor = put_name(slice, cursor, name);
             }
         }

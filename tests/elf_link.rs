@@ -2023,3 +2023,293 @@ fn transitive_dependencies_see_executable_definitions() {
     // libbase's own references bind to the executable's definitions.
     assert_eq!(stdout_of(&dir, "out"), "42\n");
 }
+
+/// A shared object for the `.dynamic`/`.dynstr`/`.symtab` comparisons with
+/// GNU ld: names that are tails of other names, and two versions.
+const TAILS_S: &str = "
+    .text
+    .globl puts_all_qld, all_qld, uts_all_qld, other_qld
+    .type puts_all_qld, @function
+puts_all_qld: ret
+    .type all_qld, @function
+all_qld: ret
+    .type uts_all_qld, @function
+uts_all_qld: ret
+    .type other_qld, @function
+other_qld: call undefined_all_qld@PLT
+    ret
+    .data
+    .p2align 3
+    .quad puts_all_qld
+    .byte 0
+    .quad .data
+";
+
+const TAILS_MAP: &str = "QLD_1 { global: all_qld; puts_all_qld; };\n\
+                         QLD_1_1 { global: uts_all_qld; other_qld; } QLD_1;\n";
+
+/// The `(tag name)` column of `readelf -d`.
+fn dynamic_tags(dir: &Path, file: &str) -> Vec<String> {
+    readelf(dir, &["-d", file])
+        .lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once('(')?;
+            let (tag, _) = rest.split_once(')')?;
+            Some(tag.to_owned())
+        })
+        .collect()
+}
+
+/// The size of section `name` of `file`.
+fn section_size(dir: &Path, file: &str, name: &str) -> u64 {
+    let headers = readelf(dir, &["-S", file]);
+    let line = headers
+        .lines()
+        .find(|line| line.split_whitespace().any(|word| word == name))
+        .unwrap_or_else(|| panic!("no {name} in {file}: {headers}"));
+    let after = line.split_once(name).unwrap().1;
+    let size = after.split_whitespace().nth(3).unwrap();
+    u64::from_str_radix(size, 16).unwrap()
+}
+
+/// `.dynstr` shares the bytes of a name that is the tail of another one,
+/// as GNU ld does: the table has GNU ld's size, and every name still reads
+/// back.
+#[test]
+fn dynstr_is_tail_merged() {
+    require!("as", "readelf");
+    let dir = scratch("dynstr-tails");
+    assemble(&dir, "tails", TAILS_S);
+    fs::write(dir.join("tails.map"), TAILS_MAP).unwrap();
+    let args = [
+        "-shared",
+        "tails.o",
+        "--version-script=tails.map",
+        "-soname",
+        "libtails_qld.so",
+        "-rpath",
+        "qld.so",
+    ];
+    let mut qld_args = args.to_vec();
+    qld_args.extend_from_slice(&["-o", "libtails.so"]);
+    qld_ok(&dir, &qld_args);
+    let strings = readelf(&dir, &["-p", ".dynstr", "libtails.so"]);
+    let listed: Vec<&str> = strings
+        .lines()
+        .filter_map(|line| line.split_once("]  ").map(|(_, text)| text))
+        .collect();
+    // `all_qld` and `uts_all_qld` are inside `puts_all_qld`, the run path
+    // is inside the soname and `QLD_1` has no bytes of its own beside
+    // `QLD_1_1`... which it is a head of, not a tail: it stays.
+    for merged in ["all_qld", "uts_all_qld", "qld.so"] {
+        assert!(!listed.contains(&merged), "{merged} is merged: {strings}");
+    }
+    for kept in [
+        "puts_all_qld",
+        "undefined_all_qld",
+        "libtails_qld.so",
+        "QLD_1",
+        "QLD_1_1",
+    ] {
+        assert!(listed.contains(&kept), "{kept}: {strings}");
+    }
+    let info = readelf(&dir, &["--dyn-syms", "-d", "-V", "libtails.so"]);
+    for name in [
+        " all_qld@@QLD_1",
+        " puts_all_qld@@QLD_1",
+        " uts_all_qld@@QLD_1_1",
+        " other_qld@@QLD_1_1",
+        " undefined_all_qld",
+        "Library soname: [libtails_qld.so]",
+        "Library runpath: [qld.so]",
+        "Name: QLD_1_1",
+        "Parent 1: QLD_1",
+    ] {
+        assert!(info.contains(name), "{name}: {info}");
+    }
+    if tool("ld.bfd").is_none() {
+        println!("SKIPPED: the comparison with GNU ld (ld.bfd not found)");
+        return;
+    }
+    let mut gnu_args = args.to_vec();
+    gnu_args.extend_from_slice(&["-o", "libtails-gnu.so"]);
+    run_ok(&dir, "ld.bfd", &gnu_args);
+    assert_eq!(
+        section_size(&dir, "libtails.so", ".dynstr"),
+        section_size(&dir, "libtails-gnu.so", ".dynstr"),
+        "{strings}\n{}",
+        readelf(&dir, &["-p", ".dynstr", "libtails-gnu.so"])
+    );
+}
+
+/// `.dynamic` lists its tags in GNU ld's order, which `readelf -d` shows.
+/// The spare null entries GNU ld adds by default are not reproduced;
+/// `--spare-dynamic-tags=N` reserves them.
+#[test]
+fn dynamic_tags_follow_gnu_ld_order() {
+    require!("as", "readelf", "ld.bfd");
+    let dir = scratch("dynamic-order");
+    assemble(&dir, "tails", TAILS_S);
+    fs::write(dir.join("tails.map"), TAILS_MAP).unwrap();
+    assemble(
+        &dir,
+        "arrays",
+        "
+    .section .init_array,\"aw\",@init_array
+    .quad 0
+    .section .fini_array,\"aw\",@fini_array
+    .quad 0
+    .section .preinit_array,\"aw\",@preinit_array
+    .quad 0
+    .text
+    .globl _start, _init, _fini
+_start: ret
+_init: ret
+_fini: ret
+",
+    );
+    qld_ok(
+        &dir,
+        &[
+            "-shared",
+            "-o",
+            "libdep.so",
+            "arrays.o",
+            "-soname",
+            "libdep.so",
+        ],
+    );
+    let cases: &[&[&str]] = &[
+        &[
+            "-shared",
+            "tails.o",
+            "--version-script=tails.map",
+            "-soname",
+            "libtails_qld.so",
+            "-rpath",
+            "/qld",
+            "-Bsymbolic",
+            "-f",
+            "aux1",
+            "-f",
+            "aux2",
+            "-F",
+            "filter",
+            "--hash-style=both",
+            "-z",
+            "now",
+            "-z",
+            "nodelete",
+            "libdep.so",
+        ],
+        // GNU ld refuses `.preinit_array` in a shared object.
+        &[
+            "-shared",
+            "tails.o",
+            "-z",
+            "pack-relative-relocs",
+            "--disable-new-dtags",
+            "-rpath",
+            "/qld",
+            "--hash-style=sysv",
+        ],
+        // Not yet: `-pie` with `-z origin` and `--unresolved-symbols=ignore-all`
+        // (GNU ld writes the PLT tags too; ROADMAP.md).
+        &[
+            "tails.o",
+            "arrays.o",
+            "libdep.so",
+            "--unresolved-symbols=ignore-all",
+        ],
+    ];
+    for case in cases {
+        let mut args = case.to_vec();
+        args.extend_from_slice(&["-o", "out-qld"]);
+        qld_ok(&dir, &args);
+        let mut args = case.to_vec();
+        args.extend_from_slice(&["-o", "out-gnu"]);
+        run_ok(&dir, "ld.bfd", &args);
+        let ours = dynamic_tags(&dir, "out-qld");
+        assert!(ours.len() > 8, "{ours:?}");
+        assert_eq!(ours, dynamic_tags(&dir, "out-gnu"), "{case:?}");
+        // No spare entries by default: every entry up to the first null.
+        let entries = u64::try_from(ours.len()).unwrap();
+        assert_eq!(section_size(&dir, "out-qld", ".dynamic"), entries * 16);
+        let mut args = case.to_vec();
+        args.extend_from_slice(&["--spare-dynamic-tags=5", "-o", "out-spare"]);
+        qld_ok(&dir, &args);
+        assert_eq!(dynamic_tags(&dir, "out-spare"), ours);
+        assert_eq!(
+            section_size(&dir, "out-spare", ".dynamic"),
+            (entries + 5) * 16
+        );
+    }
+}
+
+/// Each version a version script defines gets an absolute `STT_OBJECT`
+/// symbol in `.symtab` as well as in `.dynsym`, as with GNU ld.
+#[test]
+fn version_definitions_get_symtab_symbols() {
+    require!("as", "readelf");
+    let dir = scratch("version-symbols");
+    assemble(&dir, "tails", TAILS_S);
+    fs::write(dir.join("tails.map"), TAILS_MAP).unwrap();
+    let rows = |file: &str| -> Vec<String> {
+        let mut rows: Vec<String> = readelf(&dir, &["-s", file])
+            .lines()
+            .filter(|line| line.contains(" ABS QLD_1"))
+            .map(|line| {
+                line.split_whitespace()
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let args = ["-shared", "tails.o", "--version-script=tails.map"];
+    let mut qld_args = args.to_vec();
+    qld_args.extend_from_slice(&["-o", "libver.so"]);
+    qld_ok(&dir, &qld_args);
+    let ours = rows("libver.so");
+    // Two tables, two versions.
+    assert_eq!(
+        ours,
+        [
+            "0000000000000000 0 OBJECT GLOBAL DEFAULT ABS QLD_1",
+            "0000000000000000 0 OBJECT GLOBAL DEFAULT ABS QLD_1",
+            "0000000000000000 0 OBJECT GLOBAL DEFAULT ABS QLD_1_1",
+            "0000000000000000 0 OBJECT GLOBAL DEFAULT ABS QLD_1_1",
+        ]
+    );
+    // The other names of the table are intact after the added block.
+    let table = readelf(&dir, &["-s", "libver.so"]);
+    for name in ["puts_all_qld", "other_qld", "undefined_all_qld"] {
+        assert!(
+            table.lines().filter(|l| l.contains(name)).count() >= 2,
+            "{table}"
+        );
+    }
+    // `-s` drops them with the table, `--strip-debug` keeps them.
+    qld_ok(
+        &dir,
+        &[
+            "-shared",
+            "-s",
+            "tails.o",
+            "--version-script=tails.map",
+            "-o",
+            "s.so",
+        ],
+    );
+    assert_eq!(rows("s.so").len(), 2);
+    if tool("ld.bfd").is_none() {
+        println!("SKIPPED: the comparison with GNU ld (ld.bfd not found)");
+        return;
+    }
+    let mut gnu_args = args.to_vec();
+    gnu_args.extend_from_slice(&["-o", "libver-gnu.so"]);
+    run_ok(&dir, "ld.bfd", &gnu_args);
+    assert_eq!(ours, rows("libver-gnu.so"));
+}

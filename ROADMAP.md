@@ -20,6 +20,16 @@ parts of M4, M5 and M9.
   script engine follows); the built-in layout always keeps the offset in
   the page. In `src/elf/layout.rs`.
 
+- `.dynamic` spare entries: `--spare-dynamic-tags` adds that many
+  entries after the null tag, but GNU ld's section size does not follow
+  from its default of five in every case (one `-shared -Bsymbolic -f -F`
+  link has one entry fewer than qld's). In `src/elf/dynsym.rs`; the
+  comparison is in `tests/elf_link.rs` `dynamic_tags_follow_gnu_ld_order`.
+- `-pie` with undefined symbols left by `--unresolved-symbols=ignore-all`:
+  GNU ld writes `DT_PLTGOT`, `DT_PLTRELSZ`, `DT_PLTREL` and `DT_JMPREL`
+  where qld writes none (the case is left out of
+  `dynamic_tags_follow_gnu_ld_order`).
+
 ## M4: More ELF architectures
 
 - **ARM (32-bit):** `R_ARM_THM_TLS_DESCSEQ32`, `R_ARM_SBREL32` and the

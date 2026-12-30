@@ -386,6 +386,115 @@ impl StrTab {
     }
 }
 
+impl StrTab {
+    /// The offset of `text` if it is in the table.
+    fn lookup(&self, text: &[u8]) -> Option<u32> {
+        if text.is_empty() {
+            return Some(0);
+        }
+        self.find(self.hasher.hash_one(text), text)
+    }
+
+    /// The table with every string that is the tail of another one sharing
+    /// that one's bytes, as GNU ld (and lld at `-O2`) write `.dynstr`.
+    ///
+    /// The strings that stay keep their order; [`TailMerged::offset`] maps
+    /// an offset of this table to the merged one.
+    fn tail_merge(&self) -> Result<TailMerged> {
+        let too_large = || Error::Limit("dynamic string table larger than 4 GiB".into());
+        // (offset, length) of each string, in table order. The strings are
+        // distinct: the table deduplicates whole strings.
+        let mut strings: Vec<(u32, u32)> = Vec::new();
+        let mut at = 1usize;
+        while let Some(rest) = self.data.get(at..)
+            && !rest.is_empty()
+        {
+            let len = crate::elf::read::strtab::find_nul(rest).unwrap_or(rest.len());
+            strings.push((
+                u32::try_from(at).map_err(|_| too_large())?,
+                u32::try_from(len).map_err(|_| too_large())?,
+            ));
+            at = at.saturating_add(len).saturating_add(1);
+        }
+        let data = &self.data;
+        let text = |&(offset, len): &(u32, u32)| -> &[u8] {
+            data.get(offset as usize..(offset as usize).saturating_add(len as usize))
+                .unwrap_or_default()
+        };
+        // By reversed contents, a string sorts just before the strings it
+        // is a tail of.
+        let mut order: Vec<u32> =
+            (0..u32::try_from(strings.len()).map_err(|_| too_large())?).collect();
+        order.par_sort_unstable_by(|&a, &b| {
+            let (a, b) = (text(&strings[a as usize]), text(&strings[b as usize]));
+            a.iter().rev().cmp(b.iter().rev())
+        });
+        // Walking back, each string is either a tail of the last one kept
+        // (which every string between them is a tail of, too) or kept.
+        const KEPT: u32 = u32::MAX;
+        let mut holder = vec![KEPT; strings.len()];
+        let mut last: Option<u32> = None;
+        for &index in order.iter().rev() {
+            match last {
+                Some(kept)
+                    if text(&strings[kept as usize]).ends_with(text(&strings[index as usize])) =>
+                {
+                    holder[index as usize] = kept;
+                }
+                _ => last = Some(index),
+            }
+        }
+        drop(order);
+        let mut merged = Vec::with_capacity(self.data.len());
+        merged.push(0u8);
+        let mut new = vec![0u32; strings.len()];
+        for (index, string) in strings.iter().enumerate() {
+            if holder[index] == KEPT {
+                new[index] = u32::try_from(merged.len()).map_err(|_| too_large())?;
+                merged.extend_from_slice(text(string));
+                merged.push(0);
+            }
+        }
+        for (index, &(_, len)) in strings.iter().enumerate() {
+            let kept = holder[index];
+            if kept != KEPT {
+                // The holder is at least as long as its tail.
+                new[index] = new[kept as usize]
+                    .saturating_add(strings[kept as usize].1)
+                    .saturating_sub(len);
+            }
+        }
+        Ok(TailMerged {
+            data: merged,
+            old: strings.iter().map(|&(offset, _)| offset).collect(),
+            new,
+        })
+    }
+}
+
+/// A [`StrTab`] after tail merging.
+struct TailMerged {
+    /// The merged table.
+    data: Vec<u8>,
+    /// Offsets of the strings in the table it was made from, ascending.
+    old: Vec<u32>,
+    /// Offset of each of those strings in `data`.
+    new: Vec<u32>,
+}
+
+impl TailMerged {
+    /// The offset in the merged table of the string at `offset` of the
+    /// table it was made from; 0 (the empty string) for any other offset.
+    fn offset(&self, offset: u32) -> u32 {
+        self.old
+            .binary_search(&offset)
+            .ok()
+            .and_then(|index| self.new.get(index))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 /// The GNU hash of a symbol name.
 #[must_use]
 pub fn gnu_hash(name: &[u8]) -> u32 {
@@ -889,8 +998,50 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
             Ok((gnu_hash, sysv_hash))
         },
     );
-    plan.names = names?;
+    let names = names?;
     (plan.gnu_hash, plan.sysv_hash) = hashes?;
+
+    // The version tables' strings, then the table is complete: names that
+    // are tails of other names share their bytes.
+    let version_files: Vec<usize> = {
+        let mut files: Vec<usize> = need_list.iter().map(|&(file, _)| file).collect();
+        files.dedup();
+        files
+    };
+    let needed_name_of = |file: usize| -> &[u8] {
+        refs.files
+            .get(file)
+            .and_then(|f| f.shared.as_ref())
+            .map_or(&[][..], |s| s.needed_name.as_slice())
+    };
+    for &file in &version_files {
+        dynstr.add(needed_name_of(file))?;
+    }
+    for &(_, name) in &need_list {
+        dynstr.add(name)?;
+    }
+    let base_name: Vec<u8> = input.soname.clone().unwrap_or_default();
+    if let Some(script) = version_script
+        && has_verdef
+    {
+        dynstr.add(&base_name)?;
+        for def in &script.defs {
+            dynstr.add(&def.name)?;
+            for parent in &def.parents {
+                dynstr.add(parent)?;
+            }
+        }
+    }
+    let merged = dynstr.tail_merge()?;
+    let string = |text: &[u8]| -> u32 { dynstr.lookup(text).map_or(0, |o| merged.offset(o)) };
+    plan.names = names.par_iter().map(|&o| merged.offset(o)).collect();
+    let moved =
+        |offsets: Vec<u32>| -> Vec<u32> { offsets.into_iter().map(|o| merged.offset(o)).collect() };
+    let needed_names = moved(needed_names);
+    let auxiliary = moved(auxiliary);
+    let filters = moved(filters);
+    let soname = soname.map(|o| merged.offset(o));
+    let run_path = run_path.map(|o| merged.offset(o));
 
     // `.gnu.version`.
     if versioned {
@@ -927,8 +1078,7 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
 
     // `.gnu.version_r`.
     if !need_list.is_empty() {
-        let mut files: Vec<usize> = need_list.iter().map(|&(file, _)| file).collect();
-        files.dedup();
+        let files = &version_files;
         plan.verneed_count = u64::try_from(files.len()).unwrap_or(u64::MAX);
         let mut data = Vec::new();
         for (file_position, &file) in files.iter().enumerate() {
@@ -937,11 +1087,7 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
                 .filter(|(f, _)| *f == file)
                 .map(|&(_, name)| name)
                 .collect();
-            let file_name = refs
-                .files
-                .get(file)
-                .and_then(|f| f.shared.as_ref())
-                .map_or(&[][..], |s| s.needed_name.as_slice());
+            let file_name = needed_name_of(file);
             let count = u16::try_from(versions.len())
                 .map_err(|_| Error::Limit("too many needed versions".into()))?;
             let last_file = file_position.saturating_add(1) == files.len();
@@ -952,7 +1098,7 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
             };
             data.extend_from_slice(&e16(kind, 1));
             data.extend_from_slice(&e16(kind, count));
-            data.extend_from_slice(&e32(kind, dynstr.add(file_name)?));
+            data.extend_from_slice(&e32(kind, string(file_name)));
             data.extend_from_slice(&e32(kind, 16));
             data.extend_from_slice(&e32(kind, next));
             for (position, &name) in versions.iter().enumerate() {
@@ -960,7 +1106,7 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
                 data.extend_from_slice(&e32(kind, sysv_hash(name)));
                 data.extend_from_slice(&e16(kind, 0));
                 data.extend_from_slice(&e16(kind, need_index(file, name)));
-                data.extend_from_slice(&e32(kind, dynstr.add(name)?));
+                data.extend_from_slice(&e32(kind, string(name)));
                 data.extend_from_slice(&e32(kind, if last { 0 } else { 16 }));
             }
         }
@@ -971,7 +1117,6 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     if let Some(script) = version_script
         && has_verdef
     {
-        let base_name: Vec<u8> = input.soname.clone().unwrap_or_default();
         // (flags, index, name, parents)
         type VerDefEntry = (u16, u16, Vec<u8>, Vec<Vec<u8>>);
         let mut defs: Vec<VerDefEntry> = Vec::new();
@@ -986,13 +1131,12 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
         plan.verdef_count = u64::try_from(defs.len()).unwrap_or(u64::MAX);
         let mut data = Vec::new();
         let count = defs.len();
-        // Strings are added up front so their offsets are stable.
         let mut offsets: Vec<(u32, Vec<u32>)> = Vec::with_capacity(count);
         for (_, _, name, parents) in &defs {
-            let own = dynstr.add(name)?;
+            let own = string(name);
             let mut parent_offsets = Vec::with_capacity(parents.len());
             for parent in parents {
-                parent_offsets.push(dynstr.add(parent)?);
+                parent_offsets.push(string(parent));
             }
             offsets.push((own, parent_offsets));
         }
@@ -1021,7 +1165,7 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
         plan.verdef = data;
     }
 
-    plan.dynstr = dynstr.data;
+    plan.dynstr = merged.data;
 
     let entry_ids: Vec<Option<SymbolId>> = plan
         .entries
@@ -1223,14 +1367,15 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
     for &needed in &strings.needed {
         entries.push((DT_NEEDED, Value(u64::from(needed))));
     }
-    for &aux in &strings.auxiliary {
-        entries.push((DT_AUXILIARY, Value(u64::from(aux))));
-    }
-    for &filter in &strings.filters {
-        entries.push((DT_FILTER, Value(u64::from(filter))));
-    }
+    // The order is GNU ld's, which tools that list the section show
+    // (`readelf -d`): the generic tags of `bfd_elf_size_dynamic_sections`,
+    // the backend's, then versions, flags and the relative relocations.
     if let Some(soname) = strings.soname {
         entries.push((DT_SONAME, Value(u64::from(soname))));
+    }
+    let symbolic = options.symbolic == crate::args::SymbolicMode::All && mode.shared;
+    if symbolic {
+        entries.push((DT_SYMBOLIC, Value(0)));
     }
     if let Some(run_path) = strings.run_path {
         let tag = if options.new_dtags == Some(false) {
@@ -1239,6 +1384,12 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
             DT_RUNPATH
         };
         entries.push((tag, Value(u64::from(run_path))));
+    }
+    for &filter in &strings.filters {
+        entries.push((DT_FILTER, Value(u64::from(filter))));
+    }
+    for &aux in &strings.auxiliary {
+        entries.push((DT_AUXILIARY, Value(u64::from(aux))));
     }
     let init = options.init.as_deref().unwrap_or("_init");
     if let Some(id) = defined_symbol(refs, init.as_bytes()) {
@@ -1260,11 +1411,11 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
         entries.push((DT_FINI_ARRAY, OutputAddress(b".fini_array")));
         entries.push((DT_FINI_ARRAYSZ, OutputSize(b".fini_array")));
     }
-    if !plan.gnu_hash.is_empty() {
-        entries.push((DT_GNU_HASH, Address(Synthetic::GnuHash)));
-    }
     if !plan.sysv_hash.is_empty() {
         entries.push((DT_HASH, Address(Synthetic::Hash)));
+    }
+    if !plan.gnu_hash.is_empty() {
+        entries.push((DT_GNU_HASH, Address(Synthetic::GnuHash)));
     }
     entries.push((DT_STRTAB, Address(Synthetic::DynStr)));
     entries.push((DT_SYMTAB, Address(Synthetic::DynSym)));
@@ -1348,11 +1499,6 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
             entries.push((DT_RELAENT, Value(plan.kind.rela_size())));
         }
     }
-    if synth.relr_count() > 0 {
-        entries.push((DT_RELR, Address(Synthetic::RelrDyn)));
-        entries.push((DT_RELRSZ, Size(Synthetic::RelrDyn)));
-        entries.push((DT_RELRENT, Value(plan.kind.word_size())));
-    }
     let text = input.scan.text_relocs();
     if text {
         entries.push((DT_TEXTREL, Value(0)));
@@ -1366,9 +1512,9 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
     if crate::elf::arch::riscv::plt_has_variant_cc(synth, refs) {
         entries.push((crate::elf::arch::riscv::DT_RISCV_VARIANT_CC, Value(0)));
     }
-    let symbolic = options.symbolic == crate::args::SymbolicMode::All && mode.shared;
-    if symbolic {
-        entries.push((DT_SYMBOLIC, Value(0)));
+    if plan.verdef_count > 0 {
+        entries.push((DT_VERDEF, Address(Synthetic::VerDef)));
+        entries.push((DT_VERDEFNUM, Value(plan.verdef_count)));
     }
     let z = &options.dynamic_flags;
     let mut flags = 0u64;
@@ -1413,10 +1559,6 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
     if flags_1 != 0 {
         entries.push((DT_FLAGS_1, Value(flags_1)));
     }
-    if plan.verdef_count > 0 {
-        entries.push((DT_VERDEF, Address(Synthetic::VerDef)));
-        entries.push((DT_VERDEFNUM, Value(plan.verdef_count)));
-    }
     if plan.verneed_count > 0 {
         entries.push((DT_VERNEED, Address(Synthetic::VerNeed)));
         entries.push((DT_VERNEEDNUM, Value(plan.verneed_count)));
@@ -1432,6 +1574,11 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
             DT_RELACOUNT
         };
         entries.push((count, Value(relative)));
+    }
+    if synth.relr_count() > 0 {
+        entries.push((DT_RELR, Address(Synthetic::RelrDyn)));
+        entries.push((DT_RELRSZ, Size(Synthetic::RelrDyn)));
+        entries.push((DT_RELRENT, Value(plan.kind.word_size())));
     }
     for _ in 0..options.spare_dynamic_tags.unwrap_or(0).min(64) {
         entries.push((DT_NULL, Value(0)));
@@ -1681,5 +1828,36 @@ mod tests {
         assert_eq!(all.add(b"sym42").unwrap(), one.add(b"sym42").unwrap());
         assert_eq!(all.add(b"new").unwrap(), one.add(b"new").unwrap());
         assert_eq!(all.data, one.data);
+    }
+
+    #[test]
+    fn tail_merge_shares_suffixes() {
+        let mut table = StrTab::new();
+        let texts: [&[u8]; 9] = [
+            b"puts",
+            b"libc.so.6",
+            b"fputs",
+            b"s",
+            b"so.6",
+            b"xputs",
+            b"uts",
+            b"GLIBC_2.2.5",
+            b"6",
+        ];
+        let old: Vec<u32> = texts.iter().map(|t| table.add(t).unwrap()).collect();
+        let merged = table.tail_merge().unwrap();
+        // The strings that are no tail of another stay, in order.
+        assert_eq!(merged.data, b"\0libc.so.6\0fputs\0xputs\0GLIBC_2.2.5\0");
+        for (text, &old) in texts.iter().zip(&old) {
+            let at = merged.offset(old) as usize;
+            assert_eq!(StrTab::string_at(&merged.data, merged.offset(old)), *text);
+            assert!(at > 0 && at < merged.data.len());
+        }
+        assert_eq!(merged.offset(0), 0);
+        // "puts" and "uts" are tails of both "fputs" and "xputs": which one
+        // holds them is fixed by the contents alone.
+        assert_eq!(merged.offset(old[0]) + 1, merged.offset(old[6]));
+        let empty = StrTab::new().tail_merge().unwrap();
+        assert_eq!(empty.data, [0]);
     }
 }

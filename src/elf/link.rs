@@ -827,10 +827,17 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     // comes first; the rest of the dynamic plan changes nothing the symbol
     // table plan reads, and the two run side by side.
     let chosen = narrow.run(|| dynsym::choose(&input));
+    // Each version definition gets a symbol in both tables.
+    let version_names: Vec<Vec<u8>> = exports
+        .script
+        .as_ref()
+        .filter(|_| mode.dynamic)
+        .map(|script| script.defs.iter().map(|def| def.name.clone()).collect())
+        .unwrap_or_default();
     let (dynamic, plan) = narrow.run(|| {
         rayon::join(
             || dynsym::plan_chosen(&input, chosen),
-            || symtab::plan(&refs, &linker, options, context.arch.kind()),
+            || symtab::plan(&refs, &linker, options, context.arch.kind(), version_names),
         )
     });
     let dynamic = dynamic?;
