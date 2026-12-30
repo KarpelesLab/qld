@@ -99,7 +99,8 @@ pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<(
 /// The ELF class and byte order of the link: the emulation's (`-m`) when one
 /// was given, else the first input's named on the command line that names
 /// one (an object, a GCC LTO object, LLVM bitcode, or the first such member
-/// of an archive), else the default target's ([`super::target`]).
+/// of an archive; never a `-b binary` input), else the default target's
+/// ([`super::target`]).
 pub(crate) fn input_kind(options: &LinkOptions) -> ElfKind {
     if let Some(arch) = options.target.and_then(super::arch::Arch::from_target) {
         return arch.kind();
@@ -107,6 +108,8 @@ pub(crate) fn input_kind(options: &LinkOptions) -> ElfKind {
     options
         .inputs
         .iter()
+        // A `-b binary` input is data, whatever its contents look like.
+        .filter(|input| input.attrs.format != crate::args::InputFormat::Binary)
         .find_map(|input| match &input.kind {
             crate::args::InputKind::File(path) => sniff_file(path),
             crate::args::InputKind::Bytes { data, .. } => sniff_bytes(data),

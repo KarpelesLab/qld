@@ -5,8 +5,10 @@
 //! - every `-T` script (and `--default-script`) is read, with `INCLUDE`s
 //!   resolved against the current directory and the `-L` paths;
 //! - a text input that is a linker script with commands beyond
-//!   `INPUT`/`GROUP` (an *implicit* script) is read the same way;
-//! - `-b binary` inputs are wrapped in objects ([`super::super::binary_input`]).
+//!   `INPUT`/`GROUP` (an *implicit* script) is read the same way, whether
+//!   it is a file or an in-memory input (`InputKind::Bytes`);
+//! - `-b binary` inputs, files and in-memory ones alike, are wrapped in
+//!   objects ([`super::super::binary_input`]).
 //!
 //! The commands that are not about layout take effect on a copy of the
 //! options: `ENTRY`, `OUTPUT`, `OUTPUT_FORMAT`, `SEARCH_DIR`, `EXTERN`,
@@ -380,6 +382,34 @@ impl Loader<'_> {
     }
 }
 
+/// A `-b binary` input, `data` named `path`, wrapped in an object
+/// ([`crate::elf::binary_input`]) that takes `spec`'s place. The class and
+/// byte order are the link's, which is decided from the same inputs
+/// (`elf::link::input_kind`, which skips binary inputs). The object is
+/// identified by its contents from here on.
+fn binary_input(
+    options: &LinkOptions,
+    spec: &InputSpec,
+    path: &Path,
+    data: &[u8],
+) -> Result<InputSpec> {
+    let name = path.as_os_str().as_encoded_bytes();
+    let object =
+        crate::elf::read::format::with_format!(crate::elf::link::input_kind(options), |F| {
+            crate::elf::binary_input::convert::<F>(name, data)?
+        });
+    let mut attrs = spec.attrs;
+    attrs.format = InputFormat::Auto;
+    Ok(InputSpec {
+        kind: InputKind::Bytes {
+            name: path.to_path_buf(),
+            data: Arc::from(object),
+        },
+        attrs,
+        ..spec.clone()
+    })
+}
+
 /// Reads the link's scripts and binary inputs; see the [module
 /// documentation](self).
 ///
@@ -443,20 +473,17 @@ pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
             }
             InputKind::File(path) if spec.attrs.format == InputFormat::Binary => {
                 let data = read_file(&provider, path)?;
-                let name = path.as_os_str().as_encoded_bytes().to_vec();
-                // The class and byte order are the link's, which is
-                // decided from the same inputs (`elf::link::input_kind`).
-                let object = crate::elf::read::format::with_format!(
-                    crate::elf::link::input_kind(options),
-                    |F| { crate::elf::binary_input::convert::<F>(&name, &data)? }
-                );
-                loader.out.inputs.push(InputSpec {
-                    kind: InputKind::Bytes {
-                        name: path.clone(),
-                        data: Arc::from(object),
-                    },
-                    ..spec.clone()
-                });
+                loader
+                    .out
+                    .inputs
+                    .push(binary_input(options, &spec, path, &data)?);
+            }
+            // `-b binary` applies to an in-memory input as to a file.
+            InputKind::Bytes { name, data } if spec.attrs.format == InputFormat::Binary => {
+                loader
+                    .out
+                    .inputs
+                    .push(binary_input(options, &spec, name, data)?);
             }
             InputKind::File(path)
                 if !looks_like_binary_input(path)
@@ -477,6 +504,30 @@ pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
                     loader.out.inputs.push(InputSpec {
                         kind: InputKind::Bytes {
                             name: path.clone(),
+                            data: Arc::from(text),
+                        },
+                        ..spec.clone()
+                    });
+                }
+                loader.scripts.push((script, false));
+            }
+            // An in-memory linker script is an implicit script, as a file
+            // named on the command line would be.
+            InputKind::Bytes { name, data }
+                if matches!(crate::input::identify(data), FileFormat::Text(_)) =>
+            {
+                let Ok(script) = loader.parse(data, name) else {
+                    loader.out.inputs.push(spec.clone());
+                    continue;
+                };
+                if script.commands.iter().all(|c| input_only(&c.kind)) {
+                    loader.out.inputs.push(spec.clone());
+                    continue;
+                }
+                if let Some(text) = loader.absorb(&script, false)? {
+                    loader.out.inputs.push(InputSpec {
+                        kind: InputKind::Bytes {
+                            name: name.clone(),
                             data: Arc::from(text),
                         },
                         ..spec.clone()

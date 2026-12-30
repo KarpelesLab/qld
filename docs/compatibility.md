@@ -1020,7 +1020,12 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   objects, shared libraries, GCC LTO objects, LLVM bitcode), else the host's,
   as GNU ld's default emulation would be.
 - `-b binary` wrappers are machine-neutral (`EM_NONE`) objects of the
-  link's class and byte order.
+  link's class and byte order. A `-b binary` input never chooses the
+  target, even when its bytes look like an object.
+- A library caller's in-memory input (`InputKind::Bytes`) is treated as a
+  file of that name on the command line would be: `-b binary`
+  (`InputAttrs::format`) wraps it as data, and a linker script with layout
+  commands is an implicit script that adds to the built-in layout.
 - GNU ld 2.46 adds the `GLIBC_ABI_GNU_TLS` / `GLIBC_ABI_GNU2_TLS` version
   dependencies (`--gnu-tls-tag`, `--gnu2-tls-tag`); qld adds neither yet, on
   x86-64 as well.

@@ -126,6 +126,61 @@ fn raw_binary_output_to_memory() {
     assert!(image.ends_with(&[0xb8, 3, 0, 0, 0, 0xc3]), "{image:02x?}");
 }
 
+/// `InputAttrs::format` applies to in-memory inputs: `-b binary` bytes are
+/// data, not identified by their contents.
+#[test]
+fn binary_format_applies_to_memory_inputs() {
+    let script = "SECTIONS { .data 0x1000 : { *(.data) LONG(_binary_blob_bin_size) } }";
+    let mut options = LinkOptions::new();
+    options.kind = OutputKind::StaticExecutable;
+    options.target = Some(qld::Target::X86_64_LINUX);
+    options.output_format = Some(qld::args::OutputFormat::Binary);
+    options.input_provider = Some(Arc::new(
+        MemoryFiles::new().with("image.ld", script.as_bytes()),
+    ));
+    options.push_input(InputKind::Script("image.ld".into()), InputAttrs::default());
+    let mut attrs = InputAttrs::default();
+    attrs.format = qld::args::InputFormat::Binary;
+    // Bytes that look like an ELF header are still data under `-b binary`.
+    let blob: &[u8] = b"\x7fELF";
+    options.push_input(InputKind::bytes("blob.bin", blob), attrs);
+    let image = link_to_memory(&mut options).unwrap();
+    assert_eq!(image, b"\x7fELF\x04\0\0\0");
+
+    // Without `-b binary`, the same bytes are an input to identify.
+    let mut options = options.clone();
+    options.inputs.pop();
+    options.push_input(InputKind::bytes("blob.bin", blob), InputAttrs::default());
+    assert!(link_to_memory(&mut options).is_err());
+}
+
+/// An in-memory linker script with layout commands is an implicit script,
+/// as the same text in a file named on the command line would be.
+#[test]
+fn a_memory_input_can_be_a_linker_script() {
+    let mut options = LinkOptions::new();
+    options.kind = OutputKind::StaticExecutable;
+    options.target = Some(qld::Target::X86_64_LINUX);
+    options.output_format = Some(qld::args::OutputFormat::Binary);
+    let script = "ENTRY(start) SECTIONS { .data 0x1000 : { LONG(0x646c71) } }";
+    options.push_input(
+        InputKind::bytes("image.ld", script.as_bytes()),
+        InputAttrs::default(),
+    );
+    let image = link_to_memory(&mut options).unwrap();
+    assert_eq!(image, b"qld\0");
+
+    // Its errors name it.
+    let mut options = options.clone();
+    options.inputs.clear();
+    options.push_input(
+        InputKind::bytes("broken.ld", &b"SECTIONS { .data : { LONG(1 }"[..]),
+        InputAttrs::default(),
+    );
+    let error = link_to_memory(&mut options).unwrap_err().to_string();
+    assert!(error.contains("broken.ld"), "{error}");
+}
+
 #[test]
 fn a_command_line_runs_against_memory_files() {
     let dir = scratch("argv-memory-files");

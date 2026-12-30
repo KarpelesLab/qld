@@ -456,7 +456,8 @@ pub struct InputAttrs {
     /// The input is inside `--start-lib` / `--end-lib`: object files are
     /// treated as lazily extracted archive members.
     pub lazy: bool,
-    /// The `-b` / `--format` in effect.
+    /// The `-b` / `--format` in effect, for files and in-memory inputs
+    /// alike.
     pub format: InputFormat,
     /// How a Mach-O link loads this input (`-weak-l`, `-reexport_library`,
     /// `-needed_framework`, `-hidden-l`). Other formats ignore it.
@@ -488,7 +489,14 @@ pub enum InputKind {
     /// this object. GNU ld treats `-R <directory>` as `-rpath`; the driver
     /// makes that distinction, since it needs the file system.
     JustSymbols(PathBuf),
-    /// In-memory input, used by library callers.
+    /// In-memory input, used by library callers. It is treated as a file
+    /// named on the command line would be: identified by its contents
+    /// (an object, an archive, a shared library, or a linker script, which
+    /// is an *implicit* script when it has layout commands such as
+    /// `SECTIONS`), or wrapped as data when [`InputAttrs::format`] is
+    /// [`InputFormat::Binary`]. A script that should replace the built-in
+    /// layout, as `-T` does, is passed as [`InputKind::Script`] and served
+    /// by an [`input_provider`](LinkOptions::input_provider).
     Bytes {
         /// Name to show in diagnostics, as the path of a file would be. It
         /// names no file: nothing is read from it.
