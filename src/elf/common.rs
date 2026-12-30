@@ -11,9 +11,7 @@
 use rayon::prelude::*;
 
 use crate::ids::{FileId, SymbolId};
-use crate::symbols::{
-    Definition, DefinitionKind, Resolution, SymbolFlags, SymbolTable, SymbolUse,
-};
+use crate::symbols::{Definition, DefinitionKind, Resolution, SymbolFlags, SymbolTable, SymbolUse};
 
 use super::inputs::ElfInput;
 use super::refs::Refs;
@@ -63,11 +61,7 @@ pub fn undefine<F: crate::elf::read::ElfFormat>(
     };
     files.par_iter_mut().enumerate().for_each(|(index, file)| {
         let file_id = FileId::new(index);
-        let Some(object) = file
-            .object
-            .as_mut()
-            .filter(|_| resolution.is_live(file_id))
-        else {
+        let Some(object) = file.object.as_mut().filter(|_| resolution.is_live(file_id)) else {
             return;
         };
         for (use_, &id) in object.uses.iter_mut().zip(resolution.symbol_ids(file_id)) {

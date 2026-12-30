@@ -291,11 +291,22 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
     }
 
     fn report_apply(&self, rel: &Relocation, error: ApplyError) {
+        self.report_apply_with(rel, error, "");
+    }
+
+    /// Reports that `value` does not fit the field of width `width`.
+    #[cold]
+    fn report_overflow(&self, out: &[u8], rel: &Relocation, width: Width, value: u64) {
+        let detail = super::super::overflow::detail::<F::Endian>(out, rel.offset, width, value);
+        self.report_apply_with(rel, ApplyError::Overflow, &detail);
+    }
+
+    fn report_apply_with(&self, rel: &Relocation, error: ApplyError, detail: &str) {
         let type_name = self.input.context.arch.reloc_label(rel.r_type);
         let name = write::symbol_name(&self.addresses().refs, self.section.file, rel.symbol);
         let message = match error {
             ApplyError::Overflow => {
-                format!("relocation {type_name} out of range; references '{name}'")
+                format!("relocation {type_name} out of range{detail}; references '{name}'")
             }
             ApplyError::OutOfBounds => {
                 format!("relocation {type_name} is outside its section; references '{name}'")
@@ -310,7 +321,10 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
     fn put(&self, out: &mut [u8], rel: &Relocation, width: Width, value: u64) {
         if let Err(error) = super::super::write_value_as::<F::Endian>(out, rel.offset, width, value)
         {
-            self.report_apply(rel, error);
+            match error {
+                ApplyError::Overflow => self.report_overflow(out, rel, width, value),
+                _ => self.report_apply(rel, error),
+            }
         }
     }
 
@@ -471,7 +485,12 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
                 };
                 let value = sa.wrapping_sub(base);
                 if super::is_checked_movw(rel.r_type) && value >= 0x1_0000 {
-                    self.report_apply(rel, ApplyError::Overflow);
+                    let range = super::super::overflow::Range::new(0, 0xffff);
+                    let detail = range
+                        .explain(value as i64)
+                        .map(|text| format!(": {text}"))
+                        .unwrap_or_default();
+                    self.report_apply_with(rel, ApplyError::Overflow, &detail);
                     return;
                 }
                 value
@@ -558,7 +577,9 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
         let caller_thumb = branch.thumb_caller();
         let (destination, thumb_target) = if plan.thunk {
             let Some(address) = self.thunk_address(&branch) else {
-                self.report_apply(rel, ApplyError::Overflow);
+                let source = place.wrapping_add(super::pc_bias(rel.r_type));
+                let value = branch.destination.wrapping_sub(source) as u32 as i32;
+                self.report_overflow(out, rel, Width::Arm(field), i64::from(value) as u64);
                 return;
             };
             // The thunk is in the caller's state, and the branch reaches
@@ -588,7 +609,9 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
                         return;
                     }
                     Err(_) => {
-                        self.report_apply(rel, ApplyError::Overflow);
+                        let value = destination.wrapping_sub(source) as u32 as i32;
+                        let value = i64::from(value) as u64;
+                        self.report_overflow(out, rel, Width::Arm(field), value);
                         return;
                     }
                 }
@@ -615,7 +638,7 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
                     self.report_apply(rel, ApplyError::OutOfBounds);
                 }
             }
-            Err(_) => self.report_apply(rel, ApplyError::Overflow),
+            Err(_) => self.report_overflow(out, rel, Width::Arm(field), value as u64),
         }
     }
 
@@ -898,7 +921,10 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
                     self.report_apply(rel, ApplyError::OutOfBounds);
                 }
             }
-            Err(_) => self.report_apply(rel, ApplyError::Overflow),
+            Err(_) => {
+                let value = i64::from(value as u32 as i32) as u64;
+                self.report_overflow(out, rel, Width::Arm(field), value);
+            }
         }
     }
 

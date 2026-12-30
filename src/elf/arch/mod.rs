@@ -29,6 +29,7 @@ pub mod arm;
 pub mod i386;
 pub mod loongarch;
 pub mod m68k;
+pub mod overflow;
 pub mod ppc64;
 pub mod ppc64_attributes;
 pub mod ppc64_elfv1;

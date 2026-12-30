@@ -736,6 +736,10 @@ fn line_lookup_committed_fixtures() {
         Some(("/src/generated.y".into(), 500))
     );
     assert_eq!(at(section(b".debug_info"), 0), None);
+    // Columns, as `llvm-dwarfdump --debug-line` prints them.
+    let column = |section, offset| lookup.find(section, offset).and_then(|s| s.column);
+    assert_eq!(column(section(b".text.compute"), 0x10), Some(21));
+    assert_eq!(column(section(b".text.compute"), 0x26), Some(11));
     let one_shot = source_location(&object, section(b".text.generated"), 0)
         .unwrap()
         .unwrap();

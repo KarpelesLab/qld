@@ -106,7 +106,15 @@ fn undefined_symbol_shape() {
         .lines()
         .find(|line| line.starts_with(">>> referenced by "))
         .unwrap_or_else(|| panic!("no `referenced by` line:\n{stderr}"));
-    assert!(source.contains("main.c:3"), "{stderr}");
+    // GCC and Clang record columns, which lld leaves out.
+    let position = source
+        .split("main.c:")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no source position: {stderr}"));
+    let mut parts = position.split([':', ' ']);
+    assert_eq!(parts.next(), Some("3"), "{stderr}");
+    let column = parts.next().and_then(|c| c.parse::<u32>().ok());
+    assert!(column.is_some_and(|c| c > 0), "{stderr}");
     // The object reference is on its own line, indented under the source.
     assert!(
         stderr.contains(">>>               main.o:(.text+"),
@@ -149,6 +157,124 @@ fn duplicate_symbol_shape() {
         stderr.contains(">>> defined at other.o:(.text+"),
         "{stderr}"
     );
+}
+
+/// A duplicate that an archive member caused says what extracted the
+/// member, down to the input that started it.
+#[test]
+fn duplicate_symbol_explains_extraction() {
+    require!("cc", "ar");
+    let dir = scratch("duplicate-extracted");
+    compile(
+        &dir,
+        "main",
+        "int helper(void); int dup(void) { return 1; }\nint main(void) { return helper() + dup(); }\n",
+        &[],
+    );
+    compile(
+        &dir,
+        "helper",
+        "int inner(void); int helper(void) { return inner(); }\n",
+        &[],
+    );
+    compile(
+        &dir,
+        "inner",
+        "int inner(void) { return 2; } int dup(void) { return 3; }\n",
+        &[],
+    );
+    let ar = run(&dir, "ar", &["rc", "libx.a", "helper.o", "inner.o"]);
+    assert!(ar.status.success());
+    let link = |extra: &[&str]| {
+        let mut args = vec!["--no-fork", "-e", "main", "-o", "out", "main.o", "libx.a"];
+        args.extend_from_slice(extra);
+        qld_err(&dir, &args)
+    };
+    let stderr = link(&[]);
+    assert!(
+        stderr.contains(
+            ">>> note: libx.a(inner.o) was extracted for inner, referenced by libx.a(helper.o)\n\
+             >>> note: libx.a(helper.o) was extracted for helper, referenced by main.o\n"
+        ),
+        "{stderr}"
+    );
+    // The command line refers to it first.
+    let stderr = link(&["-u", "inner"]);
+    assert!(
+        stderr.contains(
+            ">>> note: libx.a(inner.o) was extracted for inner, which the link itself needs\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches(">>> note:").count(), 1, "{stderr}");
+    // Nothing to explain when the object is on the command line.
+    let stderr = qld_err(
+        &dir,
+        &["--no-fork", "-o", "out", "main.o", "helper.o", "inner.o"],
+    );
+    assert!(!stderr.contains("extracted"), "{stderr}");
+}
+
+/// A relocation overflow gives the value and the range of the field, in
+/// lld's words.
+#[test]
+fn relocation_overflow_gives_value_and_range() {
+    require!("as");
+    let dir = scratch("overflow");
+    fs::write(
+        dir.join("a.s"),
+        ".globl _start\n.text\n_start: call far\nmovl $big, %eax\nmov $big, %rax\n\
+         .byte tiny\n.word small\n",
+    )
+    .unwrap();
+    let output = run(&dir, "as", &["-o", "a.o", "a.s"]);
+    assert!(output.status.success(), "{output:?}");
+    let args = [
+        "-o",
+        "out",
+        "a.o",
+        "-Ttext=0x10000",
+        "--defsym=far=0x900010000",
+        "--defsym=big=0x1ffffffff",
+        "--defsym=tiny=0x1ff",
+        "--defsym=small=0x12345",
+    ];
+    let mut qld_args = vec!["--no-fork"];
+    qld_args.extend_from_slice(&args);
+    let stderr = qld_err(&dir, &qld_args);
+    let overflows = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|line| {
+                line.find("relocation R_X86_64_")
+                    .map(|at| line[at..].to_string())
+            })
+            .filter(|line| line.contains("is not in ["))
+            .collect()
+    };
+    let ours = overflows(&stderr);
+    assert_eq!(
+        ours,
+        [
+            // `call`'s field is at +1, and its value counts 4 bytes more.
+            "relocation R_X86_64_PLT32 out of range: 38654705659 is not in \
+             [-2147483648, 2147483647]; references 'far'",
+            "relocation R_X86_64_32 out of range: 8589934591 is not in [0, 4294967295]; \
+             references 'big'",
+            "relocation R_X86_64_32S out of range: 8589934591 is not in \
+             [-2147483648, 2147483647]; references 'big'",
+            "relocation R_X86_64_8 out of range: 511 is not in [-128, 255]; references 'tiny'",
+            "relocation R_X86_64_16 out of range: 74565 is not in [-32768, 65535]; \
+             references 'small'",
+        ],
+        "{stderr}"
+    );
+    if tool("ld.lld").is_none() {
+        println!("SKIPPED: ld.lld not found, its messages are not compared");
+        return;
+    }
+    let theirs = run(&dir, "ld.lld", &args);
+    let theirs = overflows(&String::from_utf8_lossy(&theirs.stderr));
+    assert_eq!(ours, theirs, "lld's messages");
 }
 
 /// Errors come out sorted by `Diagnostic::order` — input order here — and

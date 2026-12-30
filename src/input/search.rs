@@ -330,9 +330,7 @@ impl SearchContext<'_> {
                 data: data.clone(),
             }),
             #[allow(unreachable_patterns)]
-            _ => Err(Error::Unimplemented(
-                "resolving this kind of input".into(),
-            )),
+            _ => Err(Error::Unimplemented("resolving this kind of input".into())),
         }
     }
 }

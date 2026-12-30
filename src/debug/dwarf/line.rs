@@ -38,6 +38,8 @@ pub(super) struct Range {
     /// valid file.
     pub(super) file: u32,
     pub(super) line: u32,
+    /// 1-based; 0 when the producer recorded none.
+    pub(super) column: u32,
 }
 
 /// Collects the ranges of every line program of an object.
@@ -66,6 +68,7 @@ struct Row {
     address: u64,
     file: u64,
     line: u64,
+    column: u64,
 }
 
 fn is_absolute(path: &[u8]) -> bool {
@@ -195,6 +198,7 @@ pub(super) fn parse_program<F: ElfFormat>(
         address: 0,
         file: 1,
         line: 1,
+        column: 0,
     };
     let mut op_index = 0u64;
     let mut sequence: Vec<Row> = Vec::new();
@@ -240,6 +244,7 @@ pub(super) fn parse_program<F: ElfFormat>(
                             address: 0,
                             file: 1,
                             line: 1,
+                            column: 0,
                         };
                         op_index = 0;
                     }
@@ -280,7 +285,8 @@ pub(super) fn parse_program<F: ElfFormat>(
                 state.line = state.line.wrapping_add(delta as u64);
             }
             DW_LNS_SET_FILE => state.file = p.uleb()?,
-            DW_LNS_SET_COLUMN | DW_LNS_SET_ISA => {
+            DW_LNS_SET_COLUMN => state.column = p.uleb()?,
+            DW_LNS_SET_ISA => {
                 p.uleb()?;
             }
             DW_LNS_NEGATE_STMT
@@ -394,6 +400,7 @@ fn finish_sequence(rows: &[Row], files: &[u32], fallback: Option<u32>, builder: 
             end: b.address,
             file,
             line: u32::try_from(a.line).unwrap_or(0),
+            column: u32::try_from(a.column).unwrap_or(0),
         });
     }
 }

@@ -176,12 +176,36 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
     }
 
     fn report_apply(&self, rel: &Relocation, error: ApplyError) {
+        self.report_apply_with(rel, error, "");
+    }
+
+    /// Reports why `value` could not be written at `at`.
+    #[cold]
+    fn report_write(
+        &self,
+        out: &[u8],
+        rel: &Relocation,
+        at: u64,
+        width: Width,
+        value: u64,
+        error: ApplyError,
+    ) {
+        let detail = match error {
+            ApplyError::Overflow => {
+                super::super::overflow::detail::<F::Endian>(out, at, width, value)
+            }
+            _ => String::new(),
+        };
+        self.report_apply_with(rel, error, &detail);
+    }
+
+    fn report_apply_with(&self, rel: &Relocation, error: ApplyError, detail: &str) {
         let arch = self.input.context.arch;
         let type_name = arch.reloc_label(rel.r_type);
         let name = write::symbol_name(&self.addresses().refs, self.section.file, rel.symbol);
         let message = match error {
             ApplyError::Overflow => {
-                format!("relocation {type_name} out of range; references '{name}'")
+                format!("relocation {type_name} out of range{detail}; references '{name}'")
             }
             ApplyError::OutOfBounds => {
                 format!("relocation {type_name} is outside its section; references '{name}'")
@@ -202,7 +226,7 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
     fn put(&self, out: &mut [u8], rel: &Relocation, at: u64, width: Width, value: u64) {
         let value = wrap_value::<F>(width, value);
         if let Err(error) = super::super::write_value(out, at, width, value) {
-            self.report_apply(rel, error);
+            self.report_write(out, rel, at, width, value, error);
         }
     }
 
@@ -217,7 +241,8 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             }
         };
         if let Err(error) = result {
-            self.report_apply(rel, error);
+            let value = wrap_value::<F>(class.width, value);
+            self.report_write(out, rel, at, class.width, value, error);
         }
     }
 

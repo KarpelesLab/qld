@@ -45,6 +45,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use core::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
 
@@ -55,10 +56,10 @@ use crate::error::{Error, Result};
 use crate::ids::FileId;
 use crate::symbols::{
     ClaimRound, Definition, DefinitionKind, GroupClaims, GroupSlots, InputPosition, LoadHook,
-    Resolution, Resolver, RoundFile, RoundHook, SymbolName,
+    Resolution, ResolveFile, Resolver, RoundFile, RoundHook, SymbolName, SymbolUse,
 };
 
-use super::inputs::{ElfInput, LtoMode};
+use super::inputs::{ElfInput, InputRole, LtoMode};
 use super::object::ObjectInput;
 use super::sections::Sections;
 
@@ -465,6 +466,7 @@ pub fn report_duplicates<F: crate::elf::read::ElfFormat>(
     diagnostics: &dyn DiagnosticSink,
 ) -> usize {
     let mut errors = 0usize;
+    let mut extractions = Extractions::new(files, resolution, demangle);
     for duplicate in resolution.duplicates() {
         // A definition whose section was discarded with its COMDAT group is
         // not a real conflict.
@@ -481,13 +483,137 @@ pub fn report_duplicates<F: crate::elf::read::ElfFormat>(
             crate::hints::display_symbol(duplicate.name.bytes(), demangle)
         ))
         .order(duplicate.winner.position.raw());
-        for def in std::iter::once(&duplicate.winner).chain(others) {
+        for def in std::iter::once(&duplicate.winner).chain(others.iter().copied()) {
             diagnostic = diagnostic.detail(format!("defined at {}", definition_site(files, def)));
+        }
+        let defined_in = std::iter::once(&duplicate.winner)
+            .chain(others)
+            .map(|def| def.file);
+        for note in extractions.explain(defined_in) {
+            diagnostic = diagnostic.note(note);
         }
         diagnostics.emit(diagnostic);
         errors = errors.saturating_add(1);
     }
     errors
+}
+
+/// Explains why archive members are in the link, for definitions that
+/// conflict only because a member was extracted: which symbol extracted it,
+/// and which input refers to that symbol.
+struct Extractions<'r, 'a, F: crate::elf::read::ElfFormat> {
+    files: &'r [ElfInput<'a, F>],
+    resolution: &'r Resolution<'a>,
+    demangle: bool,
+    /// Members already looked up: the note, and the file whose reference
+    /// extracted the member.
+    known: HashMap<FileId, Option<(String, Option<FileId>)>>,
+}
+
+impl<'r, 'a, F: crate::elf::read::ElfFormat> Extractions<'r, 'a, F> {
+    /// The most notes one diagnostic gets.
+    const NOTES: usize = 5;
+    /// The most members looked up in one link: each lookup searches every
+    /// input's symbols, and past the error limit nobody reads the answer.
+    const LOOKUPS: usize = 64;
+
+    fn new(files: &'r [ElfInput<'a, F>], resolution: &'r Resolution<'a>, demangle: bool) -> Self {
+        Self {
+            files,
+            resolution,
+            demangle,
+            known: HashMap::new(),
+        }
+    }
+
+    /// One note for each member among `defined_in`, followed by those of
+    /// the members whose references extracted it.
+    fn explain(&mut self, defined_in: impl Iterator<Item = FileId>) -> Vec<String> {
+        let mut notes = Vec::new();
+        let mut seen = HashSet::new();
+        for file in defined_in {
+            let mut next = Some(file);
+            // A chain ends: each reference is from an earlier round.
+            while let Some(member) = next
+                && notes.len() < Self::NOTES
+                && seen.insert(member)
+            {
+                next = None;
+                if !self.known.contains_key(&member) {
+                    if self.known.len() >= Self::LOOKUPS {
+                        break;
+                    }
+                    let found = self.lookup(member);
+                    self.known.insert(member, found);
+                }
+                if let Some(Some((note, from))) = self.known.get(&member) {
+                    notes.push(note.clone());
+                    next = *from;
+                }
+            }
+        }
+        notes
+    }
+
+    fn lookup(&self, member: FileId) -> Option<(String, Option<FileId>)> {
+        let (round, id) = self.resolution.extracted_for(member)?;
+        let uses = |file: FileId, input: &ElfInput<'a, F>, wanted: fn(SymbolUse) -> bool| {
+            self.resolution
+                .symbol_ids(file)
+                .iter()
+                .enumerate()
+                .filter(|&(_, &used)| used == id)
+                .map(|(index, _)| index)
+                .find(|&index| wanted(input.symbol_use(index)))
+        };
+        let live_before = |file: FileId| {
+            self.resolution
+                .extracted_for(file)
+                .is_none_or(|(extracted, _)| extracted < round)
+        };
+        // The first input with such a symbol that was live by then.
+        let first = |wanted: fn(SymbolUse) -> bool| {
+            self.resolution
+                .live_files()
+                .filter_map(|file| {
+                    let input = self.files.get(file.index())?;
+                    let index = uses(file, input, wanted)?;
+                    live_before(file).then_some((input.position, file, input, index))
+                })
+                .min_by_key(|&(position, file, _, _)| (position, file))
+        };
+        let reference = first(|used| matches!(used, SymbolUse::Reference { weak: false }));
+        // A common symbol extracts a member that defines it for real.
+        let (found, relation) = match reference {
+            Some(found) => (found, "referenced by"),
+            None => (
+                first(|used| {
+                    matches!(
+                        used,
+                        SymbolUse::Definition {
+                            kind: DefinitionKind::Common,
+                            ..
+                        }
+                    )
+                })?,
+                "a common symbol in",
+            ),
+        };
+        let (_, from, input, index) = found;
+        let name = input.symbol_names().get(index)?;
+        let name = crate::hints::display_symbol(name.bytes(), self.demangle);
+        let member = self.files.get(member.index())?.display();
+        if input.role == InputRole::Internal {
+            // `-u`, the entry point, or a linker script.
+            let note = format!("{member} was extracted for {name}, which the link itself needs");
+            return Some((note, None));
+        }
+        let note = format!(
+            "{member} was extracted for {name}, {relation} {}",
+            input.display()
+        );
+        Some((note, Some(from)))
+    }
 }
 
 /// `file.o:(.section+0xoffset)` for a definition.

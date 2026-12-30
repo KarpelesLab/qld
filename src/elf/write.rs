@@ -1978,6 +1978,8 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 .got_entry_address(owner, class.slot)
                 .ok_or(ApplyError::BadInstruction)
         };
+        // What did not fit, for the message.
+        let overflow = std::cell::Cell::new(None);
         let put = |out: &mut [u8], value: u64| {
             // m68k's address space is 32 bits and its images sit at
             // 0x80000000: a 32-bit field holds any difference of two
@@ -1987,7 +1989,25 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 arch::Width::Any32 if arch == arch::Arch::M68k => u64::from(value as u32),
                 _ => value,
             };
-            arch::write_value_as::<F::Endian>(out, at, class.width, value)
+            let written = arch::write_value_as::<F::Endian>(out, at, class.width, value);
+            if written == Err(ApplyError::Overflow) {
+                overflow.set(Some(Refused::Field(value)));
+            }
+            written
+        };
+        let relax_tls = |out: &mut [u8], values: RelaxValues| {
+            let written = arch.relax_tls(out, at, class.kind, rel.r_type, values);
+            if written == Err(ApplyError::Overflow) {
+                overflow.set(Some(Refused::Relaxed(values)));
+            }
+            written
+        };
+        let relax_got = |out: &mut [u8], value: i64| {
+            let written = arch.relax_got(out, at, class.kind, value);
+            if written == Err(ApplyError::Overflow) {
+                overflow.set(Some(Refused::Field(value as u64)));
+            }
+            written
         };
         let page = crate::arch::aarch64::page;
         let page_delta = |target: u64| arch.page_delta(target, place, rel.r_type);
@@ -2124,11 +2144,8 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 .got_entry_address(owner, GotKind::TpOff)
                 .ok_or(ApplyError::BadInstruction)
                 .and_then(|g| {
-                    arch.relax_tls(
+                    relax_tls(
                         out,
-                        at,
-                        class.kind,
-                        rel.r_type,
                         RelaxValues {
                             tpoff: sa.wrapping_sub(tp) as i64,
                             got: g,
@@ -2138,14 +2155,9 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                         },
                     )
                 }),
-            Kind::RelaxGotPc => arch.relax_got(out, at, class.kind, sa.wrapping_sub(place) as i64),
-            Kind::RelaxGotPcNoPic => arch.relax_got(out, at, class.kind, sa as i64),
-            Kind::RelaxGotOff => arch.relax_got(
-                out,
-                at,
-                class.kind,
-                sa.wrapping_sub(addresses.got_base()) as i64,
-            ),
+            Kind::RelaxGotPc => relax_got(out, sa.wrapping_sub(place) as i64),
+            Kind::RelaxGotPcNoPic => relax_got(out, sa as i64),
+            Kind::RelaxGotOff => relax_got(out, sa.wrapping_sub(addresses.got_base()) as i64),
             // PowerPC64: a load through a `.toc` entry becomes the
             // TOC-relative address of the symbol the entry holds.
             Kind::GotRel
@@ -2218,11 +2230,8 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 } else {
                     sa.wrapping_sub(tp) as i64
                 };
-                arch.relax_tls(
+                relax_tls(
                     out,
-                    at,
-                    class.kind,
-                    rel.r_type,
                     RelaxValues {
                         tpoff,
                         got: 0,
@@ -2238,7 +2247,19 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
             let name = symbol_name(refs, file_index, rel.symbol);
             let message = match error {
                 ApplyError::Overflow => {
-                    format!("relocation {type_name} out of range; references '{name}'")
+                    let field =
+                        |value| arch::overflow::detail::<F::Endian>(out, at, class.width, value);
+                    let detail = match (overflow.take(), class.kind) {
+                        (Some(Refused::Field(value)), _) => field(value),
+                        (Some(Refused::Relaxed(values)), kind) => {
+                            arch::overflow::relaxed(arch, kind, &values)
+                        }
+                        // Written out of line, for PowerPC64.
+                        (None, Kind::Pc) => field(sa.wrapping_sub(place)),
+                        (None, Kind::GotRel) => field(sa.wrapping_sub(addresses.got_base())),
+                        (None, _) => String::new(),
+                    };
+                    format!("relocation {type_name} out of range{detail}; references '{name}'")
                 }
                 ApplyError::OutOfBounds => {
                     format!("relocation {type_name} is outside its section; references '{name}'")
@@ -2276,6 +2297,15 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
         }
     }
     Ok(())
+}
+
+/// A value that did not fit its field.
+#[derive(Clone, Copy)]
+enum Refused {
+    /// The relocation's own value.
+    Field(u64),
+    /// What a relaxed TLS sequence was computed from.
+    Relaxed(RelaxValues),
 }
 
 /// The amount a label-difference relocation ([`Kind::Add`] or
@@ -2549,6 +2579,7 @@ fn write_eh_frame<F: crate::elf::read::ElfFormat>(
                 continue;
             };
             let sa = s.wrapping_add_signed(a);
+            let mut refused = 0;
             // LoongArch assembles the advances of the call frame
             // instructions as label differences when the code may relax.
             let written = if let Some(delta) = add_delta(class.kind, sa) {
@@ -2559,11 +2590,18 @@ fn write_eh_frame<F: crate::elf::read::ElfFormat>(
                     Kind::Pc => sa.wrapping_sub(place),
                     _ => continue,
                 };
+                refused = value;
                 arch::write_value_as::<F::Endian>(out, local, class.width, value)
             };
-            if written.is_err() {
+            if let Err(error) = written {
+                let detail = match error {
+                    ApplyError::Overflow => {
+                        arch::overflow::detail::<F::Endian>(out, local, class.width, refused)
+                    }
+                    _ => String::new(),
+                };
                 input.diagnostics.emit(
-                    Diagnostic::error("relocation in .eh_frame out of range".to_string())
+                    Diagnostic::error(format!("relocation in .eh_frame out of range{detail}"))
                         .at(location(refs, eh.file, eh.index, rel.offset)),
                 );
             }

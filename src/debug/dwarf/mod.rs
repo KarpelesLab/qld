@@ -1,5 +1,6 @@
 //! Source line lookup for diagnostics: turns a (section, offset) position
-//! in a relocatable object into `file:line`.
+//! in a relocatable object into `file:line`, with the column if the producer
+//! recorded one.
 //!
 //! This runs only when a diagnostic is about to be printed, so it favors
 //! simplicity over speed: [`LineLookup::parse`] loads the object's debug
@@ -142,7 +143,11 @@ impl LineLookup {
             return None;
         }
         let file = self.files.get(usize::try_from(range.file).ok()?)?;
-        Some(SourceLocation::new(file.clone(), range.line))
+        let location = SourceLocation::new(file.clone(), range.line);
+        Some(match range.column {
+            0 => location,
+            column => location.column(column),
+        })
     }
 
     /// Problems found in individual units or line programs, which were

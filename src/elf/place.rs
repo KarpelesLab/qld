@@ -122,8 +122,7 @@ impl UniqueSections {
     /// Whether `section`, an orphan, gets an output section of its own.
     #[must_use]
     pub fn orphan(&self, section: &super::object::InputSection<'_>) -> bool {
-        (self.orphans && section.kind != super::object::SectionKind::EhFrame)
-            || self.names(section)
+        (self.orphans && section.kind != super::object::SectionKind::EhFrame) || self.names(section)
     }
 }
 
