@@ -64,7 +64,7 @@ const MAX_LAYOUT_PASSES: u32 = 12;
 /// Returns [`Error::Unimplemented`] for options a later milestone covers,
 /// [`Error::Reported`] when errors were reported to `diagnostics`, and any
 /// I/O or parse error.
-pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
+pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     let pe = PeOptions::from_link_options(options);
     link_with(options, &pe, diagnostics)
 }

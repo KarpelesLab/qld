@@ -64,4 +64,4 @@ pub mod trie;
 pub mod unwind;
 pub mod write;
 
-pub use link::{link, link_to_bytes};
+pub(crate) use link::link;

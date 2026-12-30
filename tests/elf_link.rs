@@ -668,7 +668,7 @@ int _start(void) { return helper((int)(size_t)table[1][0]); }
         );
         let sink = Collect::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.install(|| qld::elf::link(&options, &sink))
+            pool.install(|| qld::link(&options, &sink))
         }));
         assert!(result.is_ok(), "panic on corruption round {round}");
     }
@@ -1580,7 +1580,7 @@ fn corrupted_shared_objects_never_panic() {
         );
         let sink = Collect::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.install(|| qld::elf::link(&options, &sink))
+            pool.install(|| qld::link(&options, &sink))
         }));
         assert!(result.is_ok(), "panic on corruption round {round}");
     }

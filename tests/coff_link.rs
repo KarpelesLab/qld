@@ -318,13 +318,13 @@ fn console_hello_world() {
         "{imports}"
     );
 
-    // `coff::link` is what `crate::link` will call once the PE target is
-    // wired into it: it must produce the same image as `link_with` does
-    // with the derived options.
+    // `qld::link` takes the PE options from `LinkOptions` (`coff::link`):
+    // it must produce the same image as `link_with` does with the derived
+    // options.
     let mut plain = options.clone();
     plain.output = Some(dir.join("plain.exe"));
     let sink = Collect::new();
-    qld::coff::link(&plain, &sink).expect("coff::link");
+    qld::link(&plain, &sink).expect("qld::link");
     assert_eq!(
         std::fs::read(dir.join("plain.exe")).unwrap().len(),
         std::fs::read(dir.join("qld.exe")).unwrap().len(),

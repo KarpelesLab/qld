@@ -78,7 +78,7 @@ const MAX_REFERENCES: usize = 3;
 /// Returns [`Error::Unimplemented`] for output kinds of later milestones,
 /// [`Error::Reported`] when errors were reported to `diagnostics`, and any
 /// I/O or parse error.
-pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
+pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     // `-plugin` needs no check here: compiler drivers always pass it, and
     // an IR input is reported as Unimplemented (M6) when it is loaded.
     let mut prepared = super::script_layout::prepare(options)?;

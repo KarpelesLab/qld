@@ -197,7 +197,7 @@ fn link_bytes(args: &[OsString]) -> Result<(Vec<u8>, Vec<String>), String> {
         Err(error) => return Err(error.to_string()),
     };
     let diagnostics = Collect::new();
-    let result = qld::macho::link_to_bytes(&options, &diagnostics);
+    let result = qld::link_to_memory(&options, &diagnostics);
     let messages: Vec<String> = diagnostics
         .take_sorted()
         .into_iter()
@@ -586,7 +586,7 @@ fn in_memory_inputs_link_like_files() {
     for spec in rest {
         options.push_input(spec.kind, spec.attrs);
     }
-    let from_memory = qld::macho::link_to_bytes(&options, &Collect::new()).unwrap();
+    let from_memory = qld::link_to_memory(&options, &Collect::new()).unwrap();
     assert!(!from_memory.is_empty());
     assert_eq!(from_memory, from_files);
 }
@@ -2604,7 +2604,7 @@ fn manual() {
     let Ok(ParseOutcome::Link(options)) = parse_darwin(&argv) else {
         panic!("not a link");
     };
-    if let Err(error) = qld::macho::link(options.options(), &qld::diag::Stderr::new("qld")) {
+    if let Err(error) = qld::link(options.options(), &qld::diag::Stderr::new("qld")) {
         panic!("{error}");
     }
     let _: &dyn DiagnosticSink = &Collect::new();

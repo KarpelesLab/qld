@@ -108,4 +108,4 @@ pub mod values;
 pub mod write;
 pub mod xref;
 
-pub use link::link;
+pub(crate) use link::link;

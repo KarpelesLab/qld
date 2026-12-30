@@ -1076,7 +1076,7 @@ fn corrupted_scripts_never_panic() {
         }
         let sink = Collect::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.install(|| qld::elf::link(&options, &sink))
+            pool.install(|| qld::link(&options, &sink))
         }));
         assert!(
             result.is_ok(),
@@ -1369,7 +1369,7 @@ fn scripts_from_the_input_provider() {
         options.push_input(InputKind::File(dir.join(name)), InputAttrs::default());
     }
     let sink = Collect::new();
-    qld::elf::link(&options, &sink).unwrap_or_else(|e| panic!("{e}: {:?}", sink));
+    qld::link(&options, &sink).unwrap_or_else(|e| panic!("{e}: {:?}", sink));
     assert_eq!(
         fs::read(dir.join("disk.out")).unwrap(),
         fs::read(dir.join("memory.out")).unwrap(),

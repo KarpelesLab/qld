@@ -334,7 +334,7 @@ fn reads_of(object: &Path, args: &[String]) -> usize {
         reads: std::sync::atomic::AtomicUsize::new(0),
     });
     options.input_provider = Some(counter.clone());
-    qld::macho::link_to_bytes(&options, &qld::diag::Collect::new()).unwrap();
+    qld::link_to_memory(&options, &qld::diag::Collect::new()).unwrap();
     counter.reads.load(std::sync::atomic::Ordering::Relaxed)
 }
 

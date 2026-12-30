@@ -51,7 +51,8 @@ pub mod safeseh;
 pub mod symtab;
 pub mod write;
 
-pub use link::{link, link_with};
+pub(crate) use link::link;
+pub use link::link_with;
 pub use options::PeOptions;
 
 use crate::target::Architecture;

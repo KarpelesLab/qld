@@ -277,7 +277,7 @@ fn qld_link(tools: &Toolchain, args: &[OsString]) -> Result<(Vec<u8>, Vec<String
         Err(error) => return Err(error.to_string()),
     };
     let diagnostics = Collect::new();
-    let result = qld::macho::link_to_bytes(&options, &diagnostics);
+    let result = qld::link_to_memory(&options, &diagnostics);
     let messages: Vec<String> = diagnostics
         .take_sorted()
         .into_iter()

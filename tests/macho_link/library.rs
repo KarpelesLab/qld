@@ -39,7 +39,7 @@ fn in_memory_input_output_and_cancellation() {
     ));
     let buffer = OutputBuffer::new();
     options.output_buffer = Some(buffer.clone());
-    qld::macho::link(&options, &Collect::new()).unwrap();
+    qld::link(&options, &Collect::new()).unwrap();
     let image = buffer.take().expect("an image in the buffer");
     assert_eq!(&image[..4], &[0xcf, 0xfa, 0xed, 0xfe]);
     assert!(!output.exists(), "the output file was written");
@@ -47,7 +47,7 @@ fn in_memory_input_output_and_cancellation() {
     let token = CancelToken::new();
     options.cancel = Some(token.clone());
     token.cancel();
-    let error = qld::macho::link(&options, &Collect::new()).unwrap_err();
+    let error = qld::link(&options, &Collect::new()).unwrap_err();
     assert!(CancelToken::is_cancellation(&error), "{error}");
     assert!(buffer.take().is_none());
 }

@@ -77,7 +77,7 @@ use super::write::{self, Commands, DylibLoad, HeaderInput, Linkedit};
 /// [`Error::Unimplemented`] for features a later step covers,
 /// [`Error::Cancelled`] once the link is cancelled, and any I/O or parse
 /// error.
-pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
+pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     let bytes = link_to_bytes(options, diagnostics)?;
     options.check_cancelled()?;
     if let Some(buffer) = &options.output_buffer {
@@ -122,7 +122,10 @@ fn print_version(options: &LinkOptions) {
 /// # Errors
 ///
 /// As for [`link`].
-pub fn link_to_bytes(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<Vec<u8>> {
+pub(crate) fn link_to_bytes(
+    options: &LinkOptions,
+    diagnostics: &dyn DiagnosticSink,
+) -> Result<Vec<u8>> {
     if options.darwin.print_version {
         print_version(options);
     }
