@@ -32,8 +32,13 @@
 //! `vlink` in `PATH`, then `$CACHE`/`$TMPDIR`'s `qld-hunk-tools` build
 //! directory, which is where `generate.sh --build` puts them.
 //!
-//! Nothing is executed: there is no m68k emulator here by design, and a
-//! structural and byte-for-byte comparison with vlink is the standard.
+//! vasm and vlink have had no public source download since 2026-11, so
+//! CI checks the load files with amitools instead: [`hunktool_accepts`]
+//! has `hunktool` validate and relocate every load file qld links, and
+//! [`runs_under_vamos`] assembles `tests/data/hunk-run/` with GNU as and
+//! runs qld's program under `vamos`, which must exit with the status the
+//! program computes. Both skip without the tools, unless
+//! `QLD_REQUIRE_AMITOOLS` is set.
 
 mod common;
 
@@ -447,4 +452,118 @@ fn hunk_target_links_through_the_library() {
     let bytes = fs::read(&out).expect("load file");
     let reference = fs::read(dir.join("expected.hunk")).expect("reference");
     compare("basic (library)", &bytes, &reference, "vlink");
+}
+
+/// amitools (`pip install amitools`) checks qld's load files instead of
+/// vlink when vlink is not available: `hunktool` must accept every load
+/// file and relocate it, and `vamos` must run a program to the exit status
+/// it computes. Skips when a tool is missing, unless
+/// `QLD_REQUIRE_AMITOOLS` is set to something other than `0`.
+fn amitools_required() -> bool {
+    std::env::var_os("QLD_REQUIRE_AMITOOLS").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// `$name` (upper case) or `name` in `PATH`; skips the test, or fails it
+/// when the tool is required, if neither is there.
+fn amitool(name: &str, hint: &str) -> Option<PathBuf> {
+    let found = from_env(&name.to_uppercase().replace('-', "_")).or_else(|| in_path(name));
+    if found.is_none() {
+        let reason = format!("{name} is not installed ({hint})");
+        assert!(
+            !amitools_required(),
+            "QLD_REQUIRE_AMITOOLS is set but {reason}"
+        );
+        println!("SKIPPED: {reason}");
+    }
+    found
+}
+
+fn output_of(command: &mut Command) -> String {
+    let output = command
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {command:?}: {e}"));
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn hunktool_accepts() {
+    let Some(hunktool) = amitool("hunktool", "pip install amitools") else {
+        return;
+    };
+    for case in cases() {
+        if case.error.is_some() {
+            continue;
+        }
+        let out = scratch(&case.name, "hunktool").join("out.hunk");
+        if let Err(message) = qld_link(&case, &case.dir, &out, "2") {
+            panic!("{}: qld failed:\n{message}", case.name);
+        }
+        let report = output_of(Command::new(&hunktool).arg("validate").arg(&out));
+        assert!(
+            report.contains("TYPE_LOADSEG") && !report.contains("RESULT_"),
+            "{}: hunktool validate:\n{report}",
+            case.name
+        );
+        let report = output_of(Command::new(&hunktool).arg("relocate").arg(&out));
+        assert!(
+            report.contains("Total:") && !report.contains("RESULT_"),
+            "{}: hunktool relocate:\n{report}",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn runs_under_vamos() {
+    let Some(vamos) = amitool("vamos", "pip install amitools machine68k greenlet") else {
+        return;
+    };
+    let Some(assembler) = amitool("m68k-linux-gnu-as", "binutils-m68k-linux-gnu") else {
+        return;
+    };
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hunk-run");
+    let dir = scratch("run", "vamos");
+    let mut objects = Vec::new();
+    for name in ["main", "helper"] {
+        let object = dir.join(format!("{name}.o"));
+        let status = Command::new(&assembler)
+            .arg("-m68000")
+            .arg("-o")
+            .arg(&object)
+            .arg(sources.join(format!("{name}.s")))
+            .status()
+            .unwrap_or_else(|e| panic!("cannot run {}: {e}", assembler.display()));
+        assert!(status.success(), "{name}.s does not assemble");
+        objects.push(object);
+    }
+    let program = dir.join("program");
+    let output = Command::new(env!("CARGO_BIN_EXE_qld"))
+        .args(["--oformat", "amigahunk", "-o"])
+        .arg(&program)
+        .args(&objects)
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run qld: {e}"));
+    assert!(
+        output.status.success(),
+        "qld failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new(&vamos)
+        .arg("program")
+        .current_dir(&dir)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {}: {e}", vamos.display()));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "vamos:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

@@ -60,10 +60,6 @@ its linker.
 
 ### AmigaOS Hunk output
 
-- The `hunk` CI job cannot build its oracle any more: vasm's and vlink's
-  authors withdrew the public source archives (2026-11), and send them by
-  email on request only. Needs a decision on where the tools come from.
-
 - A Hunk-specific section→hunk placement rule (vlink gives each input
   section name its own hunk).
 - Hunk object output (`HUNK_UNIT`/`HUNK_EXT`), overlays, Hunk input,

@@ -142,7 +142,10 @@ A load file rendered from the finished ELF image, as `--oformat binary` is.
 
 Validated against vlink 0.18a with objects from vasm 2.0f: the whole load
 file, including relocated code and data bytes, is compared byte for byte
-(`tests/data/hunk/`).
+(`tests/data/hunk/`). In CI, amitools checks what qld writes as well:
+`hunktool` validates and relocates every load file, and a program built
+with GNU as runs under `vamos` to the exit status it computes
+(`tests/data/hunk-run/`).
 
 ## Relocatable output
 

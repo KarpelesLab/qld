@@ -80,47 +80,31 @@ jobs:
       - run: cargo test --all-features --test multilib -- --nocapture
 
   amiga-hunk:
-    name: AmigaOS Hunk output (vasm + vlink oracle)
+    name: AmigaOS Hunk output (amitools)
     runs-on: ubuntu-24.04
     if: github.event_name == 'push'
     env:
       # a missing tool fails this job instead of skipping
-      QLD_REQUIRE_HUNK_TOOLS: "1"
-      CACHE: ${{ github.workspace }}/.hunk-tools
-      JOBS: "2"
+      QLD_REQUIRE_AMITOOLS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # vasm and vlink are small C programs with a plain `make`. Upstream
-      # ships only a "latest" tarball, so the versions are recorded in
-      # tests/data/hunk/MANIFEST.txt rather than pinned in the URL; the
-      # cache key names the versions the committed corpus was made with.
-      - name: Cache vasm and vlink
-        uses: actions/cache@v4
+      - uses: actions/setup-python@v5
         with:
-          path: ${{ env.CACHE }}
-          key: hunk-tools-${{ runner.os }}-vasm-2.0f-vlink-0.18a
-      - name: Build vasm and vlink, and regenerate the reference corpus
-        run: tests/data/hunk/generate.sh --build
-      # the downloadable reference set: the objects vasm produced, the load
-      # files vlink produced from them, the sources, the command lines and
-      # the tool versions (`gh run download -n hunk-reference`)
-      - name: Upload the reference corpus
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: hunk-reference
-          path: tests/data/hunk
-          if-no-files-found: error
-      - name: What the tools produce now, against what is committed
-        run: git diff --stat -- tests/data/hunk
-      - run: git checkout -- tests/data/hunk
+          python-version: "3.12"
+      # vasm and vlink have had no public source download since 2026-11:
+      # the committed vlink corpus is still compared byte for byte, and
+      # amitools checks what qld writes (hunktool validates and relocates
+      # every load file, vamos runs a program built with GNU as).
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils-m68k-linux-gnu
+          pip install amitools machine68k greenlet
       - run: cargo test --all-features --test hunk -- --nocapture
 
   # m68k Linux: GNU ld is the oracle of tests/m68k.rs, and qemu-m68k runs
-  # what both linkers produced. Its own job: the Hunk oracle above cannot
-  # be built while vasm and vlink have no public source archive.
+  # what both linkers produced.
   m68k:
     name: m68k Linux links compared with GNU ld
     runs-on: ubuntu-24.04

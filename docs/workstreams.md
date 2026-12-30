@@ -634,8 +634,11 @@ remaining option and GNU-difference gaps.
 ## W55: Amiga Hunk output and m68k
 
 **Goal:** qld links Motorola 68000 objects into AmigaOS Hunk executables.
-vasm assembles the inputs and vlink is the oracle; nothing is run, since
-the output needs an Amiga emulator and the user asked not to use one.
+vasm assembles the inputs and vlink is the oracle. Since vasm and vlink
+lost their public source download (2026-11), CI uses amitools instead,
+with the user's agreement (2026-12-31): `hunktool` checks every load
+file and `vamos` runs a program, while the committed vlink corpus is
+still compared byte for byte.
 
 ## W57–W60: round 7
 
