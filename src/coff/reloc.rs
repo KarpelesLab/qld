@@ -183,6 +183,9 @@ impl<'a> Addresses<'_, 'a> {
             .get(definition.index as usize)?;
         match global.kind {
             GlobalKind::Defined { section, value } => {
+                if self.is_discarded(file, section) {
+                    return Some(Value::Absolute(0));
+                }
                 let rva = self.layout.rva_of(file, section)?;
                 let index = section.checked_sub(1)?;
                 let out = self
@@ -211,7 +214,7 @@ impl<'a> Addresses<'_, 'a> {
             RecordTarget::Absolute(value) => Some(Value::Absolute(u64::from(value))),
             RecordTarget::Local { section, value } => {
                 let input = parsed.section(section)?;
-                if input.discarded || !input.live {
+                if input.discarded || !input.live || self.is_discarded(file, section) {
                     // A reference into a discarded COMDAT copy: the kept
                     // copy's symbol is what relocations should have used.
                     return Some(Value::Absolute(0));
@@ -238,6 +241,44 @@ impl<'a> Addresses<'_, 'a> {
                 self.value(id)
             }
         }
+    }
+
+    /// Whether a linker script's `/DISCARD/` took input section `section`
+    /// (1-based) of `file`.
+    #[must_use]
+    pub fn is_discarded(&self, file: usize, section: u32) -> bool {
+        section
+            .checked_sub(1)
+            .and_then(|at| self.layout.outputs.get(file)?.get(at as usize))
+            == Some(&super::layout::DISCARDED)
+    }
+
+    /// The input section a relocation's record refers to, if a linker
+    /// script discarded it.
+    #[must_use]
+    pub fn record_discarded(&self, file: usize, record: u32) -> Option<(usize, u32)> {
+        let parsed = self.files.get(file)?.object()?;
+        let (file, section) = match parsed.targets.get(record as usize).copied()? {
+            RecordTarget::Local { section, .. } => (file, section),
+            RecordTarget::Global(_) => {
+                let id = self.record_symbol(file, record)?;
+                if self.linker.contains_key(&id) {
+                    return None;
+                }
+                let definition = self.symbols.definition(id);
+                if definition.kind != crate::symbols::DefinitionKind::Regular {
+                    return None;
+                }
+                let file = definition.file.index();
+                let globals = &self.files.get(file)?.object()?.globals;
+                match globals.get(definition.index as usize)?.kind {
+                    GlobalKind::Defined { section, .. } => (file, section),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        self.is_discarded(file, section).then_some((file, section))
     }
 
     /// The symbol ID a relocation's record refers to, for diagnostics.
@@ -273,6 +314,8 @@ pub struct Applied {
     pub thunk_requests: Vec<(u32, u32, super::arm64::ThunkTarget)>,
     /// Problems found, as diagnostics.
     pub errors: Vec<Diagnostic>,
+    /// References into sections a linker script discarded.
+    pub warnings: Vec<Diagnostic>,
 }
 
 /// Writes `data` (a copy of the input section) with every relocation applied.
@@ -328,6 +371,28 @@ pub fn apply(
                 flags: bits,
             });
         }
+        if let Some((target, number)) = addresses.record_discarded(file, record) {
+            // As GNU ld: the field keeps its addend. Unwind and debugging
+            // information of discarded code is expected; anything else gets
+            // a warning, which GNU ld does not give.
+            if !is_metadata(&input.name) {
+                let target = addresses.files.get(target);
+                let name = target
+                    .and_then(CoffInput::object)
+                    .and_then(|parsed| parsed.section(number))
+                    .map_or_else(String::new, |section| {
+                        String::from_utf8_lossy(&section.name).into_owned()
+                    });
+                out.warnings.push(
+                    Diagnostic::warning(format!(
+                        "reference to section `{name}' of {}, which the linker script discards",
+                        target.map_or_else(String::new, CoffInput::display)
+                    ))
+                    .at(location(addresses, file, &input.name, u64::from(offset))),
+                );
+            }
+            return;
+        }
         let value = addresses.record_value(file, record);
         let Some(value) = value else {
             let name = addresses
@@ -381,6 +446,15 @@ pub fn apply(
             reloc.symbol_table_index,
         );
     }
+}
+
+/// Whether a section only describes others: unwind tables and debugging
+/// information.
+fn is_metadata(name: &[u8]) -> bool {
+    super::layout::is_debug_section(name)
+        || [&b".pdata"[..], b".xdata", b".eh_frame"]
+            .iter()
+            .any(|known| name.starts_with(known))
 }
 
 /// A diagnostic location for a relocation site.

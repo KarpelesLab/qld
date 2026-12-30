@@ -36,6 +36,10 @@
 //! 8-byte words, and `.text`, `.rdata` and `.idata` have no 8-byte
 //! alignments. The i386 SafeSEH table goes at the end of `.rdata`, and an
 //! ARM64 input section may be followed by its range-extension thunks.
+//!
+//! A linker script replaces all of this; see [`super::script`], which
+//! produces the same [`Layout`]. [`default_script`] is the recipe as a
+//! script, for the scripts that add to the built-in layout.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -306,6 +310,11 @@ pub enum Piece {
     Fill(Vec<u8>),
     /// Zero bytes (padding, `.bss`, common symbols).
     Zero,
+    /// Padding filled with a repeated pattern (a script's `=fill`).
+    Pattern(Vec<u8>),
+    /// A section the linker generates (`.edata`, `.reloc`), whose bytes are
+    /// known by this name once the image is laid out.
+    Generated(Vec<u8>),
     /// The ARM64 range-extension thunks for the branches of an input
     /// section, placed right after it.
     Thunks {
@@ -410,7 +419,17 @@ pub struct Layout {
     pub thunk_rvas: BTreeMap<(u32, u32), u32>,
     /// The machine the image is for.
     pub machine: Machine,
+    /// Where each of [`LayoutInput::commons`] went, as an output section
+    /// (or `u32::MAX`) and an offset.
+    pub commons: Vec<(u32, u32)>,
+    /// What a linker script layout found besides; `None` for the built-in
+    /// layout.
+    pub script: Option<super::script::Outcome>,
 }
+
+/// The value in [`Layout::outputs`] of an input section a script's
+/// `/DISCARD/` took. `u32::MAX` is one that was never part of the link.
+pub const DISCARDED: u32 = u32::MAX - 1;
 
 impl Layout {
     /// The output section with this name.
@@ -433,6 +452,24 @@ impl Layout {
     pub fn rva_of(&self, file: usize, section: u32) -> Option<u32> {
         let index = usize::try_from(section.checked_sub(1)?).ok()?;
         self.rvas.get(file)?.get(index).copied()
+    }
+
+    /// The output section, RVA and size of a section the linker generates.
+    #[must_use]
+    pub fn generated(&self, name: &[u8]) -> Option<(u32, u32, u32)> {
+        self.sections
+            .iter()
+            .enumerate()
+            .find_map(|(index, section)| {
+                let chunk = section.chunks.iter().find(
+                    |chunk| matches!(&chunk.piece, Piece::Generated(made) if made == name),
+                )?;
+                Some((
+                    u32::try_from(index).ok()?,
+                    section.rva.wrapping_add(chunk.offset),
+                    chunk.size,
+                ))
+            })
     }
 
     /// The RVA and section index of a marker.
@@ -461,6 +498,30 @@ impl Layout {
             alignment,
         ))
     }
+}
+
+/// The offsets in `section` between which the non-empty input sections
+/// named `name` lie, if it has any.
+#[must_use]
+pub fn input_range(
+    files: &[CoffInput<'_>],
+    section: &OutSection,
+    name: &[u8],
+) -> Option<(u32, u32)> {
+    section
+        .chunks
+        .iter()
+        .filter(|chunk| {
+            chunk.size > 0
+                && matches!(chunk.piece, Piece::Input { file, section }
+                    if files
+                        .get(file as usize)
+                        .and_then(CoffInput::object)
+                        .and_then(|parsed| parsed.section(section))
+                        .is_some_and(|input| &*input.name == name))
+        })
+        .map(|chunk| (chunk.offset, chunk.offset.saturating_add(chunk.size)))
+        .reduce(|(start, end), (from, to)| (start.min(from), end.max(to)))
 }
 
 /// Rounds `value` up to a multiple of `align` (a power of two).
@@ -646,6 +707,7 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
     let pointer = options.target().pointer_size();
     let wide = !options.target().is_pe32();
     let mut markers = Vec::new();
+    let mut common_places: Vec<(u32, u32)> = Vec::with_capacity(input.commons.len());
     for at in 0..build.sections.len() {
         let mut list = std::mem::take(&mut build.order[at]);
         sort_contributions(&mut list, input.files);
@@ -715,6 +777,7 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                 let common_align = common.align.max(1);
                 offset = align_up32(offset, common_align);
                 build.sections[at].align = build.sections[at].align.max(common_align);
+                common_places.push((u32::try_from(at).unwrap_or(u32::MAX), offset));
                 chunks.push(Chunk {
                     offset,
                     size: common.size,
@@ -728,7 +791,7 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
             chunks.push(Chunk {
                 offset,
                 size,
-                piece: Piece::Zero,
+                piece: Piece::Generated(name.clone()),
             });
             offset = offset.saturating_add(size);
         }
@@ -760,6 +823,11 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
             let at = remap.get(at as usize).copied()?;
             (at != u32::MAX).then_some((marker, at, offset))
         })
+        .collect();
+
+    let commons = common_places
+        .into_iter()
+        .map(|(at, offset)| (remap.get(at as usize).copied().unwrap_or(u32::MAX), offset))
         .collect();
 
     // Headers, then the sections, at the section and file alignments.
@@ -839,7 +907,100 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
         thunks: input.thunks.clone(),
         thunk_rvas,
         machine: options.target(),
+        commons,
+        script: None,
     })
+}
+
+/// The recipe as a linker script: the layout that `INSERT`, a script named
+/// as an input, and `-Ttext` and its kin build on.
+#[must_use]
+pub fn default_script(machine: Machine) -> String {
+    use std::fmt::Write;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut out = String::from(
+        "SECTIONS\n{\n  . = ALIGN (SIZEOF_HEADERS, __file_alignment__);\n  \
+         . = ALIGN (__section_alignment__);\n",
+    );
+    let symbols = |out: &mut String, marker| {
+        for (name, provide) in super::defined::at_marker(marker) {
+            let name = text(name);
+            let _ = if provide {
+                writeln!(out, "    PROVIDE ({name} = .);")
+            } else {
+                writeln!(out, "    {name} = .;")
+            };
+        }
+    };
+    const PAGE: &str = "BLOCK (__section_alignment__)";
+    let mut open: Option<&[u8]> = None;
+    for step in RECIPE {
+        let name = match step {
+            Step::Place(rule) => rule.output,
+            Step::Insert(name, _) | Step::Align(name, _) | Step::AlignWide(name, _) => name,
+        };
+        if open != Some(name) {
+            if open == Some(b".bss") {
+                let _ = writeln!(out, "    *(COMMON)\n    __bss_end__ = .;");
+            }
+            let address = match open {
+                None => "__image_base__ + .",
+                Some(_) => PAGE,
+            };
+            if open.is_some() {
+                let _ = writeln!(out, "  }}");
+            }
+            let _ = writeln!(out, "  {} {address} :\n  {{", text(name));
+            if name == b".bss" {
+                let _ = writeln!(out, "    __bss_start__ = .;");
+            }
+            open = Some(name);
+        }
+        match step {
+            Step::Place(rule) => {
+                let pattern = match rule.pattern {
+                    Match::Exact(name) => text(name),
+                    Match::Prefix(name) => format!("{}*", text(name)),
+                };
+                let _ = match rule.sort {
+                    Sort::None => writeln!(out, "    KEEP (*({pattern}))"),
+                    Sort::ByName => writeln!(out, "    KEEP (*(SORT ({pattern})))"),
+                    Sort::ByFile => writeln!(out, "    KEEP (SORT (*)({pattern}))"),
+                };
+            }
+            Step::Align(_, align) => {
+                let _ = writeln!(out, "    . = ALIGN ({align});");
+            }
+            Step::AlignWide(_, align) => {
+                if !machine.is_pe32() {
+                    let _ = writeln!(out, "    . = ALIGN ({align});");
+                }
+            }
+            Step::Insert(_, marker) => {
+                symbols(&mut out, *marker);
+                for word in marker_bytes(*marker, machine.pointer_size()).chunks(4) {
+                    let value = if word.first() == Some(&0) { "0" } else { "-1" };
+                    let _ = writeln!(out, "    LONG ({value});");
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "  }}\n  .endjunk {PAGE} :\n  {{\n    PROVIDE (end = .);\n    PROVIDE (_end = .);\n    \
+         PROVIDE (__end__ = .);\n  }}\n  \
+         .rsrc {PAGE} :\n  {{\n    KEEP (*(.rsrc))\n    KEEP (*(SORT (.rsrc$*)))\n  }}\n  \
+         .reloc {PAGE} :\n  {{\n    *(.reloc)\n  }}"
+    );
+    for name in DEBUG_ORDER {
+        let name = text(name);
+        let _ = writeln!(out, "  {name} {PAGE} (NOLOAD) : {{ *({name}) }}");
+        if let Some(rest) = name.strip_prefix(".debug") {
+            let _ = writeln!(out, "  .zdebug{rest} {PAGE} (NOLOAD) : {{ *(.zdebug{rest}) }}");
+        }
+    }
+    out.push_str("}\n");
+    out
 }
 
 /// Rank of a synthetic output section the recipe does not name: after
@@ -955,7 +1116,7 @@ fn orphan_rank(name: &[u8], characteristics: u32) -> u32 {
 }
 
 /// The `Characteristics` an orphan output section takes from its inputs.
-const ORPHAN_FLAGS: u32 = IMAGE_SCN_CNT_CODE
+pub(super) const ORPHAN_FLAGS: u32 = IMAGE_SCN_CNT_CODE
     | IMAGE_SCN_CNT_INITIALIZED_DATA
     | IMAGE_SCN_CNT_UNINITIALIZED_DATA
     | IMAGE_SCN_MEM_DISCARDABLE
@@ -1086,7 +1247,7 @@ fn sort_contributions(list: &mut [Placed], files: &[CoffInput<'_>]) {
 }
 
 /// The output section name of an orphan: the part before the first `$`.
-fn orphan_name(name: &[u8]) -> &[u8] {
+pub(super) fn orphan_name(name: &[u8]) -> &[u8] {
     match name.iter().position(|&byte| byte == b'$') {
         Some(at) => name.get(..at).unwrap_or(name),
         None => name,

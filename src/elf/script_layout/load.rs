@@ -419,6 +419,20 @@ fn binary_input(
 /// I/O errors reading scripts and binary inputs, [`Error::NotFound`] for a
 /// `-T` script that does not exist, and script syntax errors.
 pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
+    prepare_with(options, &super::defaults::default_script)
+}
+
+/// [`prepare`] with the text of the built-in layout supplied by the
+/// caller: the script `INSERT`, implicit scripts and the layout options
+/// build on. The PE backend shares the loader this way.
+///
+/// # Errors
+///
+/// As for [`prepare`].
+pub(crate) fn prepare_with(
+    options: &LinkOptions,
+    default_script: &dyn Fn(&LinkOptions) -> String,
+) -> Result<Prepared> {
     let mut loader = Loader {
         options,
         out: options.clone(),
@@ -613,7 +627,7 @@ pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
         let mut builder = Builder::default();
         builder.add(&defsyms)?;
         if !explicit_override {
-            let text = super::defaults::default_script(&loader.out);
+            let text = default_script(&loader.out);
             let default = parse_script(
                 text.as_bytes(),
                 Path::new("<default script>"),

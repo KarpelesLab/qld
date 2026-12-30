@@ -1589,17 +1589,17 @@ fn nearby_section<F: crate::elf::read::ElfFormat>(
 
 /// How the members matched by one description are ordered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct SortRule {
+pub(crate) struct SortRule {
     mode: SortMode,
     reverse: bool,
     /// `SORT(file)`: by file name first.
-    pub(super) files: bool,
+    pub(crate) files: bool,
 }
 
 /// The sort rule of input description `sub` of `stmt`, with
 /// `--sort-section` applied to descriptions that do not sort themselves;
 /// `None` keeps input order.
-pub(super) fn sort_rule(stmt: &OutputStmt, sub: u16, sort_section: SortMode) -> Option<SortRule> {
+pub(crate) fn sort_rule(stmt: &OutputStmt, sub: u16, sort_section: SortMode) -> Option<SortRule> {
     let description = stmt.items.iter().find_map(|item| match item {
         Item::Input { description, index } if *index == sub => Some(description),
         _ => None,
@@ -1624,7 +1624,7 @@ pub(super) fn sort_rule(stmt: &OutputStmt, sub: u16, sort_section: SortMode) -> 
 }
 
 /// The `--sort-section` mode.
-pub(super) fn sort_section_mode(options: &crate::args::LinkOptions) -> SortMode {
+pub(crate) fn sort_section_mode(options: &crate::args::LinkOptions) -> SortMode {
     match options.sort_section {
         crate::args::SortSection::Name => SortMode::Name,
         crate::args::SortSection::Alignment => SortMode::Alignment,
@@ -1633,23 +1633,23 @@ pub(super) fn sort_section_mode(options: &crate::args::LinkOptions) -> SortMode 
 }
 
 /// Information for sorting one input member.
-pub(super) struct SortInfo<'n> {
+pub(crate) struct SortInfo<'n> {
     /// 1 for input sections; linker-generated ones sort around them.
-    pub(super) class: u8,
+    pub(crate) class: u8,
     /// The file (archive) path.
-    pub(super) file: &'n [u8],
+    pub(crate) file: &'n [u8],
     /// The archive member name, or empty.
-    pub(super) member: &'n [u8],
+    pub(crate) member: &'n [u8],
     /// The section name.
-    pub(super) name: &'n [u8],
+    pub(crate) name: &'n [u8],
     /// The alignment.
-    pub(super) align: u64,
+    pub(crate) align: u64,
     /// The section ID, for input order.
-    pub(super) id: u32,
+    pub(crate) id: u32,
 }
 
 /// GNU's `compare_section`.
-pub(super) fn compare_sections(
+pub(crate) fn compare_sections(
     rule: SortRule,
     a: &SortInfo<'_>,
     b: &SortInfo<'_>,

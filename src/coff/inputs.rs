@@ -16,6 +16,8 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::path::{Path, PathBuf};
+
 use rayon::prelude::*;
 
 use crate::args::{InputAttrs, InputKind, LinkOptions};
@@ -24,6 +26,7 @@ use crate::error::{Error, Result};
 use crate::ids::FileId;
 use crate::input::identify::FileFormat;
 use crate::input::{FileTable, InputFile, LibraryNaming, SearchContext, SearchedLibrary, Source};
+use crate::script::{CommandKind, InputName};
 use crate::symbols::{InputPosition, ResolveFile, SymbolName, SymbolUse};
 
 use super::imports::{self, Groups};
@@ -246,8 +249,9 @@ pub fn collect<'a>(
                 )));
             }
             InputKind::Script(path) => {
-                return Err(Error::Unimplemented(format!(
-                    "linker script {} for PE/COFF (roadmap M7)",
+                // The driver has read them ([`super::script::prepare`]).
+                return Err(Error::Internal(format!(
+                    "linker script {} was not read before the inputs",
                     path.display()
                 )));
             }
@@ -283,6 +287,7 @@ pub fn collect<'a>(
             exclude_from_implib: true,
         }],
         ordinal: 0,
+        depth: 0,
     };
     for (entry, id) in pending.iter().zip(loaded) {
         walker.add_found(id?, entry.attrs.clone(), entry.searched.as_ref())?;
@@ -306,7 +311,12 @@ struct Walker<'a, 's> {
     groups: Groups,
     /// The machine of the image, which the inputs must be for.
     machine: u16,
+    /// How many input scripts are open, each named by the one before.
+    depth: u32,
 }
+
+/// How deeply `INPUT` and `GROUP` lists may name other scripts.
+const MAX_SCRIPT_DEPTH: u32 = 16;
 
 impl<'a> Walker<'a, '_> {
     /// Whether an input for `machine` can go into the image. Machine 0
@@ -443,8 +453,94 @@ impl<'a> Walker<'a, '_> {
                 self.groups
                     .add_dll(&image, number, fallback, Machine::or_default(self.machine))
             }
+            FileFormat::Text(_) => self.add_script(file, &attrs),
             _ => Err(crate::input::identify::not_recognized(file.path())),
         }
+    }
+
+    /// Adds the files the `INPUT`, `GROUP` and `LIB` lists of a text input
+    /// name. Resolution already searches every archive for every symbol, so
+    /// a group needs no more than its members. Scripts that say more than
+    /// that were read by [`super::script::prepare`], which leaves their
+    /// input lists here.
+    fn add_script(&mut self, file: &'a InputFile, attrs: &InputAttrs) -> Result<()> {
+        self.depth = self.depth.saturating_add(1);
+        if self.depth > MAX_SCRIPT_DEPTH {
+            return Err(Error::Limit(format!(
+                "linker scripts nested too deeply at {}",
+                file.path().display()
+            )));
+        }
+        // A text file that is not a script is most likely a mistake about
+        // what the file is.
+        let parsed =
+            crate::script::parse_script(file.data(), file.path(), &mut crate::script::NoIncludes)?;
+        for command in &parsed.commands {
+            let (list, lazy) = match &command.kind {
+                CommandKind::Input(list) | CommandKind::Group(list) => (list, false),
+                CommandKind::Lib(list) => (list, true),
+                _ => continue,
+            };
+            for entry in list {
+                let mut attrs = attrs.clone();
+                attrs.lazy |= lazy;
+                attrs.as_needed |= entry.as_needed;
+                let (source, searched) =
+                    self.script_input(&entry.name, file.path(), attrs.static_only)?;
+                let id = self.table.load(&source)?;
+                self.add_found(id, attrs, searched.as_ref())?;
+            }
+        }
+        self.depth = self.depth.saturating_sub(1);
+        Ok(())
+    }
+
+    /// Finds a file an input list names: `-l` in the search path, a path as
+    /// written, beside the script, or in the search path.
+    fn script_input(
+        &self,
+        name: &InputName,
+        script: &Path,
+        static_only: bool,
+    ) -> Result<(Source, Option<SearchedLibrary>)> {
+        let path = match name {
+            InputName::Library(library) => {
+                let library = String::from_utf8_lossy(library).into_owned();
+                let found = self
+                    .search
+                    .find_library(&library, static_only)
+                    .ok_or_else(|| Error::NotFound(format!("cannot find -l{library}")))?;
+                return Ok((
+                    Source::Path(found),
+                    Some(SearchedLibrary::library(library, static_only)),
+                ));
+            }
+            InputName::Path(path) => PathBuf::from(String::from_utf8_lossy(path).into_owned()),
+        };
+        let fs = self.table;
+        let mut candidates = vec![crate::input::search::apply_sysroot(
+            &path,
+            self.search.sysroot,
+        )];
+        if path.is_relative() {
+            candidates.extend(script.parent().map(|dir| dir.join(&path)));
+        }
+        candidates
+            .into_iter()
+            .find(|candidate| crate::input::FileSystem::is_file(&fs, candidate))
+            .or_else(|| {
+                path.is_relative()
+                    .then(|| self.search.find_exact(&path.to_string_lossy()))
+                    .flatten()
+            })
+            .map(|found| (Source::Path(found), None))
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "cannot find {} (named in {})",
+                    path.display(),
+                    script.display()
+                ))
+            })
     }
 
     fn add_archive(&mut self, id: FileId, file: &'a InputFile, attrs: InputAttrs) -> Result<()> {

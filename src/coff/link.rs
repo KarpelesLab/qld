@@ -45,6 +45,7 @@ use super::read::consts::{
 use super::reloc::{self, Addresses, Value};
 use super::resolve::{CoffRules, ComdatHook};
 use super::safeseh;
+use super::script::{self, Prepared, ScriptInput};
 use super::write::{self, WriteInput};
 
 /// Largest alignment a common symbol gets without `-aligncomm:`.
@@ -98,6 +99,11 @@ pub fn link_with(
         None => pe,
     };
     pe.validate()?;
+    // The scripts' commands come before everything else: they set the entry
+    // point, add search directories and inputs, and may name the format.
+    let prepared = script::prepare(options, pe.target())?;
+    let options = prepared.options();
+    check_supported(options, pe)?;
 
     let entry_root = entry_symbol(options, pe);
 
@@ -133,6 +139,11 @@ pub fn link_with(
     for name in &prescan.includes {
         internal.push(name);
     }
+    for (name, use_) in prepared.internal_names() {
+        if !internal.names.iter().any(|(known, _)| *known == name) {
+            internal.names.push((name, use_));
+        }
+    }
     let extra_libraries = prescan.wanted_libraries(pe.no_default_lib);
     let options = if extra_libraries.is_empty() {
         options.clone()
@@ -146,7 +157,7 @@ pub fn link_with(
     // attempt finds them; the second links with them as roots.
     for attempt in 0..2u32 {
         let table = FileTable::for_link(options);
-        let extra = link_once(options, pe, diagnostics, &table, &internal)?;
+        let extra = link_once(options, pe, diagnostics, &table, &internal, &prepared)?;
         if extra.is_empty() {
             return Ok(());
         }
@@ -173,6 +184,7 @@ fn link_once<'a>(
     diagnostics: &dyn DiagnosticSink,
     table: &'a FileTable,
     internal: &'a InternalNames,
+    prepared: &Prepared,
 ) -> Result<Vec<Vec<u8>>> {
     let mut inputs = inputs::collect(options, table, internal, pe.machine, diagnostics)?;
     let files = &mut inputs.files;
@@ -223,6 +235,7 @@ fn link_once<'a>(
         &aliases,
         files,
         options,
+        prepared.script(),
         diagnostics,
     ));
     if errors > 0 && !options.noinhibit_exec {
@@ -275,7 +288,7 @@ fn link_once<'a>(
         if emit_relocs && reloc_size > 0 {
             synthetic.push((b".reloc".to_vec(), reloc_size, 4));
         }
-        let plan = layout::layout(&LayoutInput {
+        let request = LayoutInput {
             files,
             options: pe,
             commons: &commons,
@@ -283,8 +296,24 @@ fn link_once<'a>(
             pseudo_reloc_size: pseudo_size,
             thunks: &thunks,
             safe_seh_size: seh.reserved_size(),
-        })?;
-        let linker = defined::values(&plan, &symbols, pe.section_alignment);
+        };
+        let plan = match prepared.script() {
+            Some(script) => script::layout(
+                &request,
+                &ScriptInput {
+                    script,
+                    link: options,
+                    symbols: &symbols,
+                    resolution: &resolution,
+                },
+            )?,
+            None => layout::layout(&request)?,
+        };
+        let mut linker = defined::option_values(pe, &symbols);
+        linker.extend(match &plan.script {
+            Some(outcome) => defined::script_values(outcome, &symbols),
+            None => defined::values(&plan, &symbols, pe.section_alignment),
+        });
         let mut addresses = Addresses {
             files,
             symbols: &symbols,
@@ -331,11 +360,11 @@ fn link_once<'a>(
         // Export problems are reported once, from the final pass.
         let export_diagnostics = crate::diag::Collect::new();
         if export_size > 0
-            && let Some(section) = plan.by_name(b".edata")
+            && let Some((_, rva, _)) = plan.generated(b".edata")
         {
             generated.push((
                 b".edata".to_vec(),
-                exports.render(&addresses, section.rva, &export_diagnostics),
+                exports.render(&addresses, rva, &export_diagnostics),
             ));
         }
         let (contents, applied) = write::render(&addresses, &generated);
@@ -374,6 +403,23 @@ fn link_once<'a>(
             continue;
         }
 
+        // Of all the layouts, only this one counts for what is wrong with
+        // the script.
+        if let Some(outcome) = &plan.script {
+            for warning in &outcome.warnings {
+                diagnostics.emit(Diagnostic::warning(warning.clone()));
+            }
+            for error in &outcome.errors {
+                diagnostics.emit(Diagnostic::error(error.to_string()));
+            }
+            let errors = outcome.errors.len();
+            if errors > 0 && !options.noinhibit_exec {
+                return Err(Error::Reported { errors });
+            }
+        }
+        for warning in &applied.warnings {
+            diagnostics.emit(warning.clone());
+        }
         for diagnostic in export_diagnostics.take_sorted() {
             diagnostics.emit(diagnostic);
         }
@@ -421,7 +467,7 @@ fn link_once<'a>(
         };
         let subsystem = subsystem(&addresses, pe);
         let entry = entry_rva(&addresses, options, pe, subsystem, diagnostics);
-        let mut directories = write::section_directories(&plan);
+        let mut directories = write::section_directories(files, &plan);
         write::symbol_directories(&addresses, pe.target(), &mut directories);
         write::load_config_size(&plan, pe, subsystem, &contents, &mut directories);
         // The import library and the `.def` file are written once the
@@ -865,30 +911,20 @@ fn allocate_commons<'a>(
     commons
 }
 
-/// The address of each common symbol, from the `.bss` chunks the layout
-/// appended for them, in the same order.
+/// The address of each common symbol, from where the layout put it.
 fn common_values(plan: &layout::Layout, commons: &[CommonSymbol]) -> HashMap<SymbolId, Value> {
-    let mut values = HashMap::default();
-    let Some(index) = plan.index_of(b".bss") else {
-        return values;
-    };
-    let Some(section) = plan.sections.get(index as usize) else {
-        return values;
-    };
-    let zeros = section
-        .chunks
+    commons
         .iter()
-        .filter(|chunk| matches!(chunk.piece, layout::Piece::Zero));
-    for (common, chunk) in commons.iter().zip(zeros) {
-        values.insert(
-            common.symbol,
-            Value::Address {
-                rva: section.rva.wrapping_add(chunk.offset),
-                section: index,
-            },
-        );
-    }
-    values
+        .zip(&plan.commons)
+        .filter_map(|(common, &(section, offset))| {
+            let base = plan.sections.get(section as usize)?.rva;
+            let value = Value::Address {
+                rva: base.wrapping_add(offset),
+                section,
+            };
+            Some((common.symbol, value))
+        })
+        .collect()
 }
 
 /// Reports duplicate definitions. Returns the number of errors.
@@ -925,15 +961,32 @@ fn report_undefined(
     aliases: &HashMap<SymbolId, SymbolId>,
     files: &[CoffInput<'_>],
     options: &LinkOptions,
+    script: Option<&crate::elf::script_layout::plan::LayoutScript>,
     diagnostics: &dyn DiagnosticSink,
 ) -> usize {
-    let linker_defined: Vec<&[u8]> = defined::names()
+    let mut linker_defined: Vec<&[u8]> = script::option_symbols()
+        .map(|name| -> &[u8] { name })
         .chain([safeseh::TABLE_SYMBOL, safeseh::COUNT_SYMBOL])
         .collect();
+    // A script replaces the symbols of the built-in layout with its own.
+    match script {
+        Some(script) => {
+            linker_defined.extend(script.defined.iter().map(Vec::as_slice));
+            linker_defined.extend(script.provided.iter().map(Vec::as_slice));
+        }
+        None => linker_defined.extend(defined::names().map(|name| -> &[u8] { name })),
+    }
     let mut errors = 0usize;
     for undefined in resolution.undefined() {
         let name = undefined.name.bytes();
         if aliases.contains_key(&undefined.symbol) || linker_defined.contains(&name) {
+            continue;
+        }
+        // Only the script reads it: the layout reports it, if the
+        // expression is evaluated at all.
+        if script.is_some_and(|script| script.value_reads.iter().any(|read| read == name))
+            && undefined.references.iter().all(|r| r.file.index() == 0)
+        {
             continue;
         }
         // An anti-dependency weak external is a hint, not a requirement.

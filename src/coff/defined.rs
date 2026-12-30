@@ -6,6 +6,9 @@
 //! import address table and of `.data`, `.bss` and `.tls`. They are computed
 //! from the [`Marker`]s the layout recorded.
 //!
+//! With a linker script, the script defines them instead
+//! ([`script_values`]); only the image base stays the linker's.
+//!
 //! Two flavors, following the script:
 //!
 //! - *assignments* (`__CTOR_LIST__ = .`) always win, even over a common
@@ -21,6 +24,7 @@ use crate::ids::SymbolId;
 use crate::symbols::{DefinitionKind, SymbolFlags, SymbolName, SymbolTable};
 
 use super::layout::{Layout, Marker, align_up32};
+use super::options::PeOptions;
 use super::reloc::Value;
 
 /// A linker-defined symbol and where its value comes from.
@@ -192,6 +196,71 @@ const RULES: &[Rule] = &[
 /// resolution and take part in it.
 pub fn names() -> impl Iterator<Item = &'static [u8]> {
     RULES.iter().flat_map(|rule| rule.names.iter().copied())
+}
+
+/// The names a marker defines, and whether each is only `PROVIDE`d.
+pub(super) fn at_marker(marker: Marker) -> impl Iterator<Item = (&'static [u8], bool)> {
+    RULES
+        .iter()
+        .filter(move |rule| matches!(rule.source, Source::At(at) if at == marker))
+        .flat_map(|rule| rule.names.iter().map(|&name| (name, rule.provide)))
+}
+
+/// The header options GNU `ld`'s PE emulations define as symbols
+/// ([`super::script::option_symbol`]), as absolute numbers, for the inputs
+/// that refer to one and do not define it.
+#[must_use]
+pub fn option_values(options: &PeOptions, symbols: &SymbolTable<'_>) -> HashMap<SymbolId, Value> {
+    let mut defined = HashMap::default();
+    for name in super::script::option_symbols() {
+        let Some(id) = symbols.lookup(&SymbolName::new(name)) else {
+            continue;
+        };
+        let referenced = symbols
+            .flags(id)
+            .intersects(SymbolFlags::REFERENCED | SymbolFlags::WEAK_REFERENCED);
+        let taken = matches!(
+            symbols.definition_kind(id),
+            DefinitionKind::Regular | DefinitionKind::Common
+        );
+        if referenced
+            && !taken
+            && let Some(value) = super::script::option_symbol(options, name)
+        {
+            defined.insert(id, Value::Absolute(value));
+        }
+    }
+    defined
+}
+
+/// The symbols of a link with a linker script: what the script assigned,
+/// and the image base.
+#[must_use]
+pub fn script_values(
+    outcome: &super::script::Outcome,
+    symbols: &SymbolTable<'_>,
+) -> HashMap<SymbolId, Value> {
+    let mut defined = HashMap::default();
+    let base = Value::Address {
+        rva: 0,
+        section: u32::MAX,
+    };
+    for rule in RULES
+        .iter()
+        .filter(|rule| matches!(rule.source, Source::ImageBase))
+    {
+        for name in rule.names {
+            if let Some(id) = symbols.lookup(&SymbolName::new(name)) {
+                defined.insert(id, base);
+            }
+        }
+    }
+    for (name, value) in &outcome.symbols {
+        if let Some(id) = symbols.lookup(&SymbolName::new(name)) {
+            defined.insert(id, *value);
+        }
+    }
+    defined
 }
 
 /// Computes the value of every linker-defined symbol that the link needs.

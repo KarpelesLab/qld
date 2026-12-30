@@ -17,6 +17,7 @@
 //! | [`implib`] | `--out-implib` and `--output-def` |
 //! | [`imports`] | Short import libraries and directly linked DLLs |
 //! | [`layout`] | Output sections, grouped-section ordering, RVAs |
+//! | [`script`] | Linker scripts: placement and addresses as a script says |
 //! | [`defined`] | The symbols MinGW's C runtime expects the linker to define |
 //! | [`reloc`] | Symbol addresses, relocation application, base relocations |
 //! | [`arm64`] | ARM64 relocations and range-extension thunks |
@@ -48,6 +49,7 @@ pub mod read;
 pub mod reloc;
 pub mod resolve;
 pub mod safeseh;
+pub mod script;
 pub mod symtab;
 pub mod write;
 

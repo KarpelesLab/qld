@@ -19,7 +19,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::args::options::{LinkOptions, StripMode};
-use crate::symbols::DefinitionKind;
+use crate::symbols::{DefinitionKind, SymbolFlags};
 
 use super::layout::Layout;
 use super::options::PeOptions;
@@ -144,7 +144,10 @@ pub fn build(addresses: &Addresses<'_, '_>, layout: &Layout, long_names: bool) -
             None => {
                 // Only symbols the link actually referred to are worth
                 // recording as undefined.
-                if addresses.symbols.definition_kind(id) != DefinitionKind::Lazy {
+                let flags = addresses.symbols.flags(id);
+                if addresses.symbols.definition_kind(id) != DefinitionKind::Lazy
+                    && flags.intersects(SymbolFlags::REFERENCED | SymbolFlags::WEAK_REFERENCED)
+                {
                     undefined.push(Entry {
                         name,
                         value: 0,

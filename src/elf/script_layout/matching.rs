@@ -277,17 +277,17 @@ fn flags_match(required: &[SectionFlag], sh_flags: u64) -> bool {
 }
 
 /// One input section description in match order.
-struct Desc<'s> {
-    output: u32,
-    sub: u16,
-    keep: bool,
-    description: &'s InputSectionDescription,
+pub(crate) struct Desc<'s> {
+    pub(crate) output: u32,
+    pub(crate) sub: u16,
+    pub(crate) keep: bool,
+    pub(crate) description: &'s InputSectionDescription,
 }
 
 /// The descriptions in match order, indexed for lookup: descriptions that
 /// take literal section names from every file (most of a default script)
 /// are found by name; the others are tested in order.
-struct DescIndex<'s> {
+pub(crate) struct DescIndex<'s> {
     /// Literal section name to the first such description that names it.
     literal: hashbrown::HashMap<&'s [u8], usize, foldhash::fast::FixedState>,
     /// Positions of the other descriptions, ascending.
@@ -295,7 +295,7 @@ struct DescIndex<'s> {
 }
 
 impl<'s> DescIndex<'s> {
-    fn new(descs: &[Desc<'s>]) -> Self {
+    pub(crate) fn new(descs: &[Desc<'s>]) -> Self {
         let mut literal: hashbrown::HashMap<&'s [u8], usize, _> =
             hashbrown::HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x6465_7363));
         let mut general = Vec::new();
@@ -323,7 +323,7 @@ impl<'s> DescIndex<'s> {
 
     /// The first description that `accept`s and matches the section, as a
     /// linear scan of `descs` would find it.
-    fn find<'d>(
+    pub(crate) fn find<'d>(
         &self,
         descs: &'d [Desc<'s>],
         name: &[u8],

@@ -134,15 +134,6 @@ pub fn render(
             0
         };
         let mut bytes = vec![fill; section.virtual_size as usize];
-        if let Some((_, made)) = generated
-            .iter()
-            .find(|(name, _)| name.as_slice() == section.name.as_slice())
-        {
-            let end = made.len().min(bytes.len());
-            if let Some(slot) = bytes.get_mut(..end) {
-                slot.copy_from_slice(made.get(..end).unwrap_or_default());
-            }
-        }
         for chunk in &section.chunks {
             let start = chunk.offset as usize;
             let Some(end) = start.checked_add(chunk.size as usize) else {
@@ -150,6 +141,26 @@ pub fn render(
             };
             match &chunk.piece {
                 Piece::Zero => {}
+                Piece::Pattern(pattern) => {
+                    if let Some(slot) = bytes.get_mut(start..end) {
+                        for (byte, fill) in slot.iter_mut().zip(pattern.iter().cycle()) {
+                            *byte = *fill;
+                        }
+                    }
+                }
+                Piece::Generated(name) => {
+                    if let Some(slot) = bytes.get_mut(start..end) {
+                        let made = generated
+                            .iter()
+                            .find(|(made, _)| made == name)
+                            .map_or(&[][..], |(_, made)| made.as_slice());
+                        let len = made.len().min(slot.len());
+                        slot.fill(0);
+                        if let Some(slot) = slot.get_mut(..len) {
+                            slot.copy_from_slice(made.get(..len).unwrap_or_default());
+                        }
+                    }
+                }
                 &Piece::Thunks {
                     file,
                     section: number,
@@ -477,7 +488,7 @@ fn write_headers(input: &WriteInput<'_, '_>, bytes: &mut [u8]) -> Result<()> {
 }
 
 /// The `DllCharacteristics` bits the options ask for.
-fn dll_characteristics(options: &PeOptions) -> u16 {
+pub(super) fn dll_characteristics(options: &PeOptions) -> u16 {
     let mut bits = 0u16;
     // 64-bit ASLR means nothing to a 32-bit image.
     if options.high_entropy_va && !options.target().is_pe32() {
@@ -542,8 +553,15 @@ pub fn compute_checksum(bytes: &[u8], skip: usize) -> u32 {
 
 /// Fills the data directory entries that come straight from an output
 /// section.
+///
+/// A linker script may put the export table, the base relocations or the
+/// import directory into a section of another name; those are then found by
+/// what they were made of.
 #[must_use]
-pub fn section_directories(layout: &Layout) -> [Directory; DATA_DIRECTORIES] {
+pub fn section_directories(
+    files: &[CoffInput<'_>],
+    layout: &Layout,
+) -> [Directory; DATA_DIRECTORIES] {
     let mut directories = [Directory::default(); DATA_DIRECTORIES];
     let mut set = |index: usize, name: &[u8]| {
         if let Some(section) = layout.by_name(name)
@@ -560,6 +578,36 @@ pub fn section_directories(layout: &Layout) -> [Directory; DATA_DIRECTORIES] {
     set(IMAGE_DIRECTORY_ENTRY_RESOURCE, b".rsrc");
     set(IMAGE_DIRECTORY_ENTRY_EXCEPTION, b".pdata");
     set(IMAGE_DIRECTORY_ENTRY_BASERELOC, b".reloc");
+    for (index, name) in [
+        (IMAGE_DIRECTORY_ENTRY_EXPORT, b".edata"),
+        (IMAGE_DIRECTORY_ENTRY_BASERELOC, b".reloc"),
+    ] {
+        if let Some((_, rva, size)) = layout.generated(name)
+            && let Some(slot) = directories.get_mut(index)
+        {
+            *slot = Directory { rva, size };
+        }
+    }
+    if let Some(slot) = directories.get_mut(IMAGE_DIRECTORY_ENTRY_IMPORT)
+        && slot.rva == 0
+    {
+        // The descriptors run up to the null one, which is before the
+        // import lookup tables.
+        for section in &layout.sections {
+            let Some((start, _)) = super::layout::input_range(files, section, b".idata$2") else {
+                continue;
+            };
+            let end = super::layout::input_range(files, section, b".idata$4")
+                .map(|(end, _)| end)
+                .filter(|&end| end > start)
+                .unwrap_or(section.virtual_size);
+            *slot = Directory {
+                rva: section.rva.wrapping_add(start),
+                size: end.wrapping_sub(start),
+            };
+            break;
+        }
+    }
     directories
 }
 
