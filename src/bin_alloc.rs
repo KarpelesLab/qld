@@ -46,16 +46,27 @@
 //!   that grows within its class stays where it is.
 //!
 //! A block's class or length is computed from its `Layout` alone, so a
-//! block needs no header. Nothing here depends on addresses in a way the link could
-//! observe: the output does not change with the allocator.
+//! block needs no header. Nothing here depends on addresses in a way the
+//! link could observe: the output does not change with the allocator.
 //!
 //! When the system refuses memory (no reservation can be made, the table
 //! is full, a commit fails), the request goes to [`System`] instead, and
-//! that block is freed there too. `QLD_SYSTEM_ALLOC=1` in the environment
-//! sends every allocation made after `main` starts to [`System`], for
-//! debugging and comparison; blocks allocated before still return here.
-//! On targets `oscall` cannot reserve memory on, everything goes to
-//! [`System`].
+//! that block is freed there too. On targets `oscall` cannot reserve
+//! memory on, everything goes to [`System`].
+//!
+//! # Off by default
+//!
+//! `QLD_ALLOC=qld` in the environment turns the allocator on for every
+//! allocation made after `main` starts, `QLD_ALLOC=system` turns it off;
+//! blocks keep going back to the allocator that made them, so either can
+//! be chosen at any time. It is off by default (`ON_BY_DEFAULT`): on a
+//! link of 3,000 objects it takes system time at 16 threads from 326 ms
+//! (glibc with the old `mallopt` settings) or 612 ms (glibc's defaults)
+//! down to 285, and wall time from 266 to 254 ms, with no fewer page
+//! faults than glibc's defaults; but its peak RSS is 5 to 11 % higher than
+//! glibc's, and on a link of a few large objects (qld itself) it is no
+//! faster. Small blocks of one class cannot serve another, which glibc's
+//! coalescing allows.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,81 +74,115 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The binary's global allocator: see the [module documentation](self).
 pub struct Allocator;
 
-/// Set by [`configure`] when `QLD_SYSTEM_ALLOC` asks for the system
-/// allocator.
-static SYSTEM_ONLY: AtomicBool = AtomicBool::new(false);
+/// Whether the allocator is on when `QLD_ALLOC` does not say.
+const ON_BY_DEFAULT: bool = false;
 
-/// Reads `QLD_SYSTEM_ALLOC` from the environment: any value but empty or
-/// `0` sends every later allocation to the system allocator. Called once,
+/// Whether new blocks come from `pool`: set by [`configure`].
+static ON: AtomicBool = AtomicBool::new(ON_BY_DEFAULT);
+
+/// Reads `QLD_ALLOC` from the environment: `qld` turns the allocator on,
+/// `system` off, for every allocation made from then on. Called once,
 /// first thing in `main`.
 pub fn configure() {
-    if std::env::var_os("QLD_SYSTEM_ALLOC").is_some_and(|value| !value.is_empty() && value != "0") {
-        SYSTEM_ONLY.store(true, Ordering::Relaxed);
+    match std::env::var_os("QLD_ALLOC") {
+        Some(value) if value == "qld" => ON.store(true, Ordering::Relaxed),
+        Some(value) if value == "system" => ON.store(false, Ordering::Relaxed),
+        _ => {}
     }
+}
+
+/// `GlobalAlloc::alloc` and `alloc_zeroed`, from `pool` if `on`.
+///
+/// # Safety
+///
+/// As `GlobalAlloc::alloc`.
+unsafe fn alloc(layout: Layout, zero: bool, on: bool) -> *mut u8 {
+    if on && let Some(ptr) = pool::alloc(layout, zero) {
+        return ptr;
+    }
+    // SAFETY: the caller's contract, passed on.
+    unsafe {
+        if zero {
+            System.alloc_zeroed(layout)
+        } else {
+            System.alloc(layout)
+        }
+    }
+}
+
+/// `GlobalAlloc::dealloc`, to whichever allocator made the block.
+///
+/// # Safety
+///
+/// As `GlobalAlloc::dealloc`.
+unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
+    if pool::owns(ptr) {
+        // SAFETY: the caller's contract: `ptr` is a live block of ours,
+        // allocated with `layout`.
+        unsafe { pool::dealloc(ptr, layout) }
+    } else {
+        // SAFETY: not ours, so `System` allocated it, with `layout`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+/// `GlobalAlloc::realloc`: a block stays with the allocator that made
+/// it, unless it moves and `on` says otherwise.
+///
+/// # Safety
+///
+/// As `GlobalAlloc::realloc`.
+unsafe fn realloc(ptr: *mut u8, layout: Layout, new_size: usize, on: bool) -> *mut u8 {
+    if !pool::owns(ptr) {
+        // SAFETY: not ours, so `System` allocated it, with `layout`.
+        return unsafe { System.realloc(ptr, layout, new_size) };
+    }
+    // SAFETY: the caller's contract: `new_size`, rounded up to the
+    // alignment, does not overflow `isize`.
+    let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+    // SAFETY: `ptr` is a live block of ours, allocated with `layout`.
+    if unsafe { pool::resize_in_place(ptr, layout, new_layout) } {
+        return ptr;
+    }
+    // SAFETY: `new_layout` has the caller's alignment and a size the
+    // caller vouches for.
+    let new = unsafe { alloc(new_layout, false, on) };
+    if !new.is_null() {
+        // SAFETY: both blocks hold at least the smaller size, and a fresh
+        // block does not overlap a live one. The old block is ours and was
+        // allocated with `layout`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
+            pool::dealloc(ptr, layout);
+        }
+    }
+    new
 }
 
 // SAFETY: every block returned is either one `pool` hands out (at least
 // `layout.size()` bytes aligned to `layout.align()`, used by nobody else
 // until freed) or one `System` returns. `pool::owns` tells them apart by
 // address alone, so each is freed and reallocated by the allocator that
-// made it.
+// made it, whatever `ON` says by then.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if !SYSTEM_ONLY.load(Ordering::Relaxed)
-            && let Some(ptr) = pool::alloc(layout, false)
-        {
-            return ptr;
-        }
         // SAFETY: the caller's contract, passed on.
-        unsafe { System.alloc(layout) }
+        unsafe { alloc(layout, false, ON.load(Ordering::Relaxed)) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if !SYSTEM_ONLY.load(Ordering::Relaxed)
-            && let Some(ptr) = pool::alloc(layout, true)
-        {
-            return ptr;
-        }
         // SAFETY: the caller's contract, passed on.
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { alloc(layout, true, ON.load(Ordering::Relaxed)) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if pool::owns(ptr) {
-            // SAFETY: the caller's contract: `ptr` is a live block of ours,
-            // allocated with `layout`.
-            unsafe { pool::dealloc(ptr, layout) }
-        } else {
-            // SAFETY: not ours, so `System` allocated it, with `layout`.
-            unsafe { System.dealloc(ptr, layout) }
-        }
+        // SAFETY: the caller's contract, passed on.
+        unsafe { dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if !pool::owns(ptr) {
-            // SAFETY: not ours, so `System` allocated it, with `layout`.
-            return unsafe { System.realloc(ptr, layout, new_size) };
-        }
-        // SAFETY: the caller's contract: `new_size`, rounded up to the
-        // alignment, does not overflow `isize`.
-        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
-        // SAFETY: `ptr` is a live block of ours, allocated with `layout`.
-        if unsafe { pool::resize_in_place(ptr, layout, new_layout) } {
-            return ptr;
-        }
-        // SAFETY: `new_layout` has the caller's alignment and a size the
-        // caller vouches for.
-        let new = unsafe { self.alloc(new_layout) };
-        if !new.is_null() {
-            // SAFETY: both blocks hold at least the smaller size, and a
-            // fresh block does not overlap a live one. The old block is
-            // ours and was allocated with `layout`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
-                pool::dealloc(ptr, layout);
-            }
-        }
-        new
+        // SAFETY: the caller's contract, passed on.
+        unsafe { realloc(ptr, layout, new_size, ON.load(Ordering::Relaxed)) }
     }
 }
 
@@ -796,7 +841,33 @@ mod pool {
 mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
 
-    use super::{Allocator, pool};
+    use super::pool;
+
+    /// The binary's allocator, always on.
+    struct Allocator;
+
+    // SAFETY: the binary's allocator, always on.
+    unsafe impl GlobalAlloc for Allocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { super::alloc(layout, false, true) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { super::alloc(layout, true, true) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { super::dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { super::realloc(ptr, layout, new_size, true) }
+        }
+    }
 
     /// A deterministic pseudo-random sequence (xorshift).
     struct Rng(u64);

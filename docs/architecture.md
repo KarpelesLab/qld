@@ -404,9 +404,10 @@ never forks.
 
 ### The binary's allocator
 
-The `qld` binary sets its own global allocator (`src/bin_alloc.rs`, a
+The `qld` binary has its own global allocator (`src/bin_alloc.rs`, a
 module of the binary only: the library allocates with whatever allocator
-its caller's process has). It takes memory from the system through
+its caller's process has), **off by default** and turned on with
+`QLD_ALLOC=qld` in the environment. It takes memory from the system through
 `oscall` in large steps and never gives it back before exit, which is
 what a linker's burst of allocations from every thread wants and what
 glibc's defaults are not made for (each thread's arena growing 128 KiB at
@@ -427,9 +428,16 @@ kernel):
 Blocks need no header: class and length come from the `Layout`. When the
 system refuses memory, or on a target `oscall` cannot reserve memory on,
 the request goes to `std::alloc::System`, and blocks go back to whichever
-allocator made them. `QLD_SYSTEM_ALLOC=1` sends every allocation made
-after `main` starts to `System`, for debugging and comparison. Output
-does not depend on the allocator (allocation addresses never reach it).
+allocator made them, so the choice can change at any time. Output does
+not depend on the allocator (allocation addresses never reach it).
+
+Why it is off: on a link of 3,000 objects at 16 threads it takes system
+time from 326 ms (glibc with the `M_TOP_PAD`/`M_TRIM_THRESHOLD` settings
+the binary used to set with `mallopt`) or 612 ms (glibc's defaults) to
+285, and wall time from 266 to 254 ms, but its peak RSS is 5–11 % above
+glibc's (small blocks of one class cannot serve another), and on a link
+of a few large objects it is no faster. Turning it on by default is a
+one-line change (`ON_BY_DEFAULT`) once that is settled.
 
 ## Concurrency toolkit
 
