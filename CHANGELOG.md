@@ -7,6 +7,146 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/KarpelesLab/qld/compare/v0.1.1...v0.2.0) - 2026-12-30
+
+### Added
+
+- *(api)* [**breaking**] settle the type promises before 0.2.0
+- *(elf)* -b binary and linker scripts as in-memory inputs
+- *(args)* re-export Arch and PackedVersion from args::darwin
+- *(symbols)* [**breaking**] resolution times go to the link's timing output
+- *(args)* [**breaking**] InputKind::Bytes names its input with a PathBuf
+- *(error)* [**breaking**] Error's struct variants are non-exhaustive
+- *(script)* [**breaking**] ScriptError is non-exhaustive
+- *(args)* [**breaking**] parse warnings and ignored options move to Parsed
+
+### Other
+
+- *(api)* record the semver pass in library-api.md and api-review.md
+- [**breaking**] make test-only internals of args and arch crate-private
+- -l skips scripts for another target, and judges archives by their first member
+- Arm RWPI relocations and 32-bit Thumb TLS descriptor sequences
+- range-extension thunks to linker-defined symbols
+- the binary's allocator is off by default, QLD_ALLOC=qld turns it on
+- eight size classes per power of two; document the allocator
+- large blocks from a coalescing free-range arena
+- a global allocator on oscall in place of glibc's mallopt
+- *(coff,macho)* no doc links to the crate-private link functions
+- the breaking API pass in the review, the roadmap and the API docs
+- *(api)* [**breaking**] the backends' link entry points are crate-private
+- *(api)* the crate docs use Parsed; Parsed is re-exported at the root
+- the RELR-reserving .dynamic size comparison needs GNU ld 2.46
+- GNU ld's .dynamic size and the PLT entry of an unbound PIE call
+- the built-in data segment starts where GNU ld's does without RELRO
+- the dynamic tag comparison names its hash style
+- the Hunk job checks with amitools, vasm and vlink being withdrawn
+- tail-merged .dynstr and GNU ld's dynamic tag order
+- the data segment starts on a page boundary after separate code
+- the in-memory script paths of the PE format test, on Windows
+- the -r layout comparisons need the GNU ld they were written against
+- 32-bit fields wrap at 2^32
+- match the kept copy of a COMDAT member by its symbols
+- no section group member matches a wildcard under -r -T
+- built-in -r layouts for i386, x32 and 32-bit Arm
+- section addresses from the command line, in GNU ld's order
+- tests, docs: built-in layout against GNU ld and the script engine
+- leave an unused _GLOBAL_OFFSET_TABLE_ out of x86 outputs
+- the built-in layout places RELRO, .tbss and empty sections as GNU ld does
+- fix what the second full run found
+- reserve the GOT header in static output, as GNU ld does
+- tests, m68kelf emulation, docs and CI for dynamic output
+- dynamic output, TLS through the GOT, 68020 PLT
+- API review, library-api and roadmap after the M9 pass
+- rustdoc examples for the entry points of the library API
+- hide the internal parts of args, mark the Darwin options non-exhaustive
+- Target is non-exhaustive, with Target::new
+- Diagnostic, Location and SourceLocation are non-exhaustive, with constructors
+- probe, shim and hints/input scratch directories come from scratch_dir
+- the script engine differences are settled; what the round trip still finds
+- the link takes the first OUTPUT_FORMAT of the -T scripts
+- --enable-auto-image-base as a PeArgs field; OUTPUT_FORMAT(pei-...) selects PE
+- the target's separate-code default, and layout again when the headers shrink
+- NEXT_SECTION by position, PT_TLS alignment, the place of an absent GOT
+- unit test for the .eh_frame offset map
+- docs for the -r leftovers
+- GNU ld's built-in -r layout on i386 and x32
+- ignore section ordering options with -r, as lld does
+- drop the FDEs of functions that are not in the output
+- --compress-debug-sections with -r
+- SHT_RELA output for all-RELA inputs on REL architectures; REL tests against GNU ld
+- keep section groups that are not COMDAT
+- big-endian Arm links now, so the refusal test goes
+- PowerPC64 BE dynamic output, .opd in --gc-sections, attributes
+- merge .gnu.attributes
+- save and restore routines for ELFv1
+- --gc-sections follows ELFv1 function descriptors
+- dynamic output for ELFv1 (PLT of descriptors, .glink, JMP_IREL)
+- fix what the first full run found
+- -r writes the debug map entries Apple's ld -r writes
+- find selector stubs and missing selector references in one attempt
+- bind stubs lazily in LC_DYLD_INFO_ONLY output
+- -v with inputs prints the version and the search paths on stderr
+- the test SDK exports readdir, which Rust's std imports now
+- -r writes a debug map and carries data-in-code and optimization hints
+- what is left for 32-bit Arm
+- link the static-base and LDC group relocations
+- link GNU TLS descriptors
+- -EB and -EL pick the byte order of an Arm emulation
+- link big-endian Arm, as BE32 and with --be8 as BE8
+- LoongArch thunks, shrinking and the constants are done
+- keep relaxation edits out of the other architectures' relocation loop
+- range-extension thunks for R_LARCH_B26
+- R_LARCH_* and EF_LOONGARCH_* constants in elf/read/consts
+- wildcard arm for the non-exhaustive ParseOutcome
+- ParseOutcome is non-exhaustive
+- print once under --fork; docs, example and corpus for ParseOutcome::Print
+- --print-sysroot, --print-output-format and --verbose print and exit
+- docs for the PE leftovers; formatting
+- test BRANCH26 thunks past 128 MiB on ARM64, both directions
+- export hints and __nm_ symbols as GNU ld writes them; side outputs through the output machinery
+- --enable-auto-image-base, GNU ld's hashed DLL image base
+- --oformat with a PE target name selects PE output without -m
+- place orphan sections as GNU ld does, and keep their flags
+- $x and names for thunks and erratum patches, pools around long input sections
+- STO_AARCH64_VARIANT_PCS in .dynsym and DT_AARCH64_VARIANT_PCS
+- s390x is complete, W45 is merged
+- test -r, --emit-relocs, --gdb-index and R_390_PLTOFF* against a reference linker
+- link R_390_PLTOFF16/32/64
+- a riscv32 host links RV32 by default
+- tests and docs for the M4 leftovers
+- emit DT_RISCV_VARIANT_CC and keep STO_RISCV_VARIANT_CC in .dynsym
+- emit PT_RISCV_ATTRIBUTES under linker scripts without PHDRS
+- place .sbss next to .sdata
+- end symbols keep their own section index
+- build for fullrust on every push; release: link the fullrust binaries with qld
+- the roadmap lists only what is left
+- move the relax tests after the items (clippy items_after_test_module)
+- map files through oscall, raise the MSRV to 1.95, release fullrust binaries
+- find the PE images in the per-call scratch directories
+- roadmap and workstreams for W57–W60
+- disambiguate the print module link for rustdoc
+- Merge W59: PowerPC64 LE save/restore routines, R_PPC64_TOC, ADDR64_LOCAL, GOT_DTPREL, DT_PPC64_OPT
+- use the shared scratch directories in the W58 and W60 suites
+- record the PowerPC64 LE save/restore and relocation differences
+- Merge W60: GNU ld wording for unknown options and unrecognized inputs, incompatible-library handling, extern "C++" version patterns
+- write DT_PPC64_OPT into ELFv2 dynamic outputs
+- Merge W58: range-extension thunks and Cortex-A53 erratum patches under linker scripts
+- add a GOT entry kind for module-relative TLS offsets
+- compute what --print-sysroot and --print-output-format print
+- thunks and erratum patches under linker scripts
+- range-extension thunks and erratum patches under -T
+- fill the erratum patch block of every thunk pool
+- link R_PPC64_TOC and R_PPC64_ADDR64_LOCAL on ELFv2
+- oracle version requirements and scratch directories
+- race-safe scratch directories and lld version gates
+- run the relative -L Mach-O check in its scratch directory
+- match extern "C++" version patterns against demangled names
+- provide the ELFv2 register save and restore routines
+- GNU wording and timing for incompatible and unrecognized inputs
+- word unknown options as GNU ld does
+- bring the roadmap in line with what is done
+- compile cleanly on Rust 1.99 with -D warnings
+
 ## [0.1.1](https://github.com/KarpelesLab/qld/compare/v0.1.0...v0.1.1) - 2026-09-29
 
 ### Other

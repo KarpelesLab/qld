@@ -70,7 +70,7 @@ checksum = "562d7c988d449d7535a8a892a0cf2bec4a5ad9e56298ae797f98c8504e9ab2a5"
 
 [[package]]
 name = "qld"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "foldhash",
  "hashbrown",
