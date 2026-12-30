@@ -18,7 +18,9 @@
 //!    they are congruent modulo the page size. `.tbss` takes no address
 //!    space, but its alignment moves the location counter. The RELRO
 //!    sections that lead the writable segment are placed where they end on
-//!    a page boundary, by GNU ld's algorithm (`relro_start`).
+//!    a page boundary, by GNU ld's algorithm (`relro_start`); without them
+//!    the writable segment keeps the page offset of what precedes it,
+//!    unless starting on the boundary saves a page (`data_segment_start`).
 //!    Non-allocated sections follow in the file, then the section header
 //!    table.
 //!
@@ -905,7 +907,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         }
         flags
     };
-    let is_relro = |section: &OutSection<'_>| -> bool {
+    let rule_relro = |section: &OutSection<'_>| -> bool {
         input.options.relro
             && section.flags & SHF_WRITE != 0
             && placement
@@ -920,6 +922,29 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         .filter(|(_, s)| s.is_alloc())
         .map(|(i, _)| i)
         .collect();
+    // The RELRO sections, by index: those of RELRO rules, and every
+    // writable section from the start of the first writable segment to the
+    // last of them (GNU ld's region from DATA_SEGMENT_ALIGN to
+    // DATA_SEGMENT_RELRO_END, which holds orphans placed there too, such
+    // as thread-local ones).
+    let mut relro_flags: Vec<bool> = out_sections.iter().map(rule_relro).collect();
+    let writable: Vec<usize> = alloc
+        .iter()
+        .copied()
+        .skip_while(|&i| out_sections.get(i).is_none_or(|s| perm(s) & PF_W == 0))
+        .take_while(|&i| out_sections.get(i).is_some_and(|s| perm(s) & PF_W != 0))
+        .collect();
+    if let Some(last) = writable
+        .iter()
+        .rposition(|&i| relro_flags.get(i).copied().unwrap_or(false))
+    {
+        for &i in writable.get(..=last).unwrap_or_default() {
+            if let Some(flag) = relro_flags.get_mut(i) {
+                *flag = true;
+            }
+        }
+    }
+    let is_relro = |i: usize| relro_flags.get(i).copied().unwrap_or(false);
     let mut load_count = 1usize;
     let mut previous = if separate == SeparateCode::None {
         PF_R | PF_X
@@ -952,7 +977,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             last_note_align = None;
         }
         has_tls |= section.flags & SHF_TLS != 0;
-        has_relro |= is_relro(section);
+        has_relro |= is_relro(i);
     }
     if has_tls {
         // An empty TLS section counts with its alignment, and when it is
@@ -1030,9 +1055,10 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
 
     // 4. Addresses. Each new PT_LOAD starts on a page boundary; a writable
     // one starts at the next page plus the current page offset (GNU ld's
-    // DATA_SEGMENT_ALIGN), or, when RELRO sections lead it, where they end
-    // on a page boundary (`relro_start`). File offsets are congruent to addresses modulo the page
-    // size.
+    // DATA_SEGMENT_ALIGN) or on the boundary itself when that saves a page
+    // (`data_segment_start`), or, when RELRO sections lead it, where they
+    // end on a page boundary (`relro_start`). File offsets are congruent
+    // to addresses modulo the page size.
     let page = input
         .options
         .max_page_size
@@ -1069,6 +1095,10 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         memsz: headers,
         align: page,
     }];
+    // Per load segment: whether all its sections are without contents.
+    let mut nobits_only = vec![false];
+    // No section of the last segment placed yet.
+    let mut fresh_segment = false;
     // The file position after the last section of the current segment.
     let mut file_position: Option<u64> = None;
     let mut tls: Option<Tls> = None;
@@ -1078,6 +1108,17 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     let mut edata = dot;
     let mut bss_start: Option<u64> = None;
     let mut output_places = vec![(0u64, 0u64, NONE); output_count];
+    // GNU ld's `-z common-page-size`, which decides whether starting the
+    // data segment on a page boundary saves a page.
+    let common_page = input
+        .options
+        .common_page_size
+        .filter(|p| p.is_power_of_two())
+        .unwrap_or(DEFAULT_PAGE)
+        .min(page);
+    // Whether the first writable segment (GNU ld's DATA_SEGMENT_ALIGN) has
+    // started.
+    let mut data_segment_seen = false;
     let mut out_iter = order.iter().peekable();
     let mut place_empty_until = |rank_output: u32, dot: u64, places: &mut Vec<(u64, u64, u32)>| {
         // Give dropped outputs ranked before `rank_output` the current
@@ -1099,7 +1140,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     };
     for (position, &i) in alloc.iter().enumerate() {
         let p = out_sections.get(i).map_or(PF_R, perm);
-        let starts_relro = out_sections.get(i).is_some_and(is_relro);
+        let starts_relro = is_relro(i);
         if p != previous {
             let mut vaddr = align_up(dot, page)?;
             if p & PF_W != 0 {
@@ -1117,9 +1158,20 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
                     // With separate code, GNU ld's script aligns the
                     // location counter to a page after the code, so the
                     // data segment starts on the boundary itself.
+                } else if !data_segment_seen {
+                    vaddr = data_segment_start(
+                        &out_sections,
+                        alloc.get(position..).unwrap_or_default(),
+                        &perm,
+                        dot,
+                        page,
+                        common_page,
+                        kind.word_size(),
+                    )?;
                 } else {
                     vaddr = add(vaddr, dot & page.wrapping_sub(1))?;
                 }
+                data_segment_seen = true;
             }
             // The smallest offset at or after the file end that is
             // congruent to the address.
@@ -1130,6 +1182,8 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             delta = vaddr.wrapping_sub(offset);
             previous = p;
             file_position = None;
+            nobits_only.push(true);
+            fresh_segment = true;
             loads.push(Segment {
                 p_type: PT_LOAD,
                 flags: p,
@@ -1156,6 +1210,14 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         let address = align_up(dot, section.align)?;
         section.addr = address;
         section.offset = address.wrapping_sub(delta);
+        if fresh_segment {
+            // A segment starts at its first section, aligned.
+            fresh_segment = false;
+            if let Some(segment) = loads.last_mut() {
+                segment.offset = section.offset;
+                segment.vaddr = address;
+            }
+        }
         let end = add(address, section.size)?;
         let tbss = section.flags & SHF_TLS != 0 && section.sh_type == SHT_NOBITS;
         // A section without file contents that is not the first of its
@@ -1185,6 +1247,11 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             let region = relro.get_or_insert((address, address));
             region.1 = if tbss { region.1.max(address) } else { end };
         }
+        if section.sh_type != SHT_NOBITS
+            && let Some(last) = nobits_only.last_mut()
+        {
+            *last = false;
+        }
         if let Some(segment) = loads.last_mut() {
             if section.has_file_bytes() {
                 segment.filesz = end.saturating_sub(segment.vaddr);
@@ -1198,6 +1265,11 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             etext = end;
         }
         if section.sh_type == SHT_NOBITS && !tbss && section.flags & SHF_WRITE != 0 {
+            if bss_start.is_none() {
+                // GNU ld's `_edata = .` precedes `.bss`: where the
+                // initialized data would end, even with none.
+                edata = edata.max(dot);
+            }
             bss_start.get_or_insert(address);
         } else if section.flags & SHF_WRITE != 0 && !tbss {
             edata = end;
@@ -1217,6 +1289,28 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         if let Some(region) = &mut relro {
             region.1 = end;
         }
+    }
+    if !data_segment_seen {
+        // Nothing writable: GNU ld's DATA_SEGMENT_ALIGN moves the location
+        // counter all the same (`_edata`, `__bss_start`, `_end`).
+        dot = add(align_up(dot, page)?, dot & page.wrapping_sub(1))?;
+        edata = edata.max(dot);
+    }
+    // A segment of sections without contents gets BFD's file offset
+    // (`assign_file_positions_for_load_sections`): congruent to its address,
+    // in the first page of the file.
+    for (segment, _) in loads
+        .iter_mut()
+        .zip(&nobits_only)
+        .filter(|(_, only)| **only)
+    {
+        let align = page.max(segment.align).max(1);
+        segment.offset = segment
+            .offset
+            .saturating_add(align.wrapping_sub(1))
+            .checked_rem(align)
+            .unwrap_or(0)
+            .saturating_add(1);
     }
     // Where every thunk pool ended up, so that planning can put the next
     // round's thunks in the pool nearest their callers.
@@ -1835,7 +1929,7 @@ fn align_tls_start(sections: &mut [OutSection<'_>], alloc: &[usize], dropped: u6
 /// engine follows too: the sections are laid out from the next page
 /// boundary, then placed backwards from the first page boundary after
 /// that layout, and the following sections start at that boundary.
-fn relro_start<F: Fn(&OutSection<'_>) -> bool>(
+fn relro_start<F: Fn(usize) -> bool>(
     sections: &[OutSection<'_>],
     alloc: &[usize],
     dot: u64,
@@ -1844,7 +1938,7 @@ fn relro_start<F: Fn(&OutSection<'_>) -> bool>(
 ) -> Result<(u64, u64)> {
     let relro: Vec<&OutSection<'_>> = alloc
         .iter()
-        .map_while(|&i| sections.get(i).filter(|s| is_relro(s)))
+        .map_while(|&i| sections.get(i).filter(|_| is_relro(i)))
         .collect();
     let tbss = |s: &OutSection<'_>| s.flags & SHF_TLS != 0 && s.sh_type == SHT_NOBITS;
     // The sections' addresses and the location counter after them, laid
@@ -1894,6 +1988,58 @@ fn relro_start<F: Fn(&OutSection<'_>) -> bool>(
         return Ok((base, end));
     }
     Ok((desired, end))
+}
+
+/// Where the first writable segment begins when no RELRO sections lead it:
+/// GNU ld's DATA_SEGMENT_ALIGN, the next page boundary plus the page offset
+/// of `dot`, unless starting on the boundary itself (with a common page
+/// size below the maximum, at the common page offset that follows) saves a
+/// common page (`lang_size_segment`). The segment is the run of sections
+/// of `alloc` with the permissions of the first, laid out from that start
+/// up to DATA_SEGMENT_END (the end aligned to a word).
+fn data_segment_start<P: Fn(&OutSection<'_>) -> u32>(
+    sections: &[OutSection<'_>],
+    alloc: &[usize],
+    perm: &P,
+    dot: u64,
+    page: u64,
+    common: u64,
+    word: u64,
+) -> Result<u64> {
+    let mask = page.wrapping_sub(1);
+    let boundary = align_up(dot, page)?;
+    let base = add(boundary, dot & mask)?;
+    let mut flags = None;
+    let mut end = base;
+    for section in alloc.iter().filter_map(|&i| sections.get(i)) {
+        let p = perm(section);
+        if *flags.get_or_insert(p) != p {
+            break;
+        }
+        let address = align_up(end, section.align)?;
+        end = if section.flags & SHF_TLS != 0 && section.sh_type == SHT_NOBITS {
+            address
+        } else {
+            add(address, section.size)?
+        };
+    }
+    let end = align_up(end, word)?;
+    let common_mask = common.max(1).wrapping_sub(1);
+    let first = base.wrapping_neg() & common_mask;
+    let last = end & common_mask;
+    if first != 0
+        && last != 0
+        && base & !common_mask != end & !common_mask
+        && first.saturating_add(last) <= common
+    {
+        let offset = if common < page {
+            dot.wrapping_add(common_mask) & page.wrapping_sub(common)
+        } else {
+            0
+        };
+        return add(boundary, offset);
+    }
+    Ok(base)
 }
 
 /// The GOT base of an output without a GOT, which `_GLOBAL_OFFSET_TABLE_`

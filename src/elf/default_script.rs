@@ -350,7 +350,9 @@ impl<'o> Writer<'o> {
             Region::Relro | Region::Data if self.options.magic != MagicMode::Omagic => {
                 // Only the first of the two starts the data segment.
                 if !self.text.contains("DATA_SEGMENT_ALIGN") {
-                    self.line(&format!(". = DATA_SEGMENT_ALIGN ({page}, {page});"));
+                    self.line(&format!(
+                        ". = DATA_SEGMENT_ALIGN ({page}, CONSTANT (COMMONPAGESIZE));"
+                    ));
                 }
             }
             _ => {}

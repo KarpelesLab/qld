@@ -2070,6 +2070,58 @@ fn built_in_layout_like_gnu_ld() {
         built_in_layout_agrees(&dir, "bare", options);
     }
 
+    // Without RELRO (`-z norelro`, or no RELRO section): the data segment
+    // starts on the page boundary itself when that saves a page (GNU ld's
+    // `lang_size_segment`), else it keeps the page offset.
+    let no_relro: [&[&str]; 5] = [
+        &[],
+        &["-z", "norelro"],
+        &["-z", "noseparate-code"],
+        &["-z", "norelro", "-z", "noseparate-code"],
+        &["-z", "norelro", "-z", "max-page-size=0x10000"],
+    ];
+    for (name, rodata, data, bss) in [
+        ("page-saved", 0x700, 0xc00, 0x10),
+        ("page-kept", 0x700, 0x1800, 0x10),
+        ("page-shared", 0x10, 0x8, 0x800),
+    ] {
+        let source = format!(
+            "{head}.section .rodata\n.zero {rodata}\n.data\n.zero {data}\n.quad _edata, _end\n\
+             .bss\n.zero {bss}\n.section .note.GNU-stack,\"\",@progbits\n"
+        );
+        assemble(&dir, name, &source);
+        for options in no_relro {
+            built_in_layout_agrees(&dir, name, options);
+        }
+    }
+
+    // Nothing writable has contents: `_edata` is where `.bss` starts, and
+    // a segment of `.bss` alone has BFD's file offset.
+    assemble(
+        &dir,
+        "bss-only",
+        &format!("{head}.section .rodata\n.zero 0x10\n{tail}"),
+    );
+    for options in no_relro {
+        built_in_layout_agrees(&dir, "bss-only", options);
+    }
+
+    // A thread-local orphan leads the RELRO region, which starts with it;
+    // without RELRO the segment starts at its alignment.
+    for (name, section) in [
+        ("tls-orphan", ".mytdata,\"awT\",@progbits"),
+        ("tbss-orphan", ".mytbss,\"awT\",@nobits"),
+    ] {
+        let source = format!(
+            "{head}.section .rodata\n.zero 0x123\n.section .data.rel.ro,\"aw\"\n.zero 0x700\n\
+             .section {section}\n.balign 64\n.zero 0x40\n.data\n.byte 1\n{tail}"
+        );
+        assemble(&dir, name, &source);
+        for options in [&[][..], &["-z", "norelro"]] {
+            built_in_layout_agrees(&dir, name, options);
+        }
+    }
+
     // Thread-local sections: `.tbss` takes no room but its alignment
     // moves what follows; an empty one counts with its alignment when it
     // is not the first.

@@ -439,12 +439,12 @@ estimated; and without `PHDRS`, code gets segments of its own only where
     data without `-z separate-code`.
   - There are no `ONLY_IF_RO`/`ONLY_IF_RW` pairs, no `SEARCH_DIR`, and
     `ENTRY(_start)` only for executables.
-  - Known gaps of the round trip, where the script's result is GNU ld's
-    and the built-in layout differs: `_edata` when nothing writable has
-    contents; without RELRO, the data segment starts on a page boundary
-    under the script when that saves a page (`ROADMAP.md`); orphan
-    sections in the RELRO region are not counted when its start is
-    computed.
+  - A known gap of the round trip, where the built-in layout and the
+    script agree and GNU ld differs: with no writable section at all,
+    GNU ld's x86-64 script moves `_edata`, `__bss_start` and `_end` to
+    the page boundary (the address of the empty `.ldata` counts when it
+    sizes the data segment); qld keeps the page offset of
+    `DATA_SEGMENT_ALIGN`.
   - For `-r` the script is GNU ld's section order for the x86 family and
     32-bit Arm (the output section statements of GNU ld's `.xr` script
     of the emulation, in its order); other architectures print a comment
