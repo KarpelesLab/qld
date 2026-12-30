@@ -170,12 +170,9 @@ mod pool {
     const CHUNK: usize = 2 << 20;
     /// Shards of small blocks.
     const SHARDS: usize = 64;
-    /// Free large blocks kept committed; beyond, freed blocks are
-    /// decommitted.
-    #[cfg(target_pointer_width = "64")]
-    const RETAIN: usize = 512 << 20;
-    #[cfg(not(target_pointer_width = "64"))]
-    const RETAIN: usize = 64 << 20;
+    /// Free ranges of the arena the allocator keeps track of; a range
+    /// freed when they are all taken is not reused.
+    const FREE_RANGES: usize = 4096;
     /// How far ahead of use the arena commits.
     #[cfg(target_pointer_width = "64")]
     const COMMIT_STEP: usize = 64 << 20;
@@ -308,15 +305,32 @@ mod pool {
 
     // ---- The arena -------------------------------------------------------
 
-    /// The reservation blocks are carved from.
+    /// A free range of the arena: committed memory with stale contents.
+    #[derive(Clone, Copy)]
+    struct Range {
+        start: *mut u8,
+        len: usize,
+    }
+
+    const NO_RANGE: Range = Range {
+        start: ptr::null_mut(),
+        len: 0,
+    };
+
+    /// The reservations blocks are carved from, and the large blocks freed.
     struct Arena {
+        /// The current reservation.
         base: *mut u8,
-        /// Bytes carved so far.
+        /// Bytes carved from it so far.
         used: usize,
-        /// Bytes committed so far.
+        /// Bytes of it committed so far.
         committed: usize,
         /// Bytes reserved.
         len: usize,
+        /// Free ranges, by address; two are never adjacent in one
+        /// reservation. The first `count` are set.
+        free: [Range; FREE_RANGES],
+        count: usize,
     }
 
     static ARENA: Locked<Arena> = Locked::new(Arena {
@@ -324,6 +338,8 @@ mod pool {
         used: 0,
         committed: 0,
         len: 0,
+        free: [NO_RANGE; FREE_RANGES],
+        count: 0,
     });
 
     /// The address ranges of every reservation made, `[start, end)`; the
@@ -332,13 +348,22 @@ mod pool {
         [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; MAX_RESERVATIONS];
     static RESERVED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-    /// Whether `ptr` lies in a reservation of this allocator.
-    pub(super) fn owns(ptr: *mut u8) -> bool {
-        let addr = ptr.addr();
+    /// The reservation `addr` lies in.
+    fn reservation(addr: usize) -> Option<usize> {
         let count = RESERVED_COUNT.load(Ordering::Acquire).min(MAX_RESERVATIONS);
-        RESERVED.iter().take(count).any(|(start, end)| {
+        RESERVED.iter().take(count).position(|(start, end)| {
             (start.load(Ordering::Relaxed)..end.load(Ordering::Relaxed)).contains(&addr)
         })
+    }
+
+    /// Whether `ptr` lies in a reservation of this allocator.
+    pub(super) fn owns(ptr: *mut u8) -> bool {
+        reservation(ptr.addr()).is_some()
+    }
+
+    /// Whether `[a, b)`, `b > a`, lies in one reservation.
+    fn one_reservation(a: usize, b: usize) -> bool {
+        reservation(a).is_some() && reservation(a) == reservation(b.wrapping_sub(1))
     }
 
     fn round_up(value: usize, to: usize) -> Option<usize> {
@@ -352,17 +377,121 @@ mod pool {
     }
 
     impl Arena {
-        /// Carves `len` bytes aligned to `align` (a power of two), committed
-        /// and never handed out before, so reading as zero.
-        fn carve(&mut self, len: usize, align: usize) -> Option<*mut u8> {
-            if let Some(ptr) = self.carve_here(len, align) {
-                return Some(ptr);
+        /// `len` bytes aligned to `align` (a power of two), and whether
+        /// they may hold stale data: a free range if one fits, else fresh
+        /// memory, which reads as zero.
+        fn take(&mut self, len: usize, align: usize) -> Option<(*mut u8, bool)> {
+            if let Some(block) = self.take_free(len, align) {
+                return Some((block, true));
+            }
+            if let Some(block) = self.carve(len, align) {
+                return Some((block, false));
             }
             self.reserve(len.checked_add(align)?)?;
-            self.carve_here(len, align)
+            Some((self.carve(len, align)?, false))
         }
 
-        fn carve_here(&mut self, len: usize, align: usize) -> Option<*mut u8> {
+        /// The best-fitting free range for `len` bytes aligned to `align`.
+        fn take_free(&mut self, len: usize, align: usize) -> Option<*mut u8> {
+            let full = self.count >= FREE_RANGES;
+            let mut best: Option<(usize, usize, usize)> = None;
+            for (index, range) in self.free.iter().take(self.count).enumerate() {
+                let pad = pad_to(range.start.addr(), align);
+                let Some(need) = pad.checked_add(len) else {
+                    continue;
+                };
+                // Padding before and a remainder after would take a new
+                // entry.
+                if need > range.len || (full && pad != 0 && need != range.len) {
+                    continue;
+                }
+                let waste = range.len - need;
+                if best.is_none_or(|(_, _, least)| waste < least) {
+                    best = Some((index, pad, waste));
+                    if waste == 0 {
+                        break;
+                    }
+                }
+            }
+            let (index, pad, rest) = best?;
+            let range = *self.free.get(index)?;
+            // SAFETY: `pad + len <= range.len`, within the range.
+            let block = unsafe { range.start.add(pad) };
+            // SAFETY: as above.
+            let after = unsafe { block.add(len) };
+            match (pad, rest) {
+                (0, 0) => self.remove(index),
+                (0, _) => self.set(index, after, rest),
+                (_, 0) => self.set(index, range.start, pad),
+                (_, _) => {
+                    self.set(index, range.start, pad);
+                    self.insert(index + 1, after, rest);
+                }
+            }
+            Some(block)
+        }
+
+        fn set(&mut self, index: usize, start: *mut u8, len: usize) {
+            if let Some(range) = self.free.get_mut(index) {
+                *range = Range { start, len };
+            }
+        }
+
+        fn remove(&mut self, index: usize) {
+            if index < self.count {
+                self.free.copy_within(index + 1..self.count, index);
+                self.count -= 1;
+            }
+        }
+
+        /// Inserts a range at `index`; drops it if the table is full (the
+        /// memory is then not reused).
+        fn insert(&mut self, index: usize, start: *mut u8, len: usize) {
+            if self.count >= FREE_RANGES || index > self.count {
+                return;
+            }
+            self.free.copy_within(index..self.count, index + 1);
+            self.count += 1;
+            self.set(index, start, len);
+        }
+
+        /// Returns `[start, start + len)` to the free ranges, merged with
+        /// its neighbours in the same reservation.
+        fn give(&mut self, start: *mut u8, len: usize) {
+            let addr = start.addr();
+            let Some(end) = addr.checked_add(len) else {
+                return;
+            };
+            let free = self.free.get(..self.count).unwrap_or(&[]);
+            let index = free.partition_point(|range| range.start.addr() < addr);
+            let previous = index.checked_sub(1).and_then(|i| free.get(i).copied());
+            let next = free.get(index).copied();
+            let joins_previous = previous.is_some_and(|range| {
+                range.start.addr().checked_add(range.len) == Some(addr)
+                    && one_reservation(range.start.addr(), end)
+            });
+            let joins_next = next.is_some_and(|range| {
+                range.start.addr() == end && one_reservation(addr, end.saturating_add(range.len))
+            });
+            match (previous, next) {
+                (Some(previous), Some(next)) if joins_previous && joins_next => {
+                    let len = previous.len.saturating_add(len).saturating_add(next.len);
+                    self.set(index - 1, previous.start, len);
+                    self.remove(index);
+                }
+                (Some(previous), _) if joins_previous => {
+                    self.set(index - 1, previous.start, previous.len.saturating_add(len));
+                }
+                (_, Some(next)) if joins_next => {
+                    self.set(index, start, len.saturating_add(next.len));
+                }
+                _ => self.insert(index, start, len),
+            }
+        }
+
+        /// Carves `len` fresh bytes aligned to `align` from the current
+        /// reservation.
+        fn carve(&mut self, len: usize, align: usize) -> Option<*mut u8> {
             if self.base.is_null() {
                 return None;
             }
@@ -387,7 +516,7 @@ mod pool {
             let target = round_up(end, COMMIT_STEP)?.min(self.len);
             // SAFETY: `[committed, target)` lies within the reservation,
             // and nothing uses it yet. `committed` is a multiple of
-            // `COMMIT_STEP` or the reservation's end, so of the page size.
+            // `COMMIT_STEP`, so of the page size.
             unsafe {
                 mem::commit(
                     self.base.add(self.committed),
@@ -401,7 +530,7 @@ mod pool {
         }
 
         /// Makes a new reservation of at least `need` bytes the current one.
-        /// What is left of the old one stays unused.
+        /// What is committed and unused of the old one becomes a free range.
         fn reserve(&mut self, need: usize) -> Option<()> {
             let index = RESERVED_COUNT.load(Ordering::Relaxed);
             if index >= MAX_RESERVATIONS {
@@ -421,34 +550,54 @@ mod pool {
             start.store(base.addr(), Ordering::Relaxed);
             end.store(base.addr().wrapping_add(len), Ordering::Relaxed);
             RESERVED_COUNT.store(index + 1, Ordering::Release);
-            *self = Arena {
-                base,
-                used: 0,
-                committed: 0,
-                len,
-            };
+            if !self.base.is_null() && self.committed > self.used {
+                // SAFETY: `used <= committed <= len`: within the old one.
+                let rest = unsafe { self.base.add(self.used) };
+                self.give(rest, self.committed - self.used);
+            }
+            self.base = base;
+            self.used = 0;
+            self.committed = 0;
+            self.len = len;
             Some(())
         }
 
-        /// Grows the block at `ptr` of `old` bytes to `new` bytes, if it is
-        /// the last one carved and the reservation has room.
+        /// Grows the block at `ptr` from `old` to `new` bytes where it is:
+        /// into the free range right after it, or into fresh memory if it
+        /// is the last block carved.
         fn grow(&mut self, ptr: *mut u8, old: usize, new: usize) -> bool {
-            if self.base.is_null() {
-                return false;
-            }
-            let top = self.base.addr().wrapping_add(self.used);
-            // A block of an older reservation can end where this one
-            // starts; it must not grow into it.
-            if ptr.addr() < self.base.addr() || ptr.addr().checked_add(old) != Some(top) {
-                return false;
-            }
-            let Some(end) = self.used.checked_add(new - old) else {
+            let (Some(end), Some(more)) = (ptr.addr().checked_add(old), new.checked_sub(old))
+            else {
                 return false;
             };
-            if end > self.len || self.commit_to(end).is_none() {
+            let free = self.free.get(..self.count).unwrap_or(&[]);
+            let index = free.partition_point(|range| range.start.addr() < end);
+            if let Some(range) = free.get(index).copied()
+                && range.start.addr() == end
+                && range.len >= more
+                && one_reservation(ptr.addr(), end.saturating_add(more))
+            {
+                if range.len == more {
+                    self.remove(index);
+                } else {
+                    // SAFETY: `more < range.len`: within the range.
+                    self.set(index, unsafe { range.start.add(more) }, range.len - more);
+                }
+                return true;
+            }
+            if self.base.is_null()
+                || ptr.addr() < self.base.addr()
+                || end != self.base.addr().wrapping_add(self.used)
+            {
                 return false;
             }
-            self.used = end;
+            let Some(top) = self.used.checked_add(more) else {
+                return false;
+            };
+            if top > self.len || self.commit_to(top).is_none() {
+                return false;
+            }
+            self.used = top;
             true
         }
     }
@@ -457,10 +606,12 @@ mod pool {
 
     /// A shard of small blocks.
     struct Shard {
-        /// Where the next fresh block is carved.
+        /// Where the next block is carved.
         bump: *mut u8,
         /// Bytes left after `bump` in the current chunk.
         left: usize,
+        /// Whether the current chunk may hold stale data.
+        dirty: bool,
         /// Free blocks of each class, linked through their first word.
         free: [*mut u8; SMALL_CLASSES],
     }
@@ -473,6 +624,7 @@ mod pool {
         Padded(Locked::new(Shard {
             bump: ptr::null_mut(),
             left: 0,
+            dirty: false,
             free: [ptr::null_mut(); SMALL_CLASSES],
         }))
     }; SHARDS];
@@ -504,7 +656,7 @@ mod pool {
     }
 
     impl Shard {
-        /// A block of `class`, and whether it is fresh (reads as zero).
+        /// A block of `class`, and whether it may hold stale data.
         fn alloc(&mut self, class: usize) -> Option<(*mut u8, bool)> {
             let head = *self.free.get(class)?;
             if !head.is_null() {
@@ -512,14 +664,16 @@ mod pool {
                 // the next free block of the class.
                 let next = unsafe { head.cast::<*mut u8>().read() };
                 *self.free.get_mut(class)? = next;
-                return Some((head, false));
+                return Some((head, true));
             }
             let size = class_size(class)?;
             let align = class_align(class);
             let mut pad = pad_to(self.bump.addr(), align);
             if self.bump.is_null() || self.left < pad.checked_add(size)? {
-                self.bump = ARENA.with(|arena| arena.carve(CHUNK, SMALL_ALIGN_MAX))?;
+                let (chunk, dirty) = ARENA.with(|arena| arena.take(CHUNK, SMALL_ALIGN_MAX))?;
+                self.bump = chunk;
                 self.left = CHUNK;
+                self.dirty = dirty;
                 pad = 0;
             }
             // SAFETY: `pad + size` bytes are left in the chunk.
@@ -527,7 +681,7 @@ mod pool {
             // SAFETY: as above.
             self.bump = unsafe { block.add(size) };
             self.left -= pad + size;
-            Some((block, true))
+            Some((block, self.dirty))
         }
 
         fn free(&mut self, block: *mut u8, class: usize) {
@@ -541,109 +695,27 @@ mod pool {
         }
     }
 
-    // ---- Large blocks ----------------------------------------------------
-
-    /// Free large blocks of each class, linked through their first word;
-    /// the second word is 1 if the pages after the first are decommitted.
-    struct Large {
-        free: [*mut u8; CLASSES],
-    }
-
-    static LARGE: Locked<Large> = Locked::new(Large {
-        free: [ptr::null_mut(); CLASSES],
-    });
-
-    /// Bytes of free large blocks that are committed.
-    static RETAINED: AtomicUsize = AtomicUsize::new(0);
-
-    fn alloc_large(class: usize, align: usize, zero: bool, size: usize) -> Option<*mut u8> {
-        let len = class_size(class)?;
-        let page = mem::page_size();
-        let align = align.max(page);
-        let reused = LARGE.with(|large| {
-            let head = *large.free.get(class)?;
-            if head.is_null() || !head.addr().is_multiple_of(align) {
-                return None;
-            }
-            // SAFETY: a free large block: its first two words are ours.
-            let (next, decommitted) = unsafe {
-                (
-                    head.cast::<*mut u8>().read(),
-                    head.cast::<usize>().add(1).read() != 0,
-                )
-            };
-            *large.free.get_mut(class)? = next;
-            Some((head, decommitted))
-        });
-        if let Some((block, decommitted)) = reused {
-            let mut clear = size;
-            if decommitted {
-                // SAFETY: the block lies in a reservation of ours, and its
-                // pages after the first are decommitted, unused.
-                let committed = unsafe {
-                    mem::commit(block.add(page), len - page, Protection::READ_WRITE).is_ok()
-                };
-                if !committed {
-                    LARGE.with(|large| push_large(large, block, class, true));
-                    return None;
-                }
-                clear = size.min(page);
-            } else {
-                RETAINED.fetch_sub(len, Ordering::Relaxed);
-            }
-            if zero {
-                // SAFETY: the block is ours, `len >= size` bytes.
-                unsafe { block.write_bytes(0, clear) };
-            }
-            return Some(block);
-        }
-        ARENA.with(|arena| arena.carve(len, align))
-    }
-
-    fn push_large(large: &mut Large, block: *mut u8, class: usize, decommitted: bool) {
-        let Some(head) = large.free.get_mut(class) else {
-            return;
-        };
-        // SAFETY: a free large block, at least a page: its first two words
-        // are ours to use, and the first page is committed.
-        unsafe {
-            block.cast::<*mut u8>().write(*head);
-            block.cast::<usize>().add(1).write(usize::from(decommitted));
-        }
-        *head = block;
-    }
-
-    /// Frees a large block; `keep` false decommits its pages but the first.
-    pub(super) fn free_large(block: *mut u8, class: usize, keep: bool) {
-        let Some(len) = class_size(class) else {
-            return;
-        };
-        let page = mem::page_size();
-        let mut decommitted = false;
-        if !keep && len > page {
-            // SAFETY: the block lies in a reservation of ours, and nothing
-            // uses it any more.
-            decommitted = unsafe { mem::decommit(block.add(page), len - page).is_ok() };
-        }
-        if !decommitted {
-            RETAINED.fetch_add(len, Ordering::Relaxed);
-        }
-        LARGE.with(|large| push_large(large, block, class, decommitted));
-    }
-
     // ---- Entry points ----------------------------------------------------
+
+    /// The length of the large block for `layout`, whole pages.
+    fn large_len(layout: Layout) -> Option<usize> {
+        round_up(layout.size().max(1), mem::page_size())
+    }
 
     /// A block for `layout`, zero-filled if `zero`; `None` if the system
     /// refuses memory.
     pub(super) fn alloc(layout: Layout, zero: bool) -> Option<*mut u8> {
         let class = class_for(layout);
-        if class >= SMALL_CLASSES {
-            return alloc_large(class, layout.align(), zero, layout.size());
-        }
-        let (block, fresh) = with_shard(|shard| shard.alloc(class))?;
-        if zero && !fresh {
-            // SAFETY: the block is ours and holds the class size, at least
-            // `layout.size()` bytes.
+        let (block, dirty) = if class < SMALL_CLASSES {
+            with_shard(|shard| shard.alloc(class))?
+        } else {
+            let len = large_len(layout)?;
+            let align = layout.align().max(mem::page_size());
+            ARENA.with(|arena| arena.take(len, align))?
+        };
+        if zero && dirty {
+            // SAFETY: the block is ours and holds at least `layout.size()`
+            // bytes.
             unsafe { block.write_bytes(0, layout.size()) };
         }
         Some(block)
@@ -656,18 +728,16 @@ mod pool {
     /// `ptr` is a live block of this allocator, allocated with `layout`.
     pub(super) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
         let class = class_for(layout);
-        if class >= SMALL_CLASSES {
-            let len = class_size(class).unwrap_or(usize::MAX);
-            let keep = RETAINED.load(Ordering::Relaxed).saturating_add(len) <= RETAIN;
-            free_large(ptr, class, keep);
-        } else {
+        if class < SMALL_CLASSES {
             with_shard(|shard| shard.free(ptr, class));
+        } else if let Some(len) = large_len(layout) {
+            ARENA.with(|arena| arena.give(ptr, len));
         }
     }
 
     /// Whether the block at `ptr`, allocated with `old`, can serve `new`
-    /// (same alignment) where it is: its class holds it, or it is the last
-    /// block of the arena, which then grows.
+    /// (same alignment) where it is: its class holds it, or, for a large
+    /// block, it shrinks or the memory after it is free.
     ///
     /// # Safety
     ///
@@ -675,15 +745,22 @@ mod pool {
     pub(super) unsafe fn resize_in_place(ptr: *mut u8, old: Layout, new: Layout) -> bool {
         let old_class = class_for(old);
         let new_class = class_for(new);
-        if old_class == new_class {
-            return true;
+        if old_class < SMALL_CLASSES || new_class < SMALL_CLASSES {
+            return old_class == new_class;
         }
-        if old_class < SMALL_CLASSES || new_class < old_class {
-            return false;
-        }
-        let (Some(old_len), Some(new_len)) = (class_size(old_class), class_size(new_class)) else {
+        let (Some(old_len), Some(new_len)) = (large_len(old), large_len(new)) else {
             return false;
         };
+        if new_len == old_len {
+            return true;
+        }
+        if new_len < old_len {
+            // SAFETY: `new_len < old_len`: within the block, whose tail
+            // nobody uses any more.
+            let tail = unsafe { ptr.add(new_len) };
+            ARENA.with(|arena| arena.give(tail, old_len - new_len));
+            return true;
+        }
         ARENA.with(|arena| arena.grow(ptr, old_len, new_len))
     }
 }
@@ -855,19 +932,33 @@ mod tests {
     }
 
     #[test]
-    fn decommitted_large_blocks_come_back() {
-        let layout = Layout::from_size_align(3 << 20, 8).unwrap();
-        let class = pool::class_for(layout);
-        // SAFETY: a valid layout; the block is freed once, then reused.
+    fn large_blocks_are_reused_split_and_grown() {
+        let mb = |n: usize| Layout::from_size_align(n << 20, 8).unwrap();
+        // SAFETY: valid layouts; every block is freed once.
         unsafe {
-            let ptr = Allocator.alloc(layout);
-            fill(ptr, layout.size(), 9);
-            pool::free_large(ptr, class, false);
-            let again = Allocator.alloc_zeroed(layout);
-            let bytes = std::slice::from_raw_parts(again, layout.size());
+            // Two neighbours freed merge into one range, which a larger
+            // block then fits in, and a block grows into the free range
+            // after it without moving.
+            let a = Allocator.alloc(mb(3));
+            let b = Allocator.alloc(mb(3));
+            let c = Allocator.alloc(mb(1));
+            fill(c, 1 << 20, 7);
+            Allocator.dealloc(a, mb(3));
+            Allocator.dealloc(b, mb(3));
+            let d = Allocator.alloc_zeroed(mb(5));
+            let bytes = std::slice::from_raw_parts(d, 5 << 20);
             assert!(bytes.iter().all(|&b| b == 0));
-            fill(again, layout.size(), 1);
-            Allocator.dealloc(again, layout);
+            fill(d, 5 << 20, 2);
+            let e = Allocator.realloc(d, mb(5), 6 << 20);
+            check(e, 5 << 20, 2);
+            fill(e, 6 << 20, 3);
+            // Shrinking keeps the block where it is.
+            let f = Allocator.realloc(e, mb(6), 2 << 20);
+            assert_eq!(f, e);
+            check(f, 2 << 20, 3);
+            check(c, 1 << 20, 7);
+            Allocator.dealloc(f, mb(2));
+            Allocator.dealloc(c, mb(1));
         }
     }
 
