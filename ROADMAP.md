@@ -14,9 +14,7 @@ parts of M4, M5 and M9.
 
 ## M4: More ELF architectures
 
-- **ARM (32-bit):** `R_ARM_THM_TLS_DESCSEQ32`, `R_ARM_SBREL32` and the
-  `MOVW_BREL` family; `--emit-relocs` with `--be8`; nothing big-endian has
-  been run under qemu yet.
+- **ARM (32-bit):** nothing big-endian has been run under qemu yet.
 - **PowerPC64 LE:** inline PLT sequences (`-fno-plt`/`-mlongcall`:
   `PLTSEQ`/`PLTCALL`/`PLT16_*`; GNU ld is the only oracle), multi-TOC.
 - **PowerPC64 BE (ELFv1):** running the dynamic output under qemu and

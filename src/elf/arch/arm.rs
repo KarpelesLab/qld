@@ -35,6 +35,9 @@
 //!   bits of what is left ([`crate::arch::arm::group_residual`]): from the
 //!   PC, or from a static base register ([`is_static_base`]). Only the GNU
 //!   assembler writes them.
+//! - **RWPI** (`SBREL32`, `MOVW_BREL`): a symbol's offset from the start
+//!   of its segment, which the static base register of read-write
+//!   position-independent code points at ([`is_segment_base`]).
 //!
 //! Input mapping symbols (`$a`, `$t`, `$d`) are kept as they are, and the
 //! code qld writes itself — the PLT and the thunk pools — gets its own
@@ -113,6 +116,8 @@ pub const R_ARM_RELATIVE: u32 = 23;
 pub const R_ARM_GOTOFF32: u32 = 24;
 /// `GOT_ORG + A - P`.
 pub const R_ARM_BASE_PREL: u32 = 25;
+/// `(S + A | T) - B(S)`, 32 bits: a word relative to the static base.
+pub const R_ARM_SBREL32: u32 = 9;
 /// `GOT(S) + A - GOT_ORG`.
 pub const R_ARM_GOT_BREL: u32 = 26;
 /// A32 `bl` (deprecated).
@@ -216,6 +221,18 @@ pub const R_ARM_LDC_SB_G0: u32 = 81;
 pub const R_ARM_LDC_SB_G1: u32 = 82;
 /// A32 `ldc` from the static base, after two groups.
 pub const R_ARM_LDC_SB_G2: u32 = 83;
+/// A32 `movw` of `(S + A | T) - B(S)`, from the static base.
+pub const R_ARM_MOVW_BREL_NC: u32 = 84;
+/// A32 `movt` of `S + A - B(S)`.
+pub const R_ARM_MOVT_BREL: u32 = 85;
+/// A32 `movw` of `(S + A | T) - B(S)`, checked to fit 16 bits.
+pub const R_ARM_MOVW_BREL: u32 = 86;
+/// Thumb `movw` of `(S + A | T) - B(S)`.
+pub const R_ARM_THM_MOVW_BREL_NC: u32 = 87;
+/// Thumb `movt` of `S + A - B(S)`.
+pub const R_ARM_THM_MOVT_BREL: u32 = 88;
+/// Thumb `movw` of `(S + A | T) - B(S)`, checked to fit 16 bits.
+pub const R_ARM_THM_MOVW_BREL: u32 = 89;
 /// A TLS descriptor's GOT entry (GNU descriptors).
 pub const R_ARM_TLS_GOTDESC: u32 = 90;
 /// A32 call to a TLS descriptor's resolver.
@@ -303,7 +320,7 @@ pub fn reloc_name(r_type: u32) -> Option<&'static str> {
         6 => "R_ARM_ABS12",
         7 => "R_ARM_THM_ABS5",
         R_ARM_ABS8 => "R_ARM_ABS8",
-        9 => "R_ARM_SBREL32",
+        R_ARM_SBREL32 => "R_ARM_SBREL32",
         R_ARM_THM_CALL => "R_ARM_THM_CALL",
         R_ARM_THM_PC8 => "R_ARM_THM_PC8",
         12 => "R_ARM_BREL_ADJ",
@@ -369,6 +386,12 @@ pub fn reloc_name(r_type: u32) -> Option<&'static str> {
         R_ARM_LDC_SB_G0 => "R_ARM_LDC_SB_G0",
         R_ARM_LDC_SB_G1 => "R_ARM_LDC_SB_G1",
         R_ARM_LDC_SB_G2 => "R_ARM_LDC_SB_G2",
+        R_ARM_MOVW_BREL_NC => "R_ARM_MOVW_BREL_NC",
+        R_ARM_MOVT_BREL => "R_ARM_MOVT_BREL",
+        R_ARM_MOVW_BREL => "R_ARM_MOVW_BREL",
+        R_ARM_THM_MOVW_BREL_NC => "R_ARM_THM_MOVW_BREL_NC",
+        R_ARM_THM_MOVT_BREL => "R_ARM_THM_MOVT_BREL",
+        R_ARM_THM_MOVW_BREL => "R_ARM_THM_MOVW_BREL",
         R_ARM_TLS_GOTDESC => "R_ARM_TLS_GOTDESC",
         R_ARM_TLS_CALL => "R_ARM_TLS_CALL",
         R_ARM_TLS_DESCSEQ => "R_ARM_TLS_DESCSEQ",
@@ -427,7 +450,7 @@ pub fn patch_of(r_type: u32) -> Patch {
         R_ARM_ABS32 | R_ARM_REL32 | R_ARM_TARGET1 | R_ARM_TARGET2 | R_ARM_ABS32_NOI
         | R_ARM_REL32_NOI | R_ARM_GOTOFF32 | R_ARM_BASE_PREL | R_ARM_GOT_BREL | R_ARM_BASE_ABS
         | R_ARM_GOT_ABS | R_ARM_GOT_PREL | R_ARM_TLS_GD32 | R_ARM_TLS_LDM32 | R_ARM_TLS_LDO32
-        | R_ARM_TLS_IE32 | R_ARM_TLS_LE32 | R_ARM_TLS_GOTDESC => Patch::Data(4),
+        | R_ARM_TLS_IE32 | R_ARM_TLS_LE32 | R_ARM_TLS_GOTDESC | R_ARM_SBREL32 => Patch::Data(4),
         R_ARM_ABS16 => Patch::Data(2),
         R_ARM_ABS8 => Patch::Data(1),
         R_ARM_PREL31 => Patch::Insn(Field::Prel31),
@@ -436,10 +459,17 @@ pub fn patch_of(r_type: u32) -> Patch {
         R_ARM_THM_JUMP19 => Patch::Insn(Field::ThumbBranch19),
         R_ARM_THM_JUMP11 => Patch::Insn(Field::ThumbBranch11),
         R_ARM_THM_JUMP8 => Patch::Insn(Field::ThumbBranch8),
-        R_ARM_MOVW_ABS_NC | R_ARM_MOVW_PREL_NC => Patch::Insn(Field::Movw),
-        R_ARM_MOVT_ABS | R_ARM_MOVT_PREL => Patch::Insn(Field::Movt),
-        R_ARM_THM_MOVW_ABS_NC | R_ARM_THM_MOVW_PREL_NC => Patch::Insn(Field::ThumbMovw),
-        R_ARM_THM_MOVT_ABS | R_ARM_THM_MOVT_PREL => Patch::Insn(Field::ThumbMovt),
+        R_ARM_MOVW_ABS_NC | R_ARM_MOVW_PREL_NC | R_ARM_MOVW_BREL_NC | R_ARM_MOVW_BREL => {
+            Patch::Insn(Field::Movw)
+        }
+        R_ARM_MOVT_ABS | R_ARM_MOVT_PREL | R_ARM_MOVT_BREL => Patch::Insn(Field::Movt),
+        R_ARM_THM_MOVW_ABS_NC
+        | R_ARM_THM_MOVW_PREL_NC
+        | R_ARM_THM_MOVW_BREL_NC
+        | R_ARM_THM_MOVW_BREL => Patch::Insn(Field::ThumbMovw),
+        R_ARM_THM_MOVT_ABS | R_ARM_THM_MOVT_PREL | R_ARM_THM_MOVT_BREL => {
+            Patch::Insn(Field::ThumbMovt)
+        }
         R_ARM_THM_ALU_PREL_11_0 => Patch::Insn(Field::ThumbAdr),
         R_ARM_THM_PC12 | R_ARM_THM_GOT_BREL12 => Patch::Insn(Field::ThumbLdrLiteral),
         R_ARM_THM_PC8 => Patch::Insn(Field::ThumbPc8),
@@ -540,9 +570,7 @@ const fn ldr_got(kind: Kind, slot: GotKind) -> Class {
 /// # Errors
 ///
 /// [`ClassifyError::Unsupported`] for types qld does not link: the
-/// dynamic ones, the RWPI static-base forms
-/// (`R_ARM_SBREL32` and the `_SB_`/`_BREL` families, which GNU ld reports
-/// as "dangerous relocation" too), and the obsolete ones.
+/// dynamic ones and the obsolete ones.
 pub fn classify(r_type: u32, context: ClassifyContext) -> Result<Class, ClassifyError> {
     use Kind as K;
     use Width as W;
@@ -590,6 +618,13 @@ pub fn classify(r_type: u32, context: ClassifyContext) -> Result<Class, Classify
             K::PageOff,
             group_field(r_type).ok_or(ClassifyError::Unsupported)?,
         ),
+        // The RWPI forms: `S + A - B(S)`, from the start of the segment
+        // that defines the symbol ([`is_segment_base`]).
+        R_ARM_SBREL32 => class(K::PageOff, W::Any32),
+        R_ARM_MOVW_BREL_NC | R_ARM_MOVW_BREL => field(K::PageOff, Field::Movw),
+        R_ARM_MOVT_BREL => field(K::PageOff, Field::Movt),
+        R_ARM_THM_MOVW_BREL_NC | R_ARM_THM_MOVW_BREL => field(K::PageOff, Field::ThumbMovw),
+        R_ARM_THM_MOVT_BREL => field(K::PageOff, Field::ThumbMovt),
         R_ARM_BASE_PREL => class(K::GotBasePc, W::Any32),
         R_ARM_GOTOFF32 => class(K::GotRel, W::Any32),
         R_ARM_GOT_BREL => got(K::GotSlotRel, GotKind::Address),
@@ -616,9 +651,11 @@ pub fn classify(r_type: u32, context: ClassifyContext) -> Result<Class, Classify
         },
         // The instructions of the access, which need nothing of their
         // own; the writer rewrites them when the access is relaxed.
-        R_ARM_TLS_CALL | R_ARM_THM_TLS_CALL | R_ARM_TLS_DESCSEQ | R_ARM_THM_TLS_DESCSEQ16 => {
-            class(K::None, W::None)
-        }
+        R_ARM_TLS_CALL
+        | R_ARM_THM_TLS_CALL
+        | R_ARM_TLS_DESCSEQ
+        | R_ARM_THM_TLS_DESCSEQ16
+        | R_ARM_THM_TLS_DESCSEQ32 => class(K::None, W::None),
         // The 12-bit forms of the same, in an `ldr` offset.
         R_ARM_GOT_BREL12 => ldr_got(K::GotSlotRel, GotKind::Address),
         R_ARM_THM_GOT_BREL12 => {
@@ -663,6 +700,35 @@ pub fn is_static_base(r_type: u32) -> bool {
     (R_ARM_ALU_SB_G0_NC..=R_ARM_LDC_SB_G2).contains(&r_type)
 }
 
+/// Whether relocation `r_type` is one of the RWPI static-base forms
+/// (`R_ARM_SBREL32` and the `MOVW_BREL` family), `(S + A | T) - B(S)`.
+///
+/// lld takes for `B(S)` the address of the first section of the segment
+/// that holds the symbol, which is what the ABI's "addressing origin of
+/// the output segment" means and what the static base register of RWPI
+/// code points at; qld does the same. GNU ld refuses `R_ARM_SBREL32` and
+/// links the `MOVW_BREL` family with a `B(S)` of 0.
+#[must_use]
+pub fn is_segment_base(r_type: u32) -> bool {
+    matches!(
+        r_type,
+        R_ARM_SBREL32
+            | R_ARM_MOVW_BREL_NC
+            | R_ARM_MOVT_BREL
+            | R_ARM_MOVW_BREL
+            | R_ARM_THM_MOVW_BREL_NC
+            | R_ARM_THM_MOVT_BREL
+            | R_ARM_THM_MOVW_BREL
+    )
+}
+
+/// Whether relocation `r_type` is a `movw` whose value must fit its 16
+/// bits (`R_ARM_MOVW_BREL`, `R_ARM_THM_MOVW_BREL`).
+#[must_use]
+pub fn is_checked_movw(r_type: u32) -> bool {
+    matches!(r_type, R_ARM_MOVW_BREL | R_ARM_THM_MOVW_BREL)
+}
+
 /// Whether relocation `r_type` belongs to a GNU TLS descriptor access
 /// (`-mtls-dialect=gnu2`), which the writer links by type.
 #[must_use]
@@ -674,7 +740,32 @@ pub fn is_tls_descriptor(r_type: u32) -> bool {
             | R_ARM_THM_TLS_CALL
             | R_ARM_TLS_DESCSEQ
             | R_ARM_THM_TLS_DESCSEQ16
+            | R_ARM_THM_TLS_DESCSEQ32
     )
+}
+
+/// 32-bit Thumb instruction `word` (first halfword in the high half) of
+/// an inline TLS descriptor sequence (`R_ARM_THM_TLS_DESCSEQ32`), relaxed
+/// as the 16-bit forms are ([`insn::relax_thumb_tls_descseq`]). The one
+/// instruction of the sequence with a 32-bit form is the load of the
+/// resolver, `ldr.w rX, [rY, #4]`, needed when a register is above `r7`:
+/// it becomes `ldr.w rX, [rY]` for initial-exec, which loads the offset
+/// from the GOT entry the word now locates, and `nop.w` for local-exec.
+/// `None` for any other instruction.
+///
+/// Neither GNU ld nor lld links this relocation; this is the ABI's
+/// sequence (AAELF32, "TLS descriptor relaxation") with the 32-bit
+/// encoding of the same `ldr`.
+#[must_use]
+pub fn relax_thumb32_tls_descseq(word: u32, relax: insn::TlsRelax) -> Option<u32> {
+    // `ldr.w rX, [rY, #imm12]` (T3) with an offset of 4.
+    if word & 0xfff0_0fff != 0xf8d0_0004 {
+        return None;
+    }
+    Some(match relax {
+        insn::TlsRelax::LocalExec => insn::THUMB_NOP_W,
+        insn::TlsRelax::InitialExec => word & !0xfff,
+    })
 }
 
 /// Whether relocation `r_type` is the call of a TLS descriptor access
@@ -979,11 +1070,30 @@ mod tests {
             R_ARM_THM_TLS_CALL,
             R_ARM_TLS_DESCSEQ,
             R_ARM_THM_TLS_DESCSEQ16,
+            R_ARM_THM_TLS_DESCSEQ32,
         ] {
             assert_eq!(c(r_type).kind, Kind::None);
             assert!(is_tls_descriptor(r_type));
         }
-        assert!(classify(R_ARM_THM_TLS_DESCSEQ32, context()).is_err());
+        // ldr.w r8, [r9, #4]
+        let ldr = 0xf8d9_8004;
+        assert_eq!(
+            relax_thumb32_tls_descseq(ldr, insn::TlsRelax::InitialExec),
+            Some(0xf8d9_8000)
+        );
+        assert_eq!(
+            relax_thumb32_tls_descseq(ldr, insn::TlsRelax::LocalExec),
+            Some(insn::THUMB_NOP_W)
+        );
+        // ldr.w r8, [r9, #8], and an `add.w`.
+        assert_eq!(
+            relax_thumb32_tls_descseq(0xf8d9_8008, insn::TlsRelax::LocalExec),
+            None
+        );
+        assert_eq!(
+            relax_thumb32_tls_descseq(0xeb00_000f, insn::TlsRelax::LocalExec),
+            None
+        );
         assert!(classify(R_ARM_RELATIVE, context()).is_err());
         assert_eq!(reloc_name(R_ARM_THM_JUMP24), Some("R_ARM_THM_JUMP24"));
     }
@@ -1062,11 +1172,26 @@ mod tests {
             c(R_ARM_LDC_PC_G1).width,
             Width::Arm(Field::LdcGroup { group: 1 })
         );
-        // The other RWPI forms are not linked: GNU ld reports "dangerous
-        // relocation" for `SBREL32`.
-        for r_type in [9, 39, 35, 36, 37, 84] {
+        // The obsolete static-base forms are not linked.
+        for r_type in [39, 35, 36, 37] {
             assert!(classify(r_type, context()).is_err(), "{r_type}");
         }
+        // The RWPI forms are, from the segment's base.
+        for (r_type, width) in [
+            (R_ARM_SBREL32, Width::Any32),
+            (R_ARM_MOVW_BREL_NC, Width::Arm(Field::Movw)),
+            (R_ARM_MOVT_BREL, Width::Arm(Field::Movt)),
+            (R_ARM_MOVW_BREL, Width::Arm(Field::Movw)),
+            (R_ARM_THM_MOVW_BREL_NC, Width::Arm(Field::ThumbMovw)),
+            (R_ARM_THM_MOVT_BREL, Width::Arm(Field::ThumbMovt)),
+            (R_ARM_THM_MOVW_BREL, Width::Arm(Field::ThumbMovw)),
+        ] {
+            assert!(is_segment_base(r_type) && !is_static_base(r_type));
+            assert_eq!(c(r_type).kind, Kind::PageOff, "{r_type}");
+            assert_eq!(c(r_type).width, width, "{r_type}");
+            assert!(reloc_name(r_type).is_some_and(|name| name.contains("BREL")));
+        }
+        assert!(is_checked_movw(R_ARM_THM_MOVW_BREL) && !is_checked_movw(R_ARM_MOVW_BREL_NC));
     }
 
     #[test]

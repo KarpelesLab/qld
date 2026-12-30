@@ -839,8 +839,10 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
     constant.
   - A relaxed Thumb `bl sym(tlscall)` becomes `nop.w`; GNU ld writes two
     16-bit `nop`s when the build attributes say the target has no Thumb-2.
-  - `R_ARM_THM_TLS_DESCSEQ32` is not linked (GNU ld does not link it
-    either).
+  - `R_ARM_THM_TLS_DESCSEQ32`, which neither GNU ld nor lld links, is
+    linked on the 32-bit `ldr.w rX, [rY, #4]` of a Thumb sequence: it
+    becomes `nop.w` for local-exec and `ldr.w rX, [rY]` for
+    initial-exec, as the 16-bit `ldr` does.
 - `--target1-rel`, `--target2=`, `--fix-cortex-a8`, `--long-plt` and
   `--pic-veneer` are not supported.
 - Group relocations (the `ALU`, `LDR`, `LDRS` and `LDC` forms, groups 0 to
@@ -849,9 +851,17 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   static-base group relocations (`R_ARM_ALU_SB_G0_NC` … `R_ARM_LDC_SB_G2`)
   take the address of the symbol's output section as the base, as GNU ld
   does (0 for an absolute or undefined weak symbol), and are an error
-  against a shared object's symbol. RWPI `SBREL32` and the `MOVW_BREL`
-  family are refused; GNU ld refuses `SBREL32` too ("dangerous relocation:
-  unsupported relocation").
+  against a shared object's symbol.
+- The RWPI relocations, `R_ARM_SBREL32` and the `MOVW_BREL` family
+  (`MOVW_BREL_NC`, `MOVT_BREL`, `MOVW_BREL` and the Thumb forms), take
+  the address of the first section of the segment that holds the symbol
+  as the base, as lld does; they are an error against a symbol outside
+  any section (absolute, undefined or in a shared object), as in lld. GNU
+  ld refuses `SBREL32` ("dangerous relocation: unsupported relocation")
+  and links the `MOVW_BREL` family with a base of 0, as if it were
+  `MOVW_ABS`. lld does not link the checked `MOVW_BREL` and
+  `THM_MOVW_BREL`; qld reports a value that does not fit in 16 bits, as
+  GNU ld does.
 
 ## AmigaOS Hunk and m68k
 

@@ -454,6 +454,28 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             // Arm has no local-dynamic relaxation: `__tls_get_addr` returns
             // the start of the module's block, whatever the output is.
             Kind::DtpOff => sa.wrapping_sub(tls.start),
+            // The RWPI forms: the symbol's offset from the start of its
+            // segment.
+            Kind::PageOff if super::is_segment_base(rel.r_type) => {
+                let Some(base) = self.segment_base(&target, s) else {
+                    let name = write::symbol_name(refs, section.file, rel.symbol);
+                    self.report(
+                        rel,
+                        format!(
+                            "relocation {} needs a symbol defined in a section; \
+                             references '{name}'",
+                            context.arch.reloc_label(rel.r_type)
+                        ),
+                    );
+                    return;
+                };
+                let value = sa.wrapping_sub(base);
+                if super::is_checked_movw(rel.r_type) && value >= 0x1_0000 {
+                    self.report_apply(rel, ApplyError::Overflow);
+                    return;
+                }
+                value
+            }
             // The static-base group relocations: the symbol's offset in
             // its output section.
             Kind::PageOff if super::is_static_base(rel.r_type) => {
@@ -626,6 +648,46 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
         }
     }
 
+    /// `B(S)` of an RWPI relocation against `target`, whose address is
+    /// `s`: the address of the first section of the `PT_LOAD` segment
+    /// that holds the symbol's output section, as in lld. `None` when the
+    /// symbol is not in an allocated section (absolute, undefined or
+    /// defined by a shared object), which lld refuses too.
+    fn segment_base(&self, target: &Target, s: u64) -> Option<u64> {
+        let layout = self.addresses().layout;
+        let section = match target.def {
+            Def::Absolute(_) | Def::Undefined { .. } | Def::Shared(_) => return None,
+            Def::Linker(id)
+                if self
+                    .addresses()
+                    .refs
+                    .symbols
+                    .flags(id)
+                    .contains(crate::elf::defined::ABSOLUTE) =>
+            {
+                return None;
+            }
+            _ => self.static_base(target, s)?,
+        };
+        let Some(segment) = layout.segments.iter().find(|seg| {
+            seg.p_type == crate::elf::read::consts::PT_LOAD
+                && seg.vaddr <= section
+                && section.wrapping_sub(seg.vaddr) < seg.memsz.max(1)
+        }) else {
+            return Some(section);
+        };
+        layout
+            .sections
+            .iter()
+            .filter(|out| out.flags & SHF_ALLOC != 0)
+            .filter(|out| {
+                out.addr >= segment.vaddr && out.addr.wrapping_sub(segment.vaddr) < segment.memsz
+            })
+            .map(|out| out.addr)
+            .min()
+            .or(Some(section))
+    }
+
     /// Links one relocation of a GNU TLS descriptor access
     /// (`-mtls-dialect=gnu2`):
     ///
@@ -776,6 +838,17 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
                     .map(|insn| insn::relax_thumb_tls_descseq(insn, relax))
                 {
                     Some(Some(insn)) => written(order.write16(out, at, insn)),
+                    Some(None) => self.report_apply(rel, ApplyError::BadInstruction),
+                    None => self.report_apply(rel, ApplyError::OutOfBounds),
+                }
+            }
+            super::R_ARM_THM_TLS_DESCSEQ32 => {
+                let Some(relax) = relax else { return };
+                match order
+                    .read_thumb32(out, at)
+                    .map(|insn| super::relax_thumb32_tls_descseq(insn, relax))
+                {
+                    Some(Some(insn)) => written(order.write_thumb32(out, at, insn)),
                     Some(None) => self.report_apply(rel, ApplyError::BadInstruction),
                     None => self.report_apply(rel, ApplyError::OutOfBounds),
                 }

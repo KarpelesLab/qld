@@ -2717,6 +2717,328 @@ fn gc_sections_matches_lld_in() {
     assert_same(tools, &dir, &lld, &ours);
 }
 
+/// The RWPI relocations: `R_ARM_SBREL32` and the `MOVW_BREL` family,
+/// which give a symbol's offset from the start of the segment that holds
+/// it (`r9` in RWPI code). `data_c` is in an output section of its own,
+/// after `.data` in the same segment, and far enough that `movt` has
+/// something to hold.
+const RWPI_S: &str = r#"
+	.syntax unified
+	.text
+	.arm
+	.globl _start
+	.type _start, %function
+_start:
+	.reloc ., R_ARM_MOVW_BREL_NC, data_b
+	movw r0, #0
+	.reloc ., R_ARM_MOVT_BREL, data_b
+	movt r0, #0
+	.reloc ., R_ARM_MOVW_BREL_NC, data_c
+	movw r1, #8
+	.reloc ., R_ARM_MOVT_BREL, data_c
+	movt r1, #0
+	.reloc ., R_ARM_MOVW_BREL_NC, tfunc
+	movw r2, #0
+	bx lr
+	.size _start, .-_start
+	.thumb
+	.globl tfunc
+	.thumb_func
+	.type tfunc, %function
+tfunc:
+	.reloc ., R_ARM_THM_MOVW_BREL_NC, data_c
+	movw r0, #4
+	.reloc ., R_ARM_THM_MOVT_BREL, data_c
+	movt r0, #0
+	.reloc ., R_ARM_THM_MOVW_BREL_NC, data_b
+	movw r1, #0
+	bx lr
+	.size tfunc, .-tfunc
+	.data
+	.word 0
+	.space 0x40
+	.globl data_b
+data_b:	.word 1
+	.reloc ., R_ARM_SBREL32, data_b
+	.word 8
+	.reloc ., R_ARM_SBREL32, tfunc
+	.word 0
+	.reloc ., R_ARM_SBREL32, data_c
+	.word 0
+	.section .data.c,"aw"
+	.space 0x12340
+	.globl data_c
+data_c:	.word 0
+"#;
+
+const RWPI_LD: &str = "SECTIONS {
+  . = 0x8000;
+  .text : { *(.text) }
+  . = 0x40000;
+  .data : { *(.data) }
+  .datac : { *(.data.c) }
+}
+";
+
+/// lld is the oracle: GNU ld refuses `R_ARM_SBREL32` and links the
+/// `MOVW_BREL` family with a base of 0 ([`docs/compatibility.md`]). The
+/// same script places everything at the same address in both, so the
+/// bytes compare. (Where read-only data goes, in the code's segment or a
+/// segment of its own, is up to each linker's layout, so nothing here
+/// refers to any.)
+fn rwpi_relocations_match_lld_in() {
+    let tools = require!();
+    let dir = scratch("rwpi");
+    compile(tools, &dir, "rwpi.s", RWPI_S, "rwpi.o", &[]);
+    fs::write(dir.join("rwpi.ld"), RWPI_LD).unwrap();
+    let (lld, ours) = link_both(tools, &dir, "rwpi", &["-T", "rwpi.ld", "rwpi.o"]);
+    for section in [".text", ".data"] {
+        let expected = section_bytes(tools, &dir, &lld, section);
+        assert!(!expected.is_empty(), "{section}");
+        assert_eq!(
+            section_bytes(tools, &dir, &ours, section),
+            expected,
+            "{section}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The checked forms, which lld does not link: the value must fit the
+/// 16 bits of the `movw`, or the link fails.
+#[test]
+fn checked_movw_brel_fits_or_fails() {
+    let tools = require!();
+    let dir = scratch("movw-brel");
+    let source = r#"
+	.syntax unified
+	.text
+	.arm
+	.globl _start
+_start:
+	.reloc ., R_ARM_MOVW_BREL, data_b
+	movw r0, #4
+	bx lr
+	.thumb
+	.globl tfunc
+	.thumb_func
+	.type tfunc, %function
+tfunc:
+	.reloc ., R_ARM_THM_MOVW_BREL, data_b
+	movw r0, #0
+	.ifdef FAR
+	.reloc ., R_ARM_THM_MOVW_BREL, data_c
+	movw r0, #0
+	.endif
+	bx lr
+	.data
+	.space 0x44
+	.globl data_b
+data_b:	.word 1
+	.space 0x12340
+	.globl data_c
+data_c:	.word 0
+"#;
+    compile(tools, &dir, "near.s", source, "near.o", &[]);
+    compile(
+        tools,
+        &dir,
+        "far.s",
+        source,
+        "far.o",
+        &["-Wa,--defsym,FAR=1"],
+    );
+    fs::write(dir.join("rwpi.ld"), RWPI_LD).unwrap();
+    let qld = Path::new(env!("CARGO_BIN_EXE_qld"));
+    run_ok(&dir, qld, &["-T", "rwpi.ld", "near.o", "-o", "near.qld"]);
+    let text = section_bytes(tools, &dir, "near.qld", ".text");
+    let word = |at: usize| u32::from_le_bytes(text[at..at + 4].try_into().unwrap());
+    let half = |at: usize| u32::from(u16::from_le_bytes(text[at..at + 2].try_into().unwrap()));
+    // A32 `movw`: imm4 in bits 16-19, imm12 in 0-11.
+    let arm = word(0);
+    assert_eq!((arm >> 4 & 0xf000) | (arm & 0xfff), 0x48, "{arm:#010x}");
+    // Thumb `movw`: imm4:i:imm3:imm8.
+    let (h1, h2) = (half(8), half(10));
+    let thumb = (h1 & 0xf) << 12 | (h1 >> 10 & 1) << 11 | (h2 >> 12 & 7) << 8 | (h2 & 0xff);
+    assert_eq!(thumb, 0x44, "{h1:#06x} {h2:#06x}");
+    let output = run(&dir, qld, &["-T", "rwpi.ld", "far.o", "-o", "far.qld"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the link succeeded");
+    assert_eq!(
+        stderr.matches("R_ARM_THM_MOVW_BREL").count(),
+        1,
+        "only `data_c` is out of reach:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Code and data that refer to each other, for `--emit-relocs`.
+const EMIT_RELOCS_S: &str = r#"
+	.syntax unified
+	.text
+	.arm
+	.globl _start
+	.type _start, %function
+_start:
+	movw r0, #:lower16:dat
+	movt r0, #:upper16:dat
+	bl tf
+	ldr r1, lit
+	bx lr
+lit:	.word dat+4
+	.size _start, .-_start
+	.thumb
+	.globl tf
+	.thumb_func
+	.type tf, %function
+tf:
+	movw r0, #:lower16:dat
+	movt r0, #:upper16:dat
+	bl _start
+	bx lr
+	.size tf, .-tf
+	.data
+	.globl dat
+dat:	.word tf
+	.word _start
+"#;
+
+/// The relocations of `file` as `llvm-readelf -r` lists them: offset,
+/// type and symbol, without the symbol index each linker numbers its own
+/// way.
+fn relocation_listing(tools: &Tools, dir: &Path, file: &str) -> Vec<String> {
+    run_ok(dir, &tools.readelf, &["-r", file])
+        .lines()
+        .filter(|line| line.contains("R_ARM_"))
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let mut kept = vec![fields[0]];
+            kept.extend_from_slice(&fields[2..]);
+            kept.join(" ")
+        })
+        .collect()
+}
+
+/// `--emit-relocs` keeps the input's relocations, against final
+/// addresses, beside code and data that are already relocated, whatever
+/// the byte order: under `--be8` the code is little-endian and the data
+/// and the relocation records big-endian, as lld writes them.
+fn emit_relocs_match_lld_in() {
+    let tools = require!();
+    let dir = scratch("emit-relocs");
+    compile(tools, &dir, "emit.s", EMIT_RELOCS_S, "emit.o", &[]);
+    fs::write(
+        dir.join("emit.ld"),
+        "SECTIONS {\n  . = 0x10000;\n  .text : { *(.text) }\n  . = 0x20000;\n  .data : { *(.data) }\n}\n",
+    )
+    .unwrap();
+    let (lld, ours) = link_both(
+        tools,
+        &dir,
+        "emit",
+        &["--emit-relocs", "-T", "emit.ld", "-e", "_start", "emit.o"],
+    );
+    let expected = relocation_listing(tools, &dir, &lld);
+    assert_eq!(expected.len(), 9, "{expected:#?}");
+    assert_eq!(relocation_listing(tools, &dir, &ours), expected);
+    for section in [".text", ".data"] {
+        let expected = section_bytes(tools, &dir, &lld, section);
+        assert!(!expected.is_empty(), "{section}");
+        assert_eq!(
+            section_bytes(tools, &dir, &ours, section),
+            expected,
+            "{section}"
+        );
+    }
+    let flags = |file: &str| {
+        run_ok(&dir, &tools.readelf, &["-h", file])
+            .lines()
+            .find(|line| line.contains("Flags:"))
+            .map(str::to_string)
+    };
+    assert_eq!(flags(&ours), flags(&lld));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An inline Thumb TLS descriptor sequence whose load of the resolver is
+/// a 32-bit `ldr.w` (its destination is above `r7`), which
+/// `R_ARM_THM_TLS_DESCSEQ32` marks. `VAR` is the variable.
+const THUMB32_DESCSEQ_S: &str = r#"
+	.syntax unified
+	.text
+	.thumb
+	.thumb_func
+	.globl _start
+	.type _start, %function
+_start:
+	ldr r0, lit
+seq:
+	.reloc ., R_ARM_THM_TLS_DESCSEQ16, VAR
+	add r0, pc
+	.reloc ., R_ARM_THM_TLS_DESCSEQ32, VAR
+	ldr.w r8, [r0, #4]
+	.reloc ., R_ARM_THM_TLS_DESCSEQ16, VAR
+	blx r8
+	bx lr
+	.p2align 2
+lit:	.word VAR(tlsdesc) + (. - seq + 1)
+	.size _start, .-_start
+"#;
+
+/// The variables: `lvar` in the executable, `gvar` in a shared object.
+const THUMB32_DESCSEQ_DEFS_S: &str = r#"
+	.section .tdata,"awT",%progbits
+	.globl VAR
+	.type VAR, %object
+	.word 0
+VAR:	.word 2
+	.size VAR, 4
+"#;
+
+/// Neither GNU ld nor lld links `R_ARM_THM_TLS_DESCSEQ32` (GNU ld reports
+/// it as an unsupported relocation, lld has no Arm TLS descriptors), so
+/// this checks the ABI's relaxations on qld's output: the `ldr.w` becomes
+/// `nop.w` for local-exec, as the 16-bit instructions become `nop`s, and
+/// loads from the GOT entry (`ldr.w r8, [r0]`, then `mov r0, r8`) for
+/// initial-exec; a shared object keeps the sequence.
+#[test]
+fn thumb32_tls_descriptor_sequences_relax() {
+    let tools = require!();
+    let dir = scratch("thumb32-descseq");
+    let source = |var: &str| THUMB32_DESCSEQ_S.replace("VAR", var);
+    let defs = |var: &str| THUMB32_DESCSEQ_DEFS_S.replace("VAR", var);
+    compile(
+        tools,
+        &dir,
+        "local.s",
+        &(source("lvar") + &defs("lvar")),
+        "local.o",
+        &[],
+    );
+    compile(tools, &dir, "global.s", &source("gvar"), "global.o", &[]);
+    compile(tools, &dir, "lib.s", &defs("gvar"), "lib.o", &[]);
+    let qld = Path::new(env!("CARGO_BIN_EXE_qld"));
+    run_ok(&dir, qld, &["-shared", "lib.o", "-o", "libt.so"]);
+    run_ok(&dir, qld, &["-e", "_start", "local.o", "-o", "local.exe"]);
+    run_ok(
+        &dir,
+        qld,
+        &["-e", "_start", "global.o", "libt.so", "-o", "global.exe"],
+    );
+    run_ok(&dir, qld, &["-shared", "local.o", "-o", "local.so"]);
+    // The halfwords of the sequence: `add`, the two of `ldr.w`, `blx`.
+    let sequence = |file: &str| -> Vec<u16> {
+        let text = section_bytes(tools, &dir, file, ".text");
+        (1..5)
+            .map(|i| u16::from_le_bytes([text[2 * i], text[2 * i + 1]]))
+            .collect()
+    };
+    assert_eq!(sequence("local.exe"), [0x46c0, 0xf3af, 0x8000, 0x46c0]);
+    assert_eq!(sequence("global.exe"), [0x4478, 0xf8d0, 0x8000, 0x4640]);
+    assert_eq!(sequence("local.so"), [0x4478, 0xf8d0, 0x8004, 0x47c0]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 byte_order_tests! {
     interworking_and_thunks_match_lld => interworking_and_thunks_match_lld_in,
     mapping_symbols_mark_linker_generated_code => mapping_symbols_mark_linker_generated_code_in,
@@ -2731,4 +3053,6 @@ byte_order_tests! {
     relocatable_output_links_the_same => relocatable_output_links_the_same_in,
     tls_descriptors_match_gnu_ld => tls_descriptors_match_gnu_ld_in,
     static_base_group_relocations_match_gnu_ld => static_base_group_relocations_match_gnu_ld_in,
+    rwpi_relocations_match_lld => rwpi_relocations_match_lld_in,
+    emit_relocs_match_lld => emit_relocs_match_lld_in,
 }
