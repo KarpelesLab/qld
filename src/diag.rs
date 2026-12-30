@@ -645,10 +645,10 @@ impl fmt::Debug for Target {
 /// use qld::diag::{DiagnosticSink, Stderr};
 ///
 /// let args = ["ld", "-o", "hello", "hello.o", "--fatal-warnings"];
-/// if let qld::ParseOutcome::Link(options) = qld::parse_gnu(&args)? {
+/// if let qld::ParseOutcome::Link(parsed) = qld::parse_gnu(&args)? {
 ///     let diagnostics = Stderr::new(qld::PROGRAM_NAME);
-///     diagnostics.configure(&options);
-///     let result = qld::link(&options, &diagnostics);
+///     diagnostics.configure(parsed.options());
+///     let result = qld::link(parsed.options(), &diagnostics);
 ///     diagnostics.flush(); // everything, sorted, before the error itself
 ///     result?;
 /// }

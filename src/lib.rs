@@ -45,13 +45,17 @@
 //! line a compiler driver would pass:
 //!
 //! ```no_run
-//! use qld::diag::{DiagnosticSink, Stderr};
+//! use qld::diag::{Diagnostic, DiagnosticSink, Stderr};
 //!
 //! let argv = ["ld", "-static", "-o", "hello", "crt1.o", "hello.o", "-lc"];
-//! if let qld::ParseOutcome::Link(options) = qld::parse_gnu(&argv)? {
+//! if let qld::ParseOutcome::Link(parsed) = qld::parse_gnu(&argv)? {
 //!     let diagnostics = Stderr::new(qld::PROGRAM_NAME);
-//!     diagnostics.configure(&options);
-//!     let result = qld::link(&options, &diagnostics);
+//!     diagnostics.configure(parsed.options());
+//!     // What parsing found to warn about (an unknown `-z` keyword, say).
+//!     for warning in parsed.warnings() {
+//!         diagnostics.emit(Diagnostic::warning(warning.as_str()));
+//!     }
+//!     let result = qld::link(parsed.options(), &diagnostics);
 //!     diagnostics.flush();
 //!     result?;
 //! }
@@ -161,7 +165,7 @@ pub mod target;
 
 pub use args::{
     CancelToken, InputAttrs, InputKind, InputSpec, LinkOptions, OutputBuffer, OutputKind,
-    ParseOutcome, TextOutput, parse_gnu, parse_gnu_with,
+    ParseOutcome, Parsed, TextOutput, parse_gnu, parse_gnu_with,
 };
 pub use diag::{Diagnostic, DiagnosticSink, Severity};
 pub use error::{Error, Result};
@@ -212,8 +216,8 @@ pub fn version_line() -> String {
 /// use qld::diag::Stderr;
 ///
 /// let args = ["ld", "-o", "hello", "crt1.o", "hello.o", "-lc"];
-/// if let qld::ParseOutcome::Link(options) = qld::parse_gnu(&args)? {
-///     qld::link(&options, &Stderr::new(qld::PROGRAM_NAME))?;
+/// if let qld::ParseOutcome::Link(parsed) = qld::parse_gnu(&args)? {
+///     qld::link(parsed.options(), &Stderr::new(qld::PROGRAM_NAME))?;
 /// }
 /// # Ok::<(), qld::Error>(())
 /// ```
@@ -304,10 +308,10 @@ pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<(
 ///     &b"SECTIONS { .data 0x1000 : { BYTE(1) BYTE(2) SHORT(0x0403) } }"[..],
 /// );
 /// let argv = ["ld", "-m", "elf_x86_64", "--oformat", "binary", "-T", "image.ld"];
-/// let ParseOutcome::Link(options) = qld::parse_gnu(&argv)? else {
+/// let ParseOutcome::Link(parsed) = qld::parse_gnu(&argv)? else {
 ///     unreachable!("a link command line");
 /// };
-/// let mut options = *options;
+/// let mut options = parsed.into_options();
 /// options.input_provider = Some(Arc::new(files));
 ///
 /// let image = qld::link_to_memory(&options, &Collect::new())?;

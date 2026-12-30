@@ -118,8 +118,8 @@ pub trait InputProvider: Send + Sync + fmt::Debug {
 ///     .with("main.o", main_o)
 ///     .with("/virtual/lib/libanswer.a", libanswer_a);
 /// let argv = ["ld", "-static", "-L/virtual/lib", "main.o", "-lanswer"];
-/// if let ParseOutcome::Link(options) = qld::parse_gnu(&argv)? {
-///     let mut options = *options;
+/// if let ParseOutcome::Link(parsed) = qld::parse_gnu(&argv)? {
+///     let mut options = parsed.into_options();
 ///     options.input_provider = Some(Arc::new(files));
 ///     let image = qld::link_to_memory(&options, &qld::diag::Collect::new())?;
 /// }
