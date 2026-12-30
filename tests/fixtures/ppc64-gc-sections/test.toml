@@ -6,8 +6,7 @@
 # functions, so qld follows a reference to a descriptor to the function it
 # is for and takes no liveness from `.opd` itself: the unreferenced
 # function and the data only it reads go, and its symbol with them. GNU ld
-# removes the dead descriptor too (`ppc64_elf_edit_opd`); qld leaves its
-# three words zero.
+# removes the dead descriptor too (`ppc64_elf_edit_opd`), and so does qld.
 description = "--gc-sections removes dead functions and data, for PowerPC64 BE (ELFv1)"
 compile = ["cc -O2 -ffunction-sections -fdata-sections -c main.c"]
 driver = "cc"

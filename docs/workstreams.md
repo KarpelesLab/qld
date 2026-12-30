@@ -698,16 +698,12 @@ still compared byte for byte.
   (`Arch::got_plt_slot_words`), the `.plt` part is the ABI's `.glink` and
   `.plt.sec` holds the call stubs; an IFUNC's PLT entry is filled by
   `R_PPC64_JMP_IREL`, so its address can be taken. `--gc-sections` follows
-  references to descriptors (`ppc64_elfv1::descriptor_edges`) and zeroes
-  dead ones, `.gnu.attributes` is merged (`arch/ppc64_attributes.rs`, both
-  byte orders), the save/restore routines are provided, and `.toc` is part
-  of `.got` as for LE. Still open: no ELFv1 GNU ld, GCC or qemu was at hand,
-  so the dynamic output was checked against the ABI and glibc's
-  `dl-machine.h` by structure (`tests/ppc64be.rs`), not run; the
-  `ppc64-hello-dynamic-c`, `ppc64-shared-lib-exe` and `ppc64-ifunc`
-  fixtures and `dynamic_output_matches_gnu_ld` run in CI's `ppc64be` job
-  and are the first thing to look at there. Dead `.opd` entries are zeroed,
-  not removed.
+  references to descriptors (`ppc64_elfv1::descriptor_edges`) and removes
+  dead ones from `.opd` (`ppc64_elfv1::opd_edits`), `.gnu.attributes` is
+  merged (`arch/ppc64_attributes.rs`, both byte orders), the save/restore
+  routines are provided, and `.toc` is part of `.got` as for LE. The
+  output is compared with GNU ld's (`tests/ppc64be.rs`) and run under qemu
+  (the `ppc64-*` fixtures) by CI's `ppc64be` job.
 
 - **W52/W59 (PowerPC64 LE):** inline PLT calls are in (`tests/ppc64.rs`,
   the `ppc64le-inline-plt` fixture). Still open: multi-TOC.

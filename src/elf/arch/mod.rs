@@ -1135,7 +1135,7 @@ impl Arch {
             // Thumb-2 `b.w`/`bl` reach ±16 MiB.
             Self::Arm | Self::ArmBe => 8 << 20,
             // `bl` reaches ±32 MiB.
-            Self::Ppc64 => 16 << 20,
+            Self::Ppc64 | Self::Ppc64Be => 16 << 20,
             // `b`/`bl` reach ±128 MiB.
             Self::LoongArch64 => 64 << 20,
             _ => 0,

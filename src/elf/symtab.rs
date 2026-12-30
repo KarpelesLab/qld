@@ -218,11 +218,10 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     }
     let discard = options.discard;
     let shared = options.kind == crate::args::OutputKind::Shared;
-    // PowerPC64 ELFv1 with `--gc-sections`: the descriptor of a function
-    // that was collected stays in `.opd`, zeroed, but its symbol goes with
-    // the function, as with GNU ld.
-    let descriptors = options.gc_sections
-        && super::arch::Arch::of_files(refs.files) == Some(super::arch::Arch::Ppc64Be);
+    // PowerPC64 ELFv1: the symbol of a function that is not in the output
+    // is in `.opd`, which is, but goes with the function and its descriptor,
+    // as with GNU ld.
+    let descriptors = super::arch::Arch::of_files(refs.files) == Some(super::arch::Arch::Ppc64Be);
     let dead_descriptor = |target: Option<super::refs::Target>| {
         descriptors
             && target

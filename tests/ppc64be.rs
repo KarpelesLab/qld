@@ -1366,8 +1366,8 @@ void _start(void) {
 /// `--gc-sections`: `.opd` holds the descriptors of all of an object's
 /// functions, so a function is kept by the references to its descriptor (a
 /// call, a pointer), not by `.opd`. The dead function goes with the data
-/// only it reads and with its symbol; its descriptor stays, zeroed and
-/// without dynamic relocations.
+/// only it reads, its symbol and its descriptor. With `--no-opd-optimize`
+/// the descriptor stays, zeroed and without dynamic relocations.
 #[test]
 fn gc_sections_follows_descriptors() {
     let tools = require!();
@@ -1377,11 +1377,17 @@ fn gc_sections_follows_descriptors() {
     let mut pie_flags = flags.to_vec();
     pie_flags.push("-fPIE");
     compile(tools, &dir, "pie.c", COLLECTED, &pie_flags);
-    for (out, object, extra) in [("exe", "exe.o", "-static"), ("pie", "pie.o", "-pie")] {
-        qld_ok(
-            &dir,
-            &["-m", "elf64ppc", "--gc-sections", extra, "-o", out, object],
-        );
+    for (out, object, extra, keep) in [
+        ("exe", "exe.o", "-static", false),
+        ("pie", "pie.o", "-pie", false),
+        ("exe-keep", "exe.o", "-static", true),
+        ("pie-keep", "pie.o", "-pie", true),
+    ] {
+        let mut args = vec!["-m", "elf64ppc", "--gc-sections", extra, "-o", out, object];
+        if keep {
+            args.push("--no-opd-optimize");
+        }
+        qld_ok(&dir, &args);
         let image = elf::Elf::read(&dir.join(out));
         for name in [
             "live_function_qld",
@@ -1396,7 +1402,8 @@ fn gc_sections_follows_descriptors() {
         }
         let opd = image.section(".opd");
         let text = image.section(".text");
-        assert_eq!(opd.size, 4 * 24, "{out}: .opd keeps its size");
+        let descriptors = if keep { 4 } else { 3 };
+        assert_eq!(opd.size, descriptors * 24, "{out}: the size of .opd");
         let relocs = image.relocs(".rela.dyn");
         let mut dead = 0;
         for descriptor in (opd.addr..opd.addr + opd.size).step_by(24) {
@@ -1429,7 +1436,11 @@ fn gc_sections_follows_descriptors() {
                 "{out}: a live descriptor points into .text"
             );
         }
-        assert_eq!(dead, 1, "{out}: one function was collected");
+        assert_eq!(
+            dead,
+            u64::from(keep),
+            "{out}: descriptors of collected functions"
+        );
         // The live functions' code is all that is left: the dead
         // function's two instructions and the padding are not.
         let live_code: Vec<u64> = ["live_function_qld", "pointed_function_qld", "_start"]
@@ -1483,6 +1494,183 @@ fn gc_sections_follows_descriptors() {
         stderr.contains("live symbol: live_function_qld"),
         "{stderr}"
     );
+}
+
+const COMDAT_FIRST: &str = r#"
+extern int other_qld(int);
+inline __attribute__((noinline)) int shared_inline_qld(int x) { return x + 7; }
+int first_qld(int x) { return shared_inline_qld(x); }
+int (*first_pointer_qld)(int) = shared_inline_qld;
+extern "C" void _start(void) {
+    first_qld(other_qld(1));
+    for (;;) {}
+}
+"#;
+
+/// The discarded copy's descriptor is not the last, so the ones after it
+/// move, and local functions (`static`) are referred to through them.
+const COMDAT_SECOND: &str = r#"
+static __attribute__((noinline)) int before_qld(int x) { return x * 3; }
+inline __attribute__((noinline)) int shared_inline_qld(int x) { return x + 7; }
+static __attribute__((noinline)) int after_qld(int x) { return x * 5; }
+int (*volatile pointers_qld[3])(int) = {before_qld, shared_inline_qld, after_qld};
+int other_qld(int x) {
+    return pointers_qld[x](x) + before_qld(x) + shared_inline_qld(x) + after_qld(x);
+}
+"#;
+
+/// The names of the functions `.opd` describes, in order: what each
+/// descriptor's entry point is, found through the symbols on descriptors.
+fn described(image: &elf::Elf) -> Vec<String> {
+    let opd = image.section(".opd");
+    assert_eq!(opd.size % 24, 0, ".opd holds whole descriptors");
+    (opd.addr..opd.addr + opd.size)
+        .step_by(24)
+        .map(|at| {
+            assert_ne!(image.word(at + 8), 0, "{at:#x}: TOC pointer");
+            image
+                .symbols
+                .iter()
+                .filter(|(name, s)| s.value == at && s.shndx != 0 && !name.starts_with("__"))
+                .map(|(name, _)| name.clone())
+                .next()
+                .unwrap_or_else(|| panic!("{at:#x}: no symbol on this descriptor"))
+        })
+        .collect()
+}
+
+/// The descriptor of a function discarded with its COMDAT group goes too,
+/// and the symbols, pointers and calls that use the ones after it follow.
+/// Everything that is left is what GNU ld leaves, in the same order.
+#[test]
+fn discarded_comdat_functions_lose_their_descriptors() {
+    let tools = require!();
+    let dir = scratch("opd-comdat");
+    let flags = ["-O1", "-fno-exceptions", "-fno-asynchronous-unwind-tables"];
+    compile(tools, &dir, "first.cc", COMDAT_FIRST, &flags);
+    compile(tools, &dir, "second.cc", COMDAT_SECOND, &flags);
+    let args = ["-m", "elf64ppc", "-static", "first.o", "second.o"];
+    let link = |out: &str, extra: &[&str]| {
+        let mut all = vec!["-o", out];
+        all.extend_from_slice(&args);
+        all.extend_from_slice(extra);
+        qld_ok(&dir, &all);
+        elf::Elf::read(&dir.join(out))
+    };
+    // The third pointer is to the function after the removed descriptor.
+    let check = |image: &elf::Elf, what: &str| {
+        let names = described(image);
+        let inline: Vec<&String> = names
+            .iter()
+            .filter(|n| n.contains("shared_inline"))
+            .collect();
+        assert_eq!(inline.len(), 1, "{what}: {names:?}");
+        assert_eq!(names.len(), 6, "{what}: {names:?}");
+        let table = image.symbols["pointers_qld"].value;
+        for (index, name) in ["before_qld", "shared_inline_qld", "after_qld"]
+            .iter()
+            .enumerate()
+        {
+            let descriptor = image.word(table + index as u64 * 8);
+            let symbol = image.symbol_at(descriptor).unwrap_or("nothing");
+            assert!(symbol.contains(name), "{what}: pointer {index}: {symbol}");
+        }
+        names
+    };
+    let ours = link("out", &[]);
+    let names = check(&ours, "qld");
+    // --emit-relocs: no relocation is left on the removed descriptor.
+    let relocs = link("relocs", &["--emit-relocs"]);
+    assert_eq!(check(&relocs, "--emit-relocs"), names);
+    assert_eq!(
+        relocs
+            .relocs(".rela.opd")
+            .iter()
+            .filter(|r| r.kind != 0)
+            .count(),
+        12
+    );
+    // --no-opd-optimize keeps it, zeroed.
+    let kept = link("kept", &["--no-opd-optimize"]);
+    assert_eq!(kept.section(".opd").size, 7 * 24);
+
+    let Some(reference) = &tools.reference else {
+        println!("SKIPPED: comparison with powerpc64-linux-gnu-ld");
+        return;
+    };
+    for extra in [None, Some("--gc-sections")] {
+        let mut all = vec!["-o", "out.gnu"];
+        all.extend_from_slice(&args);
+        all.extend(extra);
+        run_ok(&dir, reference, &all);
+        let theirs = elf::Elf::read(&dir.join("out.gnu"));
+        let ours = link("out.qld", extra.as_slice());
+        assert_eq!(described(&ours), described(&theirs), "{extra:?}");
+    }
+}
+
+/// Debug information that refers to a removed descriptor gets the value of
+/// a reference to a discarded section, a `.toc` entry for one stays zero,
+/// and a reference by `.opd` plus an offset follows the descriptor.
+#[test]
+fn references_to_removed_descriptors() {
+    let tools = require!();
+    let dir = scratch("opd-references");
+    let function = |name: &str, body: &str| {
+        format!(
+            "\t.section .opd, \"aw\", @progbits\n\t.globl {name}\n{name}:\n\
+             \t.quad .L.{name}, .TOC.@tocbase, 0\n\
+             \t.section .text.{name}, \"ax\", @progbits\n.L.{name}:\n{body}\tblr\n"
+        )
+    };
+    let source = [
+        "\t.section .opd, \"aw\", @progbits\n.Lopd:\n".to_string(),
+        function("dead_qld", "\tli 3, 1\n"),
+        function("_start", "\tli 3, 2\n"),
+        "\t.section .toc, \"aw\"\n\t.quad dead_qld\n\t.quad .Lopd+24\n".to_string(),
+        "\t.section .debug_test, \"\", @progbits\n\t.quad dead_qld\n\t.quad _start\n".to_string(),
+    ]
+    .concat();
+    compile(tools, &dir, "refs.s", &source, &[]);
+    // `.toc` keeps every function it names, so the dead one is one whose
+    // COMDAT group lost: `earlier.o` has the group first.
+    let grouped = source.replace(
+        ".section .text.dead_qld, \"ax\", @progbits",
+        ".section .text.dead_qld, \"axG\", @progbits, dead_group, comdat",
+    );
+    let grouped = grouped.replace("\t.globl dead_qld\n", "");
+    compile(tools, &dir, "grouped.s", &grouped, &[]);
+    compile(
+        tools,
+        &dir,
+        "earlier.s",
+        "\t.section .text.dead_qld, \"axG\", @progbits, dead_group, comdat\n\tblr\n",
+        &[],
+    );
+    qld_ok(
+        &dir,
+        &[
+            "-m",
+            "elf64ppc",
+            "-static",
+            "-o",
+            "out",
+            "earlier.o",
+            "grouped.o",
+        ],
+    );
+    let image = elf::Elf::read(&dir.join("out"));
+    assert_eq!(image.section(".opd").size, 24);
+    let start = image.symbols["_start"].value;
+    assert_eq!(start, image.section(".opd").addr);
+    let got = image.section(".got");
+    let toc = got.addr + got.size - 16;
+    assert_eq!(image.word(toc), 0, "the .toc entry of the dead function");
+    assert_eq!(image.word(toc + 8), start, ".opd + 24");
+    let debug = image.section(".debug_test");
+    let words = &image.data[debug.offset as usize..][..16];
+    assert_eq!(words[..8], [0; 8], "a debug reference to a dead function");
+    assert_eq!(words[8..], start.to_be_bytes());
 }
 
 /// The out-of-line register save and restore routines GCC's `-Os` code

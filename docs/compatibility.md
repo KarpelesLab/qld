@@ -1000,11 +1000,17 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   module.
 - `--gc-sections` does not take liveness from `.opd`, which holds the
   descriptors of all of an object's functions: a reference to a descriptor
-  keeps the function it is for. The descriptor of a collected function
-  stays in `.opd` as three zero words, without relocations or a symbol;
-  GNU ld's `ppc64_elf_edit_opd` removes it. A reference that names no
+  keeps the function it is for. A reference that names no
   one descriptor (into the middle of one, or from `.eh_frame`, whose
   edges are kept by section) keeps every function that `.opd` describes.
+- The descriptors of functions that are not in the output, collected or
+  discarded with their COMDAT group, are taken out of `.opd`, as GNU ld's
+  `ppc64_elf_edit_opd` does. They stay as three zero words, without
+  relocations or a symbol, with `--no-opd-optimize` and in a `.opd` that
+  is not a plain list of descriptors. With `--emit-relocs` their two
+  relocations are left as `R_PPC64_NONE`, where GNU ld drops them.
+  `--non-overlapping-opd` is not supported: 16-byte descriptors, which
+  current compilers do not write, are kept as they are.
 - `.gnu.attributes` is merged as GNU ld merges it for
   `Tag_GNU_Power_ABI_FP` (PowerPC64 LE too): the float ABI and the
   `long double` format each come from the first object stating one, and

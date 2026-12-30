@@ -996,6 +996,7 @@ impl GnuParser {
             Action::Gnu2TlsTag(on) => o.gnu2_tls_tag = on,
             Action::RelaxGp(on) => o.relax_gp = on,
             Action::MergeExidx(on) => o.merge_exidx_entries = on,
+            Action::NoOpdOptimize => o.opd_optimize = false,
             Action::Be8 => o.be8 = true,
             Action::ImageBase => o.image_base = Some(integer(m)?),
             Action::SectionStart => {

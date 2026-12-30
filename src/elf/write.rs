@@ -1802,8 +1802,9 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
 
     // LoongArch linker relaxation deletes and replaces instructions: the
     // section is copied with those edits applied, and each relocation then
-    // writes where its instruction ended up ([`super::arch::shrink`]).
-    let relax = if input.context.arch == Arch::LoongArch64 {
+    // writes where its instruction ended up ([`super::arch::shrink`]). So is
+    // a PowerPC64 `.opd` that loses the descriptors of dead functions.
+    let relax = if matches!(input.context.arch, Arch::LoongArch64 | Arch::Ppc64Be) {
         addresses.layout.relax.section(id)
     } else {
         None
@@ -1888,10 +1889,12 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
             continue;
         };
         // PowerPC64 ELFv1: the descriptor of a function that is not in
-        // the output stays zero.
+        // the output is not either, or stays zero; nor can it be referred
+        // to, except from debug information.
         if dead_descriptors.skips(refs, &target, &rel) {
             continue;
         }
+        let dead_function = dead_descriptors.names_dead(refs, &target, &rel);
         if nocrossrefs && let Some((from, to)) = prohibited_cross_reference(input, id, &target) {
             let name = cross_reference_name(refs, file_index, rel.symbol, &target);
             report(format!(
@@ -1921,13 +1924,18 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
         if !alloc
             && matches!(class.kind, Kind::Abs | Kind::DtpOff)
             && let Some(dead) = dead_target(refs, &target)
+                .or_else(|| dead_function.then_some(DeadTarget::Discarded))
             && let Some(value) = tombstone.get(dead)
         {
             let value = crate::debug::tombstone::truncate(value, width_bytes(class.width));
             let _ = arch::write_value_as::<F::Endian>(out, at, class.width, value);
             continue;
         }
-        let resolved = addresses.symbol_address(&target, rel.addend);
+        let resolved = if dead_function {
+            None
+        } else {
+            addresses.symbol_address(&target, rel.addend)
+        };
         let (mut s, a) = match resolved {
             Some(value) => value,
             None => {

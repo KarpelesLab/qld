@@ -188,6 +188,7 @@ pub(crate) enum Action {
     RelaxGp(bool),
     /// `--merge-exidx-entries` / `--no-merge-exidx-entries`.
     MergeExidx(bool),
+    NoOpdOptimize,
     /// Arm `--be8`.
     Be8,
     ImageBase,
@@ -1540,6 +1541,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     uns("in-implib", V, NOT_YET),
     uns("stub-group-size", V, NOT_YET),
     ign("secure-plt", F),
+    imp(
+        "no-opd-optimize",
+        F,
+        A::NoOpdOptimize,
+        "",
+        "PowerPC64 ELFv1: keep the descriptors of removed functions, zeroed",
+    ),
     ign("toc-optimize", F),
     ign("no-toc-optimize", F),
     ign("pcrel-optimize", F),

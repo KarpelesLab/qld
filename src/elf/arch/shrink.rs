@@ -30,8 +30,11 @@
 //!
 //! An architecture supplies, per section, the edits of one pass (RISC-V:
 //! [`super::riscv::relax::decide`]), and a no-op filler for trimmed
-//! alignment. Nothing here runs for other architectures:
-//! [`Relaxation`] stays empty, and its lookups return at the first check.
+//! alignment. PowerPC64 ELFv1 uses the edits alone, to take dead function
+//! descriptors out of `.opd`; which ones they are does not depend on
+//! addresses, so [`super::ppc64_elfv1::opd_edits`] decides once and nothing
+//! iterates. Nothing here runs for other architectures: [`Relaxation`]
+//! stays empty, and its lookups return at the first check.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -218,7 +221,11 @@ pub struct Relaxation {
 }
 
 impl Relaxation {
-    fn new(total: usize, sections: Vec<SectionRelax>, deleted_type: u32) -> Self {
+    /// The edits `sections`, by ID, of a link with `total` section IDs;
+    /// `--emit-relocs` gives a deleted instruction's relocation type
+    /// `deleted_type`.
+    #[must_use]
+    pub fn new(total: usize, sections: Vec<SectionRelax>, deleted_type: u32) -> Self {
         if sections.is_empty() {
             return Self::default();
         }

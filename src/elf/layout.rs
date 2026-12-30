@@ -475,6 +475,18 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
     if input.relax.is_none() && input.synth.arch.relaxes() {
         return super::arch::shrink::layout(input, &|input| layout(input));
     }
+    // PowerPC64 ELFv1: `.opd` loses the descriptors of dead functions.
+    if input.relax.is_none() && input.synth.arch == Arch::Ppc64Be && input.options.opd_optimize {
+        let edits = super::arch::ppc64_elfv1::opd_edits(&input.refs);
+        if !edits.is_empty() {
+            let mut edited = layout(&LayoutInput {
+                relax: Some(&edits),
+                ..*input
+            })?;
+            edited.relax = edits;
+            return Ok(edited);
+        }
+    }
     if let (Some(script), Some(placed)) = (input.rules.script, input.placement.script.as_deref()) {
         return crate::elf::script_layout::layout(input, script, placed);
     }
@@ -2333,7 +2345,9 @@ pub(crate) fn member_size<F: crate::elf::read::ElfFormat>(
                 };
                 return Ok((size, 1));
             }
-            let size = section.header.sh_size;
+            // PowerPC64 ELFv1: `.opd` loses the descriptors of dead functions.
+            let removed = input.relax.map_or(0, |relax| relax.removed(id));
+            let size = section.header.sh_size.saturating_sub(removed);
             (size, section.header.sh_addralign)
         }
         Member::Merge(group) => {

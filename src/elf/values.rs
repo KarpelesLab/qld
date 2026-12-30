@@ -285,7 +285,7 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
     }
 
     /// `S` of a section symbol plus `addend` pointing into code that linker
-    /// relaxation shrank (RISC-V): the offset moves with the code, as it
+    /// relaxation shrank (RISC-V), or a `.opd` (PowerPC64 ELFv1): the offset moves with the code, as it
     /// does for a label. `None` when that is not the case, and
     /// [`Self::symbol_address`] applies. (lld leaves such offsets alone;
     /// assemblers reference local labels instead.)
@@ -358,6 +358,13 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
                 if merge && target.is_section_symbol() {
                     let offset = value.checked_add_signed(addend)?;
                     return Some((self.offset_address(id, file, section, offset)?, 0));
+                }
+                // PowerPC64 ELFv1: an offset into a `.opd` that lost
+                // descriptors names the one it selects.
+                if self.synth.arch == super::arch::Arch::Ppc64Be
+                    && let Some(moved) = self.relaxed_section_symbol(target, addend)
+                {
+                    return Some(moved);
                 }
                 if let Some(global) = target.global {
                     // Live, or folded by ICF into a section that is.

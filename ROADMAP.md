@@ -16,8 +16,6 @@ parts of M4, M5 and M9.
 
 - **ARM (32-bit):** nothing big-endian has been run under qemu yet.
 - **PowerPC64 LE:** multi-TOC.
-- **PowerPC64 BE (ELFv1):** removing dead `.opd` entries rather than zeroing
-  them.
 - **s390x:** with GNU `as` objects, a shared object linked from `-r`
   output places some data four bytes away from a direct link's (seen in
   CI; `tests/s390x.rs` compares the code without those addresses).

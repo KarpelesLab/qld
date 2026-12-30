@@ -1387,6 +1387,9 @@ pub struct LinkOptions {
     /// Arm `--merge-exidx-entries` (default) / `--no-merge-exidx-entries`:
     /// drop `.ARM.exidx` entries that repeat the one before.
     pub merge_exidx_entries: bool,
+    /// PowerPC64 ELFv1 `--no-opd-optimize` clears this: descriptors of
+    /// functions that are not in the output stay in `.opd`, zeroed.
+    pub opd_optimize: bool,
     /// Arm `--be8`: a big-endian output has its code in little-endian
     /// byte order (ARMv6 and later's BE8); data stays big-endian.
     pub be8: bool,
@@ -1581,6 +1584,7 @@ impl LinkOptions {
             section_header: true,
             relax: true,
             merge_exidx_entries: true,
+            opd_optimize: true,
             be8: false,
             gnu_tls_tag: true,
             gnu2_tls_tag: true,
@@ -1705,6 +1709,7 @@ impl LinkOptions {
             magic: Default::default(),
             relax: Default::default(),
             merge_exidx_entries: Default::default(),
+            opd_optimize: Default::default(),
             be8: Default::default(),
             relax_gp: Default::default(),
             image_base: Default::default(),

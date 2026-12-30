@@ -56,11 +56,14 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use rayon::prelude::*;
+
 use crate::arch::ppc64 as insn;
 use crate::elf::read::consts::ppc64::*;
 use crate::elf::read::{Big, ElfFormat, Relocation, Relocations};
 use crate::elf::refs::{Def, Refs};
 
+use super::shrink::{Edit, Relaxation, Rewrite, SectionRelax};
 use super::{ApplyError, Branch, Class, ClassifyContext, ClassifyError, Kind, Width};
 
 /// The ABI version the output's `e_flags` records: ELFv1.
@@ -288,9 +291,107 @@ pub fn opd_edges<F: ElfFormat>(
     }
 }
 
+/// The edits that take the descriptors of functions that are not in the
+/// output (collected, or discarded with a COMDAT group) out of every `.opd`
+/// of the link, as GNU ld's `ppc64_elf_edit_opd` does.
+///
+/// A section is only edited when it is what compilers write: an
+/// `R_PPC64_ADDR64` and an `R_PPC64_TOC` per descriptor, in order, and
+/// descriptors of 24 bytes, or of 16 where one overlaps the unused third
+/// word of the one before. Dead descriptors of other sections stay, zeroed
+/// ([`DeadDescriptors`]).
+#[must_use]
+pub fn opd_edits<F: ElfFormat>(refs: &Refs<'_, '_, F>) -> Relaxation {
+    let sections: Vec<Vec<SectionRelax>> = refs
+        .files
+        .par_iter()
+        .enumerate()
+        .map(|(file, input)| {
+            let Some(object) = &input.object else {
+                return Vec::new();
+            };
+            object
+                .sections
+                .iter()
+                .enumerate()
+                .filter(|(_, section)| section.name == OPD_SECTION)
+                .filter_map(|(index, _)| section_edits(refs, file, u32::try_from(index).ok()?))
+                .collect()
+        })
+        .collect();
+    let sections = sections.into_iter().flatten().collect();
+    Relaxation::new(refs.sections.len(), sections, R_PPC64_NONE)
+}
+
+/// [`opd_edits`] for `.opd` section `index` of `file`: `None` when all its
+/// descriptors stay, or it does not look as expected.
+fn section_edits<F: ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    file: usize,
+    index: u32,
+) -> Option<SectionRelax> {
+    let id = refs.sections.id(file, index)?;
+    if !refs.sections.is_live(id) {
+        return None;
+    }
+    let object = refs.files.get(file)?.object.as_ref()?;
+    let opd = object.section(index)?;
+    let Relocations::Rela(relas) = object
+        .elf
+        .relocation_section(opd.relocs, &object.section(opd.relocs)?.header)
+        .ok()??
+        .relocations
+    else {
+        return None;
+    };
+    let mut edits = Vec::new();
+    let mut delta = 0u64;
+    let mut expected = 0u64;
+    let mut entries = relas.iter().enumerate().peekable();
+    while let Some((position, entry)) = entries.next() {
+        let (_, toc) = entries.next()?;
+        if entry.offset != expected
+            || entry.r_type != R_PPC64_ADDR64
+            || toc.r_type != R_PPC64_TOC
+            || toc.offset != entry.offset.checked_add(8)?
+        {
+            return None;
+        }
+        let end = entries
+            .peek()
+            .map_or(opd.header.sh_size, |(_, next)| next.offset);
+        let size = end.checked_sub(entry.offset)?;
+        if size != OPD_ENTRY_SIZE && size != OPD_ENTRY_SIZE.wrapping_sub(8) {
+            return None;
+        }
+        expected = end;
+        if !code_discarded(refs, file, &entry) {
+            continue;
+        }
+        delta = delta.checked_add(size)?;
+        // One edit per relocation, so that both count as deleted; the
+        // first removes the bytes.
+        let seq = u32::try_from(position).ok()?;
+        for (seq, rel, remove) in [(seq, entry, size), (seq.checked_add(1)?, toc, 0)] {
+            edits.push(Edit {
+                seq,
+                index: seq,
+                offset: rel.offset,
+                remove: u32::try_from(remove).ok()?,
+                delta,
+                rewrite: Rewrite::Delete,
+            });
+        }
+    }
+    (!edits.is_empty()).then_some(SectionRelax {
+        id,
+        edits,
+        sorted: true,
+    })
+}
+
 /// Whether `target` is the descriptor of a function that is not in the
-/// output, so the symbol is left out of the symbol table (GNU ld removes
-/// the descriptor too; qld leaves its three words zero).
+/// output, so the symbol is left out of the symbol table.
 #[must_use]
 pub fn is_dead_descriptor<F: ElfFormat>(
     refs: &Refs<'_, '_, F>,
@@ -301,12 +402,18 @@ pub fn is_dead_descriptor<F: ElfFormat>(
 
 /// Finds the relocations of dead descriptors while the relocations of a
 /// section are walked in order: a descriptor whose function is not in the
-/// output keeps its three words zero, with no dynamic relocation, rather
-/// than being a reference to a discarded section.
+/// output is deleted ([`opd_edits`]) or keeps its three words zero, with no
+/// dynamic relocation, rather than being a reference to a discarded
+/// section. A `.toc` entry for such a function, which only the function's
+/// discarded callers used, is left zero too, as with GNU ld.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeadDescriptors {
-    /// The section is a `.opd` of an ELFv1 link.
+    /// This is an ELFv1 link.
+    elfv1: bool,
+    /// The section is a `.opd` of one.
     opd: bool,
+    /// The section is a `.toc` of one.
+    toc: bool,
     /// The end of the dead descriptor's relocated words.
     until: u64,
 }
@@ -315,15 +422,19 @@ impl DeadDescriptors {
     /// For the relocations of a section named `name`, in a link for `arch`.
     #[must_use]
     pub fn new(arch: super::Arch, name: &[u8]) -> Self {
+        let elfv1 = arch == super::Arch::Ppc64Be;
         Self {
-            opd: arch == super::Arch::Ppc64Be && name == OPD_SECTION,
+            elfv1,
+            opd: elfv1 && name == OPD_SECTION,
+            toc: elfv1 && name == b".toc",
             until: 0,
         }
     }
 
     /// Whether `rel`, a relocation of `file` against `target`, belongs to
     /// a dead descriptor: the `R_PPC64_ADDR64` of an entry point whose
-    /// section is not in the output, or the `R_PPC64_TOC` after it.
+    /// section is not in the output, or the `R_PPC64_TOC` after it; or
+    /// whether it fills a `.toc` entry with the address of one.
     #[inline]
     pub fn skips<F: ElfFormat>(
         &mut self,
@@ -331,7 +442,23 @@ impl DeadDescriptors {
         target: &crate::elf::refs::Target,
         rel: &Relocation,
     ) -> bool {
-        self.opd && self.check(refs, target, rel)
+        (self.opd && self.check(refs, target, rel))
+            || (self.toc && self.names_dead(refs, target, rel))
+    }
+
+    /// Whether `rel`, a relocation of a file of the link against `target`,
+    /// refers to the descriptor of a function that is not in the output.
+    #[inline]
+    pub fn names_dead<F: ElfFormat>(
+        &self,
+        refs: &Refs<'_, '_, F>,
+        target: &crate::elf::refs::Target,
+        rel: &Relocation,
+    ) -> bool {
+        self.elfv1
+            && in_opd(refs, target)
+            && descriptor(refs, target, rel.addend)
+                .is_some_and(|(file, entry)| code_discarded(refs, file, &entry))
     }
 
     #[cold]
