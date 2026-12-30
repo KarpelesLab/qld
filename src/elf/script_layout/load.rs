@@ -372,6 +372,7 @@ impl Loader<'_> {
                     .startup
                     .push(PathBuf::from(String::from_utf8_lossy(name).into_owned())),
                 CommandKind::ForceCommonAllocation => self.out.define_common = true,
+                CommandKind::InhibitCommonAllocation => self.out.no_define_common = true,
                 _ => {}
             }
         }

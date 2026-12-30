@@ -705,6 +705,11 @@ impl GnuParser {
         } else {
             OutputKind::Executable
         };
+        if self.options.no_define_common && self.options.kind != OutputKind::Shared {
+            return Err(Error::Option(
+                "--no-define-common may not be used without -shared".into(),
+            ));
+        }
         // `--oformat pe-i386` and its relatives select PE output when no
         // `-m` chose an emulation; with one, the PE driver checks that the
         // two agree.
@@ -933,7 +938,11 @@ impl GnuParser {
             Action::WarnUnresolvedSymbols(on) => o.warn_unresolved_symbols = on,
             Action::IgnoreUnresolvedSymbol => o.ignore_unresolved_symbols.push(text(m)?),
             Action::AllowMultipleDefinition(on) => o.allow_multiple_definition = on,
-            Action::DefineCommon => o.define_common = true,
+            // GNU ld keeps the two apart: `-d` does not undo
+            // `--no-define-common`.
+            Action::DefineCommon(true) => o.define_common = true,
+            Action::DefineCommon(false) => o.no_define_common = true,
+            Action::FortranCommon(on) => o.fortran_common = on,
             Action::RetainSymbolsFile => o.retain_symbols_file = Some(path(m)?),
 
             Action::GcSections(on) => o.gc_sections = on,
@@ -990,6 +999,10 @@ impl GnuParser {
                         _ => OrphanHandling::Place,
                     };
             }
+            Action::Unique => match &m.value {
+                Some(_) => o.unique_sections.push(text(m)?),
+                None => o.unique_orphans = true,
+            },
             Action::SortSection => {
                 o.sort_section = match one_of(m, &["name", "alignment"])?.as_str() {
                     "alignment" => SortSection::Alignment,
@@ -997,6 +1010,7 @@ impl GnuParser {
                 };
             }
             Action::Rosegment(on) => o.rosegment = Some(on),
+            Action::ExecuteOnly(on) => o.execute_only = on,
             Action::EhFrameHdr(on) => o.eh_frame_hdr = on,
             Action::BuildId => o.build_id = build_id(m)?,
             Action::HashStyle => {
@@ -1118,6 +1132,7 @@ impl GnuParser {
             }
             Action::NoColor => o.color = ColorChoice::Never,
             Action::WarnCommon(on) => o.warn_common = on,
+            Action::WarnSearchMismatch(on) => o.warn_search_mismatch = on,
             Action::WarnBackrefs(on) => o.warn_backrefs = on,
             Action::WarnBackrefsExclude => o.warn_backrefs_exclude.push(text(m)?),
             Action::WarnTextrel => o.warn_textrel = true,

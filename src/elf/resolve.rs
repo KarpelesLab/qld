@@ -71,6 +71,9 @@ pub struct ElfRules {
     /// `--allow-multiple-definition`: duplicate strong definitions are not
     /// errors (the first one wins).
     pub allow_multiple_definition: bool,
+    /// `--fortran-common`: an archive member that defines a symbol is
+    /// extracted to replace a common definition of it.
+    pub fortran_common: bool,
 }
 
 impl ElfRules {
@@ -110,6 +113,10 @@ impl Resolver for ElfRules {
             && winner.kind == DefinitionKind::Regular
             && other.kind == DefinitionKind::Regular
             && (winner.aux & AUX_COMDAT == 0 || other.aux & AUX_COMDAT == 0)
+    }
+
+    fn common_extracts(&self) -> bool {
+        self.fortran_common
     }
 }
 
@@ -556,6 +563,7 @@ mod tests {
         assert!(rules.is_duplicate(&strong, &def(DefinitionKind::Regular, 5, 0)));
         let permissive = ElfRules {
             allow_multiple_definition: true,
+            ..ElfRules::default()
         };
         assert!(!permissive.is_duplicate(&strong, &def(DefinitionKind::Regular, 5, 0)));
     }

@@ -146,6 +146,15 @@ pub trait Resolver: Sync {
     fn extracts(&self, current: &Definition) -> bool {
         current.kind == DefinitionKind::Lazy
     }
+
+    /// Returns `true` if a symbol with only a common definition extracts a
+    /// later archive member that defines it properly
+    /// ([`ResolveFile::overrides_common`](super::ResolveFile::overrides_common)),
+    /// which GNU `ld` does and `--no-fortran-common` turns off. The default
+    /// does not.
+    fn common_extracts(&self) -> bool {
+        false
+    }
 }
 
 /// Returns `true` if `candidate` should replace `current` under `resolver`.

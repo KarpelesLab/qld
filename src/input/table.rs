@@ -433,6 +433,12 @@ impl FileTable {
 pub struct MemberEntry(InputFile);
 
 impl MemberEntry {
+    /// The member's contents.
+    #[must_use]
+    pub fn data(&self) -> &[u8] {
+        self.0.data()
+    }
+
     /// The member's format, as its headers tell.
     #[must_use]
     pub fn format(&self) -> FileFormat {

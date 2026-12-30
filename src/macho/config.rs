@@ -144,7 +144,7 @@ impl Config {
             CPU_TYPE_X86_64 => false,
             _ => {
                 return Err(Error::Unimplemented(format!(
-                    "Mach-O output for architecture {arch} (roadmap M8 covers arm64 and x86_64)"
+                    "Mach-O output for architecture {arch} (only arm64 and x86_64)"
                 )));
             }
         };

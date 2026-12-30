@@ -29,7 +29,7 @@ use rayon::prelude::*;
 
 use crate::args::{InputAttrs, InputKind, LinkOptions};
 use crate::diag::{Diagnostic, DiagnosticSink};
-use crate::elf::read::consts::{ET_DYN, ET_REL};
+use crate::elf::read::consts::{ET_DYN, ET_REL, STB_GLOBAL, STT_FUNC, STT_GNU_IFUNC};
 use crate::elf::read::{Elf64Le, ElfFormat, ObjectFile, SectionIndex, Source as ElfSource};
 use crate::error::{Error, Result};
 use crate::ids::FileId;
@@ -340,7 +340,7 @@ impl<'a, F: ElfFormat> ResolveFile<'a> for ElfInput<'a, F> {
             FileFormat::Elf(ident) if ident.is_relocatable() => {}
             FileFormat::Elf(ident) if ident.file_type == ET_DYN => {
                 return Err(Error::Unimplemented(format!(
-                    "linking against shared object {} (roadmap M2: dynamic ELF)",
+                    "linking against shared object {} as an object",
                     self.display()
                 )));
             }
@@ -401,6 +401,47 @@ impl<'a, F: ElfFormat> ResolveFile<'a> for ElfInput<'a, F> {
 
     fn unload(&mut self) {
         self.object = None;
+    }
+
+    /// Whether this member defines `name` as GNU `ld` wants it before it
+    /// replaces a common symbol (`elf_link_is_defined_archive_symbol`): a
+    /// global definition, not weak, not itself common, and not a function.
+    fn overrides_common(&self, name: &SymbolName<'a>) -> bool {
+        if self.incompatible.is_some() {
+            return false;
+        }
+        let defines = |data: &[u8], format: FileFormat| -> bool {
+            if !matches!(format, FileFormat::Elf(ident) if ident.is_relocatable()) {
+                return false;
+            }
+            let source = ElfSource::new(Path::new(""));
+            let Ok(object) = ObjectFile::<F>::parse(data, source) else {
+                return false;
+            };
+            // The first symbol of that name decides, as it does there.
+            object
+                .symbols()
+                .globals()
+                .filter_map(core::result::Result::ok)
+                .find(|symbol| symbol.name == name.bytes())
+                .is_some_and(|symbol| {
+                    symbol.binding() == STB_GLOBAL
+                        && !matches!(symbol.kind(), STT_FUNC | STT_GNU_IFUNC)
+                        && !matches!(
+                            symbol.section,
+                            SectionIndex::Undefined | SectionIndex::Common
+                        )
+                })
+        };
+        if let Some(thin) = &self.thin {
+            // Looked at without being added to the table.
+            return self
+                .table
+                .member_entry(thin.archive, &thin.member)
+                .is_ok_and(|entry| defines(entry.data(), entry.format()));
+        }
+        self.file
+            .is_some_and(|file| defines(file.data(), file.format()))
     }
 }
 
@@ -566,7 +607,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         match &spec.kind {
             InputKind::JustSymbols(path) => {
                 return Err(Error::Unimplemented(format!(
-                    "--just-symbols={} (roadmap M3)",
+                    "--just-symbols={} as an input",
                     path.display()
                 )));
             }
@@ -642,6 +683,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         search,
         config,
         diagnostics,
+        warn_search_mismatch: options.warn_search_mismatch,
         files,
         ordinal: 0,
         target: options.target,
@@ -694,7 +736,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
     let target = walker.target.unwrap_or_else(super::target::default_target);
     if super::arch::Arch::from_target(target).is_none() {
         return Err(Error::Unimplemented(format!(
-            "linking for {:?} (roadmap M4: more ELF architectures)",
+            "linking for {:?}",
             target.arch
         )));
     }
@@ -807,6 +849,8 @@ struct Walker<'a, 's, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le
     config: ParseConfig<'a>,
     /// Where `skipping incompatible …` goes.
     diagnostics: &'s dyn DiagnosticSink,
+    /// `--warn-search-mismatch`: whether it goes there at all.
+    warn_search_mismatch: bool,
     files: Vec<ElfInput<'a, F>>,
     ordinal: u32,
     target: Option<Target>,
@@ -1087,11 +1131,13 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
             if !self.searched_mismatch(id, file) {
                 return self.add(id, attrs, what, &found_as, prepared);
             }
-            self.diagnostics.emit(Diagnostic::warning(format!(
-                "skipping incompatible {} when searching for {}",
-                file.path().display(),
-                searched.label(),
-            )));
+            if self.warn_search_mismatch {
+                self.diagnostics.emit(Diagnostic::warning(format!(
+                    "skipping incompatible {} when searching for {}",
+                    file.path().display(),
+                    searched.label(),
+                )));
+            }
             index = index.saturating_add(1);
             let Some(path) = searched.nth(&self.search, index) else {
                 return Err(Error::NotFound(format!("cannot find {}", searched.label())));
@@ -1346,7 +1392,7 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
                 | CommandKind::Target(_) => continue,
                 _ => {
                     return Err(Error::Unimplemented(format!(
-                        "linker script {}{} beyond INPUT/GROUP (roadmap M3: linker scripts)",
+                        "linker script {}{} with commands beyond INPUT and GROUP here",
                         file.path().display(),
                         if what.is_empty() {
                             String::new()
@@ -1525,6 +1571,7 @@ pub fn add_after_lto<'a, F: crate::elf::read::ElfFormat>(
         },
         config,
         diagnostics,
+        warn_search_mismatch: options.warn_search_mismatch,
         sonames: files
             .iter()
             .filter_map(|file| Some(file.shared.as_ref()?.needed_name.clone()))

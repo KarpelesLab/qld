@@ -18,6 +18,7 @@ use crate::elf::read::consts::{
     SHF_X86_64_LARGE, SHT_NOBITS, SHT_NOTE, SHT_PROGBITS,
 };
 use crate::ids::SectionId;
+use crate::script::Pattern;
 
 use super::inputs::ElfInput;
 use super::rules::{OrphanClass, RuleSet, Synthetic, orphan_class};
@@ -79,7 +80,51 @@ const OUTPUT_FLAG_MASK: u64 =
 
 enum Assigned<'a> {
     Rule(u16, u16),
-    Orphan(&'a [u8], OrphanClass),
+    /// The name, the class, and whether the section shares its output
+    /// section with no other ([`UniqueSections`]).
+    Orphan(&'a [u8], OrphanClass, bool),
+}
+
+/// The input sections `--unique` gives an output section of their own.
+#[derive(Clone, Debug, Default)]
+pub struct UniqueSections {
+    /// `--unique` alone: every orphan.
+    orphans: bool,
+    /// `--unique=SECTION`: name patterns, for sections no layout rule then
+    /// applies to.
+    names: Vec<Pattern>,
+}
+
+impl UniqueSections {
+    /// The sections `options` names.
+    #[must_use]
+    pub fn new(options: &crate::args::LinkOptions) -> Self {
+        Self {
+            orphans: options.unique_orphans,
+            names: options
+                .unique_sections
+                .iter()
+                .map(|name| Pattern::section(name.as_bytes()))
+                .collect(),
+        }
+    }
+
+    /// Whether `--unique=SECTION` names `section`: it is an orphan of its
+    /// own even where a rule or a script would place it (GNU ld's
+    /// `unique_section_p`; not even `/DISCARD/` applies). `.eh_frame`
+    /// sections are not among them, because qld rebuilds them as one.
+    #[must_use]
+    pub fn names(&self, section: &super::object::InputSection<'_>) -> bool {
+        section.kind != super::object::SectionKind::EhFrame
+            && self.names.iter().any(|name| name.matches(section.name))
+    }
+
+    /// Whether `section`, an orphan, gets an output section of its own.
+    #[must_use]
+    pub fn orphan(&self, section: &super::object::InputSection<'_>) -> bool {
+        (self.orphans && section.kind != super::object::SectionKind::EhFrame)
+            || self.names(section)
+    }
 }
 
 /// Assigns output sections to every live input section.
@@ -99,7 +144,8 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     let mut keep = vec![false; total];
 
     // Parallel: match rules, and collect orphans per file.
-    let orphans: Vec<Vec<(u32, &'a [u8], OrphanClass)>> = {
+    let unique = &UniqueSections::new(options);
+    let orphans: Vec<Vec<(u32, &'a [u8], OrphanClass, bool)>> = {
         let outs = split_per_file(&sections.count, &mut out);
         let subs = split_per_file(&sections.count, &mut sub);
         let keeps = split_per_file(&sections.count, &mut keep);
@@ -137,11 +183,17 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                         continue;
                     }
                     let header = &section.header;
-                    let assigned = match rules.place(section.name, file_name) {
+                    let rule = if unique.names(section) {
+                        None
+                    } else {
+                        rules.place(section.name, file_name)
+                    };
+                    let assigned = match rule {
                         Some(placement) => Assigned::Rule(placement.output, placement.input),
                         None => Assigned::Orphan(
                             section.name,
                             orphan_class(header.sh_flags, header.sh_type),
+                            unique.orphan(section),
                         ),
                     };
                     let flags_keep = header.sh_flags & SHF_GNU_RETAIN != 0
@@ -167,8 +219,9 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                                 *slot = true;
                             }
                         }
-                        Assigned::Orphan(name, class) => {
-                            orphans.push((u32::try_from(index).unwrap_or(NONE), name, class));
+                        Assigned::Orphan(name, class, unique) => {
+                            let index = u32::try_from(index).unwrap_or(NONE);
+                            orphans.push((index, name, class, unique));
                         }
                     }
                 }
@@ -201,9 +254,9 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x6f72_7068));
     for (file_index, list) in orphans.into_iter().enumerate() {
         let base = sections.base.get(file_index).copied().unwrap_or(NONE);
-        for (index, name, class) in list {
+        for (index, name, class, unique) in list {
             let next = u32::try_from(outputs.len()).unwrap_or(NONE);
-            let id = *orphan_ids.entry((name, class)).or_insert_with(|| {
+            let mut create = || {
                 let order = next;
                 outputs.push(OutputSection {
                     name,
@@ -216,7 +269,12 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                     stmt: NONE,
                 });
                 next
-            });
+            };
+            let id = if unique {
+                create()
+            } else {
+                *orphan_ids.entry((name, class)).or_insert_with(create)
+            };
             if let Some(slot) = base
                 .checked_add(index)
                 .and_then(|at| out.get_mut(at as usize))

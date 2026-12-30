@@ -1080,6 +1080,16 @@ impl Arch {
                 "--be8: BE8 images are only valid in big-endian mode".to_owned(),
             ));
         }
+        if options.execute_only && self != Self::AArch64 {
+            return Err(crate::error::Error::Option(
+                "--execute-only is only supported on AArch64 targets".to_owned(),
+            ));
+        }
+        if options.execute_only && options.rosegment == Some(false) {
+            return Err(crate::error::Error::Option(
+                "--execute-only and --no-rosegment cannot be used together".to_owned(),
+            ));
+        }
         Ok(())
     }
 

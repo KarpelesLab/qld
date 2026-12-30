@@ -10,9 +10,12 @@
 
 use rayon::prelude::*;
 
-use crate::ids::SymbolId;
-use crate::symbols::DefinitionKind;
+use crate::ids::{FileId, SymbolId};
+use crate::symbols::{
+    Definition, DefinitionKind, Resolution, SymbolFlags, SymbolTable, SymbolUse,
+};
 
+use super::inputs::ElfInput;
 use super::refs::Refs;
 use super::resolve::AUX_COMDAT;
 
@@ -34,6 +37,52 @@ impl Commons {
         let at = self.entries.binary_search_by_key(&id, |(i, _)| *i).ok()?;
         self.entries.get(at).map(|(_, offset)| *offset)
     }
+}
+
+/// Turns the common symbols that won resolution into undefined ones, for
+/// `--no-define-common`: the shared object being linked then refers to a
+/// definition in another module. Every common symbol of a live file becomes
+/// a reference.
+///
+/// Only after resolution: until then a common symbol is a definition as far
+/// as archives are concerned (an archive member that also has it as a common
+/// symbol is not extracted).
+pub fn undefine<F: crate::elf::read::ElfFormat>(
+    files: &mut [ElfInput<'_, F>],
+    symbols: &SymbolTable<'_>,
+    resolution: &Resolution<'_>,
+) {
+    let is_common = |use_: &SymbolUse| {
+        matches!(
+            use_,
+            SymbolUse::Definition {
+                kind: DefinitionKind::Common,
+                ..
+            }
+        )
+    };
+    files.par_iter_mut().enumerate().for_each(|(index, file)| {
+        let file_id = FileId::new(index);
+        let Some(object) = file
+            .object
+            .as_mut()
+            .filter(|_| resolution.is_live(file_id))
+        else {
+            return;
+        };
+        for (use_, &id) in object.uses.iter_mut().zip(resolution.symbol_ids(file_id)) {
+            if is_common(use_) {
+                *use_ = SymbolUse::Reference { weak: false };
+                symbols.set_flags(id, SymbolFlags::REFERENCED);
+            }
+        }
+    });
+    symbols
+        .ids()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .filter(|&id| symbols.definition_kind(id) == DefinitionKind::Common)
+        .for_each(|id| symbols.replace_definition(id, &Definition::undefined()));
 }
 
 /// Lays out the common symbols that won resolution.

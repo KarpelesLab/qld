@@ -23,7 +23,7 @@
 use rayon::prelude::*;
 
 use crate::elf::inputs::ElfInput;
-use crate::elf::place::{OutputSection, Placement};
+use crate::elf::place::{OutputSection, Placement, UniqueSections};
 use crate::elf::read::consts::{
     SHF_ALLOC, SHF_COMPRESSED, SHF_EXCLUDE, SHF_EXECINSTR, SHF_GNU_RETAIN, SHF_GROUP,
     SHF_INFO_LINK, SHF_LINK_ORDER, SHF_MERGE, SHF_OS_NONCONFORMING, SHF_STRINGS, SHF_TLS,
@@ -448,8 +448,9 @@ struct Orphan<'a> {
     /// A linker-generated section that may turn out empty: it gets a
     /// statement but does not steer later orphans.
     tentative: bool,
-    /// A section group member of a relocatable link: always a statement
-    /// of its own (GNU ld's `SPECIAL` constraint).
+    /// A section group member of a relocatable link, or a `--unique`
+    /// section: always a statement of its own (GNU ld's `SPECIAL`
+    /// constraint).
     special: bool,
     what: OrphanWhat,
     /// The input file, for `--orphan-handling` messages (`None` for
@@ -1092,6 +1093,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
 
     // 3. Match input sections, per file in parallel.
     let desc_index = DescIndex::new(&descs);
+    let unique_sections = &UniqueSections::new(options);
     let mut out = vec![NONE; total];
     let mut sub = vec![0u16; total];
     let mut keep = vec![false; total];
@@ -1123,8 +1125,9 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                     // In a relocatable link, the members of a section group,
                     // COMDAT or not, only match `/DISCARD/` (GNU ld's
                     // `unique_section_p`).
-                    let unique = relocatable && in_group(section);
-                    let found = if unique {
+                    // The sections `--unique=SECTION` names match nothing,
+                    // not even `/DISCARD/`.
+                    let found = if relocatable && in_group(section) {
                         descs.iter().find(|d| {
                             discard_output(d.output)
                                 && matches_desc(
@@ -1135,6 +1138,8 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                                     header.sh_flags,
                                 )
                         })
+                    } else if unique_sections.names(section) {
+                        None
                     } else {
                         desc_index.find(&descs, section.name, |d| {
                             matches_desc(
@@ -1377,7 +1382,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                 ),
                 align: section.header.sh_addralign.max(1),
                 tentative: false,
-                special: relocatable && in_group(section),
+                special: relocatable && in_group(section) || unique_sections.orphan(section),
                 what: OrphanWhat::Section(id),
                 file: Some(file_index),
             });

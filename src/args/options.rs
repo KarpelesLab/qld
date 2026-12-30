@@ -1279,6 +1279,10 @@ pub struct LinkOptions {
     pub allow_multiple_definition: bool,
     /// `--warn-common`.
     pub warn_common: bool,
+    /// `--warn-search-mismatch` (default) / `--no-warn-search-mismatch`:
+    /// whether a `-l` search says which libraries for another target it
+    /// skips.
+    pub warn_search_mismatch: bool,
     /// `--warn-backrefs`.
     pub warn_backrefs: bool,
     /// `--warn-backrefs-exclude` patterns.
@@ -1295,6 +1299,9 @@ pub struct LinkOptions {
     pub separate_code: Option<SeparateCode>,
     /// `--rosegment` (`Some(true)`) / `--no-rosegment` (`Some(false)`).
     pub rosegment: Option<bool>,
+    /// `--execute-only`: AArch64 executable segments without read
+    /// permission.
+    pub execute_only: bool,
     /// `-z execstack` / `-z noexecstack`.
     pub exec_stack: ExecStack,
     /// `-z nognustack` clears this: omit `PT_GNU_STACK`.
@@ -1358,6 +1365,20 @@ pub struct LinkOptions {
     pub emit_relocs: bool,
     /// `-d`, `-dc`, `-dp`: allocate common symbols even for `-r`.
     pub define_common: bool,
+    /// `--no-define-common`: a shared object leaves its common symbols
+    /// undefined, for another module to define. An error in any other kind
+    /// of output.
+    pub no_define_common: bool,
+    /// `--fortran-common` (default) / `--no-fortran-common`: whether an
+    /// archive member that defines a symbol is extracted when the link has
+    /// only a common definition of it, which the member's then replaces.
+    pub fortran_common: bool,
+    /// `--unique` with no value: every input section no layout rule names
+    /// gets an output section of its own.
+    pub unique_orphans: bool,
+    /// `--unique=SECTION`: name patterns of input sections that each get an
+    /// output section of their own, whatever the layout says.
+    pub unique_sections: Vec<String>,
     /// `-n` / `-N`.
     pub magic: MagicMode,
     /// `--relax` (default) / `--no-relax`.
@@ -1633,6 +1654,7 @@ impl LinkOptions {
             ignore_unresolved_symbols: Default::default(),
             allow_multiple_definition: Default::default(),
             warn_common: Default::default(),
+            warn_search_mismatch: true,
             warn_backrefs: Default::default(),
             warn_backrefs_exclude: Default::default(),
             warn_textrel: Default::default(),
@@ -1641,6 +1663,7 @@ impl LinkOptions {
             relro: Default::default(),
             separate_code: Default::default(),
             rosegment: Default::default(),
+            execute_only: Default::default(),
             exec_stack: Default::default(),
             gnu_stack: Default::default(),
             stack_size: Default::default(),
@@ -1668,6 +1691,10 @@ impl LinkOptions {
             spare_dynamic_tags: Default::default(),
             emit_relocs: Default::default(),
             define_common: Default::default(),
+            no_define_common: Default::default(),
+            fortran_common: true,
+            unique_orphans: Default::default(),
+            unique_sections: Default::default(),
             magic: Default::default(),
             relax: Default::default(),
             merge_exidx_entries: Default::default(),

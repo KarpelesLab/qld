@@ -186,7 +186,8 @@ fn default_maps(input: &SegmentInput<'_>, sections: &[OutSection<'_>], phdr_size
     let separate = paged
         && options
             .separate_code
-            .map_or(input.separate_code, |mode| mode != SeparateCode::None);
+            .map_or(input.separate_code, |mode| mode != SeparateCode::None)
+        || paged && options.execute_only;
     let max_page = options
         .max_page_size
         .filter(|p| p.is_power_of_two())
@@ -796,7 +797,11 @@ pub fn assign(input: &SegmentInput<'_>, sections: &mut [OutSection<'_>]) -> Resu
                 p.align = section.align;
             }
             if map.flags.is_none() {
-                p.flags |= PF_R;
+                // `--execute-only`: code asks for no read permission, but
+                // gets it when it shares the segment with something else.
+                if section.flags & SHF_EXECINSTR == 0 || !input.options.execute_only {
+                    p.flags |= PF_R;
+                }
                 if section.flags & SHF_EXECINSTR != 0 {
                     p.flags |= PF_X;
                 }

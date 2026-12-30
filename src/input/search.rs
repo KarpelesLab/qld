@@ -331,7 +331,7 @@ impl SearchContext<'_> {
             }),
             #[allow(unreachable_patterns)]
             _ => Err(Error::Unimplemented(
-                "resolving this kind of input (roadmap M2)".into(),
+                "resolving this kind of input".into(),
             )),
         }
     }

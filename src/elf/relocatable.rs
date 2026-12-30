@@ -1146,6 +1146,8 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             .unwrap_or(NONE),
     };
 
+    // `--unique`: sections that share their output section with no other.
+    let unique = crate::elf::place::UniqueSections::new(input.options);
     // The keys link-order sections may link to, numbered in order of first
     // appearance: as GNU ld does (`elf_orphan_compatible`), link-order
     // sections of one name are merged when the sections they link to share
@@ -1165,6 +1167,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                 continue;
             }
             let key = match slot(&assign, id.index()) {
+                NONE if unique.orphan(section) => Key::Unique(id.as_u32()),
                 NONE => content_key(section, group_of(file_index, index, section)),
                 script => Key::Script(script),
             };
@@ -1230,6 +1233,8 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                     },
                     None => Key::Unique(id.as_u32()),
                 }
+            } else if group == NONE && unique.orphan(section) {
+                Key::Unique(id.as_u32())
             } else {
                 content_key(section, group)
             };

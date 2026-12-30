@@ -32,6 +32,7 @@ use crate::args::{LinkOptions, OutputKind, StripMode};
 use crate::debug::tombstone::{Style as TombstoneStyle, Tombstones};
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::elf::read::{Elf32Be, Elf32Le, Elf64Be, Elf64Le, ElfKind};
+use crate::elf::read::consts::SHF_EXECINSTR;
 use crate::error::{Error, Result};
 use crate::input::FileTable;
 use crate::passes::IcfMode;
@@ -316,11 +317,6 @@ fn thread_pool(threads: usize) -> Result<rayon::ThreadPool> {
 /// Rejects options whose effect is not implemented yet, rather than
 /// silently producing a different binary.
 fn check_supported(options: &LinkOptions) -> Result<()> {
-    let unimplemented = |what: &str, milestone: &str| {
-        Err(Error::Unimplemented(format!(
-            "{what} (roadmap {milestone})"
-        )))
-    };
     if let Some(format) = &options.output_format
         && !matches!(
             format.name(),
@@ -328,7 +324,13 @@ fn check_supported(options: &LinkOptions) -> Result<()> {
         )
         && format.name() != crate::hunk::FORMAT_NAME
     {
-        return unimplemented(&format!("--oformat {}", format.name()), "M4");
+        return Err(Error::Unimplemented(format!("--oformat {}", format.name())));
+    }
+    if options.no_define_common && options.kind != OutputKind::Shared {
+        // Also `INHIBIT_COMMON_ALLOCATION` in a script.
+        return Err(Error::Option(
+            "--no-define-common may not be used without -shared".into(),
+        ));
     }
     if options.kind == OutputKind::Relocatable {
         if options.gdb_index {
@@ -445,6 +447,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
 ) -> Result<()> {
     let rules = ElfRules {
         allow_multiple_definition: options.allow_multiple_definition,
+        fortran_common: options.fortran_common,
     };
     // Resolution, and LTO when a plugin claims IR inputs (`lto` module).
     let (mut symbols, resolution, lto) =
@@ -486,6 +489,10 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         let cref = xref::cross_reference(files, &symbols, &resolution, options);
         (errors, cref)
     });
+    if options.no_define_common {
+        narrow.run(|| common::undefine(&mut inputs.files, &symbols, &resolution));
+    }
+    let files = &inputs.files;
 
     if relocatable {
         if errors > 0 && !options.noinhibit_exec {
@@ -604,7 +611,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         // x32 (ELF32 x86-64) and the other ELF32 or big-endian variants of
         // a 64-bit architecture.
         return Err(Error::Unimplemented(format!(
-            "linking {:?} objects for {} (roadmap M4: more ELF architectures)",
+            "linking {:?} objects for {}",
             F::KIND,
             arch.emulation()
         )));
@@ -885,6 +892,12 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
             relax: None,
         })
     })?;
+    if options.execute_only {
+        let errors = report_unreadable_data(&refs, &layout, diagnostics);
+        if errors > 0 && !options.noinhibit_exec {
+            return Err(Error::Reported { errors });
+        }
+    }
     // `.relr.dyn`'s size depends on the addresses it encodes: lay out with an
     // estimate, and again with the real size while it does not fit (growth
     // rarely moves anything, as the next segment starts on a page boundary).
@@ -1363,6 +1376,51 @@ fn undefined_hints<F: crate::elf::read::ElfFormat>(
         .map(|id| refs.symbols.name(id).bytes())
         .collect();
     Hinter::new(SearchScope::from_options(options), linked).hints(&undefined, &defined)
+}
+
+/// `--execute-only`: reports the input sections that are not code but were
+/// placed in an executable output section, where nothing could read them.
+/// Returns the number of errors.
+fn report_unreadable_data<F: crate::elf::read::ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    layout: &layout::Layout<'_>,
+    diagnostics: &dyn DiagnosticSink,
+) -> usize {
+    let mut errors = 0usize;
+    for output in &layout.sections {
+        if output.flags & SHF_EXECINSTR == 0 {
+            continue;
+        }
+        for placed in &output.members {
+            let layout::Member::Input(id) = placed.member else {
+                continue;
+            };
+            let Some((file, index)) = refs.sections.locate(id) else {
+                continue;
+            };
+            let Some(file) = refs.files.get(file) else {
+                continue;
+            };
+            let Some(section) = file.object.as_ref().and_then(|o| o.section(index)) else {
+                continue;
+            };
+            if section.header.sh_flags & SHF_EXECINSTR != 0 {
+                continue;
+            }
+            diagnostics.emit(
+                Diagnostic::error(format!(
+                    "cannot place {}:({}) into {}: --execute-only does not support \
+                     intermingling data and code",
+                    file.display(),
+                    String::from_utf8_lossy(section.name),
+                    String::from_utf8_lossy(output.name),
+                ))
+                .order(file.position.raw()),
+            );
+            errors = errors.saturating_add(1);
+        }
+    }
+    errors
 }
 
 /// Reports undefined symbols, lld-style. Returns the number of errors.

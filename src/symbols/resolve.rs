@@ -23,7 +23,11 @@
 //!    member becomes live. Because lazy candidates compete by input position,
 //!    that member is the earliest one that defines the symbol.
 //!
-//! The loop ends when a round chooses no member.
+//! When a round chooses no member and the resolver
+//! [says so](Resolver::common_extracts), symbols that only have a common
+//! definition are looked at: the first archive member after it that defines
+//! one ([`ResolveFile::overrides_common`]) becomes live, and the rounds go
+//! on. The loop ends when neither chooses a member.
 //!
 //! Every step's outcome is a function of the previous state and the set of
 //! files, never of thread scheduling, so the result is deterministic. It is
@@ -153,6 +157,16 @@ pub trait ResolveFile<'a>: Send + Sync {
     /// state, typically by dropping what [`load`](Self::load) parsed.
     /// Called once, at the end of resolution. The default does nothing.
     fn unload(&mut self) {}
+
+    /// Whether this lazy file, not loaded, would replace a common
+    /// definition of `name`, one of its [`lazy_names`](Self::lazy_names):
+    /// the symbol index does not tell a common symbol from a definition, so
+    /// the file has to look. Called only when
+    /// [`Resolver::common_extracts`] holds. The default is `false`.
+    fn overrides_common(&self, name: &SymbolName<'a>) -> bool {
+        let _ = name;
+        false
+    }
 }
 
 /// A file that became live in the current round, as handed to
@@ -297,6 +311,8 @@ pub struct Resolution<'a> {
     live: Vec<bool>,
     symbol_ids: Vec<Vec<SymbolId>>,
     extracted: Vec<Vec<FileId>>,
+    /// For each file of `extracted`, the symbol it was extracted for.
+    extracted_for: Vec<Vec<SymbolId>>,
     undefined: Vec<UndefinedSymbol<'a>>,
     duplicates: Vec<DuplicateSymbol<'a>>,
 }
@@ -339,6 +355,26 @@ impl<'a> Resolution<'a> {
     #[must_use]
     pub fn extracted(&self) -> &[Vec<FileId>] {
         &self.extracted
+    }
+
+    /// The symbol archive member `file` was extracted for, and the round
+    /// that extracted it (an index into [`extracted`](Self::extracted); the
+    /// reference is in a file that was live before). `None` for files that
+    /// were live at start or never extracted.
+    ///
+    /// When several symbols extracted the member in the same round, this is
+    /// the one that comes first in the input. Meant for diagnostics: it
+    /// searches the extracted files.
+    #[must_use]
+    pub fn extracted_for(&self, file: FileId) -> Option<(usize, SymbolId)> {
+        self.extracted
+            .iter()
+            .zip(&self.extracted_for)
+            .enumerate()
+            .find_map(|(round, (files, symbols))| {
+                let at = files.iter().position(|&f| f == file)?;
+                Some((round, *symbols.get(at)?))
+            })
     }
 
     /// Returns the symbols referenced (non-weakly) by live files that ended
@@ -550,6 +586,11 @@ where
     let (mut load, mut lazy): (Vec<usize>, Vec<usize>) =
         (0..count).partition(|&index| files[index].is_live_at_start());
     let mut extracted = Vec::new();
+    let mut extracted_for = Vec::new();
+    // With `Resolver::common_extracts`, the common definitions inserted
+    // since archive members were last looked up for them.
+    let commons: Option<Mutex<Vec<(SymbolId, InputPosition)>>> =
+        resolver.common_extracts().then(Mutex::default);
     // Members loaded ahead of their round: the number of their names the
     // table did not hold then (`None` if their names were not looked up),
     // or their load error.
@@ -666,7 +707,7 @@ where
             }))
             .collect();
         let table_ref = &*table;
-        let candidates = insert_and_mark(table_ref, resolver, files_ref, &work);
+        let candidates = insert_and_mark(table_ref, resolver, files_ref, &work, commons.as_ref());
         steps.lap(round, Step::Insert);
 
         let live_ref = &live;
@@ -676,15 +717,24 @@ where
                 return None;
             }
             let member = current.file.index();
-            (member < count && !live_ref[member]).then_some(member)
+            (member < count && !live_ref[member]).then_some((member, id))
         };
-        let mut members: Vec<usize> = if candidates.len() < MIN_PARALLEL_WORK {
+        // The members to extract, each with the first symbol that asks for
+        // it.
+        let mut chosen: Vec<(usize, SymbolId)> = if candidates.len() < MIN_PARALLEL_WORK {
             candidates.iter().filter_map(choose).collect()
         } else {
             candidates.par_iter().filter_map(choose).collect()
         };
-        sort_unstable_by_key(&mut members, |&member| member);
-        members.dedup();
+        if chosen.is_empty()
+            && let Some(commons) = &commons
+        {
+            let commons = std::mem::take(&mut *lock(commons));
+            chosen = common_overrides(table_ref, files_ref, live_ref, &lazy_ids, commons);
+        }
+        sort_unstable_by_key(&mut chosen, |&pair| pair);
+        chosen.dedup_by_key(|&mut (member, _)| member);
+        let members: Vec<usize> = chosen.iter().map(|&(member, _)| member).collect();
         steps.lap(round, Step::Choose);
         if members.is_empty() {
             break;
@@ -709,9 +759,9 @@ where
             // The member's lazy candidates are superseded by its real symbols.
             lazy_ids[member] = Vec::new();
         }
-        let mut round_members: Vec<FileId> = members.iter().copied().map(FileId::new).collect();
-        round_members.sort_by_key(|file| (files[file.index()].position(), *file));
-        extracted.push(round_members);
+        chosen.sort_by_key(|&(member, _)| (files[member].position(), member));
+        extracted.push(chosen.iter().map(|&(m, _)| FileId::new(m)).collect());
+        extracted_for.push(chosen.iter().map(|&(_, id)| id).collect());
         load = members;
         lazy = Vec::new();
     }
@@ -741,6 +791,7 @@ where
         live,
         symbol_ids,
         extracted,
+        extracted_for,
         undefined,
         duplicates,
     })
@@ -1093,6 +1144,7 @@ fn insert_and_mark<'a, F, R>(
     resolver: &R,
     files: &[F],
     work: &[Work<'_>],
+    commons: Option<&Mutex<Vec<(SymbolId, InputPosition)>>>,
 ) -> Vec<SymbolId>
 where
     F: ResolveFile<'a>,
@@ -1115,6 +1167,11 @@ where
                 SymbolUse::Ignore => return None,
             }
         };
+        if kind == DefinitionKind::Common
+            && let Some(commons) = commons
+        {
+            lock(commons).push((id, file.position()));
+        }
         let candidate = Definition {
             kind,
             file: FileId::new(w.file),
@@ -1126,6 +1183,65 @@ where
         (won && resolver.extracts(&candidate) && table.flags(id).contains(SymbolFlags::REFERENCED))
             .then_some(id)
     })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The archive members that replace common definitions
+/// ([`Resolver::common_extracts`]), with their symbols: for each symbol of
+/// `commons` whose best definition is still common, the first member that
+/// comes after one of its common definitions and
+/// [defines it](ResolveFile::overrides_common).
+///
+/// GNU `ld` looks for such members when it reaches an archive, so an
+/// archive before every common definition of the symbol is left alone.
+fn common_overrides<'a, F>(
+    table: &SymbolTable<'a>,
+    files: &[F],
+    live: &[bool],
+    lazy_ids: &[Vec<SymbolId>],
+    mut commons: Vec<(SymbolId, InputPosition)>,
+) -> Vec<(usize, SymbolId)>
+where
+    F: ResolveFile<'a>,
+{
+    // The first common definition of each symbol.
+    commons.sort_unstable();
+    commons.dedup_by_key(|&mut (id, _)| id);
+    commons.retain(|&(id, _)| table.definition_kind(id) == DefinitionKind::Common);
+    if commons.is_empty() {
+        return Vec::new();
+    }
+    let commons = &commons;
+    let mut candidates: Vec<(SymbolId, InputPosition, usize)> = lazy_ids
+        .par_iter()
+        .enumerate()
+        .filter(|&(index, ids)| !ids.is_empty() && !live[index])
+        .flat_map_iter(|(index, ids)| {
+            let position = files[index].position();
+            ids.iter().filter_map(move |&id| {
+                // Most names are not common: the table says so without a
+                // search.
+                if table.definition_kind(id) != DefinitionKind::Common {
+                    return None;
+                }
+                let at = commons.binary_search_by_key(&id, |&(id, _)| id).ok()?;
+                (commons[at].1 < position).then_some((id, position, index))
+            })
+        })
+        .collect();
+    sort_unstable_by_key(&mut candidates, |&candidate| candidate);
+    candidates
+        .par_chunk_by(|a, b| a.0 == b.0)
+        .filter_map(|group| {
+            group
+                .iter()
+                .find(|&&(id, _, index)| files[index].overrides_common(&table.name(id)))
+                .map(|&(id, _, index)| (index, id))
+        })
+        .collect()
 }
 
 fn collect_undefined<'a, F: ResolveFile<'a>>(

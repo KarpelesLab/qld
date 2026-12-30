@@ -122,6 +122,7 @@ fn prefix(name: &str) -> &'static [&'static str] {
         "end-group" | ")" => &["--start-group"],
         "end-lib" => &["--start-lib"],
         "pop-state" => &["--push-state"],
+        "no-define-common" => &["-shared"],
         "plugin-opt" => &["-plugin", "plugin.so"],
         _ => &[],
     }
@@ -146,6 +147,9 @@ const SETS_DEFAULT: &[&str] = &[
     "no-eh-frame-hdr",
     "error-unresolved-symbols",
     "no-allow-multiple-definition",
+    "fortran-common",
+    "no-execute-only",
+    "warn-search-mismatch",
     "no-gc-sections",
     "no-relax-gp",
     "no-print-gc-sections",

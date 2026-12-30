@@ -887,6 +887,9 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
 
     // 3. Segment plan (before addresses: the header size depends on it).
     let mode = input.mode;
+    // Execute-only code shares its segment with nothing, whatever
+    // `-z noseparate-code` says (as in lld).
+    let execute_only = input.options.execute_only;
     let separate = input.options.separate_code.unwrap_or({
         if input.synth.arch.separate_code_by_default() {
             SeparateCode::Code
@@ -894,6 +897,11 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             SeparateCode::None
         }
     });
+    let separate = if execute_only && separate == SeparateCode::None {
+        SeparateCode::Code
+    } else {
+        separate
+    };
     let perm = |section: &OutSection<'_>| -> u32 {
         let mut flags = PF_R;
         if section.flags & SHF_EXECINSTR != 0 {
@@ -904,6 +912,9 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         }
         if separate == SeparateCode::None && flags == PF_R {
             flags |= PF_X;
+        }
+        if execute_only && flags & PF_X != 0 {
+            flags &= !PF_R;
         }
         flags
     };
