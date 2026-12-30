@@ -32,6 +32,7 @@ use core::cmp::Ordering;
 
 use hashbrown::HashMap;
 
+use crate::args::TextOutput;
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::error::Result;
 use crate::ids::FileId;
@@ -189,9 +190,28 @@ impl<'a> ComdatTable<'a> {
 pub struct ComdatHook<'a> {
     /// The claim table, kept for the whole resolution.
     pub table: ComdatTable<'a>,
+    /// [`RoundHook::timing`]: the link's
+    /// [`LinkOptions::timing`](crate::args::LinkOptions::timing).
+    timing: Option<TextOutput>,
+}
+
+impl ComdatHook<'_> {
+    /// A hook that reports resolution's step times to `timing` (the link's
+    /// [`LinkOptions::timing`](crate::args::LinkOptions::timing)).
+    #[must_use]
+    pub fn new(timing: Option<TextOutput>) -> Self {
+        Self {
+            table: ComdatTable::default(),
+            timing,
+        }
+    }
 }
 
 impl<'a> RoundHook<CoffInput<'a>> for ComdatHook<'a> {
+    fn timing(&self) -> Option<&TextOutput> {
+        self.timing.as_ref()
+    }
+
     fn after_load(
         &mut self,
         round: usize,

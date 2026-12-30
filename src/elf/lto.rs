@@ -228,7 +228,7 @@ pub fn resolve<'a, F: crate::elf::read::ElfFormat>(
     }
     let _ = (options, diagnostics);
     let mut symbols = SymbolTable::new();
-    let mut comdat = ComdatHook::default();
+    let mut comdat = ComdatHook::new(options.timing.clone());
     let resolution = resolve_symbols_with(&mut symbols, rules, &mut inputs.files, &mut comdat)?;
     Ok((symbols, resolution, LtoLink::default()))
 }
@@ -584,6 +584,10 @@ mod plugin_link {
             self.comdat.load_hook()
         }
 
+        fn timing(&self) -> Option<&crate::args::TextOutput> {
+            RoundHook::<ElfInput<'a, F>>::timing(&self.comdat)
+        }
+
         fn after_load(
             &mut self,
             round: usize,
@@ -864,7 +868,7 @@ mod plugin_link {
         let resolution = {
             let mut hook = ClaimHook {
                 driver: &mut driver,
-                comdat: ComdatHook::default(),
+                comdat: ComdatHook::new(options.timing.clone()),
             };
             resolve_symbols_with(&mut symbols, rules, &mut inputs.files, &mut hook)?
         };
@@ -988,7 +992,7 @@ mod plugin_link {
         inputs.files = files;
 
         let mut symbols = SymbolTable::new();
-        let mut comdat = ComdatHook::default();
+        let mut comdat = ComdatHook::new(options.timing.clone());
         let resolution = resolve_symbols_with(&mut symbols, rules, &mut inputs.files, &mut comdat)?;
         lap("second resolution");
         Ok((

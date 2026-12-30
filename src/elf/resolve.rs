@@ -48,6 +48,7 @@ use core::cmp::Ordering;
 
 use rayon::prelude::*;
 
+use crate::args::TextOutput;
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::elf::read::SectionIndex;
 use crate::error::{Error, Result};
@@ -127,6 +128,9 @@ impl Resolver for ElfRules {
 pub struct ComdatHook<'a> {
     claims: GroupClaims<'a>,
     slots: GroupSlots<'a>,
+    /// [`RoundHook::timing`]: the link's
+    /// [`LinkOptions::timing`](crate::args::LinkOptions::timing).
+    timing: Option<TextOutput>,
 }
 
 /// A group of [`ObjectInput::group_slots`] that makes no offer.
@@ -169,6 +173,16 @@ fn too_many_groups() -> Error {
 }
 
 impl<'a> ComdatHook<'a> {
+    /// A hook that reports resolution's step times to `timing` (the link's
+    /// [`LinkOptions::timing`](crate::args::LinkOptions::timing)).
+    #[must_use]
+    pub fn new(timing: Option<TextOutput>) -> Self {
+        Self {
+            timing,
+            ..Self::default()
+        }
+    }
+
     /// Offers the groups of a regular object by key; returns whether each
     /// offer held the key when it was made. An offer that did not has lost
     /// for good (the claim can only go lower); one that did must look again
@@ -248,6 +262,10 @@ impl<'a, F: crate::elf::read::ElfFormat> LoadHook<ElfInput<'a, F>> for ComdatHoo
 impl<'a, F: crate::elf::read::ElfFormat> RoundHook<ElfInput<'a, F>> for ComdatHook<'a> {
     fn load_hook(&self) -> Option<&dyn LoadHook<ElfInput<'a, F>>> {
         Some(self)
+    }
+
+    fn timing(&self) -> Option<&TextOutput> {
+        self.timing.as_ref()
     }
 
     fn after_load(

@@ -388,6 +388,28 @@ fn the_link_map_goes_to_a_caller_supplied_writer() {
     assert!(text.contains("main.o"), "{text}");
 }
 
+/// Stage timings, those of symbol resolution included, go to
+/// `LinkOptions::timing` and nowhere else.
+#[test]
+fn stage_timings_go_to_a_caller_supplied_writer() {
+    use qld::args::TextOutput;
+
+    let mut options = in_memory_options(5);
+    let laps = Arc::new(std::sync::Mutex::new(String::new()));
+    let collected = Arc::clone(&laps);
+    options.timing = Some(TextOutput::new(move |text| {
+        collected.lock().unwrap().push_str(text);
+    }));
+    link_to_memory(&mut options).unwrap();
+    let text = laps.lock().unwrap();
+    assert!(text.contains("qld-lap: resolve round 0 load: "), "{text}");
+    assert!(
+        text.contains("qld-lap: resolve rounds (count): 1 ms"),
+        "{text}"
+    );
+    assert!(text.lines().any(|line| line.starts_with("qld: ")), "{text}");
+}
+
 /// `use_process_defaults` is the only door to the environment and to the
 /// process's streams, and options that did not go through it have neither.
 #[test]
@@ -457,6 +479,7 @@ fn the_public_types_keep_their_auto_and_derived_traits() {
 
     send_sync::<LinkOptions>();
     send_sync::<qld::ParseOutcome>();
+    send_sync::<qld::args::Parsed>();
     send_sync::<qld::Error>();
     send_sync::<qld::ScriptError>();
     send_sync::<Diagnostic>();
@@ -471,6 +494,7 @@ fn the_public_types_keep_their_auto_and_derived_traits() {
 
     clone_debug::<LinkOptions>();
     clone_debug::<qld::ParseOutcome>();
+    clone_debug::<qld::args::Parsed>();
     clone_debug::<qld::InputSpec>();
     clone_debug::<InputKind>();
     clone_debug::<Diagnostic>();
@@ -563,6 +587,80 @@ fn non_exhaustive_types_are_built_with_constructors() {
         OperatingSystem::None,
     );
     assert_eq!(BARE_METAL_ARM.to_string(), "Arm-None-Elf");
+}
+
+/// `Error`'s struct variants and `ScriptError` are `#[non_exhaustive]`:
+/// they are built with constructors and matched with `..`.
+#[test]
+fn errors_are_built_with_constructors() {
+    let error = qld::Error::reported(3);
+    assert!(matches!(error, qld::Error::Reported { errors: 3, .. }));
+    assert_eq!(error.to_string(), "3 errors");
+    assert_eq!(qld::Error::reported(1).to_string(), "1 error");
+
+    let error = qld::Error::malformed_member("libx.a", "a.o", 0x10, "symbol table");
+    let qld::Error::Malformed {
+        file,
+        member,
+        offset,
+        ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(file, Path::new("libx.a"));
+    assert_eq!(member.as_deref(), Some("a.o"));
+    assert_eq!(*offset, 0x10);
+    assert!(matches!(
+        qld::Error::malformed("a.o", 0, "header"),
+        qld::Error::Malformed { member: None, .. }
+    ));
+
+    let source = std::io::Error::from(std::io::ErrorKind::NotFound);
+    assert!(matches!(
+        qld::Error::io("x", source),
+        qld::Error::Io { path: Some(_), .. }
+    ));
+    let source = std::io::Error::from(std::io::ErrorKind::NotFound);
+    assert!(matches!(
+        qld::Error::from(source),
+        qld::Error::Io { path: None, .. }
+    ));
+
+    let script = qld::ScriptError::new("link.ld", 2, 7, 30, "syntax error");
+    assert_eq!(script.to_string(), "link.ld:2:7: syntax error");
+    let qld::ScriptError { line, column, .. } = &script;
+    assert_eq!((*line, *column), (2, 7));
+}
+
+/// Parse warnings and ignored options come back beside the options, in a
+/// `Parsed`.
+#[test]
+fn parse_results_are_beside_the_options() {
+    use qld::args::{NoFiles, ParseOutcome, Parsed, parse_gnu_with};
+
+    let argv = [
+        "ld",
+        "-z",
+        "bogus",
+        "--no-warn-rwx-segments",
+        "-o",
+        "out",
+        "a.o",
+    ];
+    let Ok(ParseOutcome::Link(parsed)) = parse_gnu_with(&argv, &NoFiles) else {
+        panic!("a link");
+    };
+    assert_eq!(parsed.warnings(), ["-z bogus ignored"]);
+    assert_eq!(parsed.ignored(), ["--no-warn-rwx-segments"]);
+    assert_eq!(parsed.options().output.as_deref(), Some(Path::new("out")));
+    let mut parsed = *parsed;
+    parsed.options_mut().gc_sections = true;
+    let options = parsed.into_options();
+    assert!(options.gc_sections);
+
+    let parsed = Parsed::new(LinkOptions::new());
+    assert!(parsed.warnings().is_empty() && parsed.ignored().is_empty());
 }
 
 /// A sink is one method: `error_count` and `flush` have bodies.

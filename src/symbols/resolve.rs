@@ -55,6 +55,7 @@ use super::name::{InputPosition, SymbolName};
 use super::report::{DuplicateSymbol, SymbolReference, UndefinedSymbol};
 use super::table::{InternJob, LookupView, SymbolTable};
 use super::util::select_mut;
+use crate::args::TextOutput;
 use crate::error::{Error, Result};
 use crate::ids::{FileId, SymbolId};
 
@@ -226,6 +227,14 @@ pub trait RoundHook<F> {
         let _ = (round, files);
         Ok(())
     }
+
+    /// Where to write the time each step of resolution takes, as
+    /// `qld-lap:` lines (the first round, and the later rounds summed):
+    /// the link's [`LinkOptions::timing`](crate::args::LinkOptions::timing).
+    /// `None`, the default, measures nothing.
+    fn timing(&self) -> Option<&TextOutput> {
+        None
+    }
 }
 
 impl<F> RoundHook<F> for () {}
@@ -363,26 +372,27 @@ const STEP_NAMES: [&str; 7] = [
     "load", "hook", "intern", "insert", "choose", "report", "prefetch",
 ];
 
-/// With `QLD_TIMING` set, the time of each step, for the first round and
-/// summed over the later ones, printed to stderr as `qld-lap:` lines
-/// (`benches/run.py --laps` collects them).
+/// With a [`RoundHook::timing`] output, the time of each step, for the
+/// first round and summed over the later ones, written to it as `qld-lap:`
+/// lines (`benches/run.py --laps` collects them from the `qld` binary's
+/// standard error, where `QLD_TIMING` sends them).
 struct Steps {
-    last: Option<std::time::Instant>,
+    timing: Option<(TextOutput, std::time::Instant)>,
     first: [f64; 7],
     later: [f64; 7],
 }
 
 impl Steps {
-    fn new() -> Self {
+    fn new(timing: Option<&TextOutput>) -> Self {
         Self {
-            last: std::env::var_os("QLD_TIMING").map(|_| std::time::Instant::now()),
+            timing: timing.map(|output| (output.clone(), std::time::Instant::now())),
             first: [0.0; 7],
             later: [0.0; 7],
         }
     }
 
     fn lap(&mut self, round: usize, step: Step) {
-        let Some(last) = &mut self.last else {
+        let Some((_, last)) = &mut self.timing else {
             return;
         };
         let now = std::time::Instant::now();
@@ -397,20 +407,20 @@ impl Steps {
     }
 
     fn print(&self, rounds: usize) {
-        if self.last.is_none() {
+        let Some((output, _)) = &self.timing else {
             return;
-        }
+        };
         for (name, ms) in STEP_NAMES.iter().zip(&self.first) {
             if *ms > 0.0 {
-                eprintln!("qld-lap: resolve round 0 {name}: {ms:.2} ms");
+                output.write_line(&format!("qld-lap: resolve round 0 {name}: {ms:.2} ms"));
             }
         }
         for (name, ms) in STEP_NAMES.iter().zip(&self.later) {
             if *ms > 0.0 {
-                eprintln!("qld-lap: resolve rounds 1+ {name}: {ms:.2} ms");
+                output.write_line(&format!("qld-lap: resolve rounds 1+ {name}: {ms:.2} ms"));
             }
         }
-        eprintln!("qld-lap: resolve rounds (count): {rounds} ms");
+        output.write_line(&format!("qld-lap: resolve rounds (count): {rounds} ms"));
     }
 }
 
@@ -566,7 +576,7 @@ where
             })
     };
     let with_load_hook = hook.load_hook().is_some() && ranks.is_some();
-    let mut steps = Steps::new();
+    let mut steps = Steps::new(hook.timing());
     for round in 0.. {
         // Round 0 fills an empty table: nothing to look up.
         let looked_up = with_load_hook && round > 0;

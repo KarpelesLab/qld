@@ -180,7 +180,7 @@ fn link_once<'a>(
         allow_multiple_definition: options.allow_multiple_definition,
     };
     let mut symbols = SymbolTable::new();
-    let mut hook = ComdatHook::default();
+    let mut hook = ComdatHook::new(options.timing.clone());
     let resolution = resolve_symbols_with(&mut symbols, &rules, files, &mut hook)?;
     let files = &inputs.files;
     options.check_cancelled()?;
