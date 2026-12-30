@@ -272,7 +272,7 @@ fn qld_link(tools: &Toolchain, args: &[OsString]) -> Result<(Vec<u8>, Vec<String
     argv.extend(os(&["-mllvm", "-enable-linkonceodr-outlining"]));
     argv.extend_from_slice(args);
     let options = match parse_darwin(&argv) {
-        Ok(ParseOutcome::Link(options)) => options,
+        Ok(ParseOutcome::Link(parsed)) => parsed.into_options(),
         Ok(other) => return Err(format!("not a link: {other:?}")),
         Err(error) => return Err(error.to_string()),
     };

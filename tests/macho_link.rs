@@ -192,7 +192,7 @@ fn link_bytes(args: &[OsString]) -> Result<(Vec<u8>, Vec<String>), String> {
     let mut argv = vec![OsString::from("ld64.qld")];
     argv.extend_from_slice(args);
     let options = match parse_darwin(&argv) {
-        Ok(ParseOutcome::Link(options)) => options,
+        Ok(ParseOutcome::Link(parsed)) => parsed.into_options(),
         Ok(other) => return Err(format!("not a link: {other:?}")),
         Err(error) => return Err(error.to_string()),
     };
@@ -561,7 +561,7 @@ fn in_memory_inputs_link_like_files() {
     let mut argv = vec![OsString::from("ld64.qld")];
     argv.extend_from_slice(&args);
     let mut options = match parse_darwin(&argv) {
-        Ok(ParseOutcome::Link(options)) => options,
+        Ok(ParseOutcome::Link(parsed)) => parsed.into_options(),
         other => panic!("{other:?}"),
     };
     let data = std::fs::read(&object).unwrap();
@@ -2604,7 +2604,7 @@ fn manual() {
     let Ok(ParseOutcome::Link(options)) = parse_darwin(&argv) else {
         panic!("not a link");
     };
-    if let Err(error) = qld::macho::link(&options, &qld::diag::Stderr::new("qld")) {
+    if let Err(error) = qld::macho::link(options.options(), &qld::diag::Stderr::new("qld")) {
         panic!("{error}");
     }
     let _: &dyn DiagnosticSink = &Collect::new();

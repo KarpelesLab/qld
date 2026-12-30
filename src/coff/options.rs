@@ -595,8 +595,8 @@ mod tests {
             let mut argv = vec!["qld", "-m", "i386pe", "-shared", "a.o"];
             argv.extend_from_slice(words);
             match crate::parse_gnu(&argv) {
-                Ok(crate::ParseOutcome::Link(options)) => {
-                    PeOptions::from_link_options(&options).auto_image_base
+                Ok(crate::ParseOutcome::Link(parsed)) => {
+                    PeOptions::from_link_options(parsed.options()).auto_image_base
                 }
                 other => panic!("{other:?}"),
             }

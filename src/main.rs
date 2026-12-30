@@ -158,7 +158,7 @@ fn run_link(
     hook: Option<OutputCompleteHook>,
     diagnostics: &Stderr,
 ) -> qld::Result<u8> {
-    let mut options = match qld::parse_gnu(args)? {
+    let parsed = match qld::parse_gnu(args)? {
         ParseOutcome::Help => {
             print!("{}", qld::args::usage());
             return Ok(0);
@@ -167,7 +167,7 @@ fn run_link(
             println!("{}", qld::version_line());
             return Ok(0);
         }
-        ParseOutcome::Link(options) => options,
+        ParseOutcome::Link(parsed) => parsed,
         // `--print-sysroot`, `--print-output-format`, `--verbose`. The
         // child of `--fork` parses the same argv: its parent has printed.
         ParseOutcome::Print(request) => {
@@ -181,7 +181,7 @@ fn run_link(
                     .map_err(|e| qld::Error::io("<stdout>", e))?;
             }
             match request.into_link() {
-                Some(options) => options,
+                Some(parsed) => parsed,
                 None => return Ok(0),
             }
         }
@@ -193,6 +193,8 @@ fn run_link(
             ));
         }
     };
+    let warnings = parsed.warnings().to_vec();
+    let mut options = parsed.into_options();
     // `--color-diagnostics`, `--error-limit`, `--fatal-warnings` and `-w`.
     diagnostics.configure(&options);
     match hook {
@@ -213,8 +215,8 @@ fn run_link(
     options.exit_on_plugin_fatal = true;
     // `-w` drops these and `--fatal-warnings` turns them into errors, both
     // in the sink; `run` fails the link when any error reached it.
-    for warning in &options.warnings {
-        diagnostics.emit(Diagnostic::warning(warning.clone()));
+    for warning in warnings {
+        diagnostics.emit(Diagnostic::warning(warning));
     }
     qld::link(&options, diagnostics)?;
     Ok(0)

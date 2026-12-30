@@ -190,7 +190,7 @@ fn options_for(argv: &[String], output: &Path, target: Target) -> LinkOptions {
         .chain(argv.iter().map(std::ffi::OsString::from))
         .collect();
     let mut options = match qld::parse_gnu(&words) {
-        Ok(qld::ParseOutcome::Link(options)) => *options,
+        Ok(qld::ParseOutcome::Link(parsed)) => parsed.into_options(),
         other => panic!("cannot parse the MinGW link line: {other:?}"),
     };
     options.target = Some(target);
@@ -597,7 +597,7 @@ fn oformat_selects_pe_output() {
             .map(std::ffi::OsString::from)
             .collect();
         match qld::parse_gnu(&words) {
-            Ok(qld::ParseOutcome::Link(options)) => *options,
+            Ok(qld::ParseOutcome::Link(parsed)) => parsed.into_options(),
             other => panic!("cannot parse {args:?}: {other:?}"),
         }
     };
@@ -671,7 +671,7 @@ fn output_format_in_a_script_selects_pe_output() {
             .map(std::ffi::OsString::from)
             .collect();
         match qld::parse_gnu(&words) {
-            Ok(qld::ParseOutcome::Link(options)) => *options,
+            Ok(qld::ParseOutcome::Link(parsed)) => parsed.into_options(),
             other => panic!("cannot parse {args:?}: {other:?}"),
         }
     };
@@ -742,7 +742,8 @@ fn output_format_in_a_script_selects_pe_output() {
     match qld::parse_gnu(&words) {
         Ok(qld::ParseOutcome::Print(request)) => {
             assert_eq!(request.text().unwrap(), b"pei-x86-64\n");
-            let options = request.into_link().expect("a link");
+            let parsed = request.into_link().expect("a link");
+            let options = parsed.options();
             assert_eq!(options.target.map(|t| t.format), Some(BinaryFormat::Pe));
             assert_eq!(options.inputs.len(), 1);
         }
@@ -2787,7 +2788,7 @@ fn i386_target_checks() {
             .map(std::ffi::OsString::from)
             .collect();
         match qld::parse_gnu(&words) {
-            Ok(qld::ParseOutcome::Link(options)) => *options,
+            Ok(qld::ParseOutcome::Link(parsed)) => parsed.into_options(),
             other => panic!("cannot parse {args:?}: {other:?}"),
         }
     };

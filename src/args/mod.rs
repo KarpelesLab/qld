@@ -58,7 +58,8 @@
 //! // `parse_gnu_with` reads no response file from disk and no environment
 //! // variable; `parse_gnu` is what the `qld` binary calls.
 //! match parse_gnu_with(&argv, &NoFiles)? {
-//!     ParseOutcome::Link(options) => {
+//!     ParseOutcome::Link(parsed) => {
+//!         let options = parsed.options();
 //!         assert_eq!(options.kind, OutputKind::Pie);
 //!         assert!(options.gc_sections);
 //!         assert_eq!(options.inputs.len(), 2);
@@ -90,7 +91,8 @@ pub use options::{
     X86Features,
 };
 pub use parse::{
-    ParseOutcome, parse_darwin, parse_darwin_with, parse_gnu, parse_gnu_with, select_flavor, usage,
+    ParseOutcome, Parsed, parse_darwin, parse_darwin_with, parse_gnu, parse_gnu_with,
+    select_flavor, usage,
 };
 pub use print::PrintRequest;
 #[doc(hidden)]

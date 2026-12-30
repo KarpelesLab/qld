@@ -32,8 +32,9 @@ use crate::error::{Error, Result};
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum ParseOutcome {
-    /// Perform a link with these options.
-    Link(Box<LinkOptions>),
+    /// Perform a link with these options; the [`Parsed`] also carries the
+    /// warnings to report and the options that had no effect.
+    Link(Box<Parsed>),
     /// Print usage and exit successfully.
     Help,
     /// Print the version line and exit successfully.
@@ -43,6 +44,84 @@ pub enum ParseOutcome {
     /// it returns none (`--print-sysroot`, `--print-output-format`,
     /// `--verbose`).
     Print(Box<PrintRequest>),
+}
+
+/// A command line that asks for a link: the options, and what parsing
+/// found to report.
+///
+/// The warnings and the ignored options are results of parsing, not
+/// options of the link, so they are kept beside the [`LinkOptions`] rather
+/// than in them. A caller reports [`warnings`](Self::warnings) to its
+/// diagnostic sink before it links, as the `qld` binary does; `-w` and
+/// `--fatal-warnings` apply to them as to link-time warnings when the sink
+/// was [configured](crate::diag::Stderr::configure) from the options.
+///
+/// ```
+/// use qld::args::{NoFiles, ParseOutcome, parse_gnu_with};
+///
+/// let argv = ["ld", "-z", "no-such-keyword", "--no-warn-rwx-segments", "a.o"];
+/// let ParseOutcome::Link(parsed) = parse_gnu_with(&argv, &NoFiles)? else {
+///     unreachable!("a link command line");
+/// };
+/// assert_eq!(parsed.warnings(), ["-z no-such-keyword ignored"]);
+/// assert_eq!(parsed.ignored(), ["--no-warn-rwx-segments"]);
+/// assert_eq!(parsed.options().inputs.len(), 1);
+/// let options = parsed.into_options();
+/// # let _ = options;
+/// # Ok::<(), qld::Error>(())
+/// ```
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Parsed {
+    pub(crate) options: LinkOptions,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) ignored: Vec<OsString>,
+}
+
+impl Parsed {
+    /// Wraps options built by hand, with nothing to report.
+    #[must_use]
+    pub fn new(options: LinkOptions) -> Self {
+        Self {
+            options,
+            warnings: Vec::new(),
+            ignored: Vec::new(),
+        }
+    }
+
+    /// The options of the link.
+    #[must_use]
+    pub fn options(&self) -> &LinkOptions {
+        &self.options
+    }
+
+    /// The options of the link, to change before linking (an
+    /// [`input_provider`](LinkOptions::input_provider), say).
+    pub fn options_mut(&mut self) -> &mut LinkOptions {
+        &mut self.options
+    }
+
+    /// The options of the link, dropping the warnings and the ignored
+    /// options.
+    #[must_use]
+    pub fn into_options(self) -> LinkOptions {
+        self.options
+    }
+
+    /// Warnings produced while parsing the command line (for example an
+    /// unknown `-z` keyword), in command-line order, for the caller to
+    /// report.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Options that were recognized but have no effect, in command-line
+    /// order: the option, then its value when it was a separate argument.
+    #[must_use]
+    pub fn ignored(&self) -> &[OsString] {
+        &self.ignored
+    }
 }
 
 /// Parses a GNU ld / gold / lld / mold command line.
@@ -58,7 +137,7 @@ pub enum ParseOutcome {
 /// command line into a hermetic, silent link.
 ///
 /// Warnings found while parsing, such as unknown `-z` keywords, are returned
-/// in [`LinkOptions::warnings`] for the caller to report.
+/// in [`Parsed::warnings`] for the caller to report.
 ///
 /// # Example
 ///
@@ -71,20 +150,20 @@ pub enum ParseOutcome {
 /// let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
 /// let diagnostics = Stderr::new(qld::PROGRAM_NAME);
 /// match qld::parse_gnu(&args)? {
-///     ParseOutcome::Link(options) => {
-///         diagnostics.configure(&options);
-///         for warning in &options.warnings {
+///     ParseOutcome::Link(parsed) => {
+///         diagnostics.configure(parsed.options());
+///         for warning in parsed.warnings() {
 ///             diagnostics.emit(Diagnostic::warning(warning.as_str()));
 ///         }
-///         qld::link(&options, &diagnostics)?;
+///         qld::link(parsed.options(), &diagnostics)?;
 ///     }
 ///     ParseOutcome::Help => print!("{}", qld::args::usage()),
 ///     ParseOutcome::Version => println!("{}", qld::version_line()),
 ///     ParseOutcome::Print(request) => {
 ///         use std::io::Write as _;
 ///         std::io::stdout().write_all(&request.text()?)?;
-///         if let Some(options) = request.into_link() {
-///             qld::link(&options, &diagnostics)?;
+///         if let Some(parsed) = request.into_link() {
+///             qld::link(parsed.options(), &diagnostics)?;
 ///         }
 ///     }
 ///     // `ParseOutcome` is non-exhaustive.
@@ -99,9 +178,10 @@ pub enum ParseOutcome {
 /// use qld::{OutputKind, ParseOutcome};
 ///
 /// let args = ["ld", "-shared", "-soname", "libfoo.so.1", "-o", "libfoo.so", "foo.o"];
-/// let ParseOutcome::Link(options) = qld::parse_gnu(&args)? else {
+/// let ParseOutcome::Link(parsed) = qld::parse_gnu(&args)? else {
 ///     unreachable!("a link command line");
 /// };
+/// let options = parsed.options();
 /// assert_eq!(options.kind, OutputKind::Shared);
 /// assert_eq!(options.soname.as_deref(), Some("libfoo.so.1"));
 /// assert_eq!(options.output_path(), std::path::Path::new("libfoo.so"));
@@ -128,9 +208,9 @@ pub fn parse_gnu<S: AsRef<OsStr>>(args: &[S]) -> Result<ParseOutcome> {
 /// rather than a hermetic one.
 fn process_defaults(outcome: ParseOutcome) -> Result<ParseOutcome> {
     Ok(match outcome {
-        ParseOutcome::Link(mut options) => {
-            options.use_process_defaults();
-            ParseOutcome::Link(options)
+        ParseOutcome::Link(mut parsed) => {
+            parsed.options.use_process_defaults();
+            ParseOutcome::Link(parsed)
         }
         ParseOutcome::Print(mut request) => {
             request.options_mut().use_process_defaults();
@@ -169,9 +249,10 @@ fn process_defaults(outcome: ParseOutcome) -> Result<ParseOutcome> {
 ///     }
 /// }
 ///
-/// let ParseOutcome::Link(options) = parse_gnu_with(&["ld", "@link.rsp"], &OneFile)? else {
+/// let ParseOutcome::Link(parsed) = parse_gnu_with(&["ld", "@link.rsp"], &OneFile)? else {
 ///     unreachable!("a link command line");
 /// };
+/// let options = parsed.options();
 /// assert!(options.gc_sections);
 /// assert_eq!(options.inputs.len(), 1);
 /// # Ok::<(), qld::Error>(())
@@ -211,7 +292,7 @@ pub fn parse_gnu_with<S: AsRef<OsStr>>(
 /// linker script).
 fn select_script_format(outcome: &mut ParseOutcome, reader: &dyn FileReader) {
     let options = match outcome {
-        ParseOutcome::Link(options) => &**options,
+        ParseOutcome::Link(parsed) => parsed.options(),
         ParseOutcome::Print(request) => request.options(),
         _ => return,
     };
@@ -232,9 +313,9 @@ fn select_script_format(outcome: &mut ParseOutcome, reader: &dyn FileReader) {
         return;
     };
     match outcome {
-        ParseOutcome::Link(options) => {
-            options.target = Some(target);
-            print::drop_scripts(options, &found.format_only);
+        ParseOutcome::Link(parsed) => {
+            parsed.options.target = Some(target);
+            print::drop_scripts(&mut parsed.options, &found.format_only);
         }
         ParseOutcome::Print(request) => {
             request.options_mut().target = Some(target);
@@ -491,6 +572,10 @@ struct Matched {
 
 struct GnuParser {
     options: LinkOptions,
+    /// [`Parsed::warnings`].
+    warnings: Vec<String>,
+    /// [`Parsed::ignored`].
+    ignored: Vec<OsString>,
     attrs: InputAttrs,
     saved: Vec<InputAttrs>,
     shared: bool,
@@ -506,6 +591,8 @@ impl GnuParser {
     fn new() -> Self {
         Self {
             options: LinkOptions::new(),
+            warnings: Vec::new(),
+            ignored: Vec::new(),
             attrs: InputAttrs::default(),
             saved: Vec::new(),
             shared: false,
@@ -543,9 +630,9 @@ impl GnuParser {
                 }
                 Status::Ignored => {
                     let value = matched.value.filter(|_| matched.separate);
-                    self.options.ignored.push(bytes_to_os(arg));
+                    self.ignored.push(bytes_to_os(arg));
                     if let Some(value) = value {
-                        self.options.ignored.push(bytes_to_os(value));
+                        self.ignored.push(bytes_to_os(value));
                     }
                 }
                 Status::Unsupported(why) => {
@@ -626,14 +713,19 @@ impl GnuParser {
         {
             self.options.target = Some(target);
         }
+        let parsed = Parsed {
+            options: self.options,
+            warnings: self.warnings,
+            ignored: self.ignored,
+        };
         if prints {
             return Ok(ParseOutcome::Print(Box::new(PrintRequest::new(
-                self.options,
+                parsed,
                 self.print_output_format,
                 links,
             ))));
         }
-        Ok(ParseOutcome::Link(Box::new(self.options)))
+        Ok(ParseOutcome::Link(Box::new(parsed)))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1038,9 +1130,9 @@ impl GnuParser {
                 match o.plugins.last_mut() {
                     Some((_, plugin_options)) => plugin_options.push(option),
                     None => {
-                        o.warnings
+                        self.warnings
                             .push(format!("{} {option} ignored: no -plugin given", m.spelling));
-                        o.ignored
+                        self.ignored
                             .push(OsString::from(format!("{}={option}", m.spelling)));
                     }
                 }
@@ -1146,7 +1238,7 @@ impl GnuParser {
             ZArg::Value => value.is_some(),
         });
         let Some(z) = found else {
-            self.options.warnings.push(format!("-z {written} ignored"));
+            self.warnings.push(format!("-z {written} ignored"));
             return Ok(());
         };
         if std::str::from_utf8(keyword).is_err() {
@@ -1157,8 +1249,8 @@ impl GnuParser {
         match z.status {
             Status::Implemented => {}
             Status::Ignored => {
-                self.options.ignored.push(OsString::from("-z"));
-                self.options.ignored.push(OsString::from(written.clone()));
+                self.ignored.push(OsString::from("-z"));
+                self.ignored.push(OsString::from(written.clone()));
                 return Ok(());
             }
             Status::Unsupported(why) => {
@@ -1513,11 +1605,11 @@ fn decode_hex(digits: &str) -> Option<BuildId> {
 mod tests {
     use super::*;
 
-    fn link(args: &[&str]) -> Box<LinkOptions> {
+    fn link(args: &[&str]) -> LinkOptions {
         let mut argv = vec!["ld"];
         argv.extend_from_slice(args);
         match parse_gnu_with(&argv, &response::NoFiles) {
-            Ok(ParseOutcome::Link(options)) => options,
+            Ok(ParseOutcome::Link(parsed)) => parsed.into_options(),
             other => panic!("{args:?}: {other:?}"),
         }
     }

@@ -144,10 +144,10 @@ fn a_command_line_runs_against_memory_files() {
         "main.o",
         "-lanswer",
     ];
-    let qld::ParseOutcome::Link(options) = qld::parse_gnu(&argv).unwrap() else {
+    let qld::ParseOutcome::Link(parsed) = qld::parse_gnu(&argv).unwrap() else {
         panic!("not a link");
     };
-    let mut options = *options;
+    let mut options = parsed.into_options();
     options.input_provider = Some(Arc::new(files));
     let image = link_to_memory(&mut options).unwrap();
     if let Some(status) = run_image(&dir, "prog", &image) {
@@ -408,7 +408,7 @@ fn process_defaults_are_opt_in() {
     // hermetic one does not.
     let argv = ["ld", "-o", "out", "a.o"];
     let parsed = |outcome| match outcome {
-        Ok(qld::ParseOutcome::Link(options)) => options,
+        Ok(qld::ParseOutcome::Link(parsed)) => parsed.into_options(),
         other => panic!("{other:?}"),
     };
     let hermetic = parsed(qld::parse_gnu_with(&argv, &|path: &Path| {

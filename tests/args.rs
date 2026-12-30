@@ -13,8 +13,8 @@ use qld::args::table::{self, ArgKind, GNU_OPTIONS, Status, Z_KEYWORDS, ZArg};
 use qld::args::{
     BuildId, ColorChoice, DebugCompression, DiscardMode, ExecStack, Flavor, HashStyle, IcfMode,
     InputAttrs, InputFormat, InputKind, LinkOptions, MagicMode, OrphanHandling, OutputFormat,
-    OutputKind, ParseOutcome, SeparateCode, SortSection, StripMode, SymbolicMode, Visibility,
-    parse_gnu_with, select_flavor,
+    OutputKind, ParseOutcome, Parsed, SeparateCode, SortSection, StripMode, SymbolicMode,
+    Visibility, parse_gnu_with, select_flavor,
 };
 use qld::{Architecture, BinaryFormat, Endianness, Error, Target};
 
@@ -36,9 +36,31 @@ fn parse(args: &[&str]) -> qld::Result<ParseOutcome> {
     parse_gnu_with(&argv, &no_files)
 }
 
-fn link(args: &[&str]) -> Box<LinkOptions> {
+/// A parsed link: dereferences to its options, with the parse results
+/// beside them.
+struct Linked(Box<Parsed>);
+
+impl std::ops::Deref for Linked {
+    type Target = LinkOptions;
+
+    fn deref(&self) -> &LinkOptions {
+        self.0.options()
+    }
+}
+
+impl Linked {
+    fn warnings(&self) -> &[String] {
+        self.0.warnings()
+    }
+
+    fn ignored(&self) -> &[OsString] {
+        self.0.ignored()
+    }
+}
+
+fn link(args: &[&str]) -> Linked {
     match parse(args) {
-        Ok(ParseOutcome::Link(options)) => options,
+        Ok(ParseOutcome::Link(parsed)) => Linked(parsed),
         Ok(other) => panic!("{args:?}: expected a link, got {other:?}"),
         Err(error) => panic!("{args:?}: {error}"),
     }
@@ -52,11 +74,9 @@ fn error(args: &[&str]) -> String {
     }
 }
 
-/// `Debug` rendering without the `ignored` list, to compare parse results
-/// that differ only in spelling.
+/// `Debug` rendering of the options alone (not the ignored options), to
+/// compare parse results that differ only in spelling.
 fn render(options: &LinkOptions) -> String {
-    let mut options = options.clone();
-    options.ignored.clear();
     format!("{options:?}")
 }
 
@@ -247,7 +267,8 @@ fn every_option_in_every_spelling() {
             let what = format!("{args:?}");
             match def.status {
                 Status::Implemented => match parse(&args) {
-                    Ok(ParseOutcome::Link(options)) => {
+                    Ok(ParseOutcome::Link(parsed)) => {
+                        let options = Linked(parsed);
                         let rendered = render(&options);
                         // The optional-value form without a value may differ
                         // from the form with one; everything else must agree.
@@ -261,11 +282,15 @@ fn every_option_in_every_spelling() {
                             assert_ne!(rendered, baseline, "{what} had no effect");
                         }
                         assert!(
-                            options.warnings.is_empty(),
+                            options.warnings().is_empty(),
                             "{what}: {:?}",
-                            options.warnings
+                            options.warnings()
                         );
-                        assert!(options.ignored.is_empty(), "{what}: {:?}", options.ignored);
+                        assert!(
+                            options.ignored().is_empty(),
+                            "{what}: {:?}",
+                            options.ignored()
+                        );
                     }
                     Ok(_) => {}
                     Err(error) => panic!("{what}: {error}"),
@@ -274,7 +299,7 @@ fn every_option_in_every_spelling() {
                     let options = link(&args);
                     assert_eq!(render(&options), baseline, "{what} must have no effect");
                     let written: Vec<OsString> = form.iter().map(OsString::from).collect();
-                    assert_eq!(options.ignored, written, "{what}");
+                    assert_eq!(options.ignored(), written, "{what}");
                 }
                 Status::Unsupported(why) => {
                     let message = error(&args);
@@ -341,11 +366,11 @@ fn every_z_keyword_in_both_spellings() {
                 Status::Implemented => {
                     let options = link(args);
                     assert!(
-                        options.warnings.is_empty(),
+                        options.warnings().is_empty(),
                         "{what}: {:?}",
-                        options.warnings
+                        options.warnings()
                     );
-                    assert!(options.ignored.is_empty(), "{what}");
+                    assert!(options.ignored().is_empty(), "{what}");
                     if !Z_SETS_DEFAULT.contains(&z.name) {
                         assert_ne!(render(&options), baseline, "{what} had no effect");
                     }
@@ -354,7 +379,7 @@ fn every_z_keyword_in_both_spellings() {
                     let options = link(args);
                     assert_eq!(render(&options), baseline, "{what}");
                     assert_eq!(
-                        options.ignored,
+                        options.ignored(),
                         [OsString::from("-z"), keyword.clone().into()]
                     );
                 }
@@ -373,7 +398,7 @@ fn every_z_keyword_in_both_spellings() {
             ZArg::Value => z.name.to_owned(),
         };
         let options = link(&["-z", &wrong, "in.o"]);
-        assert_eq!(options.warnings, [format!("-z {wrong} ignored")]);
+        assert_eq!(options.warnings(), [format!("-z {wrong} ignored")]);
     }
 }
 
@@ -493,7 +518,7 @@ fn z_keywords_joined_separate_and_unknown() {
 
     let options = link(&["-z", "bogus", "-zalso-bogus=1", "a.o"]);
     assert_eq!(
-        options.warnings,
+        options.warnings(),
         ["-z bogus ignored", "-z also-bogus=1 ignored"]
     );
 
@@ -799,13 +824,14 @@ fn enum_valued_options_keep_their_spellings_and_errors() {
         ("srec", OutputFormat::Srec),
     ] {
         let argument = format!("--oformat={value}");
-        let parsed = link(&[&argument, "a.o"]).output_format;
+        let parsed = link(&[&argument, "a.o"]).output_format.clone();
         assert_eq!(parsed, Some(expected.clone()), "{value}");
         assert_eq!(parsed.unwrap().name(), value);
         assert!(expected.is_raw());
     }
     let bfd = link(&["--oformat=elf64-x86-64", "a.o"])
         .output_format
+        .clone()
         .unwrap();
     assert_eq!(bfd, OutputFormat::Bfd("elf64-x86-64".to_string()));
     assert_eq!(bfd.name(), "elf64-x86-64");
@@ -894,6 +920,7 @@ fn print_requests() {
     assert!(request(&["--print-output-format"]).into_link().is_none());
     let options = request(&["--print-output-format", "a.o", "-o", "out"])
         .into_link()
+        .map(Linked)
         .expect("a link");
     assert_eq!(options.output, Some(PathBuf::from("out")));
     assert_eq!(options.inputs.len(), 1);
@@ -913,7 +940,10 @@ fn print_requests() {
     assert_eq!(script.last(), Some(&rule.as_str()), "{verbose}");
     assert!(script.contains(&"SECTIONS"), "{verbose}");
     assert!(request(&["--verbose"]).into_link().is_none());
-    let options = request(&["--verbose", "a.o"]).into_link().expect("a link");
+    let options = request(&["--verbose", "a.o"])
+        .into_link()
+        .map(Linked)
+        .expect("a link");
     assert!(options.verbose);
     // Both: the script first, the format last.
     assert!(
@@ -960,7 +990,7 @@ fn plugins_collect_their_options() {
     );
     let options = link(&["-plugin-opt=mcpu=x86-64", "a.o"]);
     assert!(options.plugins.is_empty());
-    assert_eq!(options.warnings.len(), 1);
+    assert_eq!(options.warnings().len(), 1);
 }
 
 #[test]
@@ -971,9 +1001,10 @@ fn non_utf8_paths_survive() {
         let name = std::ffi::OsStr::from_bytes(b"caf\xe9.o");
         let output = std::ffi::OsStr::from_bytes(b"-o\xff");
         let argv = [std::ffi::OsStr::new("ld"), output, name];
-        let Ok(ParseOutcome::Link(options)) = parse_gnu_with(&argv, &no_files) else {
+        let Ok(ParseOutcome::Link(parsed)) = parse_gnu_with(&argv, &no_files) else {
             panic!("non-UTF-8 arguments must parse");
         };
+        let options = parsed.options();
         assert_eq!(options.inputs[0].kind, InputKind::File(PathBuf::from(name)));
         assert_eq!(
             options.output.as_deref().map(|p| p.as_os_str().as_bytes()),
@@ -1172,11 +1203,11 @@ fn files(
     }
 }
 
-fn link_with(args: &[&str], reader: &dyn qld::args::FileReader) -> Box<LinkOptions> {
+fn link_with(args: &[&str], reader: &dyn qld::args::FileReader) -> Linked {
     let mut argv = vec!["ld"];
     argv.extend_from_slice(args);
     match parse_gnu_with(&argv, reader) {
-        Ok(ParseOutcome::Link(options)) => options,
+        Ok(ParseOutcome::Link(parsed)) => Linked(parsed),
         other => panic!("{args:?}: {other:?}"),
     }
 }
@@ -1275,12 +1306,12 @@ fn flavor_from_argv0_and_flag() {
 #[test]
 fn flavor_dispatch() {
     let options = match parse_gnu_with(&["qld", "-flavor", "gnu", "-o", "x", "a.o"], &no_files) {
-        Ok(ParseOutcome::Link(options)) => options,
+        Ok(ParseOutcome::Link(parsed)) => Linked(parsed),
         other => panic!("{other:?}"),
     };
     assert_eq!(options.output, Some(PathBuf::from("x")));
     match parse_gnu_with(&["ld64.qld", "-arch", "arm64", "a.o"], &no_files) {
-        Ok(ParseOutcome::Link(options)) => assert_eq!(options.flavor, Flavor::Darwin),
+        Ok(ParseOutcome::Link(parsed)) => assert_eq!(parsed.options().flavor, Flavor::Darwin),
         other => panic!("{other:?}"),
     }
     assert!(matches!(
@@ -1293,7 +1324,7 @@ fn flavor_dispatch() {
 // Real command lines
 // ---------------------------------------------------------------------------
 
-fn corpus(name: &'static str, contents: &'static str) -> Box<LinkOptions> {
+fn corpus(name: &'static str, contents: &'static str) -> Linked {
     let reader = move |path: &Path| {
         if path == Path::new(name) {
             Ok(contents.as_bytes().to_vec())
@@ -1325,7 +1356,7 @@ fn gcc_dynamic_pie() {
     assert_eq!(o.search_paths.len(), 8);
     assert_eq!(o.plugins.len(), 1);
     assert_eq!(o.plugins[0].1.len(), 7);
-    assert!(o.warnings.is_empty() && o.ignored.is_empty());
+    assert!(o.warnings().is_empty() && o.ignored().is_empty());
     let names: Vec<_> = o.inputs.iter().map(|i| i.kind.clone()).collect();
     assert_eq!(names[3], file("h.o"));
     assert_eq!(names[4], lib("gcc"));
@@ -1397,7 +1428,7 @@ fn rustc_pie() {
     assert_eq!(o.kind, OutputKind::Pie);
     assert!(o.gc_sections);
     assert_eq!(o.exec_stack, ExecStack::NonExecutable);
-    assert_eq!(o.ignored, [OsString::from("-fuse-ld=lld")]);
+    assert_eq!(o.ignored(), [OsString::from("-fuse-ld=lld")]);
     let rlibs: Vec<_> = o
         .inputs
         .iter()
@@ -1433,7 +1464,7 @@ fn linux_kernel() {
     );
     assert!(attrs_of(&o, &file("vmlinux.a")).whole_archive);
     assert!(!attrs_of(&o, &file(".tmp_vmlinux.kallsyms2.o")).whole_archive);
-    assert_eq!(o.ignored, [OsString::from("--no-warn-rwx-segments")]);
+    assert_eq!(o.ignored(), [OsString::from("--no-warn-rwx-segments")]);
 }
 
 #[test]
@@ -1473,13 +1504,13 @@ fn clang_lld_android_shared_library() {
     assert!(attrs_of(&o, &file("lazy1.o")).lazy);
     assert!(!attrs_of(&o, &lib("dl")).lazy);
     assert_eq!(
-        o.ignored,
+        o.ignored(),
         [
             OsString::from("-plugin-opt=mcpu=cortex-a53"),
             OsString::from("--thinlto-cache-dir=/tmp/thinlto")
         ]
     );
-    assert_eq!(o.warnings.len(), 1);
+    assert_eq!(o.warnings().len(), 1);
 }
 
 #[test]
@@ -1516,7 +1547,7 @@ fn mold_rust_release() {
     assert_eq!(o.rpaths, [PathBuf::from("$ORIGIN/../lib")]);
     assert_eq!(o.new_dtags, Some(true));
     assert_eq!(o.inputs.last().unwrap().kind, file("-weird-name.o"));
-    assert_eq!(o.ignored, [OsString::from("--quick-exit")]);
+    assert_eq!(o.ignored(), [OsString::from("--quick-exit")]);
     assert!(!o.fork);
 }
 
@@ -1545,7 +1576,7 @@ fn mingw_console_command_line() {
     assert_eq!(o.target.map(|target| target.format), Some(BinaryFormat::Pe));
     assert_eq!(o.kind, OutputKind::Executable);
     assert_eq!(o.output, Some(PathBuf::from("t.exe")));
-    assert!(o.warnings.is_empty() && o.ignored.is_empty());
+    assert!(o.warnings().is_empty() && o.ignored().is_empty());
     // Nothing on that line touches the PE options, so they are all defaults.
     assert_eq!(o.pe, qld::args::PeArgs::default());
 }
@@ -1563,7 +1594,7 @@ fn mingw_windows_and_shared_command_lines() {
         "a.o",
     ]);
     assert_eq!(o.pe.subsystem, Some(2)); // IMAGE_SUBSYSTEM_WINDOWS_GUI
-    assert!(o.warnings.is_empty() && o.ignored.is_empty());
+    assert!(o.warnings().is_empty() && o.ignored().is_empty());
 
     let o = link(&[
         "-m",
@@ -1583,7 +1614,7 @@ fn mingw_windows_and_shared_command_lines() {
     assert_eq!(o.entry.as_deref(), Some("DllMainCRTStartup"));
     assert_eq!(o.pe.out_implib, Some(PathBuf::from("libd.dll.a")));
     assert_eq!(o.pe.auto_image_base, qld::args::AutoImageBase::Enabled);
-    assert!(o.warnings.is_empty() && o.ignored.is_empty());
+    assert!(o.warnings().is_empty() && o.ignored().is_empty());
 
     let pe = qld::coff::PeOptions::from_link_options(&o);
     assert!(pe.dll);
@@ -1600,7 +1631,10 @@ fn auto_image_base_options() {
         let mut args = vec!["-m", "i386pe", "-shared", "a.o"];
         args.extend_from_slice(words);
         let o = link(&args);
-        assert!(o.ignored.is_empty() && o.warnings.is_empty(), "{words:?}");
+        assert!(
+            o.ignored().is_empty() && o.warnings().is_empty(),
+            "{words:?}"
+        );
         o.pe.auto_image_base
     };
     assert_eq!(parsed(&[]), AutoImageBase::Disabled);
@@ -1675,11 +1709,11 @@ fn output_format_of_a_script_selects_pe() {
             _ => no_files(path),
         }
     };
-    let parsed = |args: &[&str]| -> Box<LinkOptions> {
+    let parsed = |args: &[&str]| -> Linked {
         let mut argv = vec!["ld"];
         argv.extend_from_slice(args);
         match parse_gnu_with(&argv, &files) {
-            Ok(ParseOutcome::Link(options)) => options,
+            Ok(ParseOutcome::Link(parsed)) => Linked(parsed),
             other => panic!("{args:?}: {other:?}"),
         }
     };

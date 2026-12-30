@@ -32,8 +32,8 @@ fn main() -> ExitCode {
 }
 
 fn link(args: &[std::ffi::OsString], diagnostics: &dyn DiagnosticSink) -> qld::Result<()> {
-    let options = match qld::parse_gnu(args)? {
-        ParseOutcome::Link(options) => options,
+    let parsed = match qld::parse_gnu(args)? {
+        ParseOutcome::Link(parsed) => parsed,
         ParseOutcome::Help => {
             print!("{}", qld::args::usage());
             return Ok(());
@@ -48,7 +48,7 @@ fn link(args: &[std::ffi::OsString], diagnostics: &dyn DiagnosticSink) -> qld::R
             use std::io::Write as _;
             let _ = std::io::stdout().write_all(&request.text()?);
             match request.into_link() {
-                Some(options) => options,
+                Some(parsed) => parsed,
                 None => return Ok(()),
             }
         }
@@ -60,16 +60,18 @@ fn link(args: &[std::ffi::OsString], diagnostics: &dyn DiagnosticSink) -> qld::R
         }
     };
     // Parsing does no reporting: warnings such as an unknown `-z` keyword
-    // come back in the options, for the caller to emit.
+    // come back beside the options, for the caller to emit.
+    let options = parsed.options();
+    let warnings = parsed.warnings();
     if !options.no_warnings {
-        for warning in &options.warnings {
-            diagnostics.emit(Diagnostic::warning(warning.clone()));
+        for warning in warnings {
+            diagnostics.emit(Diagnostic::warning(warning.as_str()));
         }
     }
-    if options.fatal_warnings && !options.warnings.is_empty() {
+    if options.fatal_warnings && !warnings.is_empty() {
         return Err(qld::Error::Reported {
-            errors: options.warnings.len(),
+            errors: warnings.len(),
         });
     }
-    qld::link(&options, diagnostics)
+    qld::link(options, diagnostics)
 }

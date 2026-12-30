@@ -16,7 +16,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use crate::args::options::{DiscardMode, Flavor, InputAttrs, InputKind, LinkOptions, StripMode};
-use crate::args::parse::ParseOutcome;
+use crate::args::parse::{ParseOutcome, Parsed};
 use crate::args::response::{self, FileReader, Quoting};
 use crate::args::table::Status;
 use crate::error::{Error, Result};
@@ -1143,6 +1143,7 @@ pub fn parse(args: &[&OsStr], reader: &dyn FileReader) -> Result<ParseOutcome> {
     }
     let mut state = Parser {
         options: LinkOptions::new(),
+        ignored: Vec::new(),
         reader,
     };
     state.options.flavor = Flavor::Darwin;
@@ -1161,10 +1162,7 @@ pub fn parse(args: &[&OsStr], reader: &dyn FileReader) -> Result<ParseOutcome> {
         // to a linker named with `-fuse-ld=<path>`, and ld64.lld accepts
         // it. It has no effect on a Mach-O link.
         if is_optimization_level(name) {
-            state
-                .options
-                .ignored
-                .push(OsString::from(format!("-{name}")));
+            state.ignored.push(OsString::from(format!("-{name}")));
             continue;
         }
         let (option, joined) = lookup(name)?;
@@ -1196,7 +1194,6 @@ pub fn parse(args: &[&OsStr], reader: &dyn FileReader) -> Result<ParseOutcome> {
             }
             Status::Ignored => {
                 state
-                    .options
                     .ignored
                     .push(OsString::from(format!("-{}", option.name)));
                 continue;
@@ -1226,7 +1223,11 @@ pub fn parse(args: &[&OsStr], reader: &dyn FileReader) -> Result<ParseOutcome> {
         state.options.darwin.print_version = true;
     }
     state.finish()?;
-    Ok(ParseOutcome::Link(Box::new(state.options)))
+    Ok(ParseOutcome::Link(Box::new(Parsed {
+        options: state.options,
+        warnings: Vec::new(),
+        ignored: state.ignored,
+    })))
 }
 
 /// Expands `@file` arguments. Unlike the GNU flavor, an `@` argument whose
@@ -1270,6 +1271,8 @@ fn expand_responses(
 
 struct Parser<'r> {
     options: LinkOptions,
+    /// [`Parsed::ignored`].
+    ignored: Vec<OsString>,
     reader: &'r dyn FileReader,
 }
 
@@ -1664,9 +1667,13 @@ mod tests {
         parse(&args, &NoFiles)
     }
 
-    fn parse_ok(args: &[&str]) -> Box<LinkOptions> {
+    fn parse_ok(args: &[&str]) -> LinkOptions {
+        parsed_ok(args).into_options()
+    }
+
+    fn parsed_ok(args: &[&str]) -> Box<Parsed> {
         match run(args) {
-            Ok(ParseOutcome::Link(options)) => options,
+            Ok(ParseOutcome::Link(parsed)) => parsed,
             other => panic!("{args:?}: {other:?}"),
         }
     }
@@ -1739,9 +1746,9 @@ mod tests {
                     assert!(message.contains(option.name), "{message}");
                 }
                 Status::Ignored => {
-                    let options = parse_ok(&refs);
+                    let parsed = parsed_ok(&refs);
                     assert_eq!(
-                        options.ignored,
+                        parsed.ignored(),
                         [OsString::from(format!("-{}", option.name))]
                     );
                 }
@@ -1806,9 +1813,9 @@ mod tests {
     fn optimization_levels_are_ignored() {
         // Apple clang passes `-O<n>` to a linker given with `-fuse-ld=`.
         for level in ["-O", "-O0", "-O2", "-O3", "-Os", "-Oz", "-Ofast"] {
-            let options = parse_ok(&["-arch", "arm64", level, "a.o"]);
-            assert_eq!(options.ignored, [OsString::from(level)], "{level}");
-            assert_eq!(options.inputs.len(), 1, "{level}");
+            let parsed = parsed_ok(&["-arch", "arm64", level, "a.o"]);
+            assert_eq!(parsed.ignored(), [OsString::from(level)], "{level}");
+            assert_eq!(parsed.options().inputs.len(), 1, "{level}");
         }
         assert!(parse_err(&["-Ox", "a.o"]).contains("-Ox"));
         assert!(parse_ok(&["-ObjC", "a.o"]).darwin.objc);
@@ -1889,7 +1896,7 @@ mod tests {
         assert!(matches!(run(&["-v"]), Ok(ParseOutcome::Version)));
         assert!(matches!(run(&["-help", "a.o"]), Ok(ParseOutcome::Help)));
         match run(&["-v", "a.o"]) {
-            Ok(ParseOutcome::Link(options)) => assert!(options.darwin.print_version),
+            Ok(ParseOutcome::Link(parsed)) => assert!(parsed.options().darwin.print_version),
             other => panic!("{other:?}"),
         }
         assert!(darwin_usage().contains("-platform_version"));
@@ -1907,11 +1914,11 @@ mod tests {
             .iter()
             .map(OsStr::new)
             .collect();
-        let Ok(ParseOutcome::Link(options)) = parse(&args, &List) else {
+        let Ok(ParseOutcome::Link(parsed)) = parse(&args, &List) else {
             panic!("-alias_list did not parse");
         };
         assert_eq!(
-            options.darwin.aliases,
+            parsed.options().darwin.aliases,
             [
                 ("_foo".to_owned(), "_bar".to_owned()),
                 ("_baz".to_owned(), "_qux".to_owned())
@@ -1945,11 +1952,11 @@ mod tests {
             }
         }
         let args: Vec<&OsStr> = ["-filelist", "list,objs"].iter().map(OsStr::new).collect();
-        let Ok(ParseOutcome::Link(options)) = parse(&args, &List) else {
+        let Ok(ParseOutcome::Link(parsed)) = parse(&args, &List) else {
             panic!("filelist did not parse");
         };
         assert_eq!(
-            options.inputs[1].kind,
+            parsed.options().inputs[1].kind,
             InputKind::File(PathBuf::from("objs/b.o"))
         );
     }

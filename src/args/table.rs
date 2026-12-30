@@ -10,7 +10,7 @@
 //!   for honoring every field they read, or for failing with
 //!   [`Error::Unimplemented`](crate::Error::Unimplemented).
 //! - [`Status::Ignored`]: parsed and dropped, because it has no observable
-//!   effect for qld. The option text is kept in `LinkOptions::ignored`.
+//!   effect for qld. The option text is kept in `Parsed::ignored`.
 //! - [`Status::Unsupported`]: an error that names the option, because
 //!   ignoring it could produce a wrong binary.
 //!

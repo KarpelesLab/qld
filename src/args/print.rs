@@ -28,6 +28,7 @@ use crate::target::{Architecture, BinaryFormat, Endianness, OperatingSystem, Tar
 
 use super::emulation;
 use super::options::{InputKind, LinkOptions, OutputFormat};
+use super::parse::Parsed;
 use super::response::FileReader;
 
 /// The line GNU ld draws above and below the script `--verbose` prints.
@@ -44,7 +45,7 @@ pub struct PrintRequest {
     /// `--print-output-format`.
     output_format: bool,
     /// The parsed command line.
-    options: Box<LinkOptions>,
+    parsed: Box<Parsed>,
     /// Whether the command line names files to link.
     links: bool,
     /// `-T` scripts that only name a PE output format, which the parser
@@ -54,11 +55,11 @@ pub struct PrintRequest {
 
 impl PrintRequest {
     /// `--print-output-format` and/or `--verbose` (in `options`).
-    pub(crate) fn new(options: LinkOptions, output_format: bool, links: bool) -> Self {
+    pub(crate) fn new(parsed: Parsed, output_format: bool, links: bool) -> Self {
         Self {
             sysroot: None,
             output_format,
-            options: Box::new(options),
+            parsed: Box::new(parsed),
             links,
             consumed: Vec::new(),
         }
@@ -69,7 +70,7 @@ impl PrintRequest {
         Self {
             sysroot: Some(text),
             output_format: false,
-            options: Box::default(),
+            parsed: Box::default(),
             links: false,
             consumed: Vec::new(),
         }
@@ -79,25 +80,26 @@ impl PrintRequest {
     /// far, for `--print-sysroot`).
     #[must_use]
     pub fn options(&self) -> &LinkOptions {
-        &self.options
+        &self.parsed.options
     }
 
     /// The options, to change before [`text`](Self::text) reads `-T`
     /// scripts through them (an
     /// [`input_provider`](LinkOptions::input_provider), say).
     pub fn options_mut(&mut self) -> &mut LinkOptions {
-        &mut self.options
+        &mut self.parsed.options
     }
 
-    /// The link to perform after printing, or `None` when the command line
-    /// only asked for information: `--print-sysroot`, or no input files.
+    /// The link to perform after printing, with the warnings parsing found,
+    /// or `None` when the command line only asked for information:
+    /// `--print-sysroot`, or no input files.
     #[must_use]
-    pub fn into_link(mut self) -> Option<Box<LinkOptions>> {
+    pub fn into_link(mut self) -> Option<Box<Parsed>> {
         // Scripts whose `OUTPUT_FORMAT` chose a PE target have said all
         // they had to say; they were kept until now to be printed.
         let consumed = std::mem::take(&mut self.consumed);
-        drop_scripts(&mut self.options, &consumed);
-        self.links.then_some(self.options)
+        drop_scripts(&mut self.parsed.options, &consumed);
+        self.links.then_some(self.parsed)
     }
 
     /// Records the scripts [`into_link`](Self::into_link) removes.
@@ -126,7 +128,7 @@ impl PrintRequest {
         if let Some(sysroot) = &self.sysroot {
             return Ok(sysroot.clone());
         }
-        let options = &*self.options;
+        let options = &self.parsed.options;
         let scripts = read_scripts(options)?;
         let mut text = Vec::new();
         if options.verbose {

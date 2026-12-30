@@ -123,7 +123,7 @@ fn corpus_command_lines_parse() {
                     .expectations
                     .iter()
                     .filter_map(|(key, value, line)| {
-                        check_expectation(&options, key, value)
+                        check_expectation(options.options(), key, value)
                             .err()
                             .map(|e| format!("  line {line}: {e}"))
                     })

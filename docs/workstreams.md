@@ -804,7 +804,7 @@ that cross workstream boundaries. The integrator does these between merges.
 | W5 | `Error` variant for internal/layout errors | done: `Error::Internal` |
 | W6 | `Error::Internal` so backend-bug `InputError`s convert into `crate::Error` | done |
 | W4 | `const fn` ID accessors and `Default` on IDs | done |
-| W1 | Emit `LinkOptions::warnings` to the diagnostic sink, honoring `--no-warnings` / `--fatal-warnings` | done (`main.rs`) |
+| W1 | Emit `Parsed::warnings` (formerly `LinkOptions::warnings`) to the diagnostic sink, honoring `--no-warnings` / `--fatal-warnings` | done (`main.rs`) |
 | W1 | Re-export `parse_gnu_with` from the crate root | done |
 | W3 | `Error` variant for script errors with line and column | done: `Error::Script` |
 | W3 | Layout-side script semantics: `DATA_SEGMENT_*` relro adjustment, `PROVIDE` only-if-referenced, `NEXT_SECTION`, section-relative symbols from `.` | done (W19) |

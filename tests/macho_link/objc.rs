@@ -325,9 +325,10 @@ impl qld::input::source::InputProvider for CountReads {
 fn reads_of(object: &Path, args: &[String]) -> usize {
     let mut argv = vec![std::ffi::OsString::from("ld64.qld")];
     argv.extend(args.iter().map(std::ffi::OsString::from));
-    let qld::args::ParseOutcome::Link(mut options) = qld::args::parse_darwin(&argv).unwrap() else {
+    let qld::args::ParseOutcome::Link(parsed) = qld::args::parse_darwin(&argv).unwrap() else {
         panic!("not a link");
     };
+    let mut options = parsed.into_options();
     let counter = std::sync::Arc::new(CountReads {
         path: object.to_path_buf(),
         reads: std::sync::atomic::AtomicUsize::new(0),

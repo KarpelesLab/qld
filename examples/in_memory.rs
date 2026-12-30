@@ -52,10 +52,10 @@ fn main() -> qld::Result<()> {
         .with("main.o", main_o)
         .with("/virtual/lib/libanswer.a", library);
     let argv = ["ld", "-static", "-L/virtual/lib", "main.o", "-lanswer"];
-    let qld::ParseOutcome::Link(options) = qld::parse_gnu(&argv)? else {
+    let qld::ParseOutcome::Link(parsed) = qld::parse_gnu(&argv)? else {
         unreachable!("a link command line");
     };
-    let mut options = *options;
+    let mut options = parsed.into_options();
     options.input_provider = Some(Arc::new(files));
     let buffer = OutputBuffer::new();
     options.output_buffer = Some(buffer.clone());

@@ -30,9 +30,10 @@ fn in_memory_input_output_and_cancellation() {
     argv.push(memory_object.clone().into());
     argv.extend(os(&["-lSystem", "-o"]));
     argv.push(output.clone().into());
-    let Ok(ParseOutcome::Link(mut options)) = parse_darwin(&argv) else {
+    let Ok(ParseOutcome::Link(parsed)) = parse_darwin(&argv) else {
         panic!("not a link");
     };
+    let mut options = parsed.into_options();
     options.input_provider = Some(Arc::new(
         MemoryFiles::new().with(memory_object, std::fs::read(&object).unwrap()),
     ));

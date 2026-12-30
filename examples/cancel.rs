@@ -44,11 +44,11 @@ fn main() -> qld::Result<()> {
     if let Some(limit) = args.next() {
         let limit = Duration::from_millis(limit.parse().unwrap_or(1000));
         let argv: Vec<String> = std::iter::once("ld".to_string()).chain(args).collect();
-        let qld::ParseOutcome::Link(options) = qld::parse_gnu(&argv)? else {
+        let qld::ParseOutcome::Link(parsed) = qld::parse_gnu(&argv)? else {
             return Ok(());
         };
         let start = Instant::now();
-        let result = link_with_deadline(*options, limit);
+        let result = link_with_deadline(parsed.into_options(), limit);
         match &result {
             Ok(()) => eprintln!("linked in {:?}", start.elapsed()),
             Err(error) if CancelToken::is_cancellation(error) => {

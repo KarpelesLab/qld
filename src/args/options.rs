@@ -9,7 +9,6 @@
 //! [`LinkOptions::resolve_sysroot`] turns it into a real path when the driver
 //! needs one. Nothing here touches the file system.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::target::{Endianness, Target};
@@ -1517,13 +1516,6 @@ pub struct LinkOptions {
     /// default, leaves the choice to the writer; `QLD_OUTPUT_BACKING` sets
     /// it for the `qld` binary. See [`LinkOptions::use_process_defaults`].
     pub output_backing: Option<OutputBacking>,
-    /// Options that were recognized but have no effect yet, kept so that
-    /// `--verbose` and tests can report them.
-    pub ignored: Vec<OsString>,
-    /// Warnings produced while parsing the command line (for example an
-    /// unknown `-z` keyword), in command-line order. The driver emits them to
-    /// its diagnostic sink.
-    pub warnings: Vec<String>,
 }
 
 impl Default for LinkOptions {
@@ -1718,8 +1710,6 @@ impl LinkOptions {
             env_library_path: Default::default(),
             zero_ar_date: Default::default(),
             output_backing: Default::default(),
-            ignored: Default::default(),
-            warnings: Default::default(),
         }
     }
 
