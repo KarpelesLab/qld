@@ -19,7 +19,9 @@
 //! one entry per called preemptible function and per IFUNC; with IBT, the
 //! entries that code jumps to are in `.plt.sec`. A preemptible function
 //! that also has a GOT entry is called through `.plt.got`, which jumps
-//! through that GOT entry and needs no `JUMP_SLOT` relocation.
+//! through that GOT entry and needs no `JUMP_SLOT` relocation. A call to a
+//! symbol left undefined in an x86 PIE has an entry that stays zero, as in
+//! GNU ld ([`super::reloc::UNBOUND_PLT`]).
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -141,7 +143,8 @@ pub struct Synth {
     /// IFUNC symbols, each with a PLT stub, a `.got.plt` slot and an
     /// `IRELATIVE` relocation.
     pub iplt: EntryList,
-    /// Preemptible functions called through `.plt` (dynamic outputs).
+    /// Preemptible functions called through `.plt` (dynamic outputs), and
+    /// unbound calls ([`super::reloc::UNBOUND_PLT`]).
     pub plt: EntryList,
     /// Preemptible functions called through `.plt.got`.
     pub plt_got: EntryList,
@@ -292,7 +295,8 @@ impl Synth {
                 f.contains(SymbolFlags::NEEDS_TLSDESC),
                 f.contains(NEEDS_IPLT),
                 dynamic
-                    && f.contains(SymbolFlags::NEEDS_PLT | PREEMPTIBLE)
+                    && f.contains(SymbolFlags::NEEDS_PLT)
+                    && f.intersects(PREEMPTIBLE | super::reloc::UNBOUND_PLT)
                     && !f.contains(NEEDS_IPLT)
                     && !plt_got(f),
                 plt_got(f) && !f.contains(NEEDS_IPLT),

@@ -746,8 +746,7 @@ still compared byte for byte.
   `ObjectInput`/`InputSection`; COMDAT slots keyed by symbol ID.
 - **W29 (debug indexes):** `.debug_names` built from DIEs for objects with no
   index. (Section ordering with `-r` is settled: ignored, as lld does.)
-- **W38 (scripts):** `.dynstr` tail merging; GNU's spare `.dynamic` slots
-  and tag order; version-definition symbols in `.symtab`; a built-in `-r`
+- **W38 (scripts):** a built-in `-r`
   layout for AArch64, RISC-V, PowerPC64, s390x and LoongArch (the x86
   family and 32-bit Arm have theirs, `defaults::relocatable_script`). `-r` `.eh_frame` editing is done (`src/elf/relocatable.rs`,
   `EhEdit`).

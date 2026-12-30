@@ -828,6 +828,16 @@ fn owner_value<F: crate::elf::read::ElfFormat>(
     symbol_value(addresses, owner)
 }
 
+/// Whether `owner`'s PLT entry is one nothing binds
+/// ([`reloc::UNBOUND_PLT`]), left zero with its slot and relocation.
+fn unbound_plt<F: crate::elf::read::ElfFormat>(
+    addresses: &Addresses<'_, '_, F>,
+    owner: Option<Owner>,
+) -> bool {
+    matches!(owner, Some(Owner::Global(id))
+        if addresses.refs.symbols.flags(id).contains(reloc::UNBOUND_PLT))
+}
+
 /// The address of `owner`'s symbol.
 fn symbol_value<F: crate::elf::read::ElfFormat>(
     addresses: &Addresses<'_, '_, F>,
@@ -1014,6 +1024,8 @@ fn write_got_plt<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]
             let index64 = u64::try_from(index).unwrap_or(u64::MAX);
             let value = if synth.iplt.index(owner).is_some() {
                 symbol_value(addresses, owner)
+            } else if unbound_plt(addresses, Some(owner)) {
+                0
             } else {
                 let lazy = addresses.lazy_plt_address(index64).unwrap_or(0);
                 let plt = addresses
@@ -1082,7 +1094,9 @@ fn write_plt<F: crate::elf::read::ElfFormat>(
     // Entries are of one size, except PowerPC64 ELFv1's
     // ([`Arch::plt_entries_size`]).
     let offset = |index: u64| usize::try_from(arch.plt_entries_size(index, flags)).ok();
+    let mut owners = synth.plt.iter();
     for index in 0..usize::try_from(synth.plt_entries()).unwrap_or(0) {
+        let owner = owners.next();
         let index64 = u64::try_from(index).unwrap_or(u64::MAX);
         let Some(entry) = offset(index64)
             .zip(offset(index64.saturating_add(1)))
@@ -1090,6 +1104,10 @@ fn write_plt<F: crate::elf::read::ElfFormat>(
         else {
             break;
         };
+        if unbound_plt(addresses, owner) {
+            entry.fill(0);
+            continue;
+        }
         let address = addresses.lazy_plt_address(index64).unwrap_or(0);
         let slot = addresses.igot_address(index).unwrap_or(0);
         let reloc_index = u32::try_from(index).map_err(|_| range())?;
@@ -1153,6 +1171,7 @@ fn write_rela_plt<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8
     {
         let slot = addresses.igot_address(index).unwrap_or(0);
         match owner {
+            _ if unbound_plt(addresses, Some(owner)) => entry.fill(0),
             Owner::Global(id) if synth.iplt.index(owner).is_none() => {
                 put_rela::<F>(
                     entry,
@@ -1944,7 +1963,8 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                     addresses.ifunc_address(owner).unwrap_or(stub)
                 };
             }
-            if flags.contains(SymbolFlags::NEEDS_PLT | PREEMPTIBLE)
+            if flags.contains(SymbolFlags::NEEDS_PLT)
+                && flags.intersects(PREEMPTIBLE | reloc::UNBOUND_PLT)
                 && matches!(class.kind, Kind::Pc | Kind::GotRel)
                 && arch.is_branch(rel.r_type)
                 && let Some(plt) = addresses.plt_address(owner)

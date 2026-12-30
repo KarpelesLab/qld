@@ -484,15 +484,9 @@ estimated; and without `PHDRS`, code gets segments of its own only where
   In PIEs, hidden functions called through `PLT32` stay
   `GLOBAL HIDDEN`.
 - Other known differences, with the reason for each:
-  - `.dynstr` is not tail-merged: the table is built once, in parallel, from
-    the exported names, and suffix merging would need a second sorted pass
-    over every string to save a few hundred bytes.
-  - `.dynamic` has no spare `DT_NULL` slots (`--spare-dynamic-tags` is
-    accepted and reserves none) and orders tags by qld's own emission
-    order. The spare slots existed for `prelink`, which is gone, and the
-    order is not specified.
-  - There is no version-definition symbol in `.symtab`: GNU ld adds one
-    `STT_OBJECT` per `.gnu.version_d` entry, and nothing reads them.
+  - `.dynamic` with `--spare-dynamic-tags=0` still ends with a null tag
+    when `DT_RELACOUNT` is written: GNU ld sizes the section before it
+    knows that count, and the tag takes the place of the terminator.
   - No empty `.got.plt` is kept.
 - **Linker-defined symbols in a shared object are exported**, as in GNU ld
   and lld: `_end`, `_edata`, `__bss_start`, `_etext` and `--defsym` symbols

@@ -12,24 +12,6 @@ parts of M4, M5 and M9.
 
 ---
 
-## M3 leftover
-
-- Built-in layout against GNU ld, without RELRO (`-z norelro`, or no
-  RELRO section): GNU ld starts the data segment on the page boundary
-  itself when that saves a page of memory (`lang_size_segment`, which the
-  script engine follows); the built-in layout always keeps the offset in
-  the page. In `src/elf/layout.rs`.
-
-- `.dynamic` spare entries: `--spare-dynamic-tags` adds that many
-  entries after the null tag, but GNU ld's section size does not follow
-  from its default of five in every case (one `-shared -Bsymbolic -f -F`
-  link has one entry fewer than qld's). In `src/elf/dynsym.rs`; the
-  comparison is in `tests/elf_link.rs` `dynamic_tags_follow_gnu_ld_order`.
-- `-pie` with undefined symbols left by `--unresolved-symbols=ignore-all`:
-  GNU ld writes `DT_PLTGOT`, `DT_PLTRELSZ`, `DT_PLTREL` and `DT_JMPREL`
-  where qld writes none (the case is left out of
-  `dynamic_tags_follow_gnu_ld_order`).
-
 ## M4: More ELF architectures
 
 - **ARM (32-bit):** `R_ARM_THM_TLS_DESCSEQ32`, `R_ARM_SBREL32` and the
@@ -86,8 +68,6 @@ for every benchmark.
   LoongArch (GNU ld's per-emulation `.xr` scripts; the x86 family and
   32-bit Arm have theirs, compared with `ld.bfd` and `arm-none-eabi-ld`);
   inputs that mix `SHT_REL` and `SHT_RELA`.
-- `.dynstr` tail merging; GNU's spare `.dynamic` slots and tag order;
-  version-definition symbols in `.symtab`.
 - `.debug_names` built from DIEs for objects with no index.
 - Options left unsupported: `--unique`, `--execute-only`,
   `--no-define-common`, `--no-fortran-common`.

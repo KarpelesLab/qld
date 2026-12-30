@@ -1567,7 +1567,8 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
         entries.push((DT_VERSYM, Address(Synthetic::VerSym)));
     }
     let relative = synth.relative_count();
-    if options.combine_relocs && relative > 0 {
+    let relative_tag = options.combine_relocs && relative > 0;
+    if relative_tag {
         let count = if rel {
             crate::elf::read::consts::DT_RELCOUNT
         } else {
@@ -1580,10 +1581,26 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
         entries.push((DT_RELRSZ, Size(Synthetic::RelrDyn)));
         entries.push((DT_RELRENT, Value(plan.kind.word_size())));
     }
-    for _ in 0..options.spare_dynamic_tags.unwrap_or(0).min(64) {
+    // GNU ld sizes `.dynamic` before it knows the relative count: room for
+    // the tags known then, the null tag and the spare entries (five by
+    // default). `DT_RELACOUNT` then takes the first null entry, and the
+    // `DT_RELR` tags reserved for relative relocations of which none could
+    // be packed are left null. One null entry always ends the table, which
+    // GNU ld leaves out with no spare entries and a relative count.
+    let spare = options.spare_dynamic_tags.unwrap_or(5).min(64);
+    let unused_relr = if synth.relr && synth.relr_count() == 0 && relative > 0 {
+        3
+    } else {
+        0
+    };
+    let nulls = spare
+        .saturating_add(1)
+        .saturating_add(unused_relr)
+        .saturating_sub(u64::from(relative_tag))
+        .max(1);
+    for _ in 0..nulls {
         entries.push((DT_NULL, Value(0)));
     }
-    entries.push((DT_NULL, Value(0)));
     entries
 }
 

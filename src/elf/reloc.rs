@@ -34,6 +34,13 @@ use super::export::{Mode, PREEMPTIBLE};
 use super::refs::{Def, Target};
 use super::scan::{NEEDS_GOTDTPOFF, NEEDS_IPLT};
 
+/// Backend flag: a call to a symbol left undefined in a PIE of the x86
+/// family, which GNU ld's backend gives a PLT entry before it knows the
+/// symbol will not be dynamic. The entry, its `.got.plt` slot and its
+/// `.rela.plt` relocation (`R_X86_64_NONE`) stay zero, as in GNU ld, and
+/// calls go to the entry.
+pub const UNBOUND_PLT: SymbolFlags = SymbolFlags::backend(11);
+
 /// What the dynamic linker has to do for one relocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dynamic {
@@ -327,6 +334,8 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
                 // Resolved to zero here, but GNU ld still gives a call
                 // that is also checked through the GOT a `.plt.got` entry.
                 decision.flags |= SymbolFlags::NEEDS_PLT;
+            } else if unbound_call(context, &p, target) && context.arch.is_branch(rel.r_type) {
+                decision.flags |= SymbolFlags::NEEDS_PLT | UNBOUND_PLT;
             }
         }
         // The GOT-relative address of a PLT entry (`R_390_PLTOFF*`): the
@@ -406,6 +415,20 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
         _ => {}
     }
     Ok(decision)
+}
+
+/// Whether a call to `target` gets a PLT entry that nothing binds
+/// ([`UNBOUND_PLT`]): a symbol left undefined (`--unresolved-symbols`) and
+/// not weak, called from a PIE of the x86 family.
+fn unbound_call(context: &Context, p: &Props, target: &Target) -> bool {
+    let mode = context.mode;
+    p.global
+        && mode.dynamic
+        && mode.pic
+        && !mode.shared
+        && !p.preemptible
+        && matches!(target.def, Def::Undefined { weak: false })
+        && matches!(context.arch, Arch::I386 | Arch::X32 | Arch::X86_64)
 }
 
 /// A non-GOT, non-PLT reference to a preemptible symbol from an executable

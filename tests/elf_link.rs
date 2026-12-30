@@ -2060,6 +2060,20 @@ fn dynamic_tags(dir: &Path, file: &str) -> Vec<String> {
         .collect()
 }
 
+/// The type of every dynamic relocation of `file`, in order.
+fn relocation_types(dir: &Path, file: &str) -> Vec<String> {
+    readelf(dir, &["-rW", file])
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields
+                .get(2)
+                .filter(|kind| kind.starts_with("R_"))
+                .map(|kind| (*kind).to_owned())
+        })
+        .collect()
+}
+
 /// The size of section `name` of `file`.
 fn section_size(dir: &Path, file: &str, name: &str) -> u64 {
     let headers = readelf(dir, &["-S", file]);
@@ -2142,9 +2156,10 @@ fn dynstr_is_tail_merged() {
     );
 }
 
-/// `.dynamic` lists its tags in GNU ld's order, which `readelf -d` shows.
-/// The spare null entries GNU ld adds by default are not reproduced;
-/// `--spare-dynamic-tags=N` reserves them.
+/// `.dynamic` lists its tags in GNU ld's order, which `readelf -d` shows,
+/// and has GNU ld's size: room for the tags, a null tag and five spare
+/// entries by default (`--spare-dynamic-tags`), of which `DT_RELACOUNT`
+/// takes the first.
 #[test]
 fn dynamic_tags_follow_gnu_ld_order() {
     require!("as", "readelf", "ld.bfd");
@@ -2213,8 +2228,18 @@ _fini: ret
             "/qld",
             "--hash-style=sysv",
         ],
-        // Not yet: `-pie` with `-z origin` and `--unresolved-symbols=ignore-all`
-        // (GNU ld writes the PLT tags too; ROADMAP.md).
+        // A call to a symbol left undefined gets a PLT entry nothing
+        // binds, with an `R_X86_64_NONE` in `.rela.plt` (GNU ld's x86
+        // backends).
+        &[
+            "-pie",
+            "tails.o",
+            "arrays.o",
+            "libdep.so",
+            "-z",
+            "origin",
+            "--unresolved-symbols=ignore-all",
+        ],
         &[
             "tails.o",
             "arrays.o",
@@ -2238,17 +2263,36 @@ _fini: ret
         let ours = dynamic_tags(&dir, "out-qld");
         assert!(ours.len() > 8, "{ours:?}");
         assert_eq!(ours, dynamic_tags(&dir, "out-gnu"), "{case:?}");
-        // No spare entries by default: every entry up to the first null.
-        let entries = u64::try_from(ours.len()).unwrap();
-        assert_eq!(section_size(&dir, "out-qld", ".dynamic"), entries * 16);
-        let mut args = case.to_vec();
-        args.extend_from_slice(&["--spare-dynamic-tags=5", "-o", "out-spare"]);
-        qld_ok(&dir, &args);
-        assert_eq!(dynamic_tags(&dir, "out-spare"), ours);
+        let size = section_size(&dir, "out-qld", ".dynamic");
+        assert_eq!(size, section_size(&dir, "out-gnu", ".dynamic"), "{case:?}");
         assert_eq!(
-            section_size(&dir, "out-spare", ".dynamic"),
-            (entries + 5) * 16
+            relocation_types(&dir, "out-qld"),
+            relocation_types(&dir, "out-gnu"),
+            "{case:?}"
         );
+        for spare in [1, 5, 7] {
+            let option = format!("--spare-dynamic-tags={spare}");
+            let mut args = case.to_vec();
+            args.extend_from_slice(&[option.as_str(), "-o", "out-spare"]);
+            qld_ok(&dir, &args);
+            args.truncate(args.len() - 2);
+            args.extend_from_slice(&["-o", "out-spare-gnu"]);
+            run_ok(&dir, "ld.bfd", &args);
+            assert_eq!(dynamic_tags(&dir, "out-spare"), ours);
+            assert_eq!(
+                section_size(&dir, "out-spare", ".dynamic"),
+                section_size(&dir, "out-spare-gnu", ".dynamic"),
+                "{case:?} {option}"
+            );
+        }
+        // With no spare entries, a null tag still ends the table, where
+        // GNU ld leaves it out when `DT_RELACOUNT` takes its place.
+        let mut args = case.to_vec();
+        args.extend_from_slice(&["--spare-dynamic-tags=0", "-o", "out-spare"]);
+        qld_ok(&dir, &args);
+        let entries = u64::try_from(ours.len()).unwrap();
+        let size = section_size(&dir, "out-spare", ".dynamic");
+        assert!(size >= entries * 16, "{case:?}: {size}");
     }
 }
 
