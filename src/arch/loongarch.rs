@@ -27,13 +27,8 @@
 
 use super::Overflow;
 
-/// The instruction word size: every LoongArch instruction is four bytes.
-pub const INSN_SIZE: u64 = 4;
-
 /// `nop` (`andi $zero, $zero, 0`).
 pub const NOP: u32 = 0x0340_0000;
-/// `break 0`.
-pub const BREAK: u32 = 0x002a_0000;
 
 /// Opcode of `pcaddi rd, si20`: `rd = PC + (si20 << 2)`.
 pub const PCADDI: u32 = 0x1800_0000;
@@ -55,8 +50,6 @@ pub const ORI: u32 = 0x0380_0000;
 pub const LD_W: u32 = 0x2880_0000;
 /// Opcode of `ld.d rd, rj, si12`.
 pub const LD_D: u32 = 0x28c0_0000;
-/// Opcode of `add.d rd, rj, rk`.
-pub const ADD_D: u32 = 0x0010_8000;
 /// Opcode of `sub.d rd, rj, rk`.
 pub const SUB_D: u32 = 0x0011_8000;
 /// Opcode of `srli.d rd, rj, ui6`.
@@ -87,8 +80,6 @@ pub const R_T3: u32 = 15;
 
 /// The reach of `b`/`bl`: ±128 MiB.
 pub const B26_REACH: i64 = 1 << 27;
-/// The reach of `pcaddi`: ±2 MiB.
-pub const PCADDI_REACH: i64 = 1 << 21;
 
 /// `Page(address)`: the address with its low 12 bits cleared.
 #[must_use]

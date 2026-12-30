@@ -127,8 +127,7 @@
 
 #![deny(unsafe_code)]
 
-#[doc(hidden)]
-pub mod arch;
+pub(crate) mod arch;
 pub mod args;
 #[doc(hidden)]
 pub mod coff;

@@ -1864,9 +1864,8 @@ impl LinkOptions {
 
 /// If `path` starts with `=` or `$SYSROOT`, returns the rest of it (which
 /// normally starts with a separator).
-#[doc(hidden)]
 #[must_use]
-pub fn sysroot_relative(path: &Path) -> Option<&std::ffi::OsStr> {
+pub(crate) fn sysroot_relative(path: &Path) -> Option<&std::ffi::OsStr> {
     let bytes = path.as_os_str().as_encoded_bytes();
     let prefix_len = if bytes.starts_with(b"=") {
         1

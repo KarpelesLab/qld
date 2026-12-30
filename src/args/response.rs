@@ -62,9 +62,8 @@ impl FileReader for NoFiles {
 }
 
 /// Tokenization rules for response file contents.
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Quoting {
+pub(crate) enum Quoting {
     /// GNU libiberty rules: whitespace separates arguments; `'…'` and `"…"`
     /// group; a backslash escapes the next character anywhere, even inside
     /// quotes.
@@ -88,9 +87,8 @@ impl Quoting {
 }
 
 /// Splits response file contents into arguments.
-#[doc(hidden)]
 #[must_use]
-pub fn tokenize(contents: &[u8], quoting: Quoting) -> Vec<Vec<u8>> {
+pub(crate) fn tokenize(contents: &[u8], quoting: Quoting) -> Vec<Vec<u8>> {
     match quoting {
         Quoting::Gnu => tokenize_gnu(contents),
         Quoting::Windows => tokenize_windows(contents),
@@ -205,8 +203,7 @@ fn tokenize_windows(contents: &[u8]) -> Vec<Vec<u8>> {
 /// # Errors
 ///
 /// Returns [`Error::Option`] for a value other than `posix` or `windows`.
-#[doc(hidden)]
-pub fn quoting_from_args(args: &[Vec<u8>]) -> Result<Quoting> {
+pub(crate) fn quoting_from_args(args: &[Vec<u8>]) -> Result<Quoting> {
     let mut quoting = Quoting::host_default();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -246,8 +243,7 @@ pub fn quoting_from_args(args: &[Vec<u8>]) -> Result<Quoting> {
 ///
 /// Returns [`Error::Io`] naming the file when a response file cannot be read,
 /// and [`Error::Option`] when response files nest more than 64 deep.
-#[doc(hidden)]
-pub fn expand(
+pub(crate) fn expand(
     args: Vec<Vec<u8>>,
     reader: &dyn FileReader,
     quoting: Quoting,

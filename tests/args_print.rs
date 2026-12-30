@@ -688,7 +688,18 @@ fn verbose_frame_is_gnu_ld_s() {
 #[test]
 fn every_elf_emulation_prints_a_script_qld_reads() {
     let dir = scratch("emulations");
-    for (emulation, target) in qld::args::emulation::EMULATIONS {
+    // `--verbose` lists every emulation, three spaces in, until the script.
+    let (listing, ok) = printed(&qld(&dir, &["--verbose"]));
+    assert!(ok, "{listing}");
+    let emulations: Vec<&str> = listing
+        .lines()
+        .skip_while(|line| *line != "  Supported emulations:")
+        .skip(1)
+        .map_while(|line| line.strip_prefix("   "))
+        .collect();
+    assert!(emulations.contains(&"elf_x86_64"), "{listing}");
+    assert!(emulations.contains(&"i386pep"), "{listing}");
+    for emulation in emulations {
         let output = qld(&dir, &["--verbose", "-m", emulation]);
         let (text, ok) = printed(&output);
         assert!(
@@ -696,9 +707,8 @@ fn every_elf_emulation_prints_a_script_qld_reads() {
             "{emulation}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        if target.format != qld::BinaryFormat::Elf
-            || !text.contains("using internal linker script:")
-        {
+        // PE emulations print no script.
+        if !text.contains("using internal linker script:") {
             assert!(!text.contains(&"=".repeat(50)), "{emulation}: {text}");
             continue;
         }

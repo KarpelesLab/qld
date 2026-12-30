@@ -60,8 +60,6 @@ pub const PLD_R3: u64 = 0x0410_0000_e460_0000;
 
 /// The reach of a `b`/`bl` instruction: ±32 MiB.
 pub const BRANCH24_REACH: i64 = 1 << 25;
-/// The reach of a conditional branch (`bc`): ±32 KiB.
-pub const BRANCH14_REACH: i64 = 1 << 15;
 
 /// The offset of the TOC base (`.TOC.`) from the start of `.got`, so that
 /// a signed 16-bit displacement reaches 64 KiB of TOC.

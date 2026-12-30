@@ -312,9 +312,8 @@ pub struct DarwinLto {
 }
 
 /// How an ld64 option takes its value.
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DarwinArg {
+pub(crate) enum DarwinArg {
     /// No value.
     Flag,
     /// This many values, as separate arguments.
@@ -325,9 +324,8 @@ pub enum DarwinArg {
 }
 
 /// One ld64 option.
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct DarwinOption {
+pub(crate) struct DarwinOption {
     /// The name without the leading dash.
     pub name: &'static str,
     /// How it takes values.
@@ -335,6 +333,7 @@ pub struct DarwinOption {
     /// Whether qld implements, ignores or rejects it.
     pub status: Status,
     /// One-line description for `-help`; empty for aliases.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by darwin_usage"))]
     pub help: &'static str,
     action: Act,
 }
@@ -457,8 +456,7 @@ const V2: DarwinArg = Values(2);
 const V3: DarwinArg = Values(3);
 
 /// Every ld64 option qld recognizes.
-#[doc(hidden)]
-pub const DARWIN_OPTIONS: &[DarwinOption] = &[
+pub(crate) const DARWIN_OPTIONS: &[DarwinOption] = &[
     // Informational.
     opt("help", Flag, Act::Help, "Print this help"),
     opt("-help", Flag, Act::Help, ""),
@@ -1110,16 +1108,18 @@ pub const DARWIN_OPTIONS: &[DarwinOption] = &[
 ];
 
 /// Finds an option by name (without the dash).
-#[doc(hidden)]
 #[must_use]
-pub fn find_option(name: &str) -> Option<&'static DarwinOption> {
+pub(crate) fn find_option(name: &str) -> Option<&'static DarwinOption> {
     DARWIN_OPTIONS.iter().find(|o| o.name == name)
 }
 
 /// Returns the `-help` text of the ld64 flavor.
-#[doc(hidden)]
+///
+/// Nothing prints it yet: [`ParseOutcome::Help`] does not say which flavor
+/// asked, and the `qld` binary prints [`usage`](super::usage).
+#[cfg_attr(not(test), expect(dead_code, reason = "ld64 -help is not wired up"))]
 #[must_use]
-pub fn darwin_usage() -> String {
+pub(crate) fn darwin_usage() -> String {
     let mut out = String::from("Usage: ld64.qld [options] file...\n\nOptions:\n");
     for option in DARWIN_OPTIONS {
         if option.status != Status::Implemented || option.help.is_empty() {
@@ -1143,8 +1143,7 @@ pub fn darwin_usage() -> String {
 ///
 /// [`Error::Option`] for unknown, unsupported or malformed options, and
 /// [`Error::Io`] for unreadable file lists.
-#[doc(hidden)]
-pub fn parse(args: &[&OsStr], reader: &dyn FileReader) -> Result<ParseOutcome> {
+pub(crate) fn parse(args: &[&OsStr], reader: &dyn FileReader) -> Result<ParseOutcome> {
     let raw: Vec<Vec<u8>> = args.iter().map(|a| a.as_encoded_bytes().to_vec()).collect();
     let mut expanded = Vec::with_capacity(raw.len());
     expand_responses(raw, reader, 0, &mut expanded)?;

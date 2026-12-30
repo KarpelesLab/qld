@@ -9,7 +9,7 @@
 //! An A32 instruction is one 32-bit word. A 32-bit Thumb instruction is two
 //! 16-bit halfwords, the first at the lower address; this module handles it
 //! as one `u32` holding the first halfword in its upper half
-//! ([`read_thumb32`], [`write_thumb32`]).
+//! ([`Order::read_thumb32`], [`write_thumb32`]).
 //!
 //! Branches that change instruction set go through `blx`: the A32 form
 //! takes bit 1 of the offset in its H bit, the Thumb form branches
@@ -251,7 +251,7 @@ impl Field {
     /// Whether the value is computed from the word-aligned place (the
     /// ABI's `Pa`) rather than the place itself.
     #[must_use]
-    pub fn from_aligned_place(self) -> bool {
+    pub fn uses_aligned_place(self) -> bool {
         matches!(
             self,
             Self::ThumbAdr | Self::ThumbLdrLiteral | Self::ThumbPc8
@@ -259,7 +259,7 @@ impl Field {
     }
 
     /// Reads the field's little-endian instruction at `at` in `data` (a
-    /// 32-bit Thumb instruction as [`read_thumb32`] does).
+    /// 32-bit Thumb instruction as [`Order::read_thumb32`] does).
     #[must_use]
     pub fn read(self, data: &[u8], at: usize) -> Option<u32> {
         self.read_as(data, at, Order::Little)
@@ -578,16 +578,6 @@ fn group_immediate(value: u32) -> (u32, u32) {
     }
 }
 
-/// `value` as an A32 modified immediate: eight bits and a rotation (in
-/// units of two bits), if it is one.
-#[must_use]
-pub fn modified_immediate(value: u32) -> Option<(u32, u32)> {
-    (0u32..16).find_map(|rotate| {
-        let imm = value.rotate_left(rotate.wrapping_mul(2));
-        (imm <= 0xff).then_some((imm, rotate))
-    })
-}
-
 /// Whether A32 instruction `insn` is `blx <label>` (the unconditional
 /// encoding that switches to Thumb).
 #[must_use]
@@ -819,6 +809,7 @@ pub fn write32(data: &mut [u8], at: usize, word: u32) -> Option<()> {
 }
 
 /// Reads a 32-bit Thumb instruction: the first halfword in the upper half.
+#[cfg(test)]
 #[must_use]
 pub fn read_thumb32(data: &[u8], at: usize) -> Option<u32> {
     let hi = read16(data, at)?;
@@ -826,7 +817,7 @@ pub fn read_thumb32(data: &[u8], at: usize) -> Option<u32> {
     Some((u32::from(hi) << 16) | u32::from(lo))
 }
 
-/// Writes a 32-bit Thumb instruction as [`read_thumb32`] reads it.
+/// Writes a 32-bit Thumb instruction as `read_thumb32` reads it.
 pub fn write_thumb32(data: &mut [u8], at: usize, insn: u32) -> Option<()> {
     let second = at.checked_add(2)?;
     if data.len() < second.checked_add(2)? {

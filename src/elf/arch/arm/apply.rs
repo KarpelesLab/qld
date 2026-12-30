@@ -410,7 +410,7 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
         let tp = tls.tp(context.arch);
         let slot = |kind: GotKind| addresses.got_entry_address(owner, kind);
         let place_for_field = match class.width {
-            Width::Arm(field) if field.from_aligned_place() => place & !3,
+            Width::Arm(field) if field.uses_aligned_place() => place & !3,
             _ => place,
         };
         let value = match class.kind {

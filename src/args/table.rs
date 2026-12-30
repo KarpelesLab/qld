@@ -2744,6 +2744,7 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
 ];
 
 /// Looks up an option by its name without dashes.
+#[cfg(test)]
 #[must_use]
 pub fn find(name: &str) -> Option<&'static OptionDef> {
     index().get(name.as_bytes()).copied()
@@ -2777,6 +2778,9 @@ fn index() -> &'static std::collections::HashMap<&'static [u8], &'static OptionD
             .collect()
     })
 }
+
+#[cfg(test)]
+mod coverage;
 
 #[cfg(test)]
 mod tests {

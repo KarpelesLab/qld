@@ -13,10 +13,6 @@
 //!   hermetic.
 //! - [`print`](mod@print): what `--print-output-format` and `--print-sysroot` print.
 //!
-//! Two more modules are public for qld's own tests and are not part of the
-//! documented API: `table` (every recognized option and `-z` keyword, with
-//! its status) and `emulation` (`-m` names and the targets they select).
-//!
 //! Parsing rules, flavors and the option table policy are specified in
 //! `docs/compatibility.md`.
 //!
@@ -70,14 +66,12 @@
 //! ```
 
 pub mod darwin;
-#[doc(hidden)]
-pub mod emulation;
+pub(crate) mod emulation;
 pub mod options;
 pub mod parse;
 pub mod print;
 pub mod response;
-#[doc(hidden)]
-pub mod table;
+pub(crate) mod table;
 
 pub use darwin::{
     Arch, DarwinArgs, DarwinLto, LoadMode, MachOutputType, PackedVersion, PlatformVersion,
@@ -96,6 +90,4 @@ pub use parse::{
     select_flavor, usage,
 };
 pub use print::PrintRequest;
-#[doc(hidden)]
-pub use response::Quoting;
 pub use response::{FileReader, FsReader, NoFiles};

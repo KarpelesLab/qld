@@ -18,9 +18,6 @@ use super::Overflow;
 /// The size of a page for `adrp` and the `Page(x)` operator of the ABI.
 pub const PAGE: u64 = 0x1000;
 
-/// The instruction word size: every AArch64 instruction is four bytes.
-pub const INSN_SIZE: u64 = 4;
-
 /// The bits `Page(x)` clears.
 const PAGE_MASK: i64 = (PAGE - 1) as i64;
 
@@ -34,8 +31,6 @@ pub const fn page(address: u64) -> u64 {
 pub const NOP: u32 = 0xd503_201f;
 /// `bti c`: the landing pad an indirect call may branch to.
 pub const BTI_C: u32 = 0xd503_245f;
-/// `bti jc`: a landing pad for both indirect calls and jumps.
-pub const BTI_JC: u32 = 0xd503_24df;
 /// `mrs <Xd>, tpidr_el0` with `Xd` = x0: reads the thread pointer.
 pub const MRS_TPIDR_X0: u32 = 0xd53b_d040;
 /// `autia1716`: authenticate x17 with x16 as the modifier.
@@ -50,6 +45,7 @@ pub const BRANCH26_REACH: i64 = 1 << 27;
 /// The reach of `adr`: ±1 MiB.
 pub const ADR_REACH: i64 = 1 << 20;
 /// The reach of `adrp`: ±4 GiB.
+#[cfg(test)]
 pub const ADRP_REACH: i64 = 1 << 32;
 
 /// Whether a `b`/`bl` at `from` can reach `to` directly.
@@ -355,12 +351,6 @@ pub fn add_imm(rd: u32, rn: u32) -> u32 {
 #[must_use]
 pub fn ldr_offset(rt: u32, rn: u32) -> u32 {
     0xf940_0000 | (rt & 0x1f) | ((rn & 0x1f) << 5)
-}
-
-/// `br <Xn>`.
-#[must_use]
-pub fn br(rn: u32) -> u32 {
-    0xd61f_0000 | ((rn & 0x1f) << 5)
 }
 
 /// `adr <Xd>, #0`, before the offset is packed in.
