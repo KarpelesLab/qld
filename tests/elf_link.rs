@@ -215,6 +215,104 @@ _start:
     assert_eq!(exit_code(&dir, "out"), 0);
 }
 
+/// `extern int errno;` against the C library's thread-local `errno`, and the
+/// other ways a reference and a definition can disagree on `STT_TLS`: errors
+/// in GNU ld, which configure scripts (ncurses's, for one) probe for.
+#[test]
+fn thread_local_mismatches_are_errors() {
+    require!("as", "ar");
+    let dir = scratch("tls-mismatch");
+    let tls = "
+    .globl var
+    .section .tbss,\"awT\",@nobits
+    .type var, @object
+    .size var, 4
+var:
+    .zero 4
+";
+    assemble(&dir, "tls", tls);
+    assemble(&dir, "data", &tls.replace(".tbss,\"awT\"", ".bss,\"aw\""));
+    let start = "
+    .globl _start
+    .text
+_start:
+";
+    assemble(
+        &dir,
+        "plain",
+        &format!("{start}    mov var@GOTPCREL(%rip), %rax\n"),
+    );
+    assemble(
+        &dir,
+        "weak",
+        &format!("{start}    .weak var\n    mov var@GOTPCREL(%rip), %rax\n"),
+    );
+    assemble(
+        &dir,
+        "threaded",
+        &format!("{start}    mov var@gottpoff(%rip), %rax\n"),
+    );
+    qld_ok(&dir, &["-shared", "-o", "libtls.so", "tls.o"]);
+    qld_ok(&dir, &["-shared", "-o", "libdata.so", "data.o"]);
+    fs::remove_file(dir.join("libtls.a")).ok();
+    run_ok(&dir, "ar", &["rcs", "libtls.a", "tls.o"]);
+
+    let non_tls = |site: &str, object: &str| {
+        format!("var: TLS definition in {site} mismatches non-TLS reference in {object}")
+    };
+    let to_tls = |site: &str| {
+        format!("var: non-TLS definition in {site} mismatches TLS reference in threaded.o")
+    };
+    let cases: [(&[&str], Option<String>); 12] = [
+        (
+            &["plain.o", "tls.o"],
+            Some(non_tls("tls.o:(.tbss+0x0)", "plain.o")),
+        ),
+        (
+            &["tls.o", "plain.o"],
+            Some(non_tls("tls.o:(.tbss+0x0)", "plain.o")),
+        ),
+        (
+            &["weak.o", "tls.o"],
+            Some(non_tls("tls.o:(.tbss+0x0)", "weak.o")),
+        ),
+        (
+            &["plain.o", "libtls.so"],
+            Some(non_tls("libtls.so", "plain.o")),
+        ),
+        (
+            &["plain.o", "libtls.a"],
+            Some(non_tls("libtls.a(tls.o):(.tbss+0x0)", "plain.o")),
+        ),
+        (&["threaded.o", "data.o"], Some(to_tls("data.o:(.bss+0x0)"))),
+        (&["threaded.o", "libdata.so"], Some(to_tls("libdata.so"))),
+        (&["threaded.o", "tls.o"], None),
+        (&["threaded.o", "libtls.so"], None),
+        (&["plain.o", "data.o"], None),
+        (&["plain.o", "libdata.so"], None),
+        // No definition: the undefined weak symbol is 0.
+        (&["weak.o"], None),
+    ];
+    for (inputs, error) in cases {
+        let mut args = vec!["-o", "out"];
+        args.extend_from_slice(inputs);
+        let output = qld(&dir, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.success(),
+            error.is_none(),
+            "{inputs:?}: {stderr}"
+        );
+        if let Some(error) = &error {
+            assert!(stderr.contains(error), "{inputs:?}: {stderr}");
+        }
+        if tool("ld.bfd").is_some() {
+            let gnu = run(&dir, "ld.bfd", &args);
+            assert_eq!(gnu.status.success(), error.is_none(), "GNU ld: {inputs:?}");
+        }
+    }
+}
+
 #[test]
 fn duplicate_symbols_are_reported() {
     require!("as");

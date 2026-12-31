@@ -37,7 +37,7 @@ use rayon::prelude::*;
 use crate::args::LinkOptions;
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::elf::read::consts::{
-    DT_RPATH, DT_RUNPATH, SHN_UNDEF, STB_LOCAL, STB_WEAK, VER_NDX_GLOBAL, VER_NDX_LOCAL,
+    DT_RPATH, DT_RUNPATH, SHN_UNDEF, STB_LOCAL, STB_WEAK, STT_TLS, VER_NDX_GLOBAL, VER_NDX_LOCAL,
 };
 use crate::elf::read::{Elf64Le, ElfFormat, SharedObject, Source as ElfSource, VersionKind};
 use crate::error::{Error, Result};
@@ -74,6 +74,8 @@ pub struct SharedInput<'a, F: ElfFormat = Elf64Le> {
     pub uses: Vec<SymbolUse>,
     /// The dynamic symbol index behind each name.
     pub symbols: Vec<u32>,
+    /// The names of type `STT_TLS`, as indices into [`names`](Self::names).
+    pub tls: Vec<u32>,
 }
 
 impl<'a, F: ElfFormat> SharedInput<'a, F> {
@@ -103,6 +105,7 @@ impl<'a, F: ElfFormat> SharedInput<'a, F> {
             as_needed,
             names: Vec::new(),
             uses: Vec::new(),
+            tls: Vec::new(),
             symbols: Vec::new(),
         })
     }
@@ -120,6 +123,7 @@ impl<'a, F: ElfFormat> SharedInput<'a, F> {
         let mut names = Vec::with_capacity(count.saturating_add(count / 2));
         let mut uses = Vec::with_capacity(names.capacity());
         let mut indices = Vec::with_capacity(names.capacity());
+        let mut tls = Vec::new();
         for index in first..symbols.len() {
             let Some(raw) = symbols.get_raw(index) else {
                 break;
@@ -154,6 +158,7 @@ impl<'a, F: ElfFormat> SharedInput<'a, F> {
                 .filter(|info| version.index > VER_NDX_GLOBAL && !info.is_base())
                 .filter(|info| info.kind == VersionKind::Defined)
                 .map(|info| info.name);
+            let first_name = names.len();
             if !version.hidden || versioned.is_none() {
                 names.push(SymbolName::new(name));
                 uses.push(definition);
@@ -164,9 +169,13 @@ impl<'a, F: ElfFormat> SharedInput<'a, F> {
                 uses.push(definition);
                 indices.push(index32);
             }
+            if raw.kind() == STT_TLS {
+                tls.extend((first_name..names.len()).filter_map(|i| u32::try_from(i).ok()));
+            }
         }
         self.names = names;
         self.uses = uses;
+        self.tls = tls;
         self.symbols = indices;
         Ok(())
     }

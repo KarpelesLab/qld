@@ -32,6 +32,7 @@
 //! | [`reloc`] | 6, 11: per-relocation decisions shared by the scan and the writer |
 //! | [`scan`] | 6: relocation scan: symbol needs, dynamic relocation counts, undefined symbols |
 //! | [`common`] | Common symbol allocation |
+//! | [`tls_mismatch`] | 5: references and definitions that disagree on `STT_TLS` |
 //! | [`merge`] | 8: merged sections through [`crate::passes::merge`] |
 //! | [`icf`] | 8: `--icf` through [`crate::passes::icf`] |
 //! | [`synth`] | 9: GOT, PLT, copy relocations, `.interp`, build-id and property notes, `.comment` |
@@ -104,6 +105,7 @@ pub mod separate_debug;
 pub mod symtab;
 pub mod synth;
 pub mod target;
+pub mod tls_mismatch;
 pub mod values;
 pub mod write;
 pub mod xref;

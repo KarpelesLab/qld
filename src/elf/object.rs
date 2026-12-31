@@ -14,7 +14,7 @@
 use crate::elf::read::consts::{
     SHF_ALLOC, SHF_EXCLUDE, SHF_EXECINSTR, SHF_MERGE, SHF_WRITE, SHT_GROUP, SHT_LLVM_ADDRSIG,
     SHT_NOBITS, SHT_NULL, SHT_REL, SHT_RELA, SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_LOCAL,
-    STB_WEAK,
+    STB_WEAK, STT_TLS,
 };
 use std::sync::Arc;
 
@@ -318,6 +318,9 @@ pub struct ObjectInput<'a, F: ElfFormat = Elf64Le> {
     pub names: Vec<SymbolName<'a>>,
     /// How each global symbol takes part in resolution.
     pub uses: Vec<SymbolUse>,
+    /// The global symbols of type `STT_TLS`, as indices into
+    /// [`names`](Self::names).
+    pub tls: Vec<u32>,
     /// Every section, by section index.
     pub sections: Vec<InputSection<'a>>,
     /// The contents of the compressed sections.
@@ -653,6 +656,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
         let global_count = symbols.len().saturating_sub(first_global);
         let mut names = Vec::with_capacity(global_count);
         let mut uses = Vec::with_capacity(global_count);
+        let mut tls = Vec::new();
         let mut has_default_versions = false;
         let mut slim = false;
         for index in first_global..symbols.len() {
@@ -695,6 +699,9 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             // lives as long as the link.
             let (base, version) = split_version(name);
             has_default_versions |= version.is_none() && base.len() < name.len();
+            if raw.kind() == STT_TLS {
+                tls.extend(u32::try_from(uses.len()));
+            }
             names.push(SymbolName::with_version(base, version));
             uses.push(use_);
         }
@@ -704,6 +711,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             first_global,
             names,
             uses,
+            tls,
             sections,
             decompressed,
             groups,
