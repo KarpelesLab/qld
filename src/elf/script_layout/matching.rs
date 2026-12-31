@@ -484,8 +484,10 @@ struct Placer<'p, 'a> {
     /// The ELF type of each output's first input section.
     types: Vec<Option<u32>>,
     enabled: Vec<bool>,
-    /// The last statement created for each hold class.
-    last: [Option<u32>; 8],
+    /// Position of the last orphan in each hold class. Updating eight
+    /// positions on insertion avoids scanning every preceding orphan for
+    /// every function section in a relocatable link.
+    last: [Option<usize>; 8],
     /// Orphans added to existing statements get this `sub`.
     appended_sub: Vec<u16>,
     executable: bool,
@@ -632,6 +634,10 @@ impl<'a> Placer<'_, 'a> {
         let Some(start) = self.position_of(after) else {
             return self.statements.len();
         };
+        self.insert_after(start)
+    }
+
+    fn insert_after(&self, start: usize) -> usize {
         let mut assign: Option<usize> = None;
         let mut position = start.saturating_add(1);
         while let Some(statement) = self.statements.get(position) {
@@ -746,9 +752,7 @@ impl<'a> Placer<'_, 'a> {
             Some(hold) => {
                 let slot = hold.index();
                 match self.last.get(slot).copied().flatten() {
-                    Some(previous) => self
-                        .position_of(previous)
-                        .map_or(self.statements.len(), |p| p.saturating_add(1)),
+                    Some(previous) => previous.saturating_add(1),
                     None => {
                         let anchor = hold
                             .name()
@@ -818,11 +822,16 @@ impl<'a> Placer<'_, 'a> {
         self.appended_sub.push(0);
         let at = at.min(self.statements.len());
         self.statements.insert(at, Statement::Output(index));
+        for position in self.last.iter_mut().flatten() {
+            if *position >= at {
+                *position = position.saturating_add(1);
+            }
+        }
         self.by_name.entry(name.to_vec()).or_default().push(index);
         if let Some(hold) = hold
             && let Some(slot) = self.last.get_mut(hold.index())
         {
-            *slot = Some(index);
+            *slot = Some(at);
         }
         (index, 0)
     }
@@ -838,10 +847,14 @@ impl<'a> Placer<'_, 'a> {
     /// notes are kept together and sorted by alignment, and other orphans
     /// are not placed among them.
     fn note_position(&mut self, orphan: &Orphan<'_>, at: usize) -> usize {
-        let outputs: Vec<(usize, u32)> = self
+        if orphan.sh_type != SHT_NOTE && self.first_orphan_note.is_none() {
+            return at;
+        }
+        let outputs = self
             .statements
             .iter()
             .enumerate()
+            .skip(if orphan.sh_type == SHT_NOTE { 0 } else { at })
             .filter_map(|(p, s)| match s {
                 Statement::Output(i)
                     if self.has_input.get(*i as usize).copied().unwrap_or(false) =>
@@ -849,48 +862,38 @@ impl<'a> Placer<'_, 'a> {
                     Some((p, *i))
                 }
                 _ => None,
-            })
-            .collect();
+            });
         if orphan.sh_type == SHT_NOTE {
             self.first_orphan_note = None;
             let mut after = None;
-            for &(position, output) in &outputs {
+            for (position, output) in outputs {
                 if self.is_note(output) {
                     if self.first_orphan_note.is_none() {
                         self.first_orphan_note = Some(output);
                     }
                     if self.aligns.get(output as usize).copied().unwrap_or(1) >= orphan.align {
-                        after = Some((position, output));
+                        after = Some(position);
                     }
                 } else if self.first_orphan_note.is_some() {
                     break;
                 }
             }
             return match (after, self.first_orphan_note) {
-                (Some((_, output)), _) => self.insert_position(output),
+                (Some(position), _) => self.insert_after(position),
                 (None, Some(first)) => self.position_of(first).unwrap_or(at),
                 (None, None) => at,
             };
         }
-        if self.first_orphan_note.is_none() {
-            return at;
-        }
         // After the section at the insertion point, or the last note after it.
-        let Some(&(_, next)) = outputs.iter().find(|(p, _)| *p >= at) else {
+        let mut following = outputs;
+        let Some((next, _)) = following.next() else {
             return at;
         };
-        let mut after = next;
-        let mut seen = false;
-        for &(_, output) in &outputs {
-            if output == next {
-                seen = true;
-                continue;
-            }
-            if seen && self.is_note(output) {
-                after = output;
-            }
-        }
-        self.insert_position(after)
+        let after = following
+            .rev()
+            .find_map(|(position, output)| self.is_note(output).then_some(position))
+            .unwrap_or(next);
+        self.insert_after(after)
     }
 
     fn find_rel(&self, rela: bool) -> Option<u32> {

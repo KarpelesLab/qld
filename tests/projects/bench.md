@@ -12,6 +12,16 @@ then W28's (symbol resolution) from
 then W26's from [Standing after W26](#standing-after-w26-stated-plainly);
 W24's (the first round, with GNU ld) follow from [Standing after W24](#standing-after-w24-stated-plainly).
 
+## Relocatable section scaling
+
+On x86-64 Linux with GNU as, run
+`python3 benches/sections.py target/release/qld` to measure `-r` on one
+object with 4,000 through 32,000 uniquely named function sections.
+Assembly time is excluded. The columns show median elapsed time with
+default options, elapsed time with `--no-fork --threads=1 --time-trace`,
+and the script placement stage in that trace. Use `--repeat 7` for more
+samples or `--sizes 1000 10000 66000` to change the range.
+
 ## Standing after the memory round (December 2026), stated plainly
 
 Three changes: a 64-byte `InputSection` (112 before) with merge groups
