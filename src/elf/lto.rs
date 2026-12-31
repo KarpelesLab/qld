@@ -717,6 +717,13 @@ mod plugin_link {
 
     /// Records, in the first resolution's table, which symbols regular
     /// objects, shared libraries and the linker name.
+    ///
+    /// A definition from an IR archive member also counts as named when a
+    /// member no one has extracted yet defines the symbol too. Code
+    /// generation can call library functions the IR's symbols do not
+    /// mention (`strftime`), and the member extracted for the call may name
+    /// the symbol: had the plugin dropped the definition by then, the other
+    /// member would be extracted next to what is left of the first one.
     fn mark_usage<F: crate::elf::read::ElfFormat>(
         files: &[ElfInput<'_, F>],
         symbols: &SymbolTable<'_>,
@@ -724,7 +731,21 @@ mod plugin_link {
     ) {
         files.par_iter().enumerate().for_each(|(index, file)| {
             let id = FileId::new(index);
-            if !resolution.is_live(id) || file.ir.is_some() {
+            if file.ir.is_some() {
+                return;
+            }
+            if !resolution.is_live(id) {
+                for name in &file.lazy_names {
+                    if let Some(symbol) = symbols.lookup(name)
+                        && files
+                            .get(symbols.definition(symbol).file.index())
+                            .is_some_and(|f| {
+                                f.ir.is_some() && f.file.is_some_and(|f| f.member().is_some())
+                            })
+                    {
+                        symbols.set_flags(symbol, LTO_REGULAR);
+                    }
+                }
                 return;
             }
             let ids = resolution.symbol_ids(id);

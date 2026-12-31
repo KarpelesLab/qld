@@ -313,6 +313,85 @@ _start:
     }
 }
 
+/// An IR archive member that replaces a C library member stays whole when
+/// the library names one of its symbols only after LTO, for a function that
+/// the IR's symbols do not mention (`strftime` is a builtin). Static bash
+/// built with its own `mktime.o` is such a link.
+#[test]
+fn lto_keeps_archive_definitions_a_later_member_may_need() {
+    require!("cc", "gcc-ar");
+    let dir = scratch("lto-late-member");
+    let replaced = "
+int shared_qld = 5;
+int inner_qld(void) { return 37; }
+";
+    let lto = ["-flto", "-ffat-lto-objects"];
+    compile(&dir, "replacement", replaced, &lto);
+    compile(
+        &dir,
+        "main",
+        "
+typedef __SIZE_TYPE__ size_t;
+struct tm;
+size_t strftime(char *, size_t, const char *, const struct tm *);
+int first_qld(void);
+void _start(void) {
+    char buffer[4];
+    long code = first_qld() + (int)strftime(buffer, 4, \"\", 0);
+    __asm__ volatile(\"syscall\" : : \"a\"(60), \"D\"(code));
+    __builtin_unreachable();
+}
+",
+        &["-flto", "-ffat-lto-objects", "-fno-stack-protector"],
+    );
+    if !String::from_utf8_lossy(&fs::read(dir.join("main.o")).unwrap()).contains(".gnu.lto_") {
+        println!("SKIPPED: cc is not gcc with LTO");
+        return;
+    }
+    let library = replaced.replace("37", "1000");
+    compile(&dir, "original", &library, &[]);
+    compile(
+        &dir,
+        "first",
+        "extern int shared_qld; int first_qld(void) { return shared_qld; }",
+        &[],
+    );
+    compile(
+        &dir,
+        "strftime",
+        "int inner_qld(void); unsigned long strftime(void) { return inner_qld(); }",
+        &["-fno-builtin"],
+    );
+    run_ok(&dir, "gcc-ar", &["rcs", "libown.a", "replacement.o"]);
+    run_ok(
+        &dir,
+        "gcc-ar",
+        &["rcs", "liblibrary.a", "original.o", "first.o", "strftime.o"],
+    );
+    let bin = dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_qld"), bin.join("ld")).unwrap();
+    run_ok(
+        &dir,
+        "cc",
+        &[
+            "-B",
+            "bin",
+            "-O2",
+            "-flto",
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-o",
+            "out",
+            "main.o",
+            "libown.a",
+            "liblibrary.a",
+        ],
+    );
+    assert_eq!(exit_code(&dir, "out"), 42);
+}
+
 /// A shared object's undefined thread-local symbols have type `STT_TLS` in
 /// both symbol tables, as in perl's extension modules.
 #[test]
