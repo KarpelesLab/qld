@@ -79,10 +79,12 @@ use super::write::{self, Commands, DylibLoad, HeaderInput, Linkedit};
 /// error.
 pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     let search = inputs::SearchPaths::new(options);
-    let bytes = link_to_bytes(options, diagnostics, &search)?;
+    let mut map = String::new();
+    let bytes = link_to_bytes(options, diagnostics, &search, &mut map)?;
     crate::diag::check_errors(options, diagnostics)?;
     options.check_cancelled()?;
     search.dependencies.write(options)?;
+    crate::output::map::write(options, None, || map)?;
     options.check_cancelled()?;
     if let Some(buffer) = &options.output_buffer {
         buffer.store(bytes);
@@ -132,6 +134,7 @@ pub(crate) fn link_to_bytes(
     options: &LinkOptions,
     diagnostics: &dyn DiagnosticSink,
     search: &inputs::SearchPaths,
+    map: &mut String,
 ) -> Result<Vec<u8>> {
     if options.darwin.print_version {
         print_version(options, search);
@@ -142,22 +145,36 @@ pub(crate) fn link_to_bytes(
     };
     if archs.len() == 1 {
         let arch = archs.first().copied().unwrap_or(Arch::ARM64);
-        return link_arch(options, arch, diagnostics, search);
+        return link_arch(options, arch, diagnostics, search, map);
     }
-    let slices: Vec<Result<Slice>> = archs
+    let slices: Vec<Result<(Slice, String)>> = archs
         .par_iter()
         .map(|&arch| {
-            let data = link_arch(options, arch, diagnostics, search)?;
+            let mut slice_map = String::new();
+            let data = link_arch(options, arch, diagnostics, search, &mut slice_map)?;
             let cpu_subtype = MachOFile::parse(&data, Source::new(&options.output_path()))
                 .map_or(0, |f| f.header().cpu_subtype);
-            Ok(Slice {
-                arch,
-                cpu_subtype,
-                data,
-            })
+            Ok((
+                Slice {
+                    arch,
+                    cpu_subtype,
+                    data,
+                },
+                slice_map,
+            ))
         })
         .collect();
-    fat::assemble(slices.into_iter().collect::<Result<Vec<_>>>()?)
+    // Keep the command line's architecture order regardless of which
+    // rayon worker finishes first.
+    let slices = slices
+        .into_iter()
+        .map(|slice| {
+            let (slice, text) = slice?;
+            map.push_str(&text);
+            Ok(slice)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    fat::assemble(slices)
 }
 
 /// The bytes and display path of an input that names a file, for the
@@ -232,6 +249,7 @@ fn link_arch(
     arch: Arch,
     diagnostics: &dyn DiagnosticSink,
     search: &inputs::SearchPaths,
+    map: &mut String,
 ) -> Result<Vec<u8>> {
     // Archive members extracted during resolution may ask for more
     // libraries with LC_LINKER_OPTION; link again with them.
@@ -257,7 +275,15 @@ fn link_arch(
                 std::sync::Arc::from(super::objc_stubs::object(arch, &selectors, &only)),
             ));
         }
-        match link_arch_once(&options, arch, diagnostics, &generated, &selrefs, search)? {
+        match link_arch_once(
+            &options,
+            arch,
+            diagnostics,
+            &generated,
+            &selrefs,
+            search,
+            map,
+        )? {
             Attempt::Done(bytes) => return Ok(bytes),
             Attempt::MoreInputs(more) => {
                 let options = options.to_mut();
@@ -321,6 +347,7 @@ fn link_arch_once(
     generated: &[(std::path::PathBuf, std::sync::Arc<[u8]>)],
     requested_selrefs: &[Vec<u8>],
     search: &inputs::SearchPaths,
+    map: &mut String,
 ) -> Result<Attempt> {
     let config = Config::new(options, arch, infer_platform(options, arch))?;
     let table = FileTable::for_link(options);
@@ -413,7 +440,7 @@ fn link_arch_once(
     super::objc::plan(&mut link)?;
     options.check_cancelled()?;
     if config.is_relocatable() {
-        return super::relocatable::write(&link, options).map(Attempt::Done);
+        return super::relocatable::write(&link, options, map).map(Attempt::Done);
     }
     let filter = ExportFilter::new(options)?;
     let synthetic = scan::scan(&link, options, &filter)?;
@@ -722,6 +749,7 @@ fn link_arch_once(
             },
         )?;
     }
+    super::map::render(map, options, &link, &layout, Some(&synthetic));
     Ok(Attempt::Done(image))
 }
 

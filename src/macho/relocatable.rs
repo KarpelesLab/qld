@@ -93,7 +93,7 @@ const RELOCATION_SIZE: u64 = 8;
 /// [`Error::Unimplemented`] for what `-r` does not support yet (relocations
 /// into coalesced code), [`Error::Option`] for an export list that names a
 /// private extern, and relocation errors.
-pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
+pub fn write(link: &Link<'_>, options: &LinkOptions, map: &mut String) -> Result<Vec<u8>> {
     let darwin = &options.darwin;
     let filter = ExportFilter::new(options)?;
     let arm64 = link.config.is_arm64();
@@ -381,6 +381,7 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
         )));
     }
     copy(&mut image, 0, &header)?;
+    super::map::render(map, options, link, &layout, None);
     Ok(image)
 }
 

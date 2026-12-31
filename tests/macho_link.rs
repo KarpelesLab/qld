@@ -1359,8 +1359,21 @@ fn universal_binary() {
         "-lSystem",
     ]);
     let mut fat_args = args.clone();
-    fat_args.extend(os(&["-dependency_info", deps.to_str().unwrap()]));
+    let map = dir.join("fat.map");
+    fat_args.extend(os(&[
+        "-dependency_info",
+        deps.to_str().unwrap(),
+        "-map",
+        map.to_str().unwrap(),
+    ]));
     let (bytes, _) = link_bytes(&fat_args).unwrap();
+    let map = std::fs::read_to_string(map).unwrap();
+    let arches = map
+        .lines()
+        .filter_map(|l| l.strip_prefix("# Arch: "))
+        .collect::<Vec<_>>();
+    assert_eq!(arches, ["arm64", "x86_64"]);
+    assert_eq!(map.matches("] _main\n").count(), 2);
     let deps = std::fs::read(&deps).unwrap();
     let path = fat_object.as_os_str().as_encoded_bytes();
     assert_eq!(deps.windows(path.len()).filter(|w| *w == path).count(), 1);
@@ -2973,4 +2986,75 @@ fn dependency_failure_preserves_previous_macho() {
     let error = qld::link(parsed.options(), &Collect::new()).unwrap_err();
     assert!(matches!(error, qld::Error::Io { .. }), "{error}");
     assert_eq!(std::fs::read(out).unwrap(), b"original");
+}
+
+/// Check both an image and a partial object against their own symbol
+/// tables. No SDK or Darwin system libraries are needed.
+#[test]
+fn link_map_reports_symbols_and_alias_sizes() {
+    if !clang_for("x86_64") {
+        skip("link-map", "no x86_64 Apple target");
+        return;
+    }
+    let dir = scratch("link-map");
+    let object = dir.join("labels.o");
+    let input = dir.join("labels.s");
+    std::fs::write(&input, ".text\n.globl _foo,_alias,_bar\n_foo:\n_alias: nop\ninner: ret\n_bar: ret\n.data\n.globl _item\n_item: .quad 1\n").unwrap();
+    assert!(
+        Command::new("clang")
+            .arg(format!("--target={}", triple("x86_64")))
+            .arg("-c")
+            .arg(&input)
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let path = dir.join("link.map");
+    for kind in ["-r", "-dylib"] {
+        let args = os(&[
+            "-arch",
+            "x86_64",
+            "-platform_version",
+            "macos",
+            "13.0",
+            "13.0",
+            kind,
+            object.to_str().unwrap(),
+            "-o",
+            "labels",
+            "-map",
+            path.to_str().unwrap(),
+        ]);
+        let (bytes, _) = link_bytes(&args).unwrap();
+        let map = std::fs::read_to_string(&path).unwrap();
+        assert!(map.starts_with("# Path: labels\n# Arch: x86_64\n# Object files:\n"));
+        assert!(
+            map.contains("labels.o\n") && map.contains("__TEXT\t__text"),
+            "{map}"
+        );
+        let row = |name| {
+            let line = map
+                .lines()
+                .find(|line| line.ends_with(name))
+                .unwrap_or_else(|| panic!("missing {name} in {map}"));
+            let mut numbers = line
+                .split_whitespace()
+                .take(2)
+                .map(|field| u64::from_str_radix(field.trim_start_matches("0x"), 16).unwrap());
+            (numbers.next().unwrap(), numbers.next().unwrap())
+        };
+        for name in ["_foo", "_alias", "inner", "_bar", "_item"] {
+            let (addr, _) = row(name);
+            assert_eq!(
+                Some(addr),
+                symbol_address(&bytes, name),
+                "{kind} {name}: {map}"
+            );
+        }
+        assert_eq!(row("_foo").1 + row("_alias").1, 1, "{map}");
+        assert_eq!(row("inner").1, 1);
+        assert_eq!(row("_item").1, 8);
+    }
 }

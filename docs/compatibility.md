@@ -1824,6 +1824,10 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 
 ## ld64 flavor notes
 
+- `-map FILE` lists the object files, segment and section addresses, and
+  symbols of an image or relocatable object in ld64 text format.
+  Dead-stripped symbols appear separately. A universal binary writes a
+  complete map per slice in command-line architecture order to one file.
 - `-dependency_info FILE` writes ld64 binary records. Each starts with a
   byte tag followed by a NUL-terminated string. The tags are `0x00` for the
   linker version, `0x10` for a disk input, `0x11` for a missing search

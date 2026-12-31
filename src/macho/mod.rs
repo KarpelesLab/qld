@@ -48,6 +48,7 @@ pub mod inputs;
 pub mod layout;
 pub mod link;
 pub mod lto;
+mod map;
 pub mod objc;
 pub mod objc_stubs;
 pub mod object;
