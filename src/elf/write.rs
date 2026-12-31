@@ -2251,7 +2251,7 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                     // ELFv1: the symbol names a function descriptor, the
                     // call has to reach the code it points at.
                     let call_target = if arch == super::arch::Arch::Ppc64Be && !via_stub {
-                        ppc64_opd_target(addresses, &target, a).unwrap_or(sa)
+                        ppc64_opd_target(addresses, &target, rel.addend).unwrap_or(sa)
                     } else {
                         sa
                     };
@@ -2573,17 +2573,20 @@ fn add_delta(kind: Kind, value: u64) -> Option<u64> {
 
 /// The code a PowerPC64 ELFv1 call reaches: the symbol names a function
 /// descriptor in `.opd`, whose first doubleword holds the entry point, so
-/// the descriptor's `R_PPC64_ADDR64` is resolved in its place. The call's
-/// own addend `a` still applies. `None` when the symbol is not a
-/// descriptor (an old compiler's "dot" symbol, say), and the caller keeps
-/// the symbol's own address.
+/// the descriptor's `R_PPC64_ADDR64` is resolved in its place. `addend` is
+/// the call's own, from its relocation: current assemblers name a local
+/// function by `.opd` plus an offset, so it selects the descriptor
+/// ([`Addresses::symbol_address`] returns it folded into the address when
+/// `.opd` lost descriptors). `None` when the symbol is not a descriptor (an
+/// old compiler's "dot" symbol, say), and the caller keeps the symbol's own
+/// address.
 #[inline(never)]
 fn ppc64_opd_target<F: crate::elf::read::ElfFormat>(
     addresses: &Addresses<'_, '_, F>,
     target: &super::refs::Target,
-    a: i64,
+    addend: i64,
 ) -> Option<u64> {
-    let (file, entry) = super::arch::ppc64_elfv1::descriptor(&addresses.refs, target, a)?;
+    let (file, entry) = super::arch::ppc64_elfv1::descriptor(&addresses.refs, target, addend)?;
     let code = addresses.refs.target(file, entry.symbol as usize)?;
     let (s, addend) = addresses.symbol_address(&code, entry.addend)?;
     Some(s.wrapping_add_signed(addend))

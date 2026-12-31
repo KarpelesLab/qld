@@ -1891,6 +1891,82 @@ fn references_to_removed_descriptors() {
     assert_eq!(words[8..], start.to_be_bytes());
 }
 
+/// Current assemblers write a call to a local function as `.opd` plus the
+/// offset of its descriptor. In an object that lost a descriptor (a C++
+/// COMDAT function another object has, say) such calls still reach their
+/// own function; they all reached the first one, which made Debian's lzip
+/// crash.
+#[test]
+fn calls_by_opd_offset_after_a_removed_descriptor() {
+    let tools = require!();
+    let dir = scratch("opd-offset-calls");
+    let function = |name: &str, section: &str, body: &str| {
+        format!(
+            "\t.section .opd, \"aw\", @progbits\n\
+             \t.quad code_{name}, .TOC.@tocbase, 0\n\
+             \t.section .text.{name}, {section}, @progbits{}\n\
+             \t.globl code_{name}\ncode_{name}:\n{body}\tblr\n",
+            if section.contains('G') {
+                ", dead_group, comdat"
+            } else {
+                ""
+            }
+        )
+    };
+    let source = [
+        "\t.section .opd, \"aw\", @progbits\n.Lopd:\n".to_string(),
+        function("first", "\"ax\"", "\tli 3, 1\n"),
+        function("dead", "\"axG\"", "\tli 3, 2\n").replace("code_dead", ".Ldead"),
+        function("second", "\"ax\"", "\tli 3, 3\n"),
+        "\t.section .opd\n\t.globl _start\n_start:\n".to_string(),
+        function(
+            "start",
+            "\"ax\"",
+            "\tbl .Lopd\n\tnop\n\tbl .Lopd+48\n\tnop\n",
+        ),
+    ]
+    .concat()
+    .replace("\t.globl .Ldead\n", "");
+    compile(tools, &dir, "calls.s", &source, &[]);
+    compile(
+        tools,
+        &dir,
+        "earlier.s",
+        "\t.section .text.dead, \"axG\", @progbits, dead_group, comdat\n\tblr\n",
+        &[],
+    );
+    // The descriptors are taken out by default.
+    for opd in ["--no-gc-sections", "--no-opd-optimize"] {
+        qld_ok(
+            &dir,
+            &[
+                "-m",
+                "elf64ppc",
+                "-static",
+                opd,
+                "-o",
+                "out",
+                "earlier.o",
+                "calls.o",
+            ],
+        );
+        let image = elf::Elf::read(&dir.join("out"));
+        let start = image.symbols["code_start"].value;
+        for (offset, callee) in [(0, "code_first"), (8, "code_second")] {
+            let place = start + offset;
+            let word = (image.word(place) >> 32) as u32;
+            assert_eq!(word & 0xfc00_0003, 0x4800_0001, "bl");
+            // The 24-bit displacement, sign-extended.
+            let displacement = i64::from(((word & 0x03ff_fffc) as i32) << 6 >> 6);
+            assert_eq!(
+                place.wrapping_add_signed(displacement),
+                image.symbols[callee].value,
+                "{opd}: the call to {callee}"
+            );
+        }
+    }
+}
+
 /// The out-of-line register save and restore routines GCC's `-Os` code
 /// calls are provided by the linker in ELFv1 as in ELFv2, and are code
 /// symbols there too: the `bl` reaches the routine itself, with no
