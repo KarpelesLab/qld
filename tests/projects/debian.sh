@@ -22,6 +22,8 @@
 #   JOBS=2          DEB_BUILD_OPTIONS=parallel=
 #   CPUS=0-3        CPUs a build may use (qld takes its thread count from it)
 #   NOCHECK=1       build without the test suite (implied for ARCH=)
+#   NODEPS=1        do not check the build dependencies: some tools, such as
+#                   less, cannot be installed for two architectures at once
 #   KEEP=1          keep the build tree
 #   HIDE="FILE..."  files to hide from the build: with every package's build
 #                   dependencies in one root, configure scripts and test
@@ -254,7 +256,7 @@ build)
         set -e
         dpkg-source -x archive/src/*.dsc source
         cd source
-        dpkg-buildpackage $flags -us -uc -rfakeroot" > "$out/build.log" 2>&1 < /dev/null || status=$?
+        dpkg-buildpackage $flags ${NODEPS:+-d} -us -uc -rfakeroot" > "$out/build.log" 2>&1 < /dev/null || status=$?
     end=$(date +%s)
     version=$(sed -n 's/^dpkg-buildpackage: info: source version //p' "$out/build.log")
     if [ $status -eq 0 ]; then
