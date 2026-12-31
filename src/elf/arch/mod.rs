@@ -943,6 +943,13 @@ impl Arch {
     }
 
     /// Whether GNU ld's emulations for this architecture know `-z
+    /// mark-plt`.
+    #[must_use]
+    pub fn has_mark_plt(self) -> bool {
+        matches!(self, Self::X86_64 | Self::X32)
+    }
+
+    /// Whether GNU ld's emulations for this architecture know `-z
     /// dynamic-undefined-weak` and `-z nodynamic-undefined-weak`.
     #[must_use]
     pub fn has_undefined_weak_options(self) -> bool {

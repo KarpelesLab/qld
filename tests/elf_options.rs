@@ -454,3 +454,143 @@ fn text_section_prefixes() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// -z mark-plt
+// ---------------------------------------------------------------------------
+
+/// The dynamic tags and the addends of `JUMP_SLOT` relocations describe the
+/// PLT as GNU ld describes it, whichever section the entries are in.
+#[test]
+fn marked_plt() {
+    require!("as", "objdump");
+    let dir = scratch("mark-plt");
+    assemble(&dir, "lib", &function("f", &["one", "two"]));
+    // GNU ld 2.41 added the option.
+    let gnu = common::tools::find_program("ld.bfd")
+        .and_then(|ld| common::fixture::binutils_version(&ld))
+        .is_some_and(|version| version >= (2, 41));
+    let linkers = if gnu { linkers("ld.bfd") } else { vec![QLD] };
+    for linker in linkers {
+        for (args, name, size, first) in [
+            (&[][..], ".plt", 48, 16),
+            (&["-znow", "-zibtplt"][..], ".plt.sec", 32, 4),
+        ] {
+            let link = |extra: &[&str]| {
+                let common = ["-shared", "-olib.so", "lib.o"];
+                run_ok(&dir, linker, &[&common, args, extra].concat());
+                Image::read(&dir, "lib.so")
+            };
+            let image = link(&["-zmark-plt"]);
+            let tag = |tag: u64| {
+                let entries = image.words(".dynamic");
+                entries.chunks_exact(2).find(|e| e[0] == tag).map(|e| e[1])
+            };
+            let plt = image.section(name).unwrap().1;
+            assert_eq!(tag(0x7000_0000), Some(plt), "{linker} {args:?}");
+            assert_eq!(tag(0x7000_0001), Some(size), "{linker} {args:?}");
+            assert_eq!(tag(0x7000_0003), Some(16), "{linker} {args:?}");
+            let addends = |image: &Image| -> Vec<u64> {
+                let relocs = image.words(".rela.plt");
+                relocs.chunks_exact(3).map(|entry| entry[2]).collect()
+            };
+            assert_eq!(
+                addends(&image),
+                [plt + first, plt + first + 16],
+                "{linker} {args:?}"
+            );
+            assert_eq!(addends(&link(&[])), [0, 0], "{linker} {args:?}");
+        }
+    }
+}
+
+/// glibc 2.39 and later rewrite a marked PLT into direct jumps when asked;
+/// the program still works then (older versions ignore the tunable).
+#[test]
+#[cfg(unix)]
+fn a_rewritten_plt_works() {
+    require!("cc");
+    let dir = scratch("mark-plt-run");
+    let source = "
+        #include <stdio.h>
+        #include <stdlib.h>
+        int f(void) { printf(\"%d\\n\", abs(atoi(\"-42\"))); return puts(\"ok\") < 0; }
+    ";
+    fs::write(dir.join("lib.c"), source).unwrap();
+    let main = "int f(void); int main(void) { return f(); }";
+    fs::write(dir.join("main.c"), main).unwrap();
+    std::os::unix::fs::symlink(QLD, dir.join("ld")).unwrap();
+    let prefix = format!("-B{}", dir.display());
+    for extra in ["-Wl,-z,ibtplt", "-Wl,-z,now"] {
+        let mark = "-Wl,-z,now,-z,mark-plt";
+        let args = [
+            &prefix,
+            "-O2",
+            "-fno-builtin",
+            "main.c",
+            "-omain",
+            mark,
+            extra,
+        ];
+        run_ok(&dir, "cc", &args);
+        let output = Command::new(dir.join("main"))
+            .current_dir(&dir)
+            .env("GLIBC_TUNABLES", "glibc.cpu.plt_rewrite=1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{extra}: {output:?}");
+        assert_eq!(output.stdout, b"42\nok\n", "{extra}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protected symbols
+// ---------------------------------------------------------------------------
+
+/// Data and functions a library protects keep the library's address: what
+/// would give them another one in the executable is an error.
+#[test]
+fn direct_references_to_protected_symbols() {
+    require!("as");
+    let dir = scratch("protected");
+    let library = ".text
+        .globl func
+        .protected func
+        .type func,@function
+func:   ret
+        .data
+        .globl data
+        .protected data
+        .type data,@object
+        .size data,8
+data:   .quad 5";
+    assemble(&dir, "lib", library);
+    // Both accept the keyword, and binding within the library is what it
+    // asks for.
+    for linker in linkers("ld.bfd") {
+        let args = ["-shared", "-olib.so", "lib.o", "-znoextern-protected-data"];
+        run_ok(&dir, linker, &args);
+    }
+    let start = ".globl _start\n_start:\n";
+    for (name, code, no_pie, pie) in [
+        ("copy", "movl data(%rip), %eax", false, false),
+        ("address", "movl $func, %eax", false, false),
+        ("lea", "leaq func(%rip), %rax", true, false),
+        ("call", "call func", true, true),
+        ("got", "movq data@GOTPCREL(%rip), %rax", true, true),
+        ("pointer", ".data\n.quad data, func", true, true),
+    ] {
+        assemble(&dir, name, &format!("{start}{code}"));
+        for linker in linkers("ld.bfd") {
+            for (mode, accepted) in [("-no-pie", no_pie), ("-pie", pie)] {
+                let object = format!("{name}.o");
+                let output = run(&dir, linker, &[mode, "-oout", &object, "lib.so"]);
+                assert_eq!(
+                    output.status.success(),
+                    accepted,
+                    "{linker} {mode} {name}: {output:?}"
+                );
+            }
+        }
+    }
+}

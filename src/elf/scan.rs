@@ -222,6 +222,49 @@ fn type_name(arch: Arch, r_type: u32) -> String {
     arch.reloc_label(r_type)
 }
 
+/// The problem with a direct reference to a symbol that its library gives
+/// protected visibility: the library keeps using its own variable, not the
+/// copy, and its own address of a function, not the PLT entry's.
+///
+/// An error on x86, as in GNU ld and lld, but for GNU ld's one exception;
+/// elsewhere GNU ld warns about data.
+#[cold]
+fn protected_reference<F: crate::elf::read::ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    context: &Context,
+    target: &super::refs::Target,
+    decision: &reloc::Decision,
+) -> Option<Diagnostic> {
+    use crate::elf::read::consts::STV_PROTECTED;
+    let id = target.global?;
+    let def = refs.symbols.definition(id);
+    let file = refs.files.get(def.file.index())?;
+    let shared = file.shared.as_ref()?;
+    let index = *shared.symbols.get(def.index as usize)?;
+    let raw = shared.elf.symbols().get_raw(index as usize)?;
+    if raw.st_other & 3 != STV_PROTECTED {
+        return None;
+    }
+    let symbol = refs.symbols.name(id);
+    let name = symbol.display();
+    let library = file.display();
+    let x86 = matches!(context.arch, Arch::I386 | Arch::X32 | Arch::X86_64);
+    if decision.flags.contains(SymbolFlags::NEEDS_COPY_RELOC) {
+        let message = format!("copy relocation against protected symbol '{name}' in {library}");
+        return Some(if x86 {
+            Diagnostic::error(message + "; recompile with -fPIC")
+        } else {
+            Diagnostic::warning(message + " is dangerous")
+        });
+    }
+    let relative = decision.class.kind == Kind::Pc && !context.mode.pic;
+    (x86 && !relative).then(|| {
+        Diagnostic::error(format!(
+            "direct reference to protected function '{name}' in {library}; recompile with -fPIC"
+        ))
+    })
+}
+
 /// GNU ld's x86 backends still give `___tls_get_addr` (i386) or
 /// `__tls_get_addr` (x32) its PLT entry in a dynamic output when a TLS
 /// relaxation removed the call.
@@ -458,6 +501,17 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
                         .order(order),
                 );
                 continue;
+            }
+            if decision
+                .flags
+                .intersects(SymbolFlags::NEEDS_COPY_RELOC | SymbolFlags::NEEDS_CANONICAL_PLT)
+                && let Some(problem) = protected_reference(refs, context, &target, &decision)
+            {
+                result.errors.push(
+                    problem
+                        .at(location(refs, file_index, section_index, rel.offset))
+                        .order(order),
+                );
             }
             match decision.dynamic {
                 Dynamic::None => {}

@@ -138,8 +138,6 @@ above `--warn-*` are in `qld --help` too.
 | --- | --- |
 | `--warn-backrefs`, `--warn-backrefs-exclude` | No warning |
 | `--ignore-data-address-equality`, `--ignore-function-address-equality` | `--icf=safe` folds no more than without them |
-| `-z noextern-protected-data` | Protected data is treated as without it |
-| `-z mark-plt` | No `DT_X86_64_PLT` tags; the dynamic linker then does not rewrite the PLT |
 | `--warn-*` and `--error-*` options GNU ld has for sections, segments, `once`, constructors, executable stacks and IFUNC text relocations | No diagnostic, whether the option asks for it or GNU ld gives it by default |
 | `-z isa-level-report=`, `-z lam-report=`, `-z bti-report=`, `-z gcs-report=`, `-z pauth-report=`, `-z execute-only-report=`, `-z zicf…-report=`, `-z report-relative-reloc` | No report (`-z cet-report=` works) |
 | `--stats`, `--time-trace`, `--print-map-discarded`, `--print-map-locals` | Nothing is printed or written |
@@ -348,6 +346,18 @@ succeed. The error message names the missing search path.
   other one, found as GNU ld finds them (`-rpath-link`, `-rpath`, the
   libraries' run paths, …). A dependency gets a `DT_NEEDED` entry when a
   regular object uses what only it defines.
+- **Protected symbols** are always bound within the library that defines
+  them, which is what `-z noextern-protected-data` asks for and what GNU ld
+  does by default on x86. An executable therefore cannot have a copy of
+  protected data: an error on x86, as in GNU ld and lld, and a warning
+  elsewhere, as in GNU ld (lld: an error). On x86, a non-PIC address of a
+  protected function is an error too, except, as in GNU ld, a PC-relative
+  one in a position-dependent executable; the function then has two
+  addresses.
+- **`-z mark-plt`** on x86-64 writes `DT_X86_64_PLT`, `DT_X86_64_PLTSZ` and
+  `DT_X86_64_PLTENT`, and the address of each PLT entry's jump into its
+  `JUMP_SLOT` relocation, as GNU ld does: glibc's
+  `glibc.cpu.plt_rewrite` tunable reads them.
 - **COMDAT selection** takes the earliest resolution round, then the lowest
   input position. GNU ld keeps the first copy it loads; the two differ only
   when an archive member extracted for a later file's reference carries the

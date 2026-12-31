@@ -641,6 +641,9 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
             section.header.sh_type == SHT_LLVM_DEPENDENT_LIBRARIES
         });
     }
+    if options.mark_plt && !super::arch::Arch::of(options, files).has_mark_plt() {
+        diagnostics.emit(Diagnostic::warning("-z mark-plt ignored".to_owned()));
+    }
     warn_undefined_weak(options, super::arch::Arch::of(options, files), diagnostics);
     let relocatable = options.kind == OutputKind::Relocatable;
     if relocatable {
@@ -996,7 +999,9 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     for file in &scan.files {
         for error in &file.errors {
             diagnostics.emit(error.clone());
-            errors = errors.saturating_add(1);
+            if error.severity == crate::diag::Severity::Error {
+                errors = errors.saturating_add(1);
+            }
         }
     }
     errors = errors.saturating_add(report_undefined(

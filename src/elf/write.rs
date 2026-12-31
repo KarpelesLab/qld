@@ -1296,6 +1296,7 @@ fn write_rela_plt<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8
         }
         return;
     }
+    let mark_plt = input.options.mark_plt && synth.arch.has_mark_plt();
     for (index, (owner, entry)) in synth
         .plt
         .iter()
@@ -1312,7 +1313,11 @@ fn write_rela_plt<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8
                     slot,
                     input.dynamic.index_of(id),
                     synth.arch.dyn_reloc(DynKind::JumpSlot),
-                    0,
+                    if mark_plt {
+                        marked_jump(addresses, owner)
+                    } else {
+                        0
+                    },
                 );
             }
             _ => {
@@ -1321,6 +1326,18 @@ fn write_rela_plt<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8
             }
         }
     }
+}
+
+/// `-z mark-plt`: the address of the indirect jump in `owner`'s PLT entry,
+/// which the dynamic linker may turn into a direct one. It follows the
+/// landing pad (`endbr64`) of a `.plt.sec` entry.
+fn marked_jump<F: ElfFormat>(addresses: &Addresses<'_, '_, F>, owner: Owner) -> i64 {
+    let pad = match addresses.layout.synthetic(Synthetic::PltSec) {
+        Some(_) => 4,
+        None => 0,
+    };
+    let entry = addresses.plt_address(owner).unwrap_or(0);
+    entry.wrapping_add(pad) as i64
 }
 
 /// One dynamic relocation before it is encoded.

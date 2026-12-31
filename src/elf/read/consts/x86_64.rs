@@ -61,3 +61,10 @@ relocation_types! {
     R_X86_64_GNU_VTINHERIT = 250,
     R_X86_64_GNU_VTENTRY = 251,
 }
+
+/// `DT_X86_64_PLT`: the address of the PLT (`-z mark-plt`).
+pub const DT_X86_64_PLT: i64 = 0x7000_0000;
+/// `DT_X86_64_PLTSZ`: its size.
+pub const DT_X86_64_PLTSZ: i64 = 0x7000_0001;
+/// `DT_X86_64_PLTENT`: the size of one entry.
+pub const DT_X86_64_PLTENT: i64 = 0x7000_0003;

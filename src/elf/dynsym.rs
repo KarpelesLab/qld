@@ -1489,6 +1489,21 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
     if mode.executable() {
         entries.push((DT_DEBUG, Value(0)));
     }
+    // `-z mark-plt`: the PLT that `JUMP_SLOT` relocations point into.
+    if options.mark_plt && synth.arch.has_mark_plt() {
+        use crate::elf::read::consts::x86_64::{DT_X86_64_PLT, DT_X86_64_PLTENT, DT_X86_64_PLTSZ};
+        let flags = synth.plt_flags();
+        let part = if flags.landing_pad {
+            Synthetic::PltSec
+        } else {
+            Synthetic::Plt
+        };
+        if synth.size_align(part).0 > 0 {
+            entries.push((DT_X86_64_PLT, Address(part)));
+            entries.push((DT_X86_64_PLTSZ, Size(part)));
+            entries.push((DT_X86_64_PLTENT, Value(synth.arch.plt_entry_size(flags))));
+        }
+    }
     // GNU ld's x86 backends add `DT_PLTGOT` only with a PLT: `.got.plt`
     // exists whenever PIC code names `_GLOBAL_OFFSET_TABLE_` (i386) or
     // anything needs a GOT (x32).
