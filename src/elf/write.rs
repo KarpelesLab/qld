@@ -2333,7 +2333,7 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                         }
                         // Written out of line, for PowerPC64.
                         (None, Kind::Pc) => field(sa.wrapping_sub(place)),
-                        (None, Kind::GotRel) => field(sa.wrapping_sub(addresses.got_base())),
+                        (None, Kind::GotRel) => field(sa.wrapping_sub(got_base())),
                         (None, _) => String::new(),
                     };
                     format!("relocation {type_name} out of range{detail}; references '{name}'")
