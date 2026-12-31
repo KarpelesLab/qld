@@ -703,9 +703,9 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
             sections,
             internal,
             script,
+            cref.as_deref(),
             lap,
         )?;
-        map::write_cref(options, cref.as_deref())?;
         lto.finish(diagnostics)?;
         return complete(output, None);
     }
@@ -1589,6 +1589,7 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
     mut sections: Sections,
     internal: &InternalNames,
     script: Option<&'a super::script_layout::LayoutScript>,
+    cref: Option<&str>,
     lap: &(dyn Fn(&str) + Sync),
 ) -> Result<OutputFile> {
     crate::hunk::check_elf_output(options, files)?;
@@ -1697,6 +1698,7 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
     }
     let output = relocatable::write(&relocatable::RelocatableInput {
         options,
+        cref,
         refs,
         commons: commons.as_ref(),
         script: script_layout.as_ref(),

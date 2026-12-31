@@ -1756,3 +1756,52 @@ fn dependencies_include_late_libraries_thin_members_and_control_files() {
     }
     assert!(!rule.contains("extra.o"), "{deps}");
 }
+
+#[test]
+fn partial_map_includes_input_offsets_locals_and_cross_references() {
+    require!("as");
+    let dir = scratch("partial-map");
+    assemble(&dir, "first", ".globl start\nstart: .long second\n");
+    assemble(
+        &dir,
+        "next",
+        ".p2align 4\n.globl second\nsecond: nop\ninner: ret\n.section .text.dead,\"ax\"\ndead: ret\n",
+    );
+    let stdout = run_ok(
+        &dir,
+        QLD,
+        &[
+            "-r",
+            "-M",
+            "-Map=map",
+            "--print-map-locals",
+            "--print-map-discarded",
+            "--cref",
+            "--gc-sections",
+            "-u",
+            "start",
+            "first.o",
+            "next.o",
+            "-o",
+            "both.o",
+        ],
+    );
+    let text = fs::read_to_string(dir.join("map")).unwrap();
+    assert_eq!(text, stdout);
+    let (map, cref) = text.split_once("Cross Reference Table").unwrap();
+    assert!(cref.contains("second") && cref.contains("next.o"), "{cref}");
+    let (map, discarded) = map.split_once("Discarded input sections").unwrap();
+    assert!(discarded.contains("next.o:(.text.dead)"), "{discarded}");
+    for (name, value) in [
+        ("first.o:(.text)", "0"),
+        ("next.o:(.text)", "10"),
+        ("second", "10"),
+        ("(local) inner", "11"),
+    ] {
+        let line = map
+            .lines()
+            .find(|l| l.ends_with(name))
+            .unwrap_or_else(|| panic!("missing {name}: {map}"));
+        assert_eq!(line.split_whitespace().next(), Some(value), "{line}");
+    }
+}

@@ -16,13 +16,14 @@
 use std::fmt::Write as _;
 
 use crate::args::LinkOptions;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::ids::SectionId;
+use crate::output::map::Map;
 
 use super::layout::{Member, Trailer};
 use super::object::SectionKind;
 use super::read::consts::{STT_FILE, STT_SECTION};
-use super::refs::Def;
+use super::refs::{Def, Refs};
 use super::symtab::SymtabPlan;
 use super::values::Addresses;
 
@@ -56,58 +57,39 @@ pub fn render<F: crate::elf::read::ElfFormat>(
     }
     symbols.sort_unstable();
 
-    let mut text = String::new();
-    let _ = writeln!(
-        text,
-        "{:>16} {:>8} {:>5} Out     In      Symbol",
-        "VMA", "Size", "Align"
-    );
+    let mut map = Map::new();
     for section in &layout.sections {
         if section.trailer != Trailer::None && section.trailer != Trailer::Shstrtab {
             continue;
         }
-        let _ = writeln!(
-            text,
-            "{:>16x} {:>8x} {:>5} {}",
+        map.section(
             section.addr,
             section.size,
             section.align,
-            String::from_utf8_lossy(section.name)
+            String::from_utf8_lossy(section.name),
         );
         for placed in &section.members {
             let address = section.addr.saturating_add(placed.offset);
             let what = match placed.member {
-                Member::Input(id) => describe(addresses, id),
+                Member::Input(id) => describe(refs, id),
                 Member::Merge(_) => "<merged sections>".to_string(),
                 Member::Synthetic(kind) => format!("<internal>:({kind:?})"),
                 Member::TocGot(group) => format!("<internal>:(Got, TOC group {group})"),
             };
-            let _ = writeln!(
-                text,
-                "{:>16x} {:>8x} {:>5}         {what}",
-                address, placed.size, 1
-            );
+            map.input(address, placed.size, 1, what);
             if let Member::Input(id) = placed.member {
                 let start = symbols.partition_point(|(s, ..)| *s < id);
                 let end = symbols.partition_point(|(s, ..)| *s <= id);
                 for &(_, value, name, local) in symbols.get(start..end).unwrap_or_default() {
-                    let _ = writeln!(
-                        text,
-                        "{:>16x} {:>8x} {:>5}                 {}{}",
-                        value,
-                        0,
-                        0,
-                        if local { "(local) " } else { "" },
-                        String::from_utf8_lossy(name)
-                    );
+                    map.symbol(value, name, local);
                 }
             }
         }
     }
     if options.print_map_discarded {
-        discarded(addresses, &mut text);
+        discarded(refs, &mut map);
     }
-    text
+    map.finish()
 }
 
 /// `--print-map-locals`: the local symbols of live sections, but not those
@@ -151,10 +133,8 @@ fn locals<'a, F: crate::elf::read::ElfFormat>(
 /// `--print-map-discarded`: the sections with contents of live inputs that
 /// are not in the output: garbage, copies of COMDAT groups and folded
 /// sections, and what a script discards.
-fn discarded<F: crate::elf::read::ElfFormat>(addresses: &Addresses<'_, '_, F>, text: &mut String) {
-    let refs = &addresses.refs;
-    text.push_str("\nDiscarded input sections\n\n");
-    let _ = writeln!(text, "{:>8} {:>5} In", "Size", "Align");
+pub(super) fn discarded<F: crate::elf::read::ElfFormat>(refs: &Refs<'_, '_, F>, map: &mut Map) {
+    map.start_discarded();
     for id in (0..refs.sections.len()).map(SectionId::new) {
         if refs.sections.is_live(id) {
             continue;
@@ -166,23 +146,16 @@ fn discarded<F: crate::elf::read::ElfFormat>(addresses: &Addresses<'_, '_, F>, t
         if let Some(section) = section
             && section.kind != SectionKind::Ignored
         {
-            let size = section.header.sh_size;
-            let _ = writeln!(
-                text,
-                "{:>8x} {:>5} {}",
-                size,
+            map.discarded(
+                section.header.sh_size,
                 section.alignment(),
-                describe(addresses, id)
+                describe(refs, id),
             );
         }
     }
 }
 
-fn describe<F: crate::elf::read::ElfFormat>(
-    addresses: &Addresses<'_, '_, F>,
-    id: SectionId,
-) -> String {
-    let refs = &addresses.refs;
+fn describe<F: crate::elf::read::ElfFormat>(refs: &Refs<'_, '_, F>, id: SectionId) -> String {
     let Some((file, index)) = refs.sections.locate(id) else {
         return String::new();
     };
@@ -212,20 +185,7 @@ pub fn write<F: crate::elf::read::ElfFormat>(
     plan: &SymtabPlan,
     cref: Option<&str>,
 ) -> Result<()> {
-    if options.map_file.is_none() && !options.print_map {
-        return write_cref(options, cref);
-    }
-    let mut text = render(addresses, plan, options);
-    if let Some(cref) = cref {
-        text.push_str(cref);
-    }
-    if let Some(path) = &options.map_file {
-        std::fs::write(path, &text).map_err(|e| Error::io(path, e))?;
-    }
-    if options.print_map {
-        options.print_text(&text);
-    }
-    Ok(())
+    crate::output::map::write(options, cref, || render(addresses, plan, options))
 }
 
 /// Prints how full each `MEMORY` region of the script is
@@ -268,24 +228,4 @@ fn memory_usage(regions: &[(Vec<u8>, u64, u64)]) -> String {
         text.push('\n');
     }
     text
-}
-
-/// Writes the `--cref` table alone: into the `-Map` file if one was named,
-/// otherwise to [`LinkOptions::map_output`]. Used when no map is rendered
-/// (relocatable output, or no `-Map`/`-M`).
-///
-/// # Errors
-///
-/// Returns [`Error::Io`] if the map file cannot be written.
-pub fn write_cref(options: &LinkOptions, cref: Option<&str>) -> Result<()> {
-    let Some(cref) = cref else {
-        return Ok(());
-    };
-    match &options.map_file {
-        Some(path) => std::fs::write(path, cref).map_err(|e| Error::io(path, e)),
-        None => {
-            options.print_text(cref);
-            Ok(())
-        }
-    }
 }

@@ -403,8 +403,9 @@ succeed. The error message names the missing search path.
   own stage names and without events for single files.
 - **The link map** has lld's format. `--print-map-locals` adds the local
   symbols, except those of merged sections, and `--print-map-discarded` a
-  list of the sections left out, which GNU ld prints by default. Neither a
-  relocatable link nor PE output has these.
+  list of the sections left out, which GNU ld prints by default.
+  Relocatable ELF maps show offsets within each output section. A requested
+  `--cref` table follows the map in both final and relocatable links.
 - **RISC-V `R_RISCV_SUB_ULEB128`** has its addend ignored, as in GNU ld since
   2.42: GNU as 2.41 wrote a wrong one. lld subtracts it. `--check-uleb128`
   warns about such objects.

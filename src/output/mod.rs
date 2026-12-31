@@ -40,6 +40,7 @@ pub mod build_id;
 mod chunks;
 mod file;
 pub mod hash;
+pub(crate) mod map;
 mod mmap;
 mod positional;
 mod random;

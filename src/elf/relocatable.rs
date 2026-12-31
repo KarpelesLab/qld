@@ -68,6 +68,8 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+mod map;
+
 use hashbrown::HashMap;
 use hashbrown::hash_map::Entry;
 use rayon::prelude::*;
@@ -217,6 +219,8 @@ pub struct RelocatableInput<'r, 'a, F: crate::elf::read::ElfFormat = crate::elf:
     pub options: &'r LinkOptions,
     /// Inputs, symbols and section liveness.
     pub refs: Refs<'r, 'a, F>,
+    /// A requested cross-reference table to append to the link map.
+    pub cref: Option<&'r str>,
     /// The common block, when `-d` allocates common symbols.
     pub commons: Option<&'r Commons>,
     /// The layout of a linker script's output sections (`-r -T`).
@@ -963,7 +967,9 @@ pub fn write<F: crate::elf::read::ElfFormat>(
     input: &RelocatableInput<'_, '_, F>,
 ) -> Result<OutputFile> {
     let plan = plan(input)?;
-    write_file(input, &plan)
+    let output = write_file(input, &plan)?;
+    crate::output::map::write(input.options, input.cref, || map::render(input, &plan))?;
+    Ok(output)
 }
 
 #[allow(clippy::too_many_lines)]
