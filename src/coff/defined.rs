@@ -167,6 +167,16 @@ const RULES: &[Rule] = &[
         provide: false,
     },
     Rule {
+        names: &[b"__DELAY_IMPORT_DIRECTORY_start__"],
+        source: Source::At(Marker::DelayStart),
+        provide: false,
+    },
+    Rule {
+        names: &[b"__DELAY_IMPORT_DIRECTORY_end__"],
+        source: Source::At(Marker::DelayEnd),
+        provide: false,
+    },
+    Rule {
         names: &[b"__IAT_start__"],
         source: Source::At(Marker::IatStart),
         provide: false,

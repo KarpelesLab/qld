@@ -7,7 +7,8 @@
 //! | --- | --- |
 //! | `.text` | `.init`, `.text`, `.text$*`, `.text.*`, `.gnu.linkonce.t.*`, `.glue_7t`, `.glue_7`, `.fini`, `.gcc_exc`, `.gcc_except_table` |
 //! | `.data` | `.data`, `.data2`, `.data$*`, `.jcr`, `.data_cygwin_nocopy` |
-//! | `.rdata` | `.rdata`, `.rdata$*`, the pseudo-relocation list, `.ctors*`, `.dtors*`, `.CRT$*` |
+//! | `.rdata` | `.rdata`, `.rdata$*`, the pseudo-relocation list, `.didat$2`, `.didat$3`, a null delay import descriptor, `.didat$4`, `.didat$6`, `.didat$7`, `.ctors*`, `.dtors*`, `.CRT$*` |
+//! | `.didat` | `.didat$5` |
 //! | `.eh_frame`, `.pdata`, `.xdata` | `.eh_frame*`, `.pdata*`, `.xdata*` |
 //! | `.bss` | `.bss`, `.bss$*`, common symbols |
 //! | `.edata` | `.edata` |
@@ -21,7 +22,9 @@
 //! is the part before the `$`, and the contributions are ordered by the whole
 //! name. The `.idata$N` groups are ordered by the contributing file name
 //! instead (GNU `ld`'s `SORT(*)`), which is what makes a `dlltool` import
-//! library's head, symbol and tail members land in the right order.
+//! library's head, symbol and tail members land in the right order. The
+//! `.didat$N` of delay import libraries are those of binutils 2.47's script;
+//! older ones have no rule for them.
 //!
 //! Anything a rule does not match is an orphan: it gets an output section
 //! named after the part before its `$`, placed where GNU `ld`'s
@@ -182,6 +185,12 @@ pub enum Marker {
     CrtXdEnd,
     /// The null import directory entry after `.idata$3`.
     IdataNull,
+    /// `__DELAY_IMPORT_DIRECTORY_start__`, before the delay import
+    /// descriptors.
+    DelayStart,
+    /// `__DELAY_IMPORT_DIRECTORY_end__`, and a null descriptor if there are
+    /// any before it.
+    DelayEnd,
     /// `__IAT_start__`, before the import address table.
     IatStart,
     /// `__IAT_end__`.
@@ -298,6 +307,15 @@ const RECIPE: &[Step] = &[
     )),
     Step::Insert(b".rdata", Marker::PseudoEnd),
     Step::AlignWide(b".rdata", 8),
+    Step::Insert(b".rdata", Marker::DelayStart),
+    Step::Place(rule(b".rdata", Match::Exact(b".didat$2"), Sort::ByFile)),
+    Step::Place(rule(b".rdata", Match::Exact(b".didat$3"), Sort::ByFile)),
+    Step::Insert(b".rdata", Marker::DelayEnd),
+    Step::AlignWide(b".rdata", 8),
+    Step::Place(rule(b".rdata", Match::Exact(b".didat$4"), Sort::ByFile)),
+    Step::Place(rule(b".rdata", Match::Exact(b".didat$6"), Sort::ByFile)),
+    Step::Place(rule(b".rdata", Match::Exact(b".didat$7"), Sort::ByFile)),
+    Step::AlignWide(b".rdata", 8),
     Step::Insert(b".rdata", Marker::CtorHead),
     Step::Place(rule(b".rdata", Match::Exact(b".ctors"), Sort::None)),
     Step::Place(rule(b".rdata", Match::Exact(b".ctor"), Sort::None)),
@@ -328,6 +346,7 @@ const RECIPE: &[Step] = &[
     Step::Place(rule(b".rdata", Match::Prefix(b".CRT$"), Sort::ByName)),
     Step::Align(b".rdata", 4),
     Step::Insert(b".rdata", Marker::SafeSehTable),
+    Step::Place(rule(b".didat", Match::Exact(b".didat$5"), Sort::ByFile)),
     Step::Place(rule(b".eh_frame", Match::Prefix(b".eh_frame"), Sort::None)),
     Step::Place(rule(b".pdata", Match::Prefix(b".pdata"), Sort::None)),
     Step::Place(rule(b".xdata", Match::Prefix(b".xdata"), Sort::None)),
@@ -554,7 +573,7 @@ pub fn characteristics_for(name: &[u8]) -> u32 {
     const CODE: u32 = IMAGE_SCN_CNT_CODE;
     match name {
         b".text" => CODE | X | R,
-        b".data" | b".tls" => DATA | R | W,
+        b".data" | b".didat" | b".tls" => DATA | R | W,
         b".bss" => BSS | R | W,
         b".reloc" => DATA | IMAGE_SCN_MEM_DISCARDABLE | R,
         _ if name.starts_with(b".debug") || name == b".stab" || name == b".stabstr" => {
@@ -967,6 +986,10 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                         &mut markers
                     };
                     markers.push((*marker, u32::try_from(at).unwrap_or(u32::MAX), offset));
+                    let delayed = *marker == Marker::DelayEnd
+                        && markers
+                            .iter()
+                            .any(|&(kind, _, start)| kind == Marker::DelayStart && start < offset);
                     if !bytes.is_empty() {
                         let size = u32::try_from(bytes.len()).unwrap_or(0);
                         chunks.push(Chunk {
@@ -984,6 +1007,7 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                         Marker::PseudoStart if native => input.native_pseudo_reloc_size,
                         Marker::PseudoStart => input.pseudo_reloc_size,
                         Marker::SafeSehTable => input.safe_seh_size,
+                        Marker::DelayEnd if delayed => super::delay::DESCRIPTOR_SIZE,
                         Marker::CodeMap => input.ec.map_or(0, |ec| ec.code_map),
                         Marker::CodeRanges => input.ec.map_or(0, |ec| ec.code_ranges),
                         _ => 0,
@@ -1263,6 +1287,14 @@ pub fn default_script(machine: Machine) -> String {
                 for word in marker_bytes(*marker, machine.pointer_size()).chunks(4) {
                     let value = if word.first() == Some(&0) { "0" } else { "-1" };
                     let _ = writeln!(out, "    LONG ({value});");
+                }
+                if *marker == Marker::DelayEnd {
+                    let _ = writeln!(
+                        out,
+                        "    . += (__DELAY_IMPORT_DIRECTORY_end__ - \
+                         __DELAY_IMPORT_DIRECTORY_start__) ? {} : 0;",
+                        super::delay::DESCRIPTOR_SIZE
+                    );
                 }
             }
         }

@@ -31,10 +31,12 @@ use crate::input::{FileTable, InputFile, LibraryNaming, SearchContext, SearchedL
 use crate::script::{CommandKind, InputName};
 use crate::symbols::{InputPosition, ResolveFile, SymbolName, SymbolUse};
 
+use super::delay;
 use super::ec;
 use super::imports::{self, Groups, Uses};
 use super::machine::Machine;
 use super::object::{ParsedObject, SectionKind};
+use super::options::PeOptions;
 use super::read::consts::IMAGE_FILE_MACHINE_ARM64;
 use super::read::{CoffObject, PeImage, ShortImport, Source as CoffSource};
 
@@ -146,6 +148,8 @@ pub struct CoffInput<'a> {
     /// What a generated object holds of the import tables of an ARM64X
     /// image.
     pub part: Option<imports::Part>,
+    /// What a generated object holds of the tables of a delay-loaded DLL.
+    pub delay: Option<delay::Part>,
     /// What `--wrap` makes of the names the input refers to.
     pub wrap: Option<&'a HashMap<Vec<u8>, Vec<u8>>>,
 }
@@ -291,9 +295,10 @@ pub fn collect<'a>(
     options: &LinkOptions,
     table: &'a FileTable,
     internal: &'a InternalNames,
-    machine: u16,
+    pe: &PeOptions,
     diagnostics: &dyn DiagnosticSink,
 ) -> Result<Inputs<'a>> {
+    let machine = pe.machine;
     // The file table looks in `options.input_provider` first.
     let fs = table;
     let search = SearchContext {
@@ -346,6 +351,7 @@ pub fn collect<'a>(
         diagnostics,
         groups: Groups::new(),
         machine,
+        delay_load: &pe.delay_load,
         files: vec![CoffInput {
             position: InputPosition::new(0, 0),
             role: InputRole::Internal,
@@ -359,6 +365,7 @@ pub fn collect<'a>(
             ec: None,
             native: false,
             part: None,
+            delay: None,
             wrap: None,
         }],
         ordinal: 0,
@@ -407,6 +414,8 @@ struct Walker<'a, 's> {
     groups: Groups,
     /// The machine of the image, which the inputs must be for.
     machine: u16,
+    /// The DLLs to delay-load.
+    delay_load: &'s [Vec<u8>],
     /// How many input scripts are open, each named by the one before.
     depth: u32,
 }
@@ -455,6 +464,7 @@ impl<'a> Walker<'a, '_> {
             ec: None,
             native: false,
             part: None,
+            delay: None,
             wrap: None,
         }
     }
@@ -679,6 +689,39 @@ impl<'a> Walker<'a, '_> {
             })
     }
 
+    /// Adds the imports the objects of an archive make from delay-loaded
+    /// DLLs, and returns where those members are.
+    fn add_delayed(
+        &mut self,
+        archive: &crate::input::Archive<'a>,
+        file: &'a InputFile,
+        number: u32,
+    ) -> Result<Vec<u64>> {
+        let mut consumed = Vec::new();
+        if self.delay_load.is_empty() {
+            return Ok(consumed);
+        }
+        let mut objects = Vec::new();
+        for member in archive.members() {
+            let member = member?;
+            if let Some(data) = member.bytes()
+                && let FileFormat::Coff(ident) = crate::input::identify(data)
+                && self.compatible(ident.machine)
+            {
+                objects.push(CoffObject::parse(data, source_of(file))?);
+                consumed.push(member.header_offset);
+            }
+        }
+        let mut taken = Vec::new();
+        for (index, dll, imports) in delay::library_imports(&objects, self.delay_load)? {
+            taken.extend(consumed.get(index));
+            for import in imports {
+                self.groups.add(dll, number, import);
+            }
+        }
+        Ok(taken)
+    }
+
     fn add_archive(&mut self, id: FileId, file: &'a InputFile, attrs: InputAttrs) -> Result<()> {
         let archive = file.archive()?;
         if archive.is_thin() {
@@ -692,9 +735,12 @@ impl<'a> Walker<'a, '_> {
         let mut by_offset: Vec<(u64, usize)> = Vec::new();
         // Members that became imports rather than link inputs; the symbol
         // index still names them.
-        let mut consumed: Vec<u64> = Vec::new();
+        let mut consumed: Vec<u64> = self.add_delayed(&archive, file, number)?;
         for (ordinal, member) in archive.members().enumerate() {
             let member = member?;
+            if consumed.contains(&member.header_offset) {
+                continue;
+            }
             let ordinal = u32::try_from(ordinal)
                 .map_err(|_| Error::Limit("too many archive members".into()))?;
             let member_id = self.table.add_member(id, &member)?;
@@ -813,7 +859,9 @@ impl<'a> Walker<'a, '_> {
         }
         let machine = self.machine;
         imports::check_machine(machine)?;
-        for generated in imports::generate(self.table, &self.groups, machine, uses)? {
+        for generated in
+            imports::generate(self.table, &self.groups, machine, uses, self.delay_load)?
+        {
             let Some(file) = self.table.get(generated.id) else {
                 continue;
             };
@@ -840,6 +888,7 @@ impl<'a> Walker<'a, '_> {
                 .collect();
             input.native = generated.native;
             input.part = generated.part;
+            input.delay = generated.delay;
             self.files.push(input);
         }
         Ok(())

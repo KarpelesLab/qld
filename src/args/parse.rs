@@ -1367,6 +1367,7 @@ impl GnuParser {
                 pe.exclude_modules_for_implib.extend(comma_list(m)?);
             }
             PeAction::Export => pe.exports.push(text(m)?),
+            PeAction::DelayLoad => pe.delay_load.push(text(m)?),
             PeAction::AutoImageBase(false) => pe.auto_image_base = AutoImageBase::Disabled,
             PeAction::AutoImageBase(true) => {
                 // GNU ld reads the address with `strtoul`: no value, or an

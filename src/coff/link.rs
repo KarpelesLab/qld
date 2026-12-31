@@ -127,7 +127,7 @@ pub fn link_with(
         // The link below reports the warnings this pass would repeat —
         // unless this pass is where the link stops, and they are all there is.
         let quiet = crate::diag::Collect::new();
-        let scan = match inputs::collect(options, &table, &empty, pe.machine, &quiet) {
+        let scan = match inputs::collect(options, &table, &empty, pe, &quiet) {
             Ok(scan) => scan,
             Err(error) => {
                 for warning in quiet.take_sorted() {
@@ -285,7 +285,7 @@ fn link_once<'a>(
     internal: &'a InternalNames,
     prepared: &Prepared,
 ) -> Result<ec::Extras> {
-    let mut inputs = inputs::collect(options, table, internal, pe.machine, diagnostics)?;
+    let mut inputs = inputs::collect(options, table, internal, pe, diagnostics)?;
     let files = &mut inputs.files;
 
     let rules = CoffRules {
@@ -478,6 +478,7 @@ fn link_once<'a>(
         return Err(Error::Reported { errors });
     }
 
+    warn_delayed(pe, files, &resolution, diagnostics);
     let commons = allocate_commons(
         &symbols,
         files,
@@ -979,6 +980,38 @@ fn link_once<'a>(
     }
 }
 
+/// Warns about a `--delayload` that has no effect, and about variables of a
+/// DLL that is not loaded yet when the program uses them.
+fn warn_delayed(
+    pe: &PeOptions,
+    files: &[CoffInput<'_>],
+    resolution: &crate::symbols::Resolution<'_>,
+    diagnostics: &dyn DiagnosticSink,
+) {
+    let live = |index: usize| resolution.is_live(FileId::new(index));
+    let parts = || {
+        let files = files.iter().enumerate().filter(|&(index, _)| live(index));
+        files.filter_map(|(_, file)| file.delay.as_ref())
+    };
+    for dll in &pe.delay_load {
+        if !parts().any(|part| part.dll.eq_ignore_ascii_case(dll)) {
+            diagnostics.emit(Diagnostic::warning(format!(
+                "--delayload={} has no effect: nothing is imported from that DLL",
+                String::from_utf8_lossy(dll)
+            )));
+        }
+    }
+    for part in parts() {
+        if let Some(data) = &part.data {
+            diagnostics.emit(Diagnostic::warning(format!(
+                "`{}' is data in the import library for {}, and data cannot be delay-loaded",
+                String::from_utf8_lossy(data),
+                String::from_utf8_lossy(&part.dll)
+            )));
+        }
+    }
+}
+
 /// The `-export:` specifications given on the command line.
 fn command_line_exports(pe: &PeOptions, diagnostics: &dyn DiagnosticSink) -> Vec<ExportRequest> {
     let mut requests = Vec::new();
@@ -1035,6 +1068,9 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
                 names => format!("expected {}", names.join(" or ")),
             }
         )));
+    }
+    if !pe.delay_load.is_empty() && machine.is_ec() {
+        return unimplemented("--delayload for ARM64EC and ARM64X");
     }
     if options.icf != crate::args::IcfMode::None {
         return unimplemented("--icf");

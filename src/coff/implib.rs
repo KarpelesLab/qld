@@ -47,7 +47,7 @@ use super::read::consts::{
 };
 
 /// The relocation type of a 32-bit RVA (`ADDR32NB`) on `machine`.
-fn rva_reloc(machine: u16) -> u16 {
+pub(super) fn rva_reloc(machine: u16) -> u16 {
     match Machine::or_default(machine) {
         Machine::Amd64 => IMAGE_REL_AMD64_ADDR32NB,
         Machine::I386 => IMAGE_REL_I386_DIR32NB,
@@ -61,7 +61,7 @@ fn rva_reloc(machine: u16) -> u16 {
 /// - x86-64: `jmp *__imp_<symbol>(%rip)`;
 /// - i386: `jmp *__imp_<symbol>`, an absolute address;
 /// - ARM64: `adrp x16, __imp_<symbol>; ldr x16, [x16, :lo12:]; br x16`.
-fn jump_thunk(machine: u16) -> (Vec<u8>, Vec<(u32, u32, u16)>) {
+pub(super) fn jump_thunk(machine: u16) -> (Vec<u8>, Vec<(u32, u32, u16)>) {
     match Machine::or_default(machine) {
         Machine::Amd64 => (
             vec![0xff, 0x25, 0, 0, 0, 0, 0x90, 0x90],
@@ -402,7 +402,7 @@ pub(super) fn external(name: &[u8], section: i32) -> Symbol {
     }
 }
 
-fn static_symbol(name: &[u8], section: i32) -> Symbol {
+pub(super) fn static_symbol(name: &[u8], section: i32) -> Symbol {
     Symbol {
         name: name.to_vec(),
         value: 0,
@@ -910,7 +910,7 @@ pub(super) fn import_pointer(machine: u16, name: &[u8], target: &[u8]) -> Result
 }
 
 /// An entry of the hint/name table, padded to an even size.
-fn hint_name(hint: u16, name: &[u8]) -> Vec<u8> {
+pub(super) fn hint_name(hint: u16, name: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(name.len().saturating_add(4));
     bytes.extend_from_slice(&hint.to_le_bytes());
     bytes.extend_from_slice(name);

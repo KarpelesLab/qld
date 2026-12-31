@@ -356,6 +356,90 @@ fn arm64_freestanding_program() {
     assert_eq!(unwind("qld.exe"), unwind("lld.exe"), "unwind data differs");
 }
 
+/// `--delayload`: the thunks, the code that loads the DLL and the tables are
+/// lld's. qld adds unwind data for that code, which lld has none for on
+/// ARM64.
+#[test]
+fn arm64_delayload() {
+    let dir = scratch("arm64-delayload");
+    let inputs = program_inputs(&dir);
+    let mut options = options(&inputs, &dir.join("qld.exe"));
+    // The helper is in the C runtime; any function has the right address
+    // to call.
+    let helper = "far_function";
+    options.pe.delay_load = vec!["kernel32.dll".to_owned()];
+    options
+        .defsym
+        .push(("__delayLoadHelper2".to_owned(), helper.to_owned()));
+    let pe = PeOptions::from_link_options(&options);
+    let messages = qld_link(&options, &pe).unwrap();
+    assert!(messages.is_empty(), "{messages}");
+
+    let Some(imports) = llvm("llvm-readobj", &["--coff-imports", "qld.exe"], &dir) else {
+        return;
+    };
+    assert!(!imports.contains("\nImport {"), "{imports}");
+    let symbols = |text: &str| -> Vec<String> {
+        let mut names: Vec<String> = text
+            .lines()
+            .filter(|line| line.contains("Name: ") || line.contains("Symbol: "))
+            .map(|line| line.split(" (").next().unwrap().trim().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let ours = symbols(&imports);
+    assert!(ours.len() > 2, "{imports}");
+    let Some(unwind) = llvm("llvm-readobj", &["--unwind", "qld.exe"], &dir) else {
+        return;
+    };
+    let tail = unwind
+        .split("RuntimeFunction {")
+        .find(|entry| entry.contains("__tailMerge_kernel32_dll"))
+        .unwrap_or_else(|| panic!("{unwind}"));
+    for expected in [
+        "stp x29, x30, [sp, #-208]!",
+        "mov fp, sp",
+        "FunctionLength: 100",
+    ] {
+        assert!(tail.contains(expected), "{expected}: {tail}");
+    }
+
+    let Some(lld) = lld() else {
+        skip("ld.lld not found");
+        return;
+    };
+    let mut args = vec!["-m", "arm64pe", "--delayload=kernel32.dll", "-o", "lld.exe"];
+    let defsym = format!("--defsym=__delayLoadHelper2={helper}");
+    args.push(&defsym);
+    args.extend(inputs.iter().map(|path| path.to_str().unwrap()));
+    if llvm(&lld, &args, &dir).is_none() {
+        return;
+    }
+    let Some(theirs) = llvm("llvm-readobj", &["--coff-imports", "lld.exe"], &dir) else {
+        return;
+    };
+    assert_eq!(ours, symbols(&theirs), "{imports}\n{theirs}");
+    // The code that ends in `br x16` 25 instructions after it starts, but
+    // for the addresses in it.
+    let code = |file: &str| -> Option<Vec<String>> {
+        let lines = disassembly(&dir, file, &[])?;
+        let at = lines
+            .iter()
+            .position(|line| line.contains("stp\tx29, x30, [sp, #-0xd0]!"))?;
+        let code = lines.get(at..at + 25)?.iter();
+        Some(
+            code.map(|line| line.split('\t').skip(1).collect::<Vec<_>>().join(" "))
+                .filter(|line| !line.contains("x0, 0x") && !line.starts_with("bl "))
+                .filter(|line| !line.starts_with("add x0"))
+                .collect(),
+        )
+    };
+    let ours = code("qld.exe").expect("the code that loads the DLL");
+    assert_eq!(ours.len(), 22, "{ours:?}");
+    assert_eq!(Some(ours), code("lld.exe"));
+}
+
 /// An ARM64 DLL and its import library, written by qld, used by the same
 /// program in place of the far functions.
 ///

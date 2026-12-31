@@ -340,6 +340,7 @@ pub(crate) enum PeAction {
     ExcludeSymbols,
     ExcludeModulesForImplib,
     Export,
+    DelayLoad,
     /// `--enable-auto-image-base[=ADDRESS]` (`true`) or
     /// `--disable-auto-image-base`.
     AutoImageBase(bool),
@@ -490,7 +491,6 @@ const PE_COMPAT_IMPLIB: &str = "import libraries with undecorated aliases are no
 const PE_UNDERSCORE: &str = "the symbol prefix follows the target, and x86-64 PE has none";
 const PE_DEFAULT_BASE: &str = "use --image-base to choose the image base";
 const PE_PDB: &str = "PDB debug information is not supported";
-const PE_DELAYLOAD: &str = "delay-loaded imports are not supported yet";
 const PE_XLINK: &str = "passing options through to link.exe is not supported";
 const PE_GUARD: &str = "Control Flow Guard is not supported";
 const PE_LOAD_FLAG: &str = "the dependent load flag is not supported";
@@ -2757,7 +2757,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     uns("default-image-base-low", F, PE_DEFAULT_BASE),
     uns("default-image-base-high", F, PE_DEFAULT_BASE),
     uns("pdb", V, PE_PDB),
-    uns("delayload", V, PE_DELAYLOAD),
+    imp(
+        "delayload",
+        V,
+        A::Pe(P::DelayLoad),
+        "DLL",
+        "Load DLL when one of its functions is first called",
+    ),
     uns("Xlink", V, PE_XLINK),
     uns("guard-cf", F, PE_GUARD),
     uns("guard-longjmp", F, PE_GUARD),

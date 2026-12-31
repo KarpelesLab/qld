@@ -1,7 +1,7 @@
 //! Zero-copy PE/COFF reading.
 //!
-//! **Workstream W14.** The input side of the PE/COFF backend (M7), the
-//! counterpart of [`elf::read`](crate::elf::read):
+//! The input side of the PE/COFF linker, the counterpart of
+//! [`elf::read`](crate::elf::read):
 //!
 //! - [`CoffFile`]: parses any binary input, dispatching on its leading
 //!   bytes to one of the readers below.

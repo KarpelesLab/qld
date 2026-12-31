@@ -723,10 +723,25 @@ Diagnostics, map files and `--print-*` output demangle names unless
 - `--wrap` follows GNU ld: references an object cannot resolve itself are
   redirected, and explicit imports (`__imp_sym`) are not. lld redirects
   those too. `--wrap` and `--defsym` are refused for ARM64EC and ARM64X.
-- `--guard-cf`, `--pdb`, `--delayload`, `--dependent-load-flag`,
+- `--guard-cf`, `--pdb`, `--dependent-load-flag`,
   `--functionpadmin`, `--Xlink`, `--dll-search-prefix`, `--compat-implib`,
   `--[no-]leading-underscore`, `--base-file` and `--force-exe-suffix` are
   refused, and so are `-r`, `--icf` and `--just-symbols` for PE.
+- `--delayload=DLL` is lld's; GNU ld has no such option, and has
+  `dlltool --output-delaylib` make a delay import library instead. Both
+  work. qld writes the tables with the sections and the symbols
+  (`__DELAY_IMPORT_DIRECTORY_start__`, `_end__`) binutils 2.45 and later use,
+  so the address tables are in `.didat`, where lld has them in `.data`.
+  - The code that loads the DLL has unwind data on ARM64 too; lld writes
+    none there.
+  - A DLL's name is compared without regard to case. A DLL nothing is
+    imported from is a warning, and so is a reference to its data, which
+    cannot be delay-loaded.
+  - `__delayLoadHelper2` comes from `-ldelayimp`, as for lld.
+  - The delay import libraries of `dlltool` before 2.45 have their
+    descriptor among the code. The image works, but its header does not
+    point at the descriptor, as with GNU ld.
+  - `--delayload` is refused for ARM64EC and ARM64X.
 - The import library and the `.def` file are written only once the link
   can no longer fail on its inputs.
 - Orphan sections go where GNU ld's `place_orphan` puts them. A section with

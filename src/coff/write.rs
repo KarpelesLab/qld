@@ -15,8 +15,9 @@ use super::layout::{Layout, Marker, Piece, align_up64};
 use super::machine::Machine;
 use super::options::PeOptions;
 use super::read::consts::{
-    IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_EXPORT,
-    IMAGE_DIRECTORY_ENTRY_IAT, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
+    IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
+    IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_IAT,
+    IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
     IMAGE_DIRECTORY_ENTRY_RESOURCE, IMAGE_DIRECTORY_ENTRY_TLS,
     IMAGE_DLLCHARACTERISTICS_APPCONTAINER, IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE,
     IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY, IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA,
@@ -639,6 +640,21 @@ pub fn section_directories(
             rva: if size == 0 { 0 } else { start },
             size,
         };
+    }
+    // The delay import descriptors, which a linker script may put anywhere;
+    // the size counts the null one, as lld's does.
+    for section in &layout.sections {
+        if let Some((start, end)) = super::layout::input_range(files, section, b".didat$2")
+            && let Some(slot) = directories.get_mut(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+        {
+            *slot = Directory {
+                rva: section.rva.wrapping_add(start),
+                size: end
+                    .wrapping_sub(start)
+                    .saturating_add(super::delay::DESCRIPTOR_SIZE),
+            };
+            break;
+        }
     }
     if let Some(slot) = directories.get_mut(IMAGE_DIRECTORY_ENTRY_IMPORT)
         && slot.rva == 0

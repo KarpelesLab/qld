@@ -941,6 +941,9 @@ pub struct PeArgs {
     pub exports: Vec<String>,
     /// `--warn-duplicate-exports`.
     pub warn_duplicate_exports: bool,
+    /// `--delayload DLL`: DLLs to load only when one of their functions is
+    /// first called.
+    pub delay_load: Vec<String>,
     /// `--enable-auto-image-base[=ADDRESS]` / `--disable-auto-image-base`
     /// (default).
     pub auto_image_base: AutoImageBase,
@@ -1029,6 +1032,7 @@ impl Default for PeArgs {
             runtime_pseudo_reloc: true,
             exports: Vec::new(),
             warn_duplicate_exports: false,
+            delay_load: Vec::new(),
             auto_image_base: AutoImageBase::Disabled,
             explicit: PeExplicit::default(),
         }

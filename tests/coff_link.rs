@@ -14,6 +14,8 @@
 //! unless `QLD_REQUIRE_COFF_TOOLS` is set.
 
 mod common;
+#[path = "coff_link/delay.rs"]
+mod delay;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

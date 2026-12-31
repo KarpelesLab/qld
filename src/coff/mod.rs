@@ -16,6 +16,7 @@
 //! | [`edata`] | The export directory |
 //! | [`implib`] | `--out-implib` and `--output-def` |
 //! | [`imports`] | Short import libraries and directly linked DLLs |
+//! | [`delay`] | Delay-loaded DLLs (`--delayload`) |
 //! | [`gc`] | `--gc-sections` |
 //! | [`layout`] | Output sections, grouped-section ordering, RVAs |
 //! | [`script`] | Linker scripts: placement and addresses as a script says |
@@ -37,6 +38,7 @@
 
 pub mod arm64;
 pub mod defined;
+pub mod delay;
 pub mod directives;
 pub mod ec;
 pub mod edata;

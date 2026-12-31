@@ -183,6 +183,9 @@ pub struct PeOptions {
     pub exports: Vec<Vec<u8>>,
     /// `--warn-duplicate-exports`.
     pub warn_duplicate_exports: bool,
+    /// `--delayload`: DLLs to load at the first call of one of their
+    /// functions, by name without regard to case. See [`super::delay`].
+    pub delay_load: Vec<Vec<u8>>,
     /// SafeSEH on i386: the table of registered exception handlers the
     /// load configuration points at.
     ///
@@ -266,6 +269,7 @@ impl PeOptions {
             implib_dll_name: None,
             exports: Vec::new(),
             warn_duplicate_exports: false,
+            delay_load: Vec::new(),
             safe_seh: None,
         }
     }
@@ -383,6 +387,7 @@ impl PeOptions {
             implib_dll_name: None,
             exports: names(&pe.exports),
             warn_duplicate_exports: pe.warn_duplicate_exports,
+            delay_load: names(&pe.delay_load),
             safe_seh: None,
         }
     }

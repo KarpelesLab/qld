@@ -38,6 +38,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::input::FileTable;
 
+use super::delay;
 use super::implib::{self, EcImport, Import, ImportName, NativeImport};
 use super::machine::Machine;
 use super::read::consts::IMAGE_FILE_MACHINE_ARM64;
@@ -272,6 +273,8 @@ pub struct Generated {
     pub native: bool,
     /// What it is of the tables of an ARM64X image.
     pub part: Option<Part>,
+    /// What it is of the tables of a delay-loaded DLL.
+    pub delay: Option<delay::Part>,
 }
 
 /// What a generated object holds of the import tables of an ARM64X image,
@@ -357,12 +360,13 @@ fn merge<'g>(group: &'g DllGroup, uses: &Uses) -> Vec<(Option<&'g Import>, Optio
 ///
 /// Returns [`Error::Limit`] if an object does not fit the COFF format, and
 /// any error from registering the bytes. `uses` matters to ARM64X images
-/// only.
+/// only. The DLLs in `delay_load` get the objects of [`super::delay`].
 pub fn generate(
     table: &FileTable,
     groups: &Groups,
     machine: u16,
     uses: &Uses,
+    delay_load: &[Vec<u8>],
 ) -> Result<Vec<Generated>> {
     let mut out = Vec::new();
     for (number, group) in groups.groups().iter().enumerate() {
@@ -370,6 +374,10 @@ pub fn generate(
         let text = String::from_utf8_lossy(&id).into_owned();
         let head_symbol = [b"_head_".as_slice(), &id].concat();
         let iname_symbol = [b"__".as_slice(), &id, b"_iname"].concat();
+        if delay::is_delayed(delay_load, &group.dll) {
+            delayed(table, group, machine, &iname_symbol, &mut out)?;
+            continue;
+        }
         let hybrid = Machine::or_default(machine).is_hybrid();
         let part = |native, ec| {
             hybrid.then(|| Part {
@@ -402,6 +410,7 @@ pub fn generate(
                 ordinal,
                 native,
                 part,
+                delay: None,
             });
             ordinal = ordinal.saturating_add(1);
             Ok(())
@@ -493,6 +502,72 @@ pub fn generate(
     Ok(out)
 }
 
+/// Generates the objects of a delay-loaded DLL.
+fn delayed(
+    table: &FileTable,
+    group: &DllGroup,
+    machine: u16,
+    iname_symbol: &[u8],
+    out: &mut Vec<Generated>,
+) -> Result<()> {
+    let id = group.id();
+    let text = String::from_utf8_lossy(&id).into_owned();
+    let mut ordinal = 0u32;
+    let mut push = |name: String,
+                    bytes: Vec<u8>,
+                    defines: Vec<Vec<u8>>,
+                    data: Option<Vec<u8>>,
+                    direct: bool|
+     -> Result<()> {
+        let file = table.add_bytes(name.clone(), Arc::from(bytes))?;
+        out.push(Generated {
+            name,
+            id: file,
+            defines,
+            position: if direct {
+                group.direct_position
+            } else {
+                group.position
+            },
+            ordinal,
+            native: false,
+            part: None,
+            delay: Some(delay::Part {
+                dll: group.dll.to_ascii_lowercase(),
+                data,
+            }),
+        });
+        ordinal = ordinal.saturating_add(1);
+        Ok(())
+    };
+    let defines = vec![delay::tail_merge_symbol(&id)];
+    let bytes = delay::head(machine, &id, iname_symbol)?;
+    push(format!("{text}h.o"), bytes, defines, None, false)?;
+    for (index, import) in group.imports.iter().enumerate() {
+        // As for other DLLs, `f` is apart if it is an export of a DLL given
+        // directly.
+        if import.direct && !import.data {
+            let bytes = implib::import_thunk(machine, import)?;
+            let defines = vec![import.symbol.clone()];
+            push(format!("{text}x{index:05}.o"), bytes, defines, None, true)?;
+        }
+        let tables = Import {
+            data: import.data || import.direct,
+            ..import.clone()
+        };
+        push(
+            format!("{text}s{index:05}.o"),
+            delay::member(machine, &id, &tables)?,
+            tables.defines(),
+            import.data.then(|| import.symbol.clone()),
+            import.direct,
+        )?;
+    }
+    let bytes = delay::tail(machine, iname_symbol, &group.dll)?;
+    let defines = vec![iname_symbol.to_vec()];
+    push(format!("{text}t.o"), bytes, defines, None, false)
+}
+
 /// Rejects an import group for a machine qld cannot write import thunks for.
 ///
 /// # Errors
@@ -552,7 +627,7 @@ mod tests {
         use super::super::read::consts::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64};
         for machine in [IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64] {
             let table = FileTable::new();
-            let generated = generate(&table, &groups, machine, &Uses::default()).unwrap();
+            let generated = generate(&table, &groups, machine, &Uses::default(), &[]).unwrap();
             let who = |symbol: &[u8]| {
                 generated
                     .iter()
@@ -577,6 +652,7 @@ mod tests {
             &groups,
             super::super::read::consts::IMAGE_FILE_MACHINE_AMD64,
             &Uses::default(),
+            &[],
         )
         .unwrap();
         let names: Vec<&str> = generated.iter().map(|item| item.name.as_str()).collect();

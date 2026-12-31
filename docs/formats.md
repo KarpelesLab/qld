@@ -122,7 +122,7 @@ every output format:
 | --- | --- |
 | Formats | PE32+ (x86-64, ARM64, ARM64EC, ARM64X), PE32 (i386) |
 | Kinds | EXE (console/windows subsystems), DLL, with `--out-implib` |
-| Imports | short and long import libraries, direct `.dll` linking, delay-load (later) |
+| Imports | short and long import libraries, direct `.dll` linking, delay-loaded DLLs (`--delayload`) |
 | Exports | `.def` files, `__declspec(dllexport)` via `.drectve`, `--export-all-symbols` |
 | Runtime support | base relocations, TLS directory, load config, SEH (`.pdata`/`.xdata`), SafeSEH (i386) |
 | MinGW specifics | auto-import with runtime pseudo relocations, `__CTOR_LIST__`/`__DTOR_LIST__` |
