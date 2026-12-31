@@ -982,6 +982,44 @@ mod tests {
     }
 
     #[test]
+    fn the_stub_group_size_is_at_most_the_default_spacing() {
+        let of = |size| {
+            let mut options = crate::args::LinkOptions::new();
+            options.stub_group_size = size;
+            spacing(Arch::AArch64, None, &options).spacing
+        };
+        let default = Arch::AArch64.thunk_pool_spacing();
+        for size in [None, Some(1), Some(-1), Some(i64::MIN)] {
+            assert_eq!(of(size), default);
+        }
+        assert_eq!(of(Some(0x1000)), 0x1000);
+        assert_eq!(of(Some(-0x1000)), 0x1000);
+        assert_eq!(of(Some(0)), 1);
+    }
+
+    #[test]
+    fn pages_keep_offsets_whatever_a_pool_holds() {
+        let pool = |index, address| Pool {
+            output: 1,
+            index,
+            content: address,
+            address,
+        };
+        let pools = [pool(0, 0x1000), pool(1, 0x2000)];
+        let content = |_, index| pools[index as usize].content;
+        let plan = Thunks::build(vec![(1, 0, 0x8000_0000), (1, 1, 0x8000_0000)], &content)
+            .with_pages(&pools, &content);
+        assert_eq!(plan.size_of(1, 0), 0x1000);
+        assert_eq!(plan.size_of(1, 1), aarch64::THUNK_SIZE);
+        assert_eq!(plan.offset_of(1, 1, 0x8000_0000), Some(0x3000));
+        // The first pool after a place, and the last one past them all.
+        assert_eq!(Pool::after(&pools, 1, 0x800), Some(0));
+        assert_eq!(Pool::after(&pools, 1, 0x1000), Some(1));
+        assert_eq!(Pool::after(&pools, 1, 0x5000), Some(1));
+        assert_eq!(Pool::after(&pools, 2, 0), None);
+    }
+
+    #[test]
     fn the_nearest_pool_is_the_one_used() {
         let pool = |index, address| Pool {
             output: 1,

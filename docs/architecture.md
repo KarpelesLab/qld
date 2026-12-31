@@ -287,7 +287,11 @@ both are kept out of the per-relocation paths.
 i386, RV32, x32 and 32-bit Arm are the architectures on the ELF32 path so
 far; Arm and i386 are the `SHT_REL` ones, with the addend stored in the
 field being patched. Arm, like RISC-V, has its own section writer, and its
-thunk keys carry the caller's instruction state. Big-endian Arm is the
+thunk keys carry the caller's instruction state and the form of the thunk,
+which the merged build attributes decide (`elf::arch::arm::isa`). The stubs
+of the Cortex-A8 workaround (`cortex_a8`) are thunks too, and ARMv8-M secure
+gateway veneers (`cmse`) are one more input object, after which symbols are
+resolved again. Big-endian Arm is the
 same backend as `Arch::ArmBe`, on the ELF32 big-endian path: fields are
 read and patched in the objects' byte order (`arch::arm::Order`), and
 `--be8` byte-swaps the code of each input section once it is relocated,

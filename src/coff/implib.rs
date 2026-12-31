@@ -110,7 +110,11 @@ pub fn write(
 
 /// Writes a side output of the link — an import library or a
 /// module-definition file — as a regular, non-executable file.
-fn write_side_output(path: &Path, bytes: &[u8], output: &OutputOptions) -> Result<()> {
+///
+/// # Errors
+///
+/// Errors writing it.
+pub(crate) fn write_side_output(path: &Path, bytes: &[u8], output: &OutputOptions) -> Result<()> {
     let size =
         u64::try_from(bytes.len()).map_err(|_| Error::Limit("side output too large".into()))?;
     let mut file = OutputFile::create(

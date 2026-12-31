@@ -40,6 +40,7 @@ use crate::passes::IcfMode;
 use crate::symbols::resolve_symbols_with;
 use crate::symbols::{SymbolName, SymbolTable};
 
+use super::arch::arm::cmse;
 use super::common;
 use super::defined;
 use super::dso;
@@ -473,8 +474,20 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         fortran_common: options.fortran_common,
     };
     // Resolution, and LTO when a plugin claims IR inputs (`lto` module).
-    let (mut symbols, resolution, lto) =
+    let (mut symbols, mut resolution, lto) =
         narrow.run(|| super::lto::resolve(options, diagnostics, &rules, inputs))?;
+    // ARMv8-M entry functions get their secure gateway veneers.
+    let mut gateways = cmse::Gateways::default();
+    if F::WORD_SIZE == 4
+        && options.kind != OutputKind::Relocatable
+        && super::arch::Arch::of(options, &inputs.files).is_arm()
+    {
+        gateways = cmse::gateways(options, script, diagnostics, inputs, &symbols, &resolution)?;
+        if gateways.added {
+            (symbols, resolution) =
+                narrow.run(|| super::lto::resolve_again(options, &rules, inputs))?;
+        }
+    }
     let files = &inputs.files;
     narrow.run(|| dso::bind_unextracted(files, &symbols, &resolution));
     lap("resolution");
@@ -1084,6 +1097,12 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     });
     if let Some(small_data) = addresses.small_data {
         small_data.check()?;
+    }
+    if context.arch.is_arm() {
+        gateways.check(&layout)?;
+        if let Some(path) = &options.pe.out_implib {
+            cmse::write_implib(path, options, &addresses, cmse::implib_flags(files))?;
+        }
     }
     let entry = entry_address(&addresses, options, mode, diagnostics);
     narrow.run(|| debug_indexes.render(&addresses, &mut prerendered))?;

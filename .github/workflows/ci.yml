@@ -278,6 +278,9 @@ jobs:
             binutils-arm-linux-gnueabihf qemu-user-static
       # linked by qld, run under qemu-arm
       - run: cargo test --all-features --test fixtures -- --nocapture
+      # freestanding programs, little-endian, BE32 and BE8, linked by qld
+      # and GNU ld and run under qemu-arm and qemu-armeb
+      - run: cargo test --all-features --test arm32_run -- --nocapture
 
   ppc64be:
     name: PowerPC64 BE (ELFv1) links compared with GNU ld

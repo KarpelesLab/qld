@@ -2237,7 +2237,7 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         V,
         A::Pe(P::OutImplib),
         "FILE",
-        "Write an import library for the exported symbols",
+        "Write an import library (PE; 32-bit Arm ELF)",
     ),
     imp(
         "output-def",

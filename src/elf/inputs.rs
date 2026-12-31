@@ -268,6 +268,12 @@ impl<'a, F: ElfFormat> ElfInput<'a, F> {
         self.needs_claim = false;
     }
 
+    /// Makes the input live from the start, for a second resolution, if
+    /// the first one found it `live`.
+    pub fn keep_live(&mut self, live: bool) {
+        self.live_at_start |= live;
+    }
+
     /// A live input for `file`, an object an LTO plugin produced, placed at
     /// `position`.
     #[must_use]

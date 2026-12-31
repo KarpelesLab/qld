@@ -1012,8 +1012,50 @@ headers, the hybrid metadata and the import tables.
     linked on the 32-bit `ldr.w rX, [rY, #4]` of a Thumb sequence: it
     becomes `nop.w` for local-exec and `ldr.w rX, [rY]` for
     initial-exec, as the 16-bit `ldr` does.
-- `--target1-rel`, `--target2=`, `--fix-cortex-a8`, `--long-plt` and
-  `--pic-veneer` are not supported.
+- **Processor:** as in GNU ld, the merged `Tag_CPU_arch` and
+  `Tag_CPU_arch_profile` decide what the linker may use. Before ARMv6T2
+  calls keep their `bl` and change state in a thunk, because the ARM1176
+  mispredicts `blx <label>` (`--no-fix-arm1176` uses it from ARMv5T on,
+  `--use-blx` always), a Thumb `bl` reaches 4 MiB, and thunks load a
+  literal instead of using `movw`/`movt`. ARMv6-M gets Thumb-only thunks.
+  An output without `Tag_CPU_arch` is taken to be ARMv7-A; GNU ld takes it
+  to be older than ARMv4. A processor without A32 gets no PLT of its own:
+  qld writes the A32 one.
+- **PLT from Thumb code:** without `blx`, a Thumb call reaches its PLT entry
+  through a thunk; GNU ld puts `bx pc; nop` before the entry.
+- **`--fix-cortex-a8`** (erratum 657417) is on by default for an ARMv7-A
+  output, as in GNU ld, and patches the same branches with the same kind
+  of stub, with two additions: qld also finds them in big-endian objects,
+  whose code GNU ld 2.42 reads in the wrong byte order, and a branch right
+  after a call that becomes a `nop` (to an undefined weak symbol) is
+  patched too. lld patches nothing unless the option is given. Code is
+  recognized by its `$t` mapping symbols. A stub that a branch does not
+  reach is an error.
+- **`--stub-group-size=N`** makes thunk pools at most `N` bytes of content
+  apart, on every architecture with thunks. Values above the default
+  spacing, 1 and -1 give the default spacing. A negative value also puts
+  the thunks of 32-bit Arm after their callers; the other architectures use
+  the nearest pool.
+- **`--pic-veneer`, `--long-plt`, `--target1-rel`, `--target1-abs` and
+  `--target2=`** are GNU ld's. `R_ARM_TARGET2` is `got-rel` unless the
+  emulation is `armelf` or `armelfb`, which have no operating system and
+  make it `rel`.
+- **`--thumb-entry=SYMBOL`** also keeps `SYMBOL` as `-e` does: it extracts
+  archive members and is a root of `--gc-sections`. GNU ld only looks the
+  symbol up at the end. A missing one gives the usual warning and default.
+- **ARMv8-M entry functions:** secure gateway veneers are made whenever an
+  input has `__acle_se_` symbols, with GNU ld's checks. `.gnu.sgstubs`
+  needs an address or a linker script that places it; GNU ld also wants an
+  assignment such as `. = ALIGN(32);` in that output section statement.
+  New veneers are in input order, not in the order of a hash table. In a
+  BE8 image they are little-endian as all code is, where GNU ld 2.42
+  leaves them big-endian. `--in-implib` takes addresses that are at most
+  16 MiB apart.
+- **`--out-implib`** writes, for 32-bit Arm, GNU ld's ELF import library:
+  the global symbols as absolute ones, or with `--cmse-implib` only the
+  entry functions. The other ELF architectures ignore the option.
+- A branch to an undefined weak symbol without a PLT entry is a `nop`
+  whatever its addend, as in GNU ld.
 - Group relocations (the `ALU`, `LDR`, `LDRS` and `LDC` forms, groups 0 to
   2), `THM_PC8`, `THM_JUMP6` and the 12-bit GOT and TLS forms are linked; a
   checked group form reports an overflow when a residual is left. The

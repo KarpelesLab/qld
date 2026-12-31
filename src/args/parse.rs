@@ -737,12 +737,12 @@ impl GnuParser {
                 "--no-define-common may not be used without -shared".into(),
             ));
         }
-        if let Some(symbol) = &self.options.arm.thumb_entry {
-            if let Some(entry) = self.options.entry.replace(symbol.clone()) {
-                self.warnings.push(format!(
-                    "'--thumb-entry {symbol}' is overriding '-e {entry}'"
-                ));
-            }
+        if let Some(symbol) = &self.options.arm.thumb_entry
+            && let Some(entry) = self.options.entry.replace(symbol.clone())
+        {
+            self.warnings.push(format!(
+                "'--thumb-entry {symbol}' is overriding '-e {entry}'"
+            ));
         }
         // `--oformat pe-i386` and its relatives select PE output when no
         // `-m` chose an emulation; with one, the PE driver checks that the

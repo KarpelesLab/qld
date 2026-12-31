@@ -28,6 +28,11 @@
 //!   decides which branches need one. A thunk is in its callers' state and
 //!   loads the destination with `movw`/`movt` (position-independent in a
 //!   PIE or shared object) and `bx`s to it.
+//! - **The processor** the build attributes name ([`isa`]) may lack `blx`,
+//!   `movw` or A32: calls then change state in a thunk, and thunks load a
+//!   literal. ARMv7-A outputs also avoid Cortex-A8 erratum 657417
+//!   ([`cortex_a8`]).
+//! - **ARMv8-M** entry functions get secure gateway veneers ([`cmse`]).
 //! - **Undefined weak** branch targets without a PLT entry become `nop`s,
 //!   as in GNU ld.
 //! - **Group relocations** (`ALU_PC_G0` … `LDC_SB_G2`) build an address
@@ -62,13 +67,15 @@
 //!
 //! **The PLT** is GNU ld's: a 20-byte header that jumps to the resolver
 //! through `.got.plt[2]` and 12-byte A32 entries (`add ip, pc; add ip, ip;
-//! ldr pc, [ip]!`). Thumb callers reach it with `blx`.
+//! ldr pc, [ip]!`), or 16-byte ones with `--long-plt`. Thumb callers reach
+//! it with `blx`.
 
 #![deny(clippy::arithmetic_side_effects)]
 
 pub mod apply;
 pub mod attributes;
 pub mod be8;
+pub mod cmse;
 pub mod cortex_a8;
 pub mod exidx;
 pub mod isa;

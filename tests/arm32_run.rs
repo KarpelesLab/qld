@@ -26,6 +26,7 @@ const GCC: &str = "arm-linux-gnueabihf-gcc";
 const GNU_LD: &str = "arm-linux-gnueabihf-ld";
 const OBJDUMP: &str = "arm-linux-gnueabihf-objdump";
 const OBJCOPY: &str = "arm-linux-gnueabihf-objcopy";
+const READELF: &str = "arm-linux-gnueabihf-readelf";
 const QLD: &str = env!("CARGO_BIN_EXE_qld");
 
 /// Where the code no branch reaches goes.
@@ -45,7 +46,7 @@ struct Tools {
 }
 
 fn probe() -> Result<Tools, String> {
-    for name in [GCC, GNU_LD, OBJDUMP, OBJCOPY] {
+    for name in [GCC, GNU_LD, OBJDUMP, OBJCOPY, READELF] {
         in_path(name).ok_or(format!("no {name}"))?;
     }
     let qemu = |name: &str| {
@@ -688,5 +689,181 @@ fn a_call_to_a_folded_function_out_of_reach_goes_through_a_thunk() {
             u64::from_str_radix(line.split_whitespace().next().unwrap(), 16).unwrap()
         };
         assert_eq!(address("first"), address("twin"));
+    }
+}
+
+/// `FUNC` symbols of `file`: name to value, size and binding.
+fn functions(dir: &Path, file: &str) -> BTreeMap<String, (u32, u32, String)> {
+    run_ok(dir, READELF, &["-sW", file])
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.get(3) != Some(&"FUNC") {
+                return None;
+            }
+            let value = u32::from_str_radix(fields[1], 16).ok()?;
+            let size = fields[2].parse().ok()?;
+            Some((
+                fields.last()?.to_string(),
+                (value, size, fields[4].to_owned()),
+            ))
+        })
+        .collect()
+}
+
+/// ARMv8-M entry functions get secure gateway veneers, whose addresses the
+/// import library of one link gives the next.
+#[test]
+fn secure_gateway_veneers_match_gnu_ld() {
+    let _ = require!();
+    let dir = scratch("cmse");
+    let first = "int data = 3;\n\
+        int __attribute__((cmse_nonsecure_entry)) entry_one(int x) { return x * data; }\n\
+        int __attribute__((cmse_nonsecure_entry, weak)) entry_two(int x) { return x + 2; }\n\
+        int plain(int x) { return entry_one(x); }\n\
+        int (*pointer)(int) = entry_one;\n\
+        void _start(void) { for (;;) plain(data); }\n";
+    let second = "int __attribute__((cmse_nonsecure_entry)) entry_zero(int x) { return x; }\n";
+    let flags = [
+        "-mcmse",
+        "-march=armv8-m.main",
+        "-mthumb",
+        "-mfloat-abi=soft",
+        "-O1",
+        "-ffreestanding",
+        "-fno-pie",
+    ];
+    for (name, text) in [("first", first), ("second", second)] {
+        std::fs::write(dir.join(format!("{name}.c")), text).unwrap();
+    }
+    for order in [ByteOrder::Little, ByteOrder::Be8] {
+        for name in ["first", "second"] {
+            let (source, object) = (format!("{name}.c"), format!("{name}.o"));
+            let mut args = vec!["-c", "-o", object.as_str(), source.as_str()];
+            args.extend_from_slice(order.compile());
+            args.extend(flags);
+            run_ok(&dir, GCC, &args);
+        }
+        let base = [
+            "-static",
+            "--section-start=.gnu.sgstubs=0x20000",
+            "--cmse-implib",
+        ];
+        let with = |extra: &[&'static str]| -> Vec<&'static str> {
+            base.iter().chain(extra).copied().collect()
+        };
+        // GNU ld 2.42 leaves the veneers of a BE8 image big-endian.
+        let linkers = match order {
+            ByteOrder::Little => &[GNU_LD, QLD][..],
+            _ => &[QLD],
+        };
+        for &linker in linkers {
+            let link = |args: &[&str]| link(&dir, order, linker, "out", args);
+            link(&with(&["--out-implib=one.lib", "first.o"]));
+            // The veneers, in either order, and nothing else.
+            let one = functions(&dir, "one.lib");
+            let mut slots: Vec<u32> = one.values().map(|&(value, ..)| value).collect();
+            slots.sort_unstable();
+            assert_eq!(slots, [0x20001, 0x20009], "{linker} {one:?}");
+            assert_eq!(one["entry_one"].1, 8);
+            assert_eq!(one["entry_two"].2, "WEAK");
+            let out = functions(&dir, "out");
+            for (name, entry) in &one {
+                assert_eq!(&out[name], entry, "{linker}");
+                let code = listing(&dir, "out", ".gnu.sgstubs");
+                let at = u64::from(entry.0 & !1);
+                assert_eq!(code[&at].trim(), "sg", "{linker} {code:?}");
+                let special = &out[&format!("__acle_se_{name}")];
+                assert_eq!(target(&code[&(at + 4)]), u64::from(special.0 & !1));
+            }
+            // Secure code uses the function, not its veneer.
+            run_ok(
+                &dir,
+                OBJCOPY,
+                &["-O", "binary", "-j", ".data", "out", "out.data"],
+            );
+            let data = std::fs::read(dir.join("out.data")).unwrap();
+            assert_eq!(order.word(&data[4..8]), out["__acle_se_entry_one"].0);
+
+            // A new entry function comes after the ones there were.
+            link(&with(&[
+                "--in-implib=one.lib",
+                "--out-implib=two.lib",
+                "second.o",
+                "first.o",
+            ]));
+            let two = functions(&dir, "two.lib");
+            assert_eq!(two["entry_zero"].0, 0x20011, "{linker}");
+            assert!(one.iter().all(|(name, entry)| &two[name] == entry));
+
+            // One that is gone leaves its place empty; the section must be
+            // where it was, and must be somewhere.
+            let run = |args: &[&str]| {
+                let mut all = vec!["-o", "out", "-z", "noexecstack"];
+                all.extend_from_slice(order.link());
+                all.extend_from_slice(args);
+                let output = output(&dir, linker, &all);
+                let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+                (output.status.success(), errors)
+            };
+            let (ok, errors) = run(&with(&["--in-implib=two.lib", "first.o"]));
+            assert!(ok && errors.contains("disappeared"), "{linker}: {errors}");
+            let (ok, errors) = run(&with(&["--in-implib=one.lib", "second.o", "first.o"]));
+            assert!(ok && errors.contains("entry_zero"), "{linker}: {errors}");
+            let text = "SECTIONS { . = 0x8000; .text : { *(.text*) } }";
+            std::fs::write(dir.join("without.ld"), text).unwrap();
+            let text = "SECTIONS { . = 0x8000; .text : { *(.text*) } .data : { *(.data) } \
+                        . = 0x20000; .gnu.sgstubs : { *(.gnu.sgstubs*) . = ALIGN(32); } }";
+            std::fs::write(dir.join("with.ld"), text).unwrap();
+            let (ok, errors) = run(&[
+                "-T",
+                "with.ld",
+                "--cmse-implib",
+                "--in-implib=one.lib",
+                "first.o",
+            ]);
+            assert!(ok, "{linker}: {errors}");
+            for (args, problem) in [
+                (
+                    &[
+                        "--section-start=.gnu.sgstubs=0x30000",
+                        "--cmse-implib",
+                        "--in-implib=one.lib",
+                        "first.o",
+                    ][..],
+                    "different from previous link",
+                ),
+                (
+                    &[
+                        "--section-start=.gnu.sgstubs=0x20000",
+                        "--in-implib=one.lib",
+                        "first.o",
+                    ],
+                    "only supported for Secure Gateway import libraries",
+                ),
+                (&["first.o"], "no address assigned to the veneers"),
+                (
+                    &["-T", "without.ld", "first.o"],
+                    "no address assigned to the veneers",
+                ),
+            ] {
+                let (ok, errors) = run(args);
+                assert!(!ok && errors.contains(problem), "{linker}: {errors}");
+            }
+        }
+        // Without `--cmse-implib` every global symbol is in the library.
+        let mut all = Vec::new();
+        for linker in [GNU_LD, QLD] {
+            let args = [
+                "-static",
+                "--section-start=.gnu.sgstubs=0x20000",
+                "--out-implib=all.lib",
+                "first.o",
+            ];
+            link(&dir, order, linker, "out", &args);
+            let names: Vec<String> = functions(&dir, "all.lib").into_keys().collect();
+            all.push(names);
+        }
+        assert_eq!(all[0], all[1]);
     }
 }

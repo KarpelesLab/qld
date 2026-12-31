@@ -150,8 +150,10 @@ mod tests {
 
     #[test]
     fn options_override_the_architecture() {
-        let mut options = ArmOptions::default();
-        options.fix_arm1176 = false;
+        let mut options = ArmOptions {
+            fix_arm1176: false,
+            ..ArmOptions::default()
+        };
         assert!(Isa::new(Some(4), 0, &options).blx);
         assert!(!Isa::new(Some(2), 0, &options).blx);
         options.use_blx = true;

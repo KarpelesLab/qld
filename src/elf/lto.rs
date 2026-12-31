@@ -207,6 +207,23 @@ impl LtoLink {
     }
 }
 
+/// Resolves the symbols of `inputs` again, after a pass that added linker
+/// generated objects to them.
+///
+/// # Errors
+///
+/// Errors of [`resolve_symbols_with`].
+pub fn resolve_again<'a, F: crate::elf::read::ElfFormat>(
+    options: &LinkOptions,
+    rules: &ElfRules,
+    inputs: &mut Inputs<'a, F>,
+) -> Result<(SymbolTable<'a>, Resolution<'a>)> {
+    let mut symbols = SymbolTable::new();
+    let mut comdat = ComdatHook::new(options.timing.clone());
+    let resolution = resolve_symbols_with(&mut symbols, rules, &mut inputs.files, &mut comdat)?;
+    Ok((symbols, resolution))
+}
+
 /// Resolves the symbols of `inputs`, running LTO when IR inputs are
 /// claimed; see the [module documentation](self). On return, `inputs` holds
 /// the files the returned resolution describes.

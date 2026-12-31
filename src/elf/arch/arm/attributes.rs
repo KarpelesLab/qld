@@ -273,6 +273,25 @@ pub fn hard_float<F: crate::elf::read::ElfFormat>(files: &[ElfInput<'_, F>]) -> 
     false
 }
 
+/// The highest `Tag_CPU_arch` of `files` and the merged
+/// `Tag_CPU_arch_profile`, 0 for what none has.
+#[must_use]
+pub fn processor<F: crate::elf::read::ElfFormat>(files: &[ElfInput<'_, F>]) -> (u64, u64) {
+    let mut merged = (0, 0);
+    for object in files.iter().filter_map(|file| file.object.as_ref()) {
+        for section in &object.sections {
+            if section.header.sh_type == SHT_ARM_ATTRIBUTES
+                && let Ok(data) = object.elf.section_data(&section.header)
+                && let Ok(attrs) = parse(data, super::order_of::<F>())
+            {
+                merged.0 = int(&attrs, CPU_ARCH).max(merged.0);
+                merged.1 = int(&attrs, CPU_ARCH_PROFILE).max(merged.1);
+            }
+        }
+    }
+    merged
+}
+
 /// Merges `attrs` into `out`, reporting problems about `name`.
 fn merge_into(out: &mut Attributes, attrs: &Attributes, name: &str, result: &mut Output) {
     // The float ABI: GNU ld's rule, which ignores objects that use no

@@ -14,8 +14,6 @@ parts of M4, M5 and M9.
 
 ## M4: More ELF architectures
 
-- **ARM (32-bit):** nothing big-endian has been run under qemu yet.
-
 **Exit criteria:** For each architecture, the fixture suite passes under
 `qemu-user`, and a Debian or Alpine userland package set builds with qld as
 its linker.
