@@ -192,6 +192,12 @@ When only LTO IR refers to a symbol that two shared libraries define, such as
 binds to the first and records it in `DT_NEEDED`. qld does the latter in both
 cases, so an LTO link of `find` keeps `libm.so.6`.
 
+The same happens between a shared library with versioned symbols and a later
+static archive: under LTO GNU ld takes the archive's copy, without LTO the
+library's. qld uses the library in both cases. systemd's `coredumpctl`,
+`systemd-coredump` and udev unit tests then use `libsystemd-shared` instead
+of static copies of the same code.
+
 ### Default library search paths
 
 GNU ld has built-in `SEARCH_DIR`s from its default linker script. qld, like
