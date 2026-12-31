@@ -448,13 +448,15 @@ Blocks need no header: class and length come from the `Layout`. When the
 system refuses memory, or on a target `oscall` cannot reserve memory on,
 the request goes to `std::alloc::System`, and blocks go back to whichever
 allocator made them. Output does not depend on the allocator (allocation
-addresses never reach it). `QLD_ALLOC=system` in the environment turns it
-off, to compare; the numbers are in
+addresses never reach it).
+
+It is off by default: `QLD_ALLOC=qld` in the environment turns it on. The
+condition for making it the default, a peak RSS at or below glibc's at 1, 8
+and 16 threads, is missed by 0.3 % on one thread; the numbers are in
 [bench.md](../tests/projects/bench.md).
 
-Linux is told not to back the arena with huge pages: on a machine whose
-memory is fragmented, asking for them made
-the kernel compact memory for longer than the link takes.
+Linux is told not to back the arena with huge pages: when qld asked for
+them, system time on a one-thread link went from 0.3 s to 4.6 s.
 
 ## Concurrency toolkit
 

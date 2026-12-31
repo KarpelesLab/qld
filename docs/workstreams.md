@@ -734,8 +734,7 @@ still compared byte for byte.
   `.ARM.exidx`, BE8). `-l` should skip libraries for another machine, as GNU
   ld does. Big-endian output has not been exercised end to end yet. The
   second pipeline copy grows the release binary.
-- **W28 (resolution):** slimmer `ObjectInput`/`InputSection`; COMDAT slots
-  keyed by symbol ID.
+- **W28 (resolution):** COMDAT slots keyed by symbol ID.
 - **W29 (debug indexes):** done: `.debug_names` is built from DIEs for units
   with no index (`src/debug/debug_names/scan.rs`). Section ordering with `-r`
   is settled: ignored, as lld does.

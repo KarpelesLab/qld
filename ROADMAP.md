@@ -24,10 +24,14 @@ its linker.
   publishing are missing ([bench.md](tests/projects/bench.md)).
 - Thread scaling: qld stops scaling at 12–16 threads. Not met against mold
   at 8 threads or on one thread; wild leads on every large link. What is
-  left, in order: page faults, the write at its backing's floor,
-  the instructions of parsing an object and of `--gc-sections`.
-- The changes since W47 (allocator, `InputSection`, relocation loops) were
-  measured on synthetic links only: run the benchmark suite again.
+  left, in order: page faults, the write at its backing's floor, the
+  instructions of parsing an object and of `--gc-sections`.
+- Decide whether the binary's allocator (`QLD_ALLOC=qld`,
+  `src/bin_alloc.rs`) becomes the default: its peak RSS is below glibc's at
+  8 and 16 threads and within 0.3 % of it, on either side, on one thread.
+- The allocator, the 64-byte `InputSection` and the shorter relocation
+  loops were measured on synthetic links only: run the benchmark suite
+  again.
 
 **Exit criteria:** On the benchmark suite, qld's wall-clock time is at or
 below mold's and wild's on x86-64, on both 8-core and 64-core machines, with

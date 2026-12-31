@@ -60,12 +60,14 @@
 //! that block is freed there too. On targets `oscall` cannot reserve
 //! memory on, everything goes to [`System`].
 //!
-//! # Turning it off
+//! # Off by default
 //!
-//! `QLD_ALLOC=system` in the environment sends every allocation made after
-//! `main` starts to the system allocator; blocks keep going back to the
-//! allocator that made them. It is there to compare the two: the numbers
-//! are in `tests/projects/bench.md`.
+//! The binary allocates from the system allocator unless `QLD_ALLOC=qld`
+//! is in the environment (`QLD_ALLOC=system` is the default, spelled out).
+//! The condition for turning it on is a peak RSS at or below glibc's at 1,
+//! 8 and 16 threads. It holds with 8 and 16 threads; on one thread the
+//! peak is within 0.3% of glibc's, but above it on a debug link. The
+//! numbers are in `tests/projects/bench.md`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,7 +76,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Allocator;
 
 /// Whether the allocator is on when `QLD_ALLOC` does not say.
-const ON_BY_DEFAULT: bool = true;
+const ON_BY_DEFAULT: bool = false;
 
 /// Whether new blocks come from `pool`: set by [`configure`].
 static ON: AtomicBool = AtomicBool::new(ON_BY_DEFAULT);

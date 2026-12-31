@@ -1,14 +1,91 @@
-# Benchmarks (W24, W26, W28, W42, W47; roadmap M5)
+# Benchmarks (W24, W26, W28, W42, W47, memory round; roadmap M5)
 
 qld against GNU ld, lld, mold and wild on real links, replayed from build
 trees that already exist. The drivers are in `benches/`; this file records
-the method, the corpus and the results. W47's results (single-thread speed)
-come first, then W42's (pipeline overlap) from
+the method, the corpus and the results. The memory round's results come
+first, on synthetic links, then W47's (single-thread speed) from
+[Standing after W47](#standing-after-w47-single-thread-speed-stated-plainly),
+then W42's (pipeline overlap) from
 [Standing after W42](#standing-after-w42-pipeline-overlap-stated-plainly),
 then W28's (symbol resolution) from
 [Standing after W28](#standing-after-w28-symbol-resolution-stated-plainly),
 then W26's from [Standing after W26](#standing-after-w26-stated-plainly);
 W24's (the first round, with GNU ld) follow from [Standing after W24](#standing-after-w24-stated-plainly).
+
+## Standing after the memory round (December 2026), stated plainly
+
+Three changes: a 64-byte `InputSection` (112 before) with merge groups
+written a block at a time, relocation loops that decide a plain x86-64
+`PC32` or `PLT32` at once, and a redesigned allocator for the binary, which
+stays off by default (`QLD_ALLOC=qld`).
+
+The corpus of the earlier rounds, mold and wild were not available, so
+**nothing here says where qld stands against other linkers**. The links are:
+
+- **c**: 3,000 generated C++ objects in 30 archives, `--gc-sections`,
+  107 MB of output;
+- **d**: 250 generated C++ objects with debug information in 10 archives,
+  1,041 MB of output;
+- **q**: qld's own release link (LTO off), 190 MB of output.
+
+"before" is master at ee527e6, "after" the new code with glibc's `malloc`
+(the default), "after, own" the same binary with `QLD_ALLOC=qld`. All are
+thin-LTO release builds. Medians of 9 interleaved runs (5 for d on one
+thread), outputs on a tmpfs. Every output is byte-identical across the
+three, at 1, 8 and 16 threads.
+
+Peak RSS, MB:
+
+| link | threads | before | after | after, own |
+| --- | --- | --- | --- | --- |
+| c | 1 | 995.0 | 919.5 | 913.3 |
+| c | 8 | 1028.0 | 946.8 | 936.9 |
+| c | 16 | 1047.4 | 964.6 | 961.4 |
+| d | 1 | 2521.1 | 2362.9 | **2368.8** |
+| d | 8 | 2741.5 | 2404.6 | 2382.6 |
+| d | 16 | 2788.2 | 2464.8 | 2396.3 |
+| q | 1 | 401.2 | 310.6 | **311.5** |
+| q | 8 | 455.5 | 345.0 | 330.9 |
+| q | 16 | 453.6 | 352.1 | 329.5 |
+
+Bold: above glibc's. For d the runs do not overlap (2362–2364 against
+2368–2369), for q they do. This is why the allocator is still off.
+
+Instructions of c on one thread (callgrind, whose CPU has no SHA
+extensions, so 2.5 G of each is the build ID in software): 10,436.8 M
+before, 9,247.6 M after (−11.4%), 9,067.6 M with the own allocator
+(−13.1%).
+
+**Wall times are weak evidence**: the machine was at a load average of
+57–102 on other work. Median wall time, ms:
+
+| link | threads | before | after | after, own |
+| --- | --- | --- | --- | --- |
+| c | 1 | 4241 | 4177 | 3809 |
+| c | 8 | 1091 | 1025 | 958 |
+| c | 16 | 940 | 895 | 827 |
+| d | 1 | 8453 | 8064 | 8181 |
+| d | 8 | 1816 | 1613 | 1603 |
+| d | 16 | 1896 | 2212 | 2262 |
+| q | 1 | 443 | 388 | 450 |
+| q | 8 | 286 | 280 | 304 |
+| q | 16 | 260 | 276 | 283 |
+
+The own allocator is faster than glibc on c here and in most earlier runs;
+on d and q the order changes from run to run. It does away with the `mprotect`
+calls (c at 16 threads: 34,231 with glibc, 49 without).
+
+### Tried in this round and not kept
+
+- **Huge pages for the arena** (`MADV_HUGEPAGE`): system time of c on one
+  thread went from 349 to 4,621 ms.
+- **Giving a freed large block back at once**: 880,000 page faults on d,
+  against 400,000.
+- **Free ranges keeping twice as much memory**: up to 13 MB more at the
+  peak for no measurable time. Keeping less (256 KiB) does not close the
+  gap on d either (2365.7 MB), and takes 1,033,000 faults.
+- **Doubling the committed part of the arena** instead of 64 MiB steps: no
+  measurable time.
 
 ## Standing after W47 (single-thread speed), stated plainly
 
@@ -126,10 +203,6 @@ write 113.2 → 110.6; kernel CPU at 16 threads 237.9 → 162.0 ms.
   writer calls it for every PLT and GOT relocation (`plt_address` alone is
   1.2%). An index by kind needs a field on `Layout`, which the script
   engine also builds.
-- **`InputSection` is still 112 bytes** (`name` 16, `header` 64,
-  `contents` 16, three `u32`s and a byte) × 640,000 sections for clang.
-  Moving `contents` into a side table gets it to 104; going below that
-  needs `name` as an offset and length, which touches every stage.
 - **COMDAT slots keyed by symbol ID.** `GroupSlots::slot` is 0.6% of the
   link's instructions, and its shard tables rehash under their locks
   during the parallel load pass. Still W28's leftover.
