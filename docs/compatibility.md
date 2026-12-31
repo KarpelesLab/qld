@@ -109,6 +109,15 @@ each one a status:
 | **accepted-ignored** | Parsed and ignored with no diagnostic. Only for options that have no observable effect for qld (e.g. `--no-keep-memory`, `--reduce-memory-overheads`, `--hash-size`) |
 | **unsupported** | An error that names the option and the reason (`unsupported option: --incremental (incremental linking is not supported)`). Used when silently ignoring it could produce a wrong binary |
 
+**Options of one target only** follow the same policy: qld is one linker for
+every target, and the target may be known only once the inputs are read, so
+an option that only some GNU ld emulations have is accepted for all of them,
+and has no effect where it means nothing (`--no-wchar-size-warning`,
+`--no-enum-size-warning` and `--fix-cortex-a8` on x86, `--plt-align` outside
+PowerPC). GNU ld rejects it as unrecognized there. A configure script that
+asks whether the linker knows such an option for this target gets a yes.
+The exceptions say so in the section of their architecture.
+
 The table lives in `src/args/table.rs` (about 600 options and 100 `-z`
 keywords), and `qld --help` is generated from it.
 
@@ -119,6 +128,31 @@ usage hint included:
 qld: error: unrecognized option '--foo'
 qld: use the --help option for usage information
 ```
+
+#### Accepted, but without the effect
+
+These options are parsed, and do not do what their documentation says. Those
+above `--warn-*` are in `qld --help` too.
+
+| Option | What qld does instead |
+| --- | --- |
+| `--copy-dt-needed-entries` | A symbol found only in a library that another library needs stays undefined, as with `--no-copy-dt-needed-entries` |
+| `--dependent-libraries` | Library names in `.deplibs` sections (Clang's `#pragma comment(lib, …)`) are not linked; name them with `-l` |
+| `--warn-backrefs`, `--warn-backrefs-exclude` | No warning |
+| `--ignore-data-address-equality`, `--ignore-function-address-equality` | `--icf=safe` folds no more than without them |
+| `--apply-dynamic-relocs` | The places of dynamic relocations hold what they hold without the option |
+| `-z keep-text-section-prefix` | `.text.hot`, `.text.unlikely` and the like are grouped inside `.text`, in GNU ld's order (which warns that it ignores the keyword) |
+| `-z noextern-protected-data` | Protected data is treated as without it |
+| `-z mark-plt` | No `DT_X86_64_PLT` tags; the dynamic linker then does not rewrite the PLT |
+| `--warn-*` and `--error-*` options GNU ld has for sections, segments, `once`, constructors, executable stacks and IFUNC text relocations | No diagnostic, whether the option asks for it or GNU ld gives it by default |
+| `-z isa-level-report=`, `-z lam-report=`, `-z bti-report=`, `-z gcs-report=`, `-z pauth-report=`, `-z execute-only-report=`, `-z zicf…-report=`, `-z report-relative-reloc` | No report (`-z cet-report=` works) |
+| `--stats`, `--time-trace`, `--print-map-discarded`, `--print-map-locals` | Nothing is printed or written |
+| `-O0` | Mergeable sections are still merged, where GNU ld 2.47 and lld leave them alone |
+| `--sort-common` | Common symbols keep their usual order |
+| `--disable-multiple-abs-defs`, `--error-handling-script`, `--qmagic`, `-z noreloc-overflow` | Nothing |
+| `--enable-linker-version`, `--disable-linker-version` | `.comment` always names qld |
+| `--toc-optimize`, `--tls-get-addr-optimize`, `--power10-stubs`, `--pcrel-optimize` and their `no-` forms | qld chooses by itself |
+| `--lto-*`, `--thinlto-*`, `--opt-remarks-*`, `-mllvm`, `--save-temps`, `--load-pass-plugin` | The LTO plugin takes its options from `-plugin-opt` |
 
 ## Version probing
 
@@ -169,9 +203,9 @@ further effect.
 
 **What is kept:** when several archives or objects can satisfy a symbol, the
 one that appears *first on the command line* wins, which is the same choice
-GNU ld makes in all of the links it accepts. A future
-`--warn-backrefs` option (as in lld) will report links that GNU ld would
-reject.
+GNU ld makes in all of the links it accepts. lld's
+`--warn-backrefs`, which reports links that GNU ld would reject, is accepted
+but prints nothing yet.
 
 **Shared library versus archive member:** as in GNU ld, an archive listed
 before a shared library that defines the same symbol has its member
@@ -261,6 +295,12 @@ succeed. The error message names the missing search path.
 - **No tail merging of `.debug_str` by default.** GNU ld tail-merges mergeable
   strings at every level; qld, like lld, does it only at `-O2`, so debug-heavy
   outputs can be a few percent larger.
+- **`--dependency-file`** lists each file once, where GNU ld repeats one that
+  is named twice, and escapes spaces, `#` and `$` for make, as lld does.
+- **`--retain-symbols-file`** has no effect together with `--emit-relocs`,
+  whose relocations need their symbols, and in relocatable output.
+- **`--package-metadata`** does not check that the text is JSON; GNU ld built
+  with jansson drops invalid text with a warning.
 - **`--print-gc-sections` and `--print-icf-sections`** write their lines as
   `qld: note: …` diagnostics.
 - **`PT_GNU_RELRO`** is not emitted in static executables yet (M2).
@@ -1080,6 +1120,13 @@ headers, the hybrid metadata and the import tables.
 
 ## x86 family (i386, x32, x86-64)
 
+- `-z nodynamic-undefined-weak` binds undefined weak symbols to zero in
+  shared objects and executables: no `.dynsym` entry, no dynamic relocation.
+  `-z dynamic-undefined-weak` puts every one an object refers to in
+  `.dynsym`, those an executable has already resolved to zero included. Both
+  as in GNU ld, which has them for x86 and PowerPC only; for another target
+  qld warns `-z … ignored` as GNU ld does. A GOT load of a symbol bound this
+  way still loads a (zero) GOT entry, where GNU ld rewrites the instruction.
 - An undefined weak symbol is zero in **every** executable, position
   independent ones included: no dynamic relocation and no `.dynsym` entry, as
   GNU ld's `UNDEFINED_WEAK_RESOLVED_TO_ZERO` does. Shared objects keep the

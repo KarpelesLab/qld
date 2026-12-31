@@ -634,6 +634,8 @@ pub const NT_FDO_PACKAGING_METADATA: u32 = 0xcafe_1a7e;
 pub const GNU_PROPERTY_STACK_SIZE: u32 = 1;
 /// No copy relocations on protected data symbols.
 pub const GNU_PROPERTY_NO_COPY_ON_PROTECTED: u32 = 2;
+/// The kernel may seal the object's mappings (`-z memory-seal`).
+pub const GNU_PROPERTY_MEMORY_SEAL: u32 = 3;
 /// Start of the generic "AND" `u32` property range.
 pub const GNU_PROPERTY_UINT32_AND_LO: u32 = 0xb000_0000;
 /// End of the generic "AND" `u32` property range.

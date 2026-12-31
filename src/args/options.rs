@@ -1780,6 +1780,13 @@ pub struct LinkOptions {
     pub separate_debug_file: Option<Option<PathBuf>>,
     /// `--dependency-file`.
     pub dependency_file: Option<PathBuf>,
+    /// `--print-memory-usage`: print how full each `MEMORY` region is.
+    pub print_memory_usage: bool,
+    /// `--no-check-sections`: allow output sections whose addresses
+    /// overlap.
+    pub no_check_sections: bool,
+    /// `--discard-sframe`: leave the `.sframe` sections out.
+    pub discard_sframe: bool,
     /// `--dependent-libraries` (default) / `--no-dependent-libraries`.
     pub dependent_libraries: bool,
     /// Optimization level (`-O`).
@@ -2082,6 +2089,9 @@ impl LinkOptions {
             debug_names: Default::default(),
             separate_debug_file: Default::default(),
             dependency_file: Default::default(),
+            print_memory_usage: Default::default(),
+            no_check_sections: Default::default(),
+            discard_sframe: Default::default(),
             dependent_libraries: Default::default(),
             optimize: Default::default(),
             threads: Default::default(),

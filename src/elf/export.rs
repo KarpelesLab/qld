@@ -20,7 +20,7 @@
 //! - **Preemptible** ([`PREEMPTIBLE`]): references must go through the GOT
 //!   or PLT with symbolic dynamic relocations, because the definition can be
 //!   replaced at run time. Definitions in shared libraries, undefined weak
-//!   symbols of dynamic outputs, and exported default-visibility definitions
+//!   symbols of dynamic outputs (not with `-z nodynamic-undefined-weak`), and exported default-visibility definitions
 //!   of a shared object that `-Bsymbolic` (or a `--dynamic-list`) does not
 //!   bind locally.
 //!
@@ -32,6 +32,8 @@
 //! demangled name.
 
 #![deny(clippy::arithmetic_side_effects)]
+
+use std::collections::HashSet;
 
 use rayon::prelude::*;
 
@@ -77,6 +79,10 @@ pub struct Mode {
     pub shared: bool,
     /// The output asks for a program interpreter (`PT_INTERP`).
     pub interp: bool,
+    /// `-z dynamic-undefined-weak` (`Some(true)`) or `-z
+    /// nodynamic-undefined-weak` (`Some(false)`) where the target has them
+    /// ([`Mode::weak_undefined`]).
+    pub weak_undefined: Option<bool>,
 }
 
 impl Mode {
@@ -100,7 +106,24 @@ impl Mode {
             dynamic,
             shared,
             interp,
+            weak_undefined: None,
         }
+    }
+
+    /// The mode with what the options say about undefined weak symbols for
+    /// `arch`. Only GNU ld's x86 and PowerPC emulations have the two `-z`
+    /// keywords; for the others they are unknown. An executable without a dynamic linker binds every undefined
+    /// weak symbol to zero on every target, whatever the keyword.
+    #[must_use]
+    pub fn weak_undefined(mut self, options: &LinkOptions, arch: super::arch::Arch) -> Self {
+        self.weak_undefined = if self.executable() && options.no_dynamic_linker {
+            Some(false)
+        } else if arch.has_undefined_weak_options() {
+            options.dynamic_undefined_weak
+        } else {
+            None
+        };
+        self
     }
 
     /// Whether the output is an executable (not a shared object).
@@ -211,6 +234,67 @@ impl VersionScript {
         // Stable: the first node naming a symbol wins.
         script.exact.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(script)
+    }
+
+    /// The script of `--default-symver`: every definition gets the version
+    /// `name`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`VersionScript::new`].
+    pub fn default_version(name: Vec<u8>) -> Result<Self> {
+        let mut script = Self::new(&[])?;
+        script.defs.push(VersionDef {
+            name,
+            parents: Vec::new(),
+        });
+        script.globs.push((Pattern::file(b"*"), false, 2, false));
+        Ok(script)
+    }
+
+    /// The names the script gives a version, as `(name, version)`, that
+    /// nothing in `symbols` defines (`--no-undefined-version`), in the
+    /// order of the script. Wildcards do not count.
+    #[must_use]
+    pub fn undefined_names(&self, symbols: &SymbolTable<'_>) -> Vec<(&[u8], &[u8])> {
+        let defined: Vec<&[u8]> = symbols
+            .ids()
+            .filter(|&id| {
+                matches!(
+                    symbols.definition_kind(id),
+                    DefinitionKind::Regular | DefinitionKind::Weak | DefinitionKind::Common
+                )
+            })
+            .map(|id| symbols.name(id).bytes())
+            .collect();
+        let plain: HashSet<&[u8]> = defined.iter().copied().collect();
+        let demangled: HashSet<String> = if self.cxx {
+            defined
+                .iter()
+                .filter_map(|name| crate::demangle::try_demangle(name))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mut missing: Vec<&Exact> = self
+            .exact
+            .iter()
+            .filter(|e| !e.local && !plain.contains(e.name.as_slice()))
+            .filter(|e| {
+                !e.cxx || std::str::from_utf8(&e.name).is_ok_and(|n| !demangled.contains(n))
+            })
+            .collect();
+        missing.sort_by_key(|e| e.order);
+        missing
+            .into_iter()
+            .map(|e| {
+                let version = usize::from(e.index)
+                    .checked_sub(2)
+                    .and_then(|index| self.defs.get(index))
+                    .map_or(&[][..], |def| def.name.as_slice());
+                (e.name.as_slice(), version)
+            })
+            .collect()
     }
 
     /// The index of the version named `name`, if the script defines it.
@@ -519,9 +603,14 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                 }
                 DefinitionKind::Undefined | DefinitionKind::Lazy => {
                     let weak_only = !flags.contains(SymbolFlags::REFERENCED);
+                    let bound = if weak_only {
+                        mode.weak_undefined == Some(false)
+                    } else {
+                        !mode.shared
+                    };
                     if mode.dynamic
                         && visibility == STV_DEFAULT
-                        && (mode.shared || weak_only)
+                        && !bound
                         && mode.kind != OutputKind::StaticPie
                     {
                         set |= PREEMPTIBLE;

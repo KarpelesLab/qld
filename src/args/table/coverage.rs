@@ -161,6 +161,7 @@ const SETS_DEFAULT: &[&str] = &[
     "fortran-common",
     "no-execute-only",
     "warn-search-mismatch",
+    "check-sections",
     "no-gc-sections",
     "no-relax-gp",
     "no-print-gc-sections",

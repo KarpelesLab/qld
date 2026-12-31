@@ -942,6 +942,16 @@ impl Arch {
         }
     }
 
+    /// Whether GNU ld's emulations for this architecture know `-z
+    /// dynamic-undefined-weak` and `-z nodynamic-undefined-weak`.
+    #[must_use]
+    pub fn has_undefined_weak_options(self) -> bool {
+        matches!(
+            self,
+            Self::I386 | Self::X32 | Self::X86_64 | Self::Ppc64 | Self::Ppc64Be
+        )
+    }
+
     /// The default common page size (GNU ld's `COMMONPAGESIZE`).
     #[must_use]
     pub fn default_common_page(self) -> u64 {

@@ -579,9 +579,13 @@ pub fn imports_undefined(flags: SymbolFlags, mode: Mode, options: &LinkOptions) 
     // count (GNU ld leaves it out).
     let referenced =
         flags.contains(REF_REGULAR) && (!options.gc_sections || flags.contains(REF_LIVE));
+    // `-z dynamic-undefined-weak`: in an executable too, though every
+    // reference in it is already bound to zero.
+    let all = mode.shared
+        || mode.weak_undefined == Some(true) && !flags.contains(SymbolFlags::REFERENCED);
     mode.dynamic
         && flags.contains(PREEMPTIBLE)
-        && (flags.intersects(dynamic_needs()) || (mode.shared && referenced))
+        && (flags.intersects(dynamic_needs()) || (all && referenced))
 }
 
 /// The version of a symbol defined by a shared object: `(file, name)`.

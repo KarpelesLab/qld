@@ -215,6 +215,170 @@ _start:
     assert_eq!(exit_code(&dir, "out"), 0);
 }
 
+/// `-z dynamic-undefined-weak` and `-z nodynamic-undefined-weak` decide
+/// which undefined weak symbols the dynamic linker gets to see, as in GNU
+/// ld's x86 emulations.
+#[test]
+fn undefined_weak_options_choose_the_dynamic_symbols() {
+    require!("as", "readelf");
+    let dir = scratch("undefined-weak-options");
+    // A reference of every kind; `pc` cannot be used in a shared object.
+    let source = "
+    .weak word, got, plt, pc
+    .globl _start
+    .text
+_start:
+    call plt@PLT
+    mov got@GOTPCREL(%rip), %rax
+    .ifdef DIRECT
+    lea pc(%rip), %rax
+    .endif
+    .data
+    .quad word
+";
+    assemble(&dir, "shared", source);
+    assemble(&dir, "program", &format!("    .set DIRECT, 1\n{source}"));
+    assemble(&dir, "lib", "    .globl defined\ndefined:\n    ret\n");
+    qld_ok(&dir, &["-shared", "-o", "lib.so", "lib.o"]);
+
+    // The names in `.dynsym`, and the type and name of every relocation
+    // against one (GNU ld leaves `R_X86_64_NONE` slots behind).
+    let weak = |file: &str| -> (Vec<String>, Vec<String>) {
+        let mut names: Vec<String> = readelf(&dir, &["--dyn-syms", file])
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|words| words.get(4) == Some(&"WEAK"))
+            .map(|words| words[7].to_owned())
+            .collect();
+        names.sort_unstable();
+        let mut relocs: Vec<String> = readelf(&dir, &["-r", file])
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|words| words.len() > 4 && words[2].starts_with("R_X86_64_"))
+            .map(|words| format!("{} {}", words[2], words[4]))
+            .collect();
+        relocs.sort_unstable();
+        (names, relocs)
+    };
+    let shared: &[&str] = &["-shared", "shared.o"];
+    let program: &[&str] = &["-dynamic-linker", "/ld.so", "program.o", "lib.so"];
+    let isolated: &[&str] = &["--no-dynamic-linker", "program.o", "lib.so"];
+    let pie: &[&str] = &["-pie", "-dynamic-linker", "/ld.so", "shared.o", "lib.so"];
+    let slots: &[&str] = &["R_X86_64_GLOB_DAT got", "R_X86_64_JUMP_SLOT plt"];
+    let all: &[&str] = &[
+        "R_X86_64_64 word",
+        "R_X86_64_GLOB_DAT got",
+        "R_X86_64_JUMP_SLOT plt",
+    ];
+    let no: &[&str] = &["-z", "nodynamic-undefined-weak"];
+    let yes: &[&str] = &["-z", "dynamic-undefined-weak"];
+    type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str], &'a [&'a str]);
+    let cases: [Case<'_>; 12] = [
+        (shared, &[], &["got", "plt", "word"], all),
+        (shared, no, &[], &[]),
+        (shared, yes, &["got", "plt", "word"], all),
+        (program, &[], &["got", "plt"], slots),
+        (program, no, &[], &[]),
+        (program, yes, &["got", "pc", "plt", "word"], slots),
+        (pie, &[], &["got", "plt"], slots),
+        (pie, no, &[], &[]),
+        (pie, yes, &["got", "plt", "word"], slots),
+        // Without a dynamic linker there is nobody to bind them.
+        (isolated, &[], &[], &[]),
+        (isolated, no, &[], &[]),
+        (isolated, yes, &[], &[]),
+    ];
+    let gnu = tool("ld.bfd");
+    for (link, option, names, relocs) in cases {
+        let args = [link, option, &["-o", "out"]].concat();
+        let warning = qld_ok(&dir, &args);
+        let ignored = link == isolated && option == yes;
+        assert_eq!(
+            warning.contains("warning: -z dynamic-undefined-weak ignored"),
+            ignored,
+            "{args:?}: {warning}"
+        );
+        let expected = (
+            names.iter().map(|&s| s.to_owned()).collect::<Vec<_>>(),
+            relocs.iter().map(|&s| s.to_owned()).collect::<Vec<_>>(),
+        );
+        assert_eq!(weak("out"), expected, "qld {args:?}");
+        if gnu.is_some() {
+            let args = [link, option, &["-o", "gnu"]].concat();
+            run_ok(&dir, "ld.bfd", &args);
+            assert_eq!(weak("gnu"), expected, "ld.bfd {args:?}");
+        }
+    }
+}
+
+/// Which targets have `-z nodynamic-undefined-weak`: GNU ld's x86 and
+/// PowerPC emulations. The others warn and keep the relocation.
+#[test]
+fn undefined_weak_options_depend_on_the_target() {
+    let (Some(clang), Some(_)) = (tool("clang"), tool("readelf")) else {
+        println!("SKIPPED: clang or readelf not found");
+        return;
+    };
+    let dir = scratch("undefined-weak-targets");
+    fs::write(
+        dir.join("w.s"),
+        "    .weak optional\n    .data\n    .balign 8\n    .dc.a optional\n",
+    )
+    .unwrap();
+    let mut linked = 0;
+    for (target, emulation, honored) in [
+        ("x86_64-linux-gnu", "elf_x86_64", true),
+        ("i386-linux-gnu", "elf_i386", true),
+        ("powerpc64le-linux-gnu", "elf64lppc", true),
+        ("powerpc64-linux-gnu", "elf64ppc", true),
+        ("aarch64-linux-gnu", "aarch64linux", false),
+        ("arm-linux-gnueabihf", "armelf_linux_eabi", false),
+        ("riscv64-linux-gnu", "elf64lriscv", false),
+        ("s390x-linux-gnu", "elf64_s390", false),
+        ("loongarch64-linux-gnu", "elf64loongarch", false),
+        ("m68k-linux-gnu", "m68kelf", false),
+    ] {
+        let compiled = Command::new(&clang)
+            .args([&format!("--target={target}"), "-c", "w.s", "-o", "w.o"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        if !compiled.status.success() {
+            println!("SKIPPED: clang cannot assemble for {target}");
+            continue;
+        }
+        linked += 1;
+        let args = [
+            "-m",
+            emulation,
+            "-shared",
+            "-z",
+            "nodynamic-undefined-weak",
+            "w.o",
+            "-o",
+            "out",
+        ];
+        let check = |linker: &str| {
+            let output = run(&dir, linker, &args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{linker} {target}: {stderr}");
+            let relocs = readelf(&dir, &["-r", "out"]);
+            assert_eq!(!relocs.contains("optional"), honored, "{linker} {target}");
+            assert_eq!(
+                !stderr.contains("-z nodynamic-undefined-weak ignored"),
+                honored,
+                "{linker} {target}: {stderr}"
+            );
+        };
+        check(env!("CARGO_BIN_EXE_qld"));
+        let gnu = format!("{target}-ld.bfd");
+        if tool(&gnu).is_some() {
+            check(&gnu);
+        }
+    }
+    assert!(linked > 0);
+}
+
 /// `extern int errno;` against the C library's thread-local `errno`, and the
 /// other ways a reference and a definition can disagree on `STT_TLS`: errors
 /// in GNU ld, which configure scripts (ncurses's, for one) probe for.

@@ -43,6 +43,7 @@ use crate::symbols::{Resolution, SymbolName, SymbolTable};
 use super::arch::arm::cmse;
 use super::common;
 use super::defined;
+use super::depfile;
 use super::dso;
 use super::dynsym;
 use super::ehframe;
@@ -89,6 +90,7 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
     }
     super::arch::Arch::apply_byte_order(&mut prepared.options);
     check_supported(&prepared.options)?;
+    add_package_note(&mut prepared.options, diagnostics)?;
     if prepared.options.kind == OutputKind::Relocatable && crate::hunk::wanted(&prepared.options) {
         // A Hunk object is the ELF one in another container.
         let elf = crate::args::OutputBuffer::new();
@@ -98,6 +100,35 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
         return crate::hunk::write_object(&wanted, &elf);
     }
     link_prepared(&prepared, diagnostics)
+}
+
+/// `--package-metadata`: adds the object with the note after the inputs.
+fn add_package_note(options: &mut LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
+    let Some(json) = &options.package_metadata else {
+        return Ok(());
+    };
+    if json.is_empty() {
+        diagnostics.emit(Diagnostic::warning(
+            "--package-metadata is empty, ignoring".to_owned(),
+        ));
+        return Ok(());
+    }
+    let object = crate::elf::read::format::with_format!(input_kind(options), |F| {
+        super::binary_input::package_note::<F>(json)?
+    });
+    let position = options
+        .inputs
+        .last()
+        .map_or(0, |input| input.position.saturating_add(1));
+    options.inputs.push(crate::args::InputSpec {
+        kind: crate::args::InputKind::Bytes {
+            name: super::binary_input::PACKAGE_NOTE.into(),
+            data: object.into(),
+        },
+        attrs: crate::args::InputAttrs::default(),
+        position,
+    });
+    Ok(())
 }
 
 /// [`link`], with the scripts read and the options settled.
@@ -255,6 +286,9 @@ fn link_as<F: crate::elf::read::ElfFormat>(
         script = Some(default);
     }
     options.check_cancelled()?;
+    depfile::trace(options, &table);
+    let dependencies = depfile::DependencyFile::new(options, &prepared.files, &table);
+    let dependencies = dependencies.as_ref();
 
     let threads = input_sized_threads::<F>(options, &table, own_pools);
     if own_pools
@@ -271,6 +305,7 @@ fn link_as<F: crate::elf::read::ElfFormat>(
                 &mut inputs,
                 &internal,
                 script,
+                dependencies,
                 &lap,
                 &narrow,
             )
@@ -281,6 +316,7 @@ fn link_as<F: crate::elf::read::ElfFormat>(
             &mut inputs,
             &internal,
             script,
+            dependencies,
             &lap,
             &narrow,
         ),
@@ -339,6 +375,21 @@ fn thread_pool(threads: usize) -> Result<rayon::ThreadPool> {
         .num_threads(threads)
         .build()
         .map_err(|e| Error::Internal(format!("cannot create thread pool: {e}")))
+}
+
+/// The names in the `--retain-symbols-file`: words separated by white
+/// space, as in GNU ld.
+fn read_retained(options: &LinkOptions) -> Result<Option<std::collections::HashSet<Vec<u8>>>> {
+    let Some(path) = &options.retain_symbols_file else {
+        return Ok(None);
+    };
+    let text = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+    Ok(Some(
+        text.split(u8::is_ascii_whitespace)
+            .filter(|name| !name.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect(),
+    ))
 }
 
 /// Rejects options whose effect is not implemented yet, rather than
@@ -461,17 +512,73 @@ fn compressed_growth<F: crate::elf::read::ElfFormat>(file: &crate::input::InputF
         .fold(0u64, u64::saturating_add)
 }
 
+/// Drops every input section called `name`.
+fn discard_named<F: crate::elf::read::ElfFormat>(
+    files: &[inputs::ElfInput<'_, F>],
+    sections: &mut Sections,
+    name: &[u8],
+) {
+    for (file_index, file) in files.iter().enumerate() {
+        let Some(object) = &file.object else {
+            continue;
+        };
+        for (index, _) in object
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(_, section)| section.name == name)
+        {
+            let id = u32::try_from(index)
+                .ok()
+                .and_then(|index| sections.id(file_index, index));
+            if let Some(slot) = id.and_then(|id| sections.live.get_mut(id.index())) {
+                *slot = false;
+            }
+        }
+    }
+}
+
+/// Warns as GNU ld does when `-z dynamic-undefined-weak` or `-z
+/// nodynamic-undefined-weak` cannot be honored: on a target that does not
+/// have them, and the first of them in an executable without a dynamic
+/// linker.
+fn warn_undefined_weak(
+    options: &LinkOptions,
+    arch: super::arch::Arch,
+    diagnostics: &dyn DiagnosticSink,
+) {
+    let Some(dynamic) = options.dynamic_undefined_weak else {
+        return;
+    };
+    let executable = !matches!(options.kind, OutputKind::Shared | OutputKind::Relocatable);
+    if !arch.has_undefined_weak_options() || dynamic && executable && options.no_dynamic_linker {
+        let no = if dynamic { "" } else { "no" };
+        diagnostics.emit(Diagnostic::warning(format!(
+            "-z {no}dynamic-undefined-weak ignored"
+        )));
+    }
+}
+
 /// Everything after input collection, run in the link's thread pool.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     options: &LinkOptions,
     diagnostics: &'a dyn DiagnosticSink,
     inputs: &mut inputs::Inputs<'a, F>,
     internal: &InternalNames,
     script: Option<&'a super::script_layout::LayoutScript>,
+    dependencies: Option<&depfile::DependencyFile>,
     lap: &(dyn Fn(&str) + Sync),
     narrow: &Narrow,
 ) -> Result<()> {
+    // Before the hook that tells the caller the output is complete.
+    let complete = || -> Result<()> {
+        if let Some(dependencies) = dependencies {
+            dependencies.write()?;
+        }
+        options.output_complete();
+        Ok(())
+    };
     let rules = ElfRules {
         allow_multiple_definition: options.allow_multiple_definition,
         fortran_common: options.fortran_common,
@@ -505,6 +612,10 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     options.check_cancelled()?;
 
     let mut sections = narrow.run(|| Sections::new(files, &resolution))?;
+    if options.discard_sframe {
+        discard_named(files, &mut sections, b".sframe");
+    }
+    warn_undefined_weak(options, super::arch::Arch::of(options, files), diagnostics);
     let relocatable = options.kind == OutputKind::Relocatable;
     if relocatable {
         relocatable::revive_sections(files, &mut sections, options);
@@ -567,8 +678,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         )?;
         map::write_cref(options, cref.as_deref())?;
         lto.finish(diagnostics)?;
-        options.output_complete();
-        return Ok(());
+        return complete();
     }
 
     let mut placed = Placed {
@@ -603,8 +713,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     }
     lto.finish(diagnostics)?;
     // Freeing the link's data and unmapping the inputs come after this.
-    options.output_complete();
-    Ok(())
+    complete()
 }
 
 /// What [`link_placed`] works on: the inputs with their symbols resolved.
@@ -654,8 +763,10 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         lap,
         narrow,
     } = *placed;
-    let mode = Mode::new(options, files.iter().any(|f| f.shared.is_some()));
-    let mut rule_set = RuleSet::for_link(script, super::arch::Arch::of(options, files));
+    let arch = super::arch::Arch::of(options, files);
+    let mode =
+        Mode::new(options, files.iter().any(|f| f.shared.is_some())).weak_undefined(options, arch);
+    let mut rule_set = RuleSet::for_link(script, arch);
     rule_set.by_name = script.is_none() && crate::hunk::wanted(options);
     // Which shared objects the output needs and where input sections go are
     // independent passes; neither keeps every thread busy.
@@ -718,6 +829,16 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     {
         version_script = Some(export::VersionScript::new(nodes)?);
     }
+    if version_script.is_none() && options.default_symver && mode.shared {
+        let name = options.soname.clone().unwrap_or_else(|| {
+            let path = options.output_path();
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+        version_script = Some(export::VersionScript::default_version(name.into_bytes())?);
+    }
+    let retained = read_retained(options)?;
     let exports = narrow.run(|| {
         export::plan(
             files,
@@ -732,6 +853,25 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         )
     })?;
     super::arch::ppc64_dot::settle(symbols, dot_symbols);
+    if options.undefined_version == Some(false)
+        && let Some(script) = &exports.script
+    {
+        for (name, version) in script.undefined_names(symbols) {
+            diagnostics.emit(Diagnostic::error(format!(
+                "{}: undefined version: {}",
+                crate::hints::display_symbol(name, options.demangle),
+                String::from_utf8_lossy(version)
+            )));
+            errors = errors.saturating_add(1);
+        }
+    }
+    errors = errors.saturating_add(synth::report_cet(
+        files,
+        resolution,
+        options,
+        arch,
+        diagnostics,
+    ));
     lap("placement");
     options.check_cancelled()?;
 
@@ -750,9 +890,8 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             resolution,
             sections: &sections,
         };
-        let why_live = !options.why_live.is_empty();
-        let (removed, graph) = narrow
-            .run(|| gc::collect(&refs, &placement, eh_frames, &linker, internal, why_live))?;
+        let (removed, graph) =
+            narrow.run(|| gc::collect(&refs, &placement, eh_frames, &linker, internal, options))?;
         if options.print_gc_sections {
             gc::print_removed(&refs, &removed, diagnostics);
         }
@@ -778,7 +917,6 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         resolution,
         sections: &sections,
     };
-    let arch = super::arch::Arch::of(options, files);
     if arch.kind() != F::KIND {
         // x32 (ELF32 x86-64) and the other ELF32 or big-endian variants of
         // a 64-bit architecture.
@@ -886,7 +1024,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             &merged,
             icf_mode,
             context.arch,
-            options.print_icf_sections,
+            options,
             diagnostics,
         )?;
         sections.apply_folding(fold_into);
@@ -1035,6 +1173,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
                     mode,
                     context.arch.kind(),
                     version_names,
+                    retained.as_ref(),
                 )
             },
         )
@@ -1132,6 +1271,15 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
                 order: order.as_ref(),
                 relax: None,
             })?;
+        }
+    }
+    if !options.no_check_sections {
+        for message in &layout.overlaps {
+            diagnostics.emit(Diagnostic::error(message.clone()));
+        }
+        let errors = layout.overlaps.len();
+        if errors > 0 && !options.noinhibit_exec {
+            return Err(Error::Reported { errors });
         }
     }
     lap("layout");
@@ -1240,6 +1388,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         // the debug sections (allocated sections do not move), written,
         // and the complete layout becomes the debug file's.
         narrow.run(|| map::write(options, &addresses, &plan, cref))?;
+        map::print_memory_usage(options, &layout);
         drop(addresses);
         let stripped = super::separate_debug::stripped_sections(&sections, &placement);
         let stripped_refs = Refs {
@@ -1362,6 +1511,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             })
         })?;
         narrow.run(|| map::write(options, &addresses, &plan, cref))?;
+        map::print_memory_usage(options, &layout);
     }
     lap("write");
     Ok(())
@@ -1430,9 +1580,8 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
             sections: &sections,
         };
         let linker = defined::LinkerSymbols::default();
-        let why_live = !options.why_live.is_empty();
         let (removed, graph) =
-            gc::collect(&refs, placement, &eh_frames, &linker, internal, why_live)?;
+            gc::collect(&refs, placement, &eh_frames, &linker, internal, options)?;
         if options.print_gc_sections {
             gc::print_removed(&refs, &removed, diagnostics);
         }

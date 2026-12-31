@@ -28,10 +28,10 @@
 use rayon::prelude::*;
 
 use crate::args::{BuildId, FeatureMark, LandingPads, LinkOptions};
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::elf::read::consts::{
     GNU_PROPERTY_1_NEEDED, GNU_PROPERTY_AARCH64_FEATURE_1_AND, GNU_PROPERTY_AARCH64_FEATURE_1_BTI,
-    GNU_PROPERTY_AARCH64_FEATURE_1_GCS, GNU_PROPERTY_X86_FEATURE_1_AND,
+    GNU_PROPERTY_AARCH64_FEATURE_1_GCS, GNU_PROPERTY_MEMORY_SEAL, GNU_PROPERTY_X86_FEATURE_1_AND,
     GNU_PROPERTY_X86_FEATURE_1_IBT, GNU_PROPERTY_X86_FEATURE_1_SHSTK,
     GNU_PROPERTY_X86_FEATURE_2_NEEDED, GNU_PROPERTY_X86_FEATURE_2_USED,
     GNU_PROPERTY_X86_ISA_1_NEEDED, GNU_PROPERTY_X86_ISA_1_USED, NT_GNU_BUILD_ID,
@@ -1099,6 +1099,60 @@ pub fn plan_build_id(options: &LinkOptions) -> Option<u64> {
     build_id_size(&options.build_id).and_then(|s| u64::try_from(s).ok())
 }
 
+/// Whether `file` is the note qld made for `--package-metadata`, which says
+/// nothing about the program's properties.
+fn is_package_note<F: crate::elf::read::ElfFormat>(file: &ElfInput<'_, F>) -> bool {
+    let name = super::binary_input::PACKAGE_NOTE;
+    // Asked for every file: no copy, and no path comparison by component.
+    file.file.is_some_and(|f| f.path().as_os_str() == name)
+}
+
+/// Reports the x86 inputs without the IBT or SHSTK property, as
+/// `-z cet-report=` asks. `-z ibt` and `-z shstk` mark the output whatever
+/// the inputs say, and turn off their half. Returns the number of errors.
+pub fn report_cet<F: crate::elf::read::ElfFormat>(
+    files: &[ElfInput<'_, F>],
+    resolution: &crate::symbols::Resolution<'_>,
+    options: &LinkOptions,
+    arch: Arch,
+    diagnostics: &dyn DiagnosticSink,
+) -> usize {
+    use crate::args::ReportLevel;
+    let level = options.x86.cet_report;
+    if level == ReportLevel::None || !matches!(arch, Arch::I386 | Arch::X32 | Arch::X86_64) {
+        return 0;
+    }
+    let mut errors = 0usize;
+    for (index, file) in files.iter().enumerate() {
+        let Some(object) = &file.object else {
+            continue;
+        };
+        if is_package_note(file) || !resolution.is_live(crate::ids::FileId::new(index)) {
+            continue;
+        }
+        let features = object
+            .properties
+            .and_then(|p| p.x86_feature_1_and)
+            .unwrap_or(0);
+        let ibt = !options.x86.ibt && features & GNU_PROPERTY_X86_FEATURE_1_IBT == 0;
+        let shstk = !options.x86.shstk && features & GNU_PROPERTY_X86_FEATURE_1_SHSTK == 0;
+        let missing = match (ibt, shstk) {
+            (true, true) => "IBT and SHSTK properties",
+            (true, false) => "IBT property",
+            (false, true) => "SHSTK property",
+            (false, false) => continue,
+        };
+        let message = format!("{}: missing {missing}", file.display());
+        diagnostics.emit(if level == ReportLevel::Error {
+            errors = errors.saturating_add(1);
+            Diagnostic::error(message)
+        } else {
+            Diagnostic::warning(message)
+        });
+    }
+    errors
+}
+
 /// The architecture feature bits every regular object has (0 without
 /// objects): x86 `FEATURE_1_AND` or AArch64 `FEATURE_1_AND`, whichever the
 /// link targets.
@@ -1110,6 +1164,9 @@ pub fn input_features<F: crate::elf::read::ElfFormat>(files: &[ElfInput<'_, F>])
         let Some(object) = &file.object else {
             continue;
         };
+        if is_package_note(file) {
+            continue;
+        }
         let properties = object.properties.unwrap_or_default();
         let features = match arch {
             Some(Arch::AArch64) => properties.aarch64_feature_1_and,
@@ -1325,6 +1382,9 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
         let Some(object) = &file.object else {
             continue;
         };
+        if is_package_note(file) {
+            continue;
+        }
         any = true;
         let properties = object.properties.unwrap_or_default();
         needed_1 |= properties.needed_1.unwrap_or(0);
@@ -1363,7 +1423,7 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
         .into_iter()
         .filter(|&(_, value)| value != 0)
         .collect();
-        return encode_property_note::<F::Endian>(&properties, F::WORD_SIZE);
+        return encode_property_note::<F::Endian>(&properties, options.memory_seal, F::WORD_SIZE);
     }
     if matches!(Arch::of_files(files), Some(Arch::RiscV64 | Arch::RiscV32)) {
         // Nor do they to RISC-V.
@@ -1377,7 +1437,7 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
         .into_iter()
         .filter(|&(_, value)| value != 0)
         .collect();
-        return encode_property_note::<F::Endian>(&properties, F::WORD_SIZE);
+        return encode_property_note::<F::Endian>(&properties, options.memory_seal, F::WORD_SIZE);
     }
     let mut features = features;
     if options.x86.ibt {
@@ -1404,26 +1464,38 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
     .into_iter()
     .filter(|&(_, value)| value != 0)
     .collect();
-    encode_property_note::<F::Endian>(&properties, F::WORD_SIZE)
+    encode_property_note::<F::Endian>(&properties, options.memory_seal, F::WORD_SIZE)
 }
 
 /// Encodes `.note.gnu.property` from `(type, value)` pairs, in type order,
 /// in the output's byte order. Each property's data is padded to the
 /// class's word size (`word`): 16 bytes a property in ELF64, 12 in ELF32.
+/// `seal` adds the memory sealing property (`-z memory-seal`), which has no
+/// data and sorts before all of them.
 fn encode_property_note<E: crate::elf::read::Endian>(
     properties: &[(u32, u32)],
+    seal: bool,
     word: usize,
 ) -> Option<Vec<u8>> {
-    if properties.is_empty() {
+    if properties.is_empty() && !seal {
         return None;
     }
     let entry = 8usize.saturating_add(4usize.next_multiple_of(word.max(1)));
-    let descsz = u32::try_from(properties.len().saturating_mul(entry)).ok()?;
+    let sealed = if seal { 8 } else { 0 };
+    let descsz = properties
+        .len()
+        .saturating_mul(entry)
+        .saturating_add(sealed);
+    let descsz = u32::try_from(descsz).ok()?;
     let mut note = Vec::with_capacity(16usize.saturating_add(descsz as usize));
     note.extend_from_slice(&E::put_u32(4));
     note.extend_from_slice(&E::put_u32(descsz));
     note.extend_from_slice(&E::put_u32(NT_GNU_PROPERTY_TYPE_0));
     note.extend_from_slice(b"GNU\0");
+    if seal {
+        note.extend_from_slice(&E::put_u32(GNU_PROPERTY_MEMORY_SEAL));
+        note.extend_from_slice(&E::put_u32(0));
+    }
     for &(kind, value) in properties {
         note.extend_from_slice(&E::put_u32(kind));
         note.extend_from_slice(&E::put_u32(4));

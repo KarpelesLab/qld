@@ -273,6 +273,10 @@ pub struct Layout<'a> {
     pub merge_place: Vec<(u64, u32)>,
     /// Address of the GOT entries of each PowerPC64 TOC group from 1 on.
     pub toc_got: Vec<u64>,
+    /// Name, bytes used and length of each `MEMORY` region of the script.
+    pub memory_usage: Vec<(Vec<u8>, u64, u64)>,
+    /// Output sections whose addresses overlap, as messages.
+    pub overlaps: Vec<String>,
     /// Address, file offset and size of each synthetic part that exists.
     pub synthetic: Vec<(Synthetic, u64, u64, u64)>,
     /// Program headers.
@@ -511,6 +515,61 @@ fn synthetic_goes_last(kind: Synthetic) -> bool {
         kind,
         Synthetic::Common | Synthetic::Comment | Synthetic::EhFrameEnd
     )
+}
+
+/// `--check-sections`: what GNU ld says of allocated output sections that
+/// overlap: load addresses always, run-time addresses unless two sections
+/// start at the same one, which is what overlays do. To be asked before
+/// the segments are made, which moves load addresses out of each other's
+/// way.
+pub(crate) fn overlaps(sections: &[OutSection<'_>]) -> Vec<String> {
+    let sections: Vec<&OutSection<'_>> = sections
+        .iter()
+        .filter(|s| {
+            s.flags & SHF_ALLOC != 0
+                && s.size > 0
+                && (s.flags & SHF_TLS == 0 || s.sh_type != SHT_NOBITS)
+        })
+        .collect();
+    let mut messages = Vec::new();
+    // Indices into `sections` of those reported already.
+    let mut reported: Vec<usize> = Vec::new();
+    let mut check = |what: &str, mut list: Vec<(u64, usize)>| {
+        list.sort_unstable();
+        for pair in list.windows(2) {
+            let &[(before, a), (start, b)] = pair else {
+                continue;
+            };
+            let (Some(&a), Some(&section)) = (sections.get(a), sections.get(b)) else {
+                continue;
+            };
+            let end = |start: u64, s: &OutSection<'_>| start.wrapping_add(s.size).wrapping_sub(1);
+            let last = end(before, a);
+            if start > last && last >= before || reported.contains(&b) {
+                continue;
+            }
+            let name = |s: &OutSection<'_>| {
+                String::from_utf8_lossy(&[s.name_prefix, s.name].concat()).into_owned()
+            };
+            messages.push(format!(
+                "section {} {what} [{start:016x},{:016x}] overlaps section {} {what} \
+                 [{before:016x},{last:016x}]",
+                name(section),
+                end(start, section),
+                name(a),
+            ));
+            reported.push(b);
+        }
+    };
+    let indexed = || sections.iter().enumerate();
+    let loaded = indexed().filter(|(_, s)| s.sh_type != SHT_NOBITS);
+    check("LMA", loaded.map(|(index, s)| (s.lma, index)).collect());
+    let mut starts: Vec<u64> = sections.iter().map(|s| s.addr).collect();
+    starts.sort_unstable();
+    if starts.windows(2).all(|pair| pair[0] != pair[1]) {
+        check("VMA", indexed().map(|(index, s)| (s.addr, index)).collect());
+    }
+    messages
 }
 
 /// Runs layout.
@@ -1748,6 +1807,8 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     let bss_start = bss_start.unwrap_or(edata);
     let got_place = got_place(placement, &output_places, &out_sections);
     Ok(Layout {
+        memory_usage: Vec::new(),
+        overlaps: overlaps(&out_sections),
         kind,
         got_place,
         sections: out_sections,

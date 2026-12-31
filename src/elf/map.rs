@@ -150,6 +150,48 @@ pub fn write<F: crate::elf::read::ElfFormat>(
     Ok(())
 }
 
+/// Prints how full each `MEMORY` region of the script is
+/// (`--print-memory-usage`), in GNU ld's format.
+pub fn print_memory_usage(options: &LinkOptions, layout: &super::layout::Layout<'_>) {
+    if options.print_memory_usage {
+        options.print_text(&memory_usage(&layout.memory_usage));
+    }
+}
+
+/// The table of [`print_memory_usage`].
+fn memory_usage(regions: &[(Vec<u8>, u64, u64)]) -> String {
+    let size = |bytes: u64| {
+        let unit = [(30, "GB"), (20, "MB"), (10, "KB")]
+            .into_iter()
+            .find(|&(shift, _)| bytes != 0 && bytes.trailing_zeros() >= shift);
+        match unit {
+            Some((shift, unit)) => format!("{:>10} {unit}", bytes >> shift),
+            None => format!(" {bytes:>10} B"),
+        }
+    };
+    let mut text = String::from("Memory region         Used Size  Region Size  %age Used\n");
+    for (name, used, length) in regions {
+        let _ = write!(
+            text,
+            "{:>16}: {}{}",
+            String::from_utf8_lossy(name),
+            size(*used),
+            size(*length)
+        );
+        if *length != 0 {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::arithmetic_side_effects,
+                reason = "a percentage with two decimals"
+            )]
+            let percent = *used as f64 * 100.0 / *length as f64;
+            let _ = write!(text, "    {percent:>6.2}%");
+        }
+        text.push('\n');
+    }
+    text
+}
+
 /// Writes the `--cref` table alone: into the `-Map` file if one was named,
 /// otherwise to [`LinkOptions::map_output`]. Used when no map is rendered
 /// (relocatable output, or no `-Map`/`-M`).

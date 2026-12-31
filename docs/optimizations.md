@@ -10,8 +10,9 @@ exported to the dynamic symbol table (`-shared`, `--export-dynamic`,
 `--dynamic-list`) · `KEEP(...)` in linker scripts · `.init_array`, `.fini_array`,
 `.preinit_array`, `.ctors`, `.dtors`, `.init`, `.fini` · `SHF_GNU_RETAIN` ·
 non-`SHF_ALLOC` sections · `.note.*` · sections referenced through
-`__start_<sec>`/`__stop_<sec>` (with lld's `-z start-stop-gc` semantics
-available).
+`__start_<sec>`/`__stop_<sec>` (not with `-z start-stop-gc`) · with
+`--gc-keep-exported`, every symbol with default or protected visibility ·
+matches of `--undefined-glob`.
 
 **Edges:** relocations from a live section, `SHF_LINK_ORDER` dependencies, and
 section group membership (a live member keeps its whole COMDAT group alive).
@@ -48,7 +49,8 @@ reference graph is built only when `--why-live` needs it.
   using the current equivalence class of its relocation targets, until no
   class splits. Within a class, the section that appears first in input order
   is kept, so the result is deterministic.
-- `--print-icf-sections`.
+- `--print-icf-sections`, and `--keep-unique=<symbol>` to exempt the section
+  that defines a symbol.
 
 ## Merge sections
 

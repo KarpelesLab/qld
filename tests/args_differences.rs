@@ -597,6 +597,458 @@ fn tls_descriptors_add_the_glibc_abi_version() {
 }
 
 // ---------------------------------------------------------------------------
+// Options that write or print something of their own
+// ---------------------------------------------------------------------------
+
+/// `f` and `g` in sections of their own, and a call to one of them.
+const TWO_FUNCTIONS: &str = "
+    .globl _start, f, g
+    .text
+_start:
+    call f
+    mov $60, %eax
+    xor %edi, %edi
+    syscall
+    .section .text.f,\"ax\",@progbits
+    .type f, @function
+f:
+    ret
+    .section .text.g,\"ax\",@progbits
+    .type g, @function
+g:
+    ret
+";
+
+/// Links `args` with qld and, if it is there, GNU ld, and checks both
+/// outputs (`qld.out`, `gnu.out`) with `check`.
+fn with_gnu_ld(dir: &Path, args: &[&str], check: &dyn Fn(&str)) {
+    qld_ok(dir, &[args, &["-o", "qld.out"]].concat());
+    check("qld.out");
+    if tool("ld.bfd").is_some() {
+        run_ok(dir, "ld.bfd", &[args, &["-o", "gnu.out"]].concat());
+        check("gnu.out");
+    }
+}
+
+/// `--dependency-file` lists every file the link read, scripts and what
+/// they include with them, and `--trace` the objects and libraries.
+#[test]
+fn dependency_file_and_trace_list_the_inputs() {
+    require!("as", "ar");
+    let dir = scratch("dependency-file");
+    assemble(&dir, "a", "    .globl _start\n_start:\n    call b\n");
+    assemble(&dir, "b", "    .globl b\nb:\n    ret\n");
+    run_ok(&dir, "ar", &["rcs", "libb.a", "b.o"]);
+    fs::write(dir.join("part.ld"), "GROUP(-lb)\n").unwrap();
+    fs::write(
+        dir.join("t.ld"),
+        "INCLUDE part.ld\nSECTIONS { .text : { *(.text) } }\n",
+    )
+    .unwrap();
+    let args = ["a.o", "-L", ".", "-T", "t.ld", "-t", "--dependency-file"];
+    let linkers: &[&str] = if tool("ld.bfd").is_some() {
+        &["qld", "ld.bfd"]
+    } else {
+        &["qld"]
+    };
+    for linker in linkers {
+        let args = [&args[..], &["out.d", "-o", "out"]].concat();
+        let output = if *linker == "qld" {
+            qld(&dir, &args)
+        } else {
+            run(&dir, linker, &args)
+        };
+        assert!(output.status.success(), "{linker}: {output:?}");
+        let trace = String::from_utf8(output.stdout).unwrap();
+        let mut traced: Vec<&str> = trace.lines().collect();
+        traced.sort_unstable();
+        assert_eq!(traced, ["./libb.a", "a.o"], "{linker}");
+        let text = fs::read_to_string(dir.join("out.d")).unwrap();
+        let (rule, targets) = text.split_once("\n\n").unwrap();
+        let mut words: Vec<&str> = rule
+            .strip_prefix("out:")
+            .unwrap()
+            .split_whitespace()
+            .filter(|word| *word != "\\")
+            .collect();
+        for word in &words {
+            let line = format!("{word}:");
+            assert!(targets.lines().any(|l| l == line), "{linker}: {text}");
+        }
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(
+            words,
+            ["./libb.a", "a.o", "part.ld", "t.ld"],
+            "{linker}: {text}"
+        );
+        fs::remove_file(dir.join("out.d")).unwrap();
+    }
+    // The child process writes the file before the parent returns.
+    run_ok(
+        &dir,
+        env!("CARGO_BIN_EXE_qld"),
+        &["a.o", "b.o", "--dependency-file=out.d", "-o", "out"],
+    );
+    let text = fs::read_to_string(dir.join("out.d")).unwrap();
+    assert_eq!(text, "out: \\\n  a.o \\\n  b.o\n\na.o:\n\nb.o:\n");
+}
+
+/// `--package-metadata` writes the FDO note, and does not count as an
+/// input without IBT.
+#[test]
+fn package_metadata_becomes_a_note() {
+    require!("as", "readelf");
+    let dir = scratch("package-metadata");
+    let marked = format!(
+        "{TWO_FUNCTIONS}
+    .section .note.gnu.property,\"a\",@note
+    .balign 8
+    .long 4, 16, 5
+    .asciz \"GNU\"
+    .long 0xc0000002, 4, 3, 0
+"
+    );
+    assemble(&dir, "a", &marked);
+    let json = r#"--package-metadata={"name":"qld","version":"1"}"#;
+    for kind in [&[][..], &["-shared"], &["-r"]] {
+        with_gnu_ld(&dir, &[kind, &["a.o", json]].concat(), &|file| {
+            let notes = readelf(&dir, &["-n", file]);
+            assert!(
+                notes.contains(r#"{"name":"qld","version":"1"}"#),
+                "{file} {kind:?}: {notes}"
+            );
+            // The text, its NUL and the padding: as GNU ld counts.
+            assert!(notes.contains("0x00000020"), "{file} {kind:?}: {notes}");
+            assert!(notes.contains("IBT, SHSTK"), "{file} {kind:?}: {notes}");
+        });
+    }
+    let output = qld(&dir, &["a.o", "--package-metadata=", "-o", "out"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("--package-metadata is empty"), "{stderr}");
+}
+
+/// `--retain-symbols-file` leaves only the listed names in `.symtab`.
+#[test]
+fn retain_symbols_file_limits_the_symbol_table() {
+    require!("as", "readelf");
+    let dir = scratch("retain-symbols");
+    let locals = format!("{TWO_FUNCTIONS}\nlocal_kept:\nlocal_dropped:\n    nop\n");
+    assemble(&dir, "a", &locals);
+    fs::write(dir.join("keep"), "f local_kept\nnowhere\n").unwrap();
+    with_gnu_ld(&dir, &["a.o", "--retain-symbols-file=keep"], &|file| {
+        let table = readelf(&dir, &["-s", file]);
+        let mut names: Vec<&str> = table
+            .lines()
+            .filter(|line| line.contains(" DEFAULT ") || line.contains(" HIDDEN "))
+            // Both name the file its local symbols are from.
+            .filter(|line| !line.contains(" FILE "))
+            .filter_map(|line| line.split_whitespace().nth(7))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["f", "local_kept"], "{file}: {table}");
+    });
+}
+
+/// `--default-symver` versions every export with the library's name, and
+/// `--no-undefined-version` rejects names of the script nothing defines.
+#[test]
+fn symbol_versions_from_options() {
+    require!("as", "readelf");
+    let dir = scratch("version-options");
+    assemble(&dir, "a", TWO_FUNCTIONS);
+    for (soname, version) in [(&["-soname", "lib.so.1"][..], "lib.so.1"), (&[], "")] {
+        with_gnu_ld(
+            &dir,
+            &[&["-shared", "a.o", "--default-symver"], soname].concat(),
+            &|file| {
+                let version = if version.is_empty() { file } else { version };
+                let table = readelf(&dir, &["--dyn-syms", file]);
+                for name in ["f", "g", "_start"] {
+                    let name = format!(" {name}@@{version}");
+                    assert!(table.lines().any(|l| l.ends_with(&name)), "{file}: {table}");
+                }
+                let versions = readelf(&dir, &["-V", file]);
+                assert!(versions.contains("contains 2 entries"), "{versions}");
+            },
+        );
+    }
+    fs::write(
+        dir.join("map"),
+        "V1 { global: f; missing; w*; local: gone; };\nV2 { also_missing; };\n",
+    )
+    .unwrap();
+    let args = ["-shared", "a.o", "--version-script=map", "-o", "out"];
+    qld_ok(&dir, &args);
+    let strict = [&args[..], &["--no-undefined-version"]].concat();
+    let check = |linker: &str, output: Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{linker}");
+        for (name, version) in [("missing", "V1"), ("also_missing", "V2")] {
+            let message = format!(" {name}: undefined version: {version}");
+            assert!(stderr.contains(&message), "{linker}: {stderr}");
+        }
+        assert_eq!(stderr.matches("undefined version").count(), 2, "{stderr}");
+    };
+    check("qld", qld(&dir, &strict));
+    if tool("ld.bfd").is_some() {
+        check("ld.bfd", run(&dir, "ld.bfd", &strict));
+    }
+}
+
+/// `--gc-keep-exported`, `-z start-stop-gc`, `--undefined-glob` and
+/// `--keep-unique` change what `--gc-sections` and `--icf` remove.
+#[test]
+fn options_that_choose_what_is_kept() {
+    require!("as", "ar", "readelf");
+    let dir = scratch("kept-sections");
+    assemble(&dir, "a", TWO_FUNCTIONS);
+    let has = |file: &str, name: &str| {
+        readelf(&dir, &["-s", file])
+            .lines()
+            .any(|line| line.split_whitespace().nth(7) == Some(name))
+    };
+    with_gnu_ld(&dir, &["a.o", "--gc-sections"], &|file| {
+        assert!(has(file, "f") && !has(file, "g"), "{file}");
+    });
+    with_gnu_ld(
+        &dir,
+        &["a.o", "--gc-sections", "--gc-keep-exported"],
+        &|file| assert!(has(file, "f") && has(file, "g"), "{file}"),
+    );
+
+    let bounds = "
+    .globl _start
+    .weak __start_set
+    .text
+_start:
+    lea __start_set(%rip), %rax
+    ret
+    .section set,\"aw\"
+in_set:
+    .quad 1
+";
+    assemble(&dir, "bounds", bounds);
+    with_gnu_ld(&dir, &["bounds.o", "--gc-sections"], &|file| {
+        assert!(has(file, "in_set"), "{file}");
+    });
+    with_gnu_ld(
+        &dir,
+        &["bounds.o", "--gc-sections", "-z", "start-stop-gc"],
+        &|file| assert!(!has(file, "in_set"), "{file}"),
+    );
+
+    // lld only.
+    assemble(&dir, "start", "    .globl _start\n_start:\n    ret\n");
+    assemble(&dir, "plugin", "    .globl hook_one\nhook_one:\n    ret\n");
+    assemble(&dir, "other", "    .globl other\nother:\n    ret\n");
+    run_ok(&dir, "ar", &["rcs", "lib.a", "plugin.o", "other.o"]);
+    let glob = [
+        "start.o",
+        "lib.a",
+        "--gc-sections",
+        "--undefined-glob=hook_*",
+    ];
+    qld_ok(&dir, &[&glob[..], &["-o", "out"]].concat());
+    assert!(has("out", "hook_one") && !has("out", "other"));
+
+    let folded = |extra: &[&str]| {
+        let args = [&["a.o", "--icf=all", "-o", "out"], extra].concat();
+        qld_ok(&dir, &args);
+        symbol(&dir, "out", "f")[1] == symbol(&dir, "out", "g")[1]
+    };
+    assert!(folded(&[]));
+    assert!(!folded(&["--keep-unique=g"]));
+}
+
+/// `-z memory-seal` and `-z cet-report=` against GNU ld's property note
+/// and messages.
+#[test]
+fn property_options() {
+    require!("as", "readelf");
+    let dir = scratch("property-options");
+    assemble(&dir, "a", TWO_FUNCTIONS);
+    let sealed = ["-shared", "a.o", "-z", "memory-seal", "-o", "out"];
+    qld_ok(&dir, &sealed);
+    // The bytes: an older readelf does not know the property.
+    let note = readelf(&dir, &["-x", ".note.gnu.property", "out"]);
+    assert!(
+        note.contains("474e5500") && note.contains("03000000 00000000"),
+        "{note}"
+    );
+    for (level, option, missing) in [
+        ("warning", None, "IBT and SHSTK properties"),
+        ("warning", Some("shstk"), "IBT property"),
+        ("error", Some("ibt"), "SHSTK property"),
+    ] {
+        let report = format!("cet-report={level}");
+        let mut args = vec!["-shared", "a.o", "-o", "out", "-z", &report];
+        if let Some(option) = option {
+            args.extend_from_slice(&["-z", option]);
+        }
+        let check = |linker: &str, output: Output| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                level == "warning",
+                "{linker}: {stderr}"
+            );
+            assert!(
+                stderr.contains("a.o: ") && stderr.contains(&format!("missing {missing}")),
+                "{linker}: {stderr}"
+            );
+        };
+        check("qld", qld(&dir, &args));
+        if tool("ld.bfd").is_some() {
+            check("ld.bfd", run(&dir, "ld.bfd", &args));
+        }
+    }
+}
+
+/// Output sections whose addresses overlap are errors, in GNU ld's words,
+/// unless `--no-check-sections` allows them or they are overlays.
+#[test]
+fn overlapping_sections_are_errors() {
+    require!("as");
+    let dir = scratch("overlapping-sections");
+    assemble(
+        &dir,
+        "a",
+        "    .globl _start
+_start:
+    nop
+    .data
+    .quad 1
+    .bss
+    .zero 8
+    .section .tbss,\"awT\",@nobits
+    .zero 64
+",
+    );
+    let cases: [(&str, Option<&str>); 6] = [
+        // Load and run-time addresses.
+        (
+            ".text 0x1000 : { *(.text) } .data 0x1000 : { *(.data) }",
+            Some(
+                "section .data LMA [0000000000001000,0000000000001007] overlaps section .text LMA",
+            ),
+        ),
+        (
+            ".data 0x1000 : { *(.data) } .text 0x1004 : { *(.text) }",
+            Some(
+                "section .text LMA [0000000000001004,0000000000001004] overlaps section .data LMA",
+            ),
+        ),
+        // Run-time addresses alone, `.bss` having no load address.
+        (
+            ".data 0x1000 : { *(.data) } .bss 0x1004 : { *(.bss) } .text 0x3000 : { *(.text) }",
+            Some("section .bss VMA [0000000000001004,000000000000100b] overlaps section .data VMA"),
+        ),
+        // Load addresses alone.
+        (
+            ".data 0x1000 : { *(.data) } .text 0x3000 : AT(0x1002) { *(.text) }",
+            Some(
+                "section .text LMA [0000000000001002,0000000000001002] overlaps section .data LMA",
+            ),
+        ),
+        // The template's `.tbss` takes no room.
+        (
+            ".tbss 0x1000 : { *(.tbss) } .data 0x1008 : { *(.data) } .text : { *(.text) }",
+            None,
+        ),
+        (
+            "OVERLAY 0x1000 : AT(0x4000) { .text { *(.text) } .data { *(.data) } }",
+            None,
+        ),
+    ];
+    for (statements, message) in cases {
+        let script = format!("SECTIONS {{ {statements} /DISCARD/ : {{ *(.note*) }} }}");
+        fs::write(dir.join("t.ld"), script).unwrap();
+        let args = ["-T", "t.ld", "a.o", "-o", "out"];
+        let check = |linker: &str, output: Output| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                message.is_none(),
+                "{linker} {statements}: {stderr}"
+            );
+            match message {
+                Some(message) => assert!(stderr.contains(message), "{linker}: {stderr}"),
+                None => assert!(!stderr.contains("overlaps"), "{linker}: {stderr}"),
+            }
+        };
+        check("qld", qld(&dir, &args));
+        if tool("ld.bfd").is_some() {
+            check("ld.bfd", run(&dir, "ld.bfd", &args));
+        }
+        qld_ok(&dir, &[&args[..], &["--no-check-sections"]].concat());
+    }
+    // Without a script.
+    let same = ["a.o", "-Ttext=0x10000", "-Tdata=0x10000", "-o", "out"];
+    let check = |linker: &str, output: Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{linker}: {stderr}");
+        assert!(
+            stderr.contains("overlaps section .text LMA"),
+            "{linker}: {stderr}"
+        );
+    };
+    check("qld", qld(&dir, &same));
+    if tool("ld.bfd").is_some() {
+        check("ld.bfd", run(&dir, "ld.bfd", &same));
+    }
+}
+
+/// `--print-memory-usage`, byte for byte as GNU ld prints it, and
+/// `--discard-sframe`.
+#[test]
+fn memory_usage_and_sframe() {
+    require!("as", "readelf");
+    let dir = scratch("memory-usage");
+    let source = format!(
+        "{TWO_FUNCTIONS}
+    .data
+    .zero 2048
+    .section .sframe,\"a\"
+    .zero 32
+"
+    );
+    assemble(&dir, "a", &source);
+    fs::write(
+        dir.join("m.ld"),
+        "MEMORY {
+           rom (rx) : ORIGIN = 0x1000, LENGTH = 1M
+           ram (rw) : ORIGIN = 0x20000000, LENGTH = 96K
+           odd : ORIGIN = 0x40000000, LENGTH = 1000
+           none : ORIGIN = 0x50000000, LENGTH = 0
+         }
+         SECTIONS {
+           .text : { *(.text*) } > rom
+           .data : { *(.data) } > ram
+           /DISCARD/ : { *(.note*) *(.sframe) }
+         }",
+    )
+    .unwrap();
+    let args = ["-T", "m.ld", "a.o", "--print-memory-usage", "-o", "out"];
+    let output = qld(&dir, &args);
+    assert!(output.status.success(), "{output:?}");
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        table.contains("             ram:          2 KB        96 KB      2.08%\n"),
+        "{table}"
+    );
+    if tool("ld.bfd").is_some() {
+        assert_eq!(table, run_ok(&dir, "ld.bfd", &args));
+    }
+
+    for (option, kept) in [(&[][..], true), (&["--discard-sframe"], false)] {
+        qld_ok(&dir, &[&["a.o", "-o", "out"], option].concat());
+        assert_eq!(readelf(&dir, &["-S", "out"]).contains(".sframe"), kept);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PE
 // ---------------------------------------------------------------------------
 

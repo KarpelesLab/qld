@@ -179,6 +179,99 @@ pub fn convert<F: ElfFormat>(name: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The name of the object [`package_note`] makes.
+pub const PACKAGE_NOTE: &str = "<package metadata>";
+/// The type of a package metadata note.
+const FDO_PACKAGING_METADATA: u32 = 0xcafe_1a7e;
+
+/// `text` with `%XX` turned into the byte it stands for. Compiler drivers
+/// split option values at commas, so packagers write JSON this way.
+fn percent_decoded(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0usize;
+    while let Some(&byte) = bytes.get(at) {
+        let escape = (byte == b'%')
+            .then(|| text.get(at.saturating_add(1)..at.saturating_add(3)))
+            .flatten()
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        out.push(escape.unwrap_or(byte));
+        at = at.saturating_add(if escape.is_some() { 3 } else { 1 });
+    }
+    out
+}
+
+/// The object behind `--package-metadata=JSON`: a `.note.package` section
+/// with the FDO packaging metadata note, in the link's class and byte order
+/// and for no machine in particular, as [`convert`]'s objects are.
+///
+/// # Errors
+///
+/// [`Error::Limit`] when the text does not fit the format.
+pub fn package_note<F: ElfFormat>(json: &str) -> Result<Vec<u8>> {
+    use crate::elf::read::Endian;
+    use crate::elf::read::consts::SHT_NOTE;
+
+    let mut text = percent_decoded(json);
+    text.push(0);
+    pad_to(&mut text, 4);
+    let descsz = u32::try_from(text.len()).map_err(|_| too_large())?;
+    let mut note = Vec::with_capacity(text.len().saturating_add(16));
+    note.extend_from_slice(&<F::Endian as Endian>::put_u32(4));
+    note.extend_from_slice(&<F::Endian as Endian>::put_u32(descsz));
+    note.extend_from_slice(&<F::Endian as Endian>::put_u32(FDO_PACKAGING_METADATA));
+    note.extend_from_slice(b"FDO\0");
+    note.extend_from_slice(&text);
+
+    let shstrtab = b"\0.note.package\0.shstrtab\0";
+    let ehdr_size = <F::Ehdr as RawRecord>::SIZE;
+    let mut out = vec![0u8; ehdr_size];
+    let note_offset = out.len();
+    out.extend_from_slice(&note);
+    let names_offset = out.len();
+    out.extend_from_slice(shstrtab);
+    pad_to(&mut out, F::WORD_SIZE);
+    let shoff = out.len();
+    let headers = [
+        SectionHeader::default(),
+        SectionHeader {
+            sh_name: 1,
+            sh_type: SHT_NOTE,
+            sh_flags: SHF_ALLOC,
+            sh_offset: u64_of(note_offset)?,
+            sh_size: u64_of(note.len())?,
+            sh_addralign: 4,
+            ..SectionHeader::default()
+        },
+        SectionHeader {
+            sh_name: 15,
+            sh_type: SHT_STRTAB,
+            sh_offset: u64_of(names_offset)?,
+            sh_size: u64_of(shstrtab.len())?,
+            sh_addralign: 1,
+            ..SectionHeader::default()
+        },
+    ];
+    for header in &headers {
+        out.extend_from_slice(F::encode_shdr(header).as_bytes());
+    }
+    let encoded = F::encode_ehdr(&FileHeader {
+        ident_version: 1, // EV_CURRENT
+        e_type: 1,        // ET_REL
+        e_machine: EM_NONE,
+        e_version: 1,
+        e_shoff: u64_of(shoff)?,
+        e_shnum: 3,
+        e_shstrndx: 2,
+        ..FileHeader::default()
+    });
+    out.get_mut(..ehdr_size)
+        .ok_or_else(too_large)?
+        .copy_from_slice(encoded.as_bytes());
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +285,18 @@ mod tests {
             b"_binary_dir_a_b_bin_start"
         );
         assert_eq!(mangle(b"x", "size"), b"_binary_x_size");
+    }
+
+    #[test]
+    fn percent_escapes_are_decoded() {
+        assert_eq!(
+            percent_decoded("%7b%22a%22:%221%25%22%7D"),
+            b"{\"a\":\"1%\"}"
+        );
+        // Anything else stays as it is.
+        assert_eq!(percent_decoded("100%"), b"100%");
+        assert_eq!(percent_decoded("%4"), b"%4");
+        assert_eq!(percent_decoded("%+1%zz%\u{e9}"), "%+1%zz%\u{e9}".as_bytes());
     }
 
     #[test]

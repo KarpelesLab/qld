@@ -54,6 +54,9 @@ pub struct Prepared {
     ordering: Option<Script>,
     /// Problems to report once there is somewhere to.
     pub warnings: Vec<String>,
+    /// The files read here: scripts with what they `INCLUDE`, binary inputs
+    /// and the `--section-ordering-file` (for `--dependency-file`).
+    pub files: Vec<PathBuf>,
 }
 
 impl Prepared {
@@ -306,6 +309,8 @@ struct Loader<'o> {
     entry: Option<Vec<u8>>,
     output_format: Option<crate::args::OutputFormat>,
     startup: Vec<PathBuf>,
+    /// The `-b binary` files read.
+    binaries: Vec<PathBuf>,
 }
 
 impl Loader<'_> {
@@ -446,6 +451,7 @@ pub(crate) fn prepare_with(
         entry: None,
         output_format: None,
         startup: Vec::new(),
+        binaries: Vec::new(),
     };
     loader.out.inputs.clear();
     // Script lookup sees the input provider's files too.
@@ -494,6 +500,7 @@ pub(crate) fn prepare_with(
             }
             InputKind::File(path) if spec.attrs.format == InputFormat::Binary => {
                 let data = read_file(&provider, path)?;
+                loader.binaries.push(path.clone());
                 loader
                     .out
                     .inputs
@@ -575,6 +582,8 @@ pub(crate) fn prepare_with(
             }
         }
     }
+    let mut files = std::mem::take(&mut loader.binaries);
+    files.extend(loader.scripts.iter().flat_map(|(s, _)| s.files.clone()));
     let mut warnings = Vec::new();
     let ordering = match options.section_ordering_files.last() {
         Some(path) => {
@@ -586,6 +595,7 @@ pub(crate) fn prepare_with(
         }
         None => None,
     };
+    files.extend(ordering.iter().flat_map(|s| s.files.clone()));
     for (offset, path) in loader.startup.iter().enumerate() {
         loader.out.inputs.insert(
             offset,
@@ -708,6 +718,7 @@ pub(crate) fn prepare_with(
         relocatable_builtin,
         ordering,
         warnings,
+        files,
     })
 }
 

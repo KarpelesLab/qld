@@ -44,6 +44,7 @@
 //! | [`separate_debug`] | `--separate-debug-file`: the stripped output, the debug file, `.gnu_debuglink` |
 //! | [`write`](mod@write) | 11: parallel chunked writing, relocation in place, `.rela.dyn`, `.eh_frame_hdr` |
 //! | [`emit`] | `--emit-relocs`: input relocations rewritten into `.rela` trailers |
+//! | [`depfile`] | `--dependency-file` and `--trace` |
 //! | [`map`] | `-Map` and `-M`, and where the `--cref` table goes |
 //! | [`rawout`] | `--oformat binary`, `ihex` and `srec` images |
 //! | [`relocatable`] | 10–11 for `-r`: combined sections, groups, symbol table and rewritten relocations |
@@ -74,6 +75,7 @@ pub mod binary_input;
 pub mod common;
 pub mod default_script;
 pub mod defined;
+pub mod depfile;
 pub mod dso;
 pub mod dynsym;
 pub mod ehframe;

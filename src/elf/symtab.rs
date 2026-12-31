@@ -17,6 +17,8 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::collections::HashSet;
+
 use rayon::prelude::*;
 
 use crate::args::{DiscardMode, LinkOptions, StripMode};
@@ -201,15 +203,18 @@ fn live_import(flags: SymbolFlags) -> bool {
 /// Plans the symbol table. Returns an empty plan for `-s`.
 ///
 /// `versions` names the version definitions of the output
-/// (`.gnu.version_d`, without the base one).
+/// (`.gnu.version_d`, without the base one). `retain` lists the only names
+/// to keep (`--retain-symbols-file`).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn plan<F: crate::elf::read::ElfFormat>(
     refs: &Refs<'_, '_, F>,
     linker: &LinkerSymbols,
     options: &LinkOptions,
     mode: Mode,
     kind: ElfKind,
-    versions: Vec<Vec<u8>>,
+    mut versions: Vec<Vec<u8>>,
+    retain: Option<&HashSet<Vec<u8>>>,
 ) -> SymtabPlan {
     if options.strip == StripMode::All {
         return SymtabPlan {
@@ -218,6 +223,10 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
         };
     }
     let discard = options.discard;
+    // `--retain-symbols-file`: nothing but the names listed. Relocations
+    // kept with `--emit-relocs` need their symbols whatever the list says.
+    let retain = if options.emit_relocs { None } else { retain };
+    let retained = |name: &[u8]| retain.is_none_or(|names| names.contains(name));
     let shared = options.kind == crate::args::OutputKind::Shared;
     // PowerPC64 ELFv1: the symbol of a function that is not in the output
     // is in `.opd`, which is, but goes with the function and its descriptor,
@@ -265,7 +274,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                     || (referenced.get(index).copied().unwrap_or(false)
                         && raw.kind() != STT_SECTION
                         && !name.is_empty());
-                if !wanted {
+                if !wanted || !retained(name) {
                     continue;
                 }
                 let live = match symbols.section(index, &raw) {
@@ -290,7 +299,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                 kept.push(u32::try_from(index).unwrap_or(u32::MAX));
                 names = names.saturating_add(name.len()).saturating_add(1);
             }
-            let file_name = (!kept.is_empty() && !has_file_symbol(object))
+            let file_name = (!kept.is_empty() && (retain.is_some() || !has_file_symbol(object)))
                 .then(|| file_symbol_name(file))
                 .flatten();
             if let Some(name) = &file_name {
@@ -339,7 +348,10 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                     wanted && (!options.gc_sections || live_import(flags))
                 }
             };
-            if !emit || descriptors && super::dynsym::is_import_code(symbols, id) {
+            if !emit
+                || descriptors && super::dynsym::is_import_code(symbols, id)
+                || !retained(symbols.name(id).bytes())
+            {
                 return None;
             }
             let visibility = global_visibility(refs, linker, options, id);
@@ -406,6 +418,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     }
     plan.version_base = index;
     plan.version_names = offset;
+    versions.retain(|name| retained(name));
     for name in &versions {
         index = index.saturating_add(1);
         offset = offset.saturating_add(name.len()).saturating_add(1);

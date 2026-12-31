@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use hashbrown::HashMap;
 use rayon::prelude::*;
 
+use crate::args::LinkOptions;
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::elf::read::Relocations;
 use crate::elf::read::consts::{
@@ -35,6 +36,7 @@ use crate::elf::read::consts::{
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
 use crate::passes::{Csr, IcfInput, IcfMode, IcfReloc, IcfSection, IcfTarget, fold_identical};
+use crate::symbols::SymbolName;
 
 use super::merge::Merged;
 use super::object::SectionKind;
@@ -119,16 +121,29 @@ pub fn fold<F: crate::elf::read::ElfFormat>(
     merged: &Merged<'_, '_>,
     mode: IcfMode,
     arch: crate::elf::arch::Arch,
-    print: bool,
+    options: &LinkOptions,
     diagnostics: &dyn DiagnosticSink,
 ) -> Result<Vec<u32>> {
     let total = refs.sections.len();
 
     // Keys, interned in section order.
-    let raw_keys: Vec<Option<Key>> = (0..total)
+    let mut raw_keys: Vec<Option<Key>> = (0..total)
         .into_par_iter()
         .map(|index| foldable_section(refs, placement, SectionId::new(index)))
         .collect();
+    // `--keep-unique`: nothing folds with the symbol's section.
+    for name in &options.keep_unique {
+        let section = refs
+            .symbols
+            .lookup(&SymbolName::new(name.as_bytes()))
+            .and_then(|id| refs.target_section(&refs.global_target(id, false)));
+        match section.and_then(|id| raw_keys.get_mut(id.index())) {
+            Some(key) => *key = None,
+            None => diagnostics.emit(Diagnostic::warning(format!(
+                "could not find symbol {name} to keep unique"
+            ))),
+        }
+    }
     let mut interned: HashMap<Key, u64, foldhash::fast::FixedState> =
         HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x0069_6366));
     let keys: Vec<Option<u64>> = raw_keys
@@ -292,7 +307,7 @@ pub fn fold<F: crate::elf::read::ElfFormat>(
         IcfInput::new(sections, relocs).map_err(|e| Error::Internal(format!("ICF input: {e}")))?;
     let result = fold_identical(&input, mode);
 
-    if print {
+    if options.print_icf_sections {
         for group in result.report().groups() {
             let mut diagnostic = Diagnostic::new(
                 Severity::Note,

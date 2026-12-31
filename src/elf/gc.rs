@@ -25,16 +25,21 @@
 
 use rayon::prelude::*;
 
+use crate::args::LinkOptions;
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::elf::read::Relocations;
-use crate::elf::read::consts::{SHF_ALLOC, SHF_LINK_ORDER, SHT_GROUP, SHT_NOTE};
+use crate::elf::read::consts::{
+    SHF_ALLOC, SHF_LINK_ORDER, SHT_GROUP, SHT_NOTE, STV_DEFAULT, STV_PROTECTED,
+};
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
 use crate::passes::{SectionGraph, collect_garbage, mark_reachable};
+use crate::script::Pattern;
 use crate::symbols::SymbolName;
 
 use super::defined::LinkerSymbols;
 use super::ehframe::EhFrames;
+use super::export::merged_visibility;
 use super::inputs::InternalNames;
 use super::object::SectionKind;
 use super::place::Placement;
@@ -58,8 +63,9 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
     eh_frames: &EhFrames<'_, F>,
     linker: &LinkerSymbols,
     internal: &InternalNames,
-    want_graph: bool,
+    options: &LinkOptions,
 ) -> Result<(Vec<SectionId>, Option<SectionGraph>)> {
+    let want_graph = !options.why_live.is_empty();
     let total = refs.sections.len();
     // PowerPC64 ELFv1: a function is kept by the references to its
     // descriptor, not by the `.opd` section the descriptor is in.
@@ -169,8 +175,18 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
         .map(SectionId::new)
         .collect();
     // Symbols the dynamic symbol table exports, and those shared libraries
-    // refer to.
+    // refer to; with `--gc-keep-exported` also those an executable would
+    // export with `--export-dynamic`; and the matches of
+    // `--undefined-glob`.
     let exported = crate::symbols::SymbolFlags::EXPORTED;
+    let keep_visible = |flags: crate::symbols::SymbolFlags| {
+        options.gc_keep_exported && matches!(merged_visibility(flags), STV_DEFAULT | STV_PROTECTED)
+    };
+    let globs: Vec<Pattern> = options
+        .undefined_glob
+        .iter()
+        .map(|glob| Pattern::file(glob.as_bytes()))
+        .collect();
     roots.par_extend(
         refs.symbols
             .ids()
@@ -178,7 +194,12 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
             .into_par_iter()
             .filter(|&id| {
                 let flags = refs.symbols.flags(id);
-                flags.contains(exported) || flags.contains(super::dso::REF_DYNAMIC)
+                flags.contains(exported)
+                    || flags.contains(super::dso::REF_DYNAMIC)
+                    || keep_visible(flags)
+                    || globs
+                        .iter()
+                        .any(|glob| glob.matches(refs.symbols.name(id).bytes()))
             })
             .filter_map(|id| refs.target_section(&refs.global_target(id, true))),
     );
@@ -210,7 +231,7 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
         }
         roots.extend(code);
     }
-    if !linker.start_stop_outputs.is_empty() {
+    if !linker.start_stop_outputs.is_empty() && options.start_stop_gc != Some(true) {
         roots.par_extend((0..total).into_par_iter().filter_map(|index| {
             let output = placement.out.get(index)?;
             linker

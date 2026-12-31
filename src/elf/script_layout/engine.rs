@@ -3073,6 +3073,8 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         reserve_mapping_symbols(&mut out_sections, input.kind(), mapping_count, names);
     }
 
+    let overlaps = crate::elf::layout::overlaps(&out_sections);
+
     // Program headers.
     let phdr_specs: Option<Vec<super::segments::PhdrSpec>> = script.phdrs.as_ref().map(|list| {
         list.iter()
@@ -3303,7 +3305,18 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         .map(|w| Diagnostic::warning(w.clone()))
         .collect();
     let got_place = crate::elf::layout::got_place(input.placement, &output_places, &out_sections);
+    let memory_usage = script
+        .regions
+        .iter()
+        .zip(&engine.regions)
+        .map(|(region, state)| {
+            let used = state.current.wrapping_sub(state.origin);
+            (region.name.clone(), used, state.length)
+        })
+        .collect();
     Ok(Layout {
+        memory_usage,
+        overlaps,
         kind: input.kind(),
         got_place,
         sections: out_sections,
