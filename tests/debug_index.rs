@@ -584,8 +584,8 @@ fn read_debug_names(path: &Path) -> Option<NameIndex> {
         let rest = &strings[offset..];
         String::from_utf8_lossy(&rest[..rest.iter().position(|&b| b == 0).unwrap()]).into_owned()
     };
-    // Entry offset (in the pool) -> name, for parents.
-    let mut owner: BTreeMap<usize, String> = BTreeMap::new();
+    // Entry offset (in the pool) -> its values, for parents.
+    let mut owner: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
     type RawEntries = Vec<(u64, Vec<(u64, u64)>)>;
     let mut raw: Vec<(String, RawEntries)> = Vec::new();
     for i in 0..names {
@@ -598,7 +598,6 @@ fn read_debug_names(path: &Path) -> Option<NameIndex> {
             if code == 0 {
                 break;
             }
-            owner.insert(start, name.clone());
             let (tag, attrs) = &abbrevs[&code];
             let mut values = Vec::new();
             for &(idx, form) in attrs {
@@ -619,9 +618,28 @@ fn read_debug_names(path: &Path) -> Option<NameIndex> {
                 };
                 values.push((idx, value));
             }
+            owner.insert(start, values.clone());
             entries.push((*tag, values));
         }
         raw.push((name, entries));
+    }
+    // A parent with two entries, by name and by linkage name, may be given
+    // by either: show the first name of its DIE.
+    let die = |values: &[(u64, u64)]| -> Vec<(u64, u64)> {
+        let mut key: Vec<_> = values.iter().copied().filter(|v| v.0 != 4).collect();
+        key.sort_unstable();
+        key
+    };
+    let mut first_name: BTreeMap<Vec<(u64, u64)>, String> = BTreeMap::new();
+    for (name, entries) in &raw {
+        for (_, values) in entries {
+            let first = first_name
+                .entry(die(values))
+                .or_insert_with(|| name.clone());
+            if name < first {
+                first.clone_from(name);
+            }
+        }
     }
     let mut index = NameIndex {
         units,
@@ -637,7 +655,8 @@ fn read_debug_names(path: &Path) -> Option<NameIndex> {
                     .into_iter()
                     .map(|(idx, value)| {
                         let shown = if idx == 4 && value != 1 {
-                            owner.get(&(value as usize)).cloned().unwrap_or_default()
+                            let parent = owner.get(&(value as usize)).map(|v| die(v));
+                            parent.map_or_else(String::new, |p| first_name[&p].clone())
                         } else {
                             value.to_string()
                         };
@@ -956,6 +975,623 @@ fn debug_names_are_compressed_with_debug_sections() {
 }
 
 // ---------------------------------------------------------------------------
+// `.debug_names` built from DIEs
+// ---------------------------------------------------------------------------
+
+/// C++ that has every kind of entry: scopes, templates, static members,
+/// function statics, a thread-local, a label, inlined calls, aliases,
+/// constants, and names short enough for GCC to write into the DIE.
+const NAMES_CXX: &str = r#"
+struct Shared { int a; enum Kind { K1, K2 } k; static int st; int method(int x) const; };
+int Shared::method(int x) const { return a + x; }
+int Shared::st = 4;
+inline int inl(int v) { static int counter; counter += v; return counter; }
+static inline __attribute__((always_inline)) int always(int v) { int two = v * 2; return two + 1; }
+template <class T> __attribute__((noinline)) T tw(T a) { return a + a; }
+thread_local int tls = 3;
+namespace ns {
+  namespace { int hid; struct H { int z; }; H hh; }
+  inline namespace v1 { int f(int i) { hh.z += i; return i * ++hid + hh.z; } }
+  enum class M { On, Off };
+  M m;
+}
+namespace alias = ns;
+struct S {
+  static int s;
+  struct In { int q; } in;
+  int me() { static int fs; return ++fs; }
+  struct Fwd;
+};
+int S::s;
+struct S::Fwd { int t; };
+S::Fwd fw;
+static const int cst = 77;
+int arr[3];
+int g;
+extern "C" int c_function(int);
+extern "C" void _start() {
+  typedef int loc_t;
+  enum L { AA, BB };
+  S x;
+  Shared sh;
+  sh.a = g;
+  sh.k = Shared::K1;
+  loc_t q = alias::f(3);
+again:
+  volatile int sink = tw(2) + (int)tw(1.5) + tls + x.me() + S::s + AA + q + cst + (int)ns::m
+    + sh.method(3) + inl(4) + always(g) + arr[1] + c_function(2) + fw.t;
+  if (sink) goto again;
+}
+"#;
+
+const NAMES_C: &str = r"
+struct shr { int i; };
+struct shr gs;
+static int sx;
+union u { int a; } uu;
+static inline __attribute__((always_inline)) int helper(int q) { static int cc; cc += q; return cc; }
+int c_function(int a) {
+  int j = a;
+  if (a > 3) goto out;
+  j += helper(a) + gs.i + sx + uu.a;
+out:
+  return j;
+}
+";
+
+/// Compiles the two sources with `flags` into `PREFIX.1.o` (C++) and
+/// `PREFIX.2.o` (C), and returns those names.
+fn compile_names(
+    dir: &Path,
+    (cc, cxx): &(PathBuf, PathBuf),
+    prefix: &str,
+    flags: &[&str],
+) -> [String; 2] {
+    fs::write(dir.join("names.cc"), NAMES_CXX).unwrap();
+    fs::write(dir.join("names.c"), NAMES_C).unwrap();
+    let objects = [format!("{prefix}.1.o"), format!("{prefix}.2.o")];
+    let common = ["-ffreestanding", "-fno-stack-protector", "-fno-pic"];
+    for (compiler, source, object, extra) in [
+        (
+            cxx,
+            "names.cc",
+            &objects[0],
+            &[
+                "-std=c++17",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-fno-threadsafe-statics",
+                "-fno-asynchronous-unwind-tables",
+            ][..],
+        ),
+        (cc, "names.c", &objects[1], &[]),
+    ] {
+        let mut args = vec!["-c", source, "-o", object];
+        args.extend(common);
+        args.extend_from_slice(extra);
+        args.extend_from_slice(flags);
+        run_ok(dir, compiler, &args);
+    }
+    objects
+}
+
+/// Links `objects` with `--debug-names` and `extra`; returns the index and
+/// what qld wrote to standard error.
+fn link_names(dir: &Path, objects: &[&str], extra: &[&str], out: &str) -> (NameIndex, String) {
+    let mut args = objects.to_vec();
+    args.extend(["-e", "_start", "--debug-names", "-o", out]);
+    args.extend_from_slice(extra);
+    let output = qld(dir, &args);
+    let index = read_debug_names(&dir.join(out)).expect("no .debug_names");
+    (index, String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// `llvm-dwarfdump --verify` finds no error in `file`, if it is installed.
+fn verify_names(dir: &Path, file: &str) {
+    if let Some(dwarfdump) = find_program("llvm-dwarfdump") {
+        let output = run(dir, &dwarfdump, &["--verify", "--debug-names", file]);
+        assert!(
+            output.status.success(),
+            "{file}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// [`verify_names`] for optimized DWARF 4, where compilers describe calls
+/// with `DW_TAG_GNU_call_site`. The verifier wants an entry for each, also
+/// in Clang's own indexes; the standard asks for none (nor does the
+/// verifier for DWARF 5's `DW_TAG_call_site`). Every other complaint about
+/// the index counts.
+fn verify_names_but_call_sites(dir: &Path, file: &str) {
+    if let Some(dwarfdump) = find_program("llvm-dwarfdump") {
+        let output = run(dir, &dwarfdump, &["--verify", "--debug-names", file]);
+        let text = [output.stdout, output.stderr].concat();
+        let text = String::from_utf8_lossy(&text);
+        let errors: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("Name Index @") && l.contains("error"))
+            .filter(|l| !l.contains("(DW_TAG_GNU_call_site)"))
+            .collect();
+        assert!(errors.is_empty(), "{file}: {errors:#?}");
+        assert!(text.contains("Verifying .debug_names"), "{file}: {text}");
+    }
+}
+
+const DW_TAG_ENUMERATOR: u64 = 0x28;
+
+/// Whether `clang` indexes type units correctly: Clang 18 lists the
+/// declarations that stand for them in the compilation unit as well.
+fn indexes_type_units(clang: &Path) -> bool {
+    let output = run_ok(Path::new("."), clang, &["--version"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    let major = text
+        .split_once("clang version ")
+        .and_then(|(_, rest)| rest.split('.').next()?.parse::<u32>().ok());
+    major.is_some_and(|major| major >= 19)
+}
+
+/// `index` without its enumerators, which Clang does not index.
+fn without_enumerators(mut index: NameIndex) -> NameIndex {
+    for entries in index.names.values_mut() {
+        entries.retain(|(tag, _)| *tag != DW_TAG_ENUMERATOR);
+    }
+    index.names.retain(|_, entries| !entries.is_empty());
+    index
+}
+
+fn assert_same_names(ours: &NameIndex, theirs: &NameIndex, what: &str) {
+    for (name, entries) in &theirs.names {
+        assert_eq!(ours.names.get(name), Some(entries), "{what}: {name}");
+    }
+    for name in ours.names.keys() {
+        assert!(theirs.names.contains_key(name), "{what}: extra {name}");
+    }
+    assert_eq!(ours, theirs, "{what}");
+}
+
+/// The entries built from DIEs are those Clang writes for the same source
+/// with `-gpubnames`, with the same DIEs, units and parents.
+#[test]
+fn debug_names_from_dies_match_clang() {
+    let Some(compilers) = clang() else { return };
+    let dir = scratch("debug-names-dies-clang");
+    for (level, types) in [
+        ("-O0", None),
+        ("-O2", None),
+        ("-O1", Some("-fdebug-types-section")),
+    ] {
+        if types.is_some() && !indexes_type_units(&compilers.0) {
+            skip("Clang before 19 does not index type units correctly");
+            continue;
+        }
+        let what = format!("clang{level}{}", types.unwrap_or_default());
+        let mut flags = vec!["-g", "-gdwarf-5", level];
+        flags.extend(types);
+        let plain = compile_names(&dir, &compilers, &format!("{what}-plain"), &flags);
+        assert!(!has_section(&dir.join(&plain[0]), b".debug_names"));
+        flags.push("-gpubnames");
+        let indexed = compile_names(&dir, &compilers, &format!("{what}-indexed"), &flags);
+        assert!(has_section(&dir.join(&indexed[0]), b".debug_names"));
+
+        let link = |objects: [&str; 2], out: &str| {
+            let out = format!("{what}-{out}.out");
+            let (index, stderr) = link_names(&dir, &objects, &[], &out);
+            assert_eq!(stderr, "", "{out}");
+            verify_names(&dir, &out);
+            index
+        };
+        let theirs = link([&indexed[0], &indexed[1]], "indexed");
+        let built = link([&plain[0], &plain[1]], "built");
+        assert!(built.names["AA"].iter().all(|e| e.0 == DW_TAG_ENUMERATOR));
+        assert!(!theirs.names.contains_key("AA"));
+        assert_same_names(&without_enumerators(built), &theirs, &what);
+        // One object with an index and one without: one table for both.
+        let first = link([&indexed[0], &plain[1]], "first");
+        assert_same_names(&without_enumerators(first), &theirs, &what);
+        let second = link([&plain[0], &indexed[1]], "second");
+        assert_same_names(&without_enumerators(second), &theirs, &what);
+        // One object with an index for half of its units.
+        let half = format!("{what}-half.o");
+        qld(&dir, &["-r", &indexed[0], &plain[1], "-o", &half]);
+        let (half, stderr) = link_names(&dir, &[&half], &[], "half.out");
+        assert_eq!(stderr, "");
+        verify_names(&dir, "half.out");
+        assert_same_names(&without_enumerators(half), &theirs, &what);
+    }
+}
+
+/// The host compiler's objects (GCC writes no index): what must be in the
+/// table, in DWARF 4 and 5, with and without optimization.
+#[test]
+fn debug_names_index_the_host_compilers_objects() {
+    let Some(compilers) = compilers() else { return };
+    let dir = scratch("debug-names-dies-host");
+    for flags in [
+        ["-gdwarf-4", "-O0"],
+        ["-gdwarf-4", "-O2"],
+        ["-gdwarf-5", "-O0"],
+        ["-gdwarf-5", "-O2"],
+    ] {
+        let prefix = format!("host{}", flags.concat());
+        let objects = compile_names(&dir, &compilers, &prefix, &["-g", flags[0], flags[1]]);
+        let out = format!("{prefix}.out");
+        let (index, stderr) = link_names(&dir, &[&objects[0], &objects[1]], &[], &out);
+        assert_eq!(stderr, "", "{prefix}");
+        assert_eq!((index.units, index.local_types), (2, 0));
+        if flags == ["-gdwarf-4", "-O2"] {
+            verify_names_but_call_sites(&dir, &out);
+        } else {
+            verify_names(&dir, &out);
+        }
+        let tags = |name: &str| -> Vec<u64> {
+            index
+                .names
+                .get(name)
+                .unwrap_or_else(|| panic!("{prefix}: no {name}: {:?}", index.names.keys()))
+                .iter()
+                .map(|e| e.0)
+                .collect()
+        };
+        // Subprograms by name and linkage name, one of them a member
+        // whose name is on its declaration.
+        for name in [
+            "_start",
+            "c_function",
+            "f",
+            "_ZN2ns2v11fEi",
+            "method",
+            "_ZNK6Shared6methodEi",
+        ] {
+            assert!(tags(name).contains(&0x2e), "{prefix}: {name}");
+        }
+        // Variables: globals, a static member, function statics, TLS.
+        for name in ["g", "arr", "hid", "hh", "st", "s", "fs", "cc", "tls", "gs"] {
+            assert!(tags(name).contains(&0x34), "{prefix}: {name}");
+        }
+        for (name, tag) in [
+            ("int", 0x24),
+            ("S", 0x13),
+            ("In", 0x13),
+            ("Fwd", 0x13),
+            ("Kind", 0x04),
+            ("loc_t", 0x16),
+            ("u", 0x17),
+            ("ns", 0x39),
+            ("v1", 0x39),
+            ("(anonymous namespace)", 0x39),
+            ("K2", DW_TAG_ENUMERATOR),
+            ("BB", DW_TAG_ENUMERATOR),
+            ("again", 0x0a),
+            ("helper", 0x1d),
+        ] {
+            assert!(
+                tags(name).contains(&tag),
+                "{prefix}: {name}: {:?}",
+                tags(name)
+            );
+        }
+        // Not locals, members or parameters.
+        for name in ["x", "sh", "z", "two"] {
+            assert!(!index.names.contains_key(name), "{prefix}: {name}");
+        }
+        // The parent of an entry is its parent DIE's entry.
+        assert!(
+            index.names["In"]
+                .iter()
+                .any(|(_, v)| v.contains(&(4, "S".into()))),
+            "{prefix}: {:?}",
+            index.names["In"]
+        );
+    }
+}
+
+/// The table and the strings it adds to `.debug_str` do not depend on the
+/// thread count, and work with compressed debug sections, a linker script
+/// and a separate debug file.
+#[test]
+fn debug_names_from_dies_in_every_output() {
+    let Some(compilers) = compilers() else { return };
+    let dir = scratch("debug-names-dies-outputs");
+    let objects = compile_names(&dir, &compilers, "o", &["-g", "-O1"]);
+    let objects = [&objects[0][..], &objects[1][..]];
+    let (plain, _) = link_names(&dir, &objects, &["--threads=1"], "plain.out");
+    // As `llvm-dwarfdump` shows it, compressed or not.
+    let dump = |file: &str| -> Option<Vec<String>> {
+        let dwarfdump = find_program("llvm-dwarfdump")?;
+        let text = run_ok(&dir, &dwarfdump, &["--debug-names", file]).stdout;
+        let text = String::from_utf8_lossy(&text);
+        Some(text.lines().skip(1).map(str::to_owned).collect())
+    };
+    for threads in ["2", "7"] {
+        let out = format!("t{threads}.out");
+        link_names(&dir, &objects, &[&format!("--threads={threads}")], &out);
+        assert!(
+            fs::read(dir.join("plain.out")).unwrap() == fs::read(dir.join(&out)).unwrap(),
+            "output differs with {threads} threads"
+        );
+    }
+    for format in ["zlib", "zstd"] {
+        let out = format!("{format}.out");
+        let option = format!("--compress-debug-sections={format}");
+        let mut args = objects.to_vec();
+        args.extend(["-e", "_start", "--debug-names", &option, "-o", &out]);
+        qld(&dir, &args);
+        assert_eq!(dump("plain.out"), dump(&out), "{format}");
+        verify_names(&dir, &out);
+    }
+    fs::write(
+        dir.join("script.ld"),
+        "SECTIONS { . = 0x10000; .text : { *(.text*) } .data : { *(.data*) *(.tdata*) *(.bss*) } \
+         .debug_str 0 : { *(.debug_str) } }",
+    )
+    .unwrap();
+    let (scripted, _) = link_names(&dir, &objects, &["-T", "script.ld"], "script.out");
+    assert_eq!(plain, scripted);
+    check_separate_debug_file(&dir, &objects, &plain);
+}
+
+fn check_separate_debug_file(dir: &Path, objects: &[&str], plain: &NameIndex) {
+    let mut args = objects.to_vec();
+    args.extend(["-e", "_start", "--debug-names", "-o", "main.out"]);
+    args.push("--separate-debug-file=main.dbg");
+    qld(dir, &args);
+    assert!(!has_section(&dir.join("main.out"), b".debug_str"));
+    assert!(!has_section(&dir.join("main.out"), b".debug_names"));
+    assert_eq!(
+        Some(plain),
+        read_debug_names(&dir.join("main.dbg")).as_ref()
+    );
+}
+
+/// GDB only uses name indexes it wrote itself; it says that it ignores
+/// this one, as it does Clang's, and nothing else.
+#[test]
+fn gdb_accepts_debug_names_from_dies() {
+    let Some(compilers) = compilers() else { return };
+    let Some(gdb) = find_program("gdb") else {
+        skip("gdb is not installed");
+        return;
+    };
+    let dir = scratch("debug-names-dies-gdb");
+    let objects = compile_names(&dir, &compilers, "g", &["-g", "-O0"]);
+    link_names(&dir, &[&objects[0], &objects[1]], &[], "g.out");
+    let output = run_ok(
+        &dir,
+        &gdb,
+        &[
+            "-nx",
+            "-batch",
+            "-ex",
+            "info line c_function",
+            "-ex",
+            "set language c++",
+            "-ex",
+            "ptype S::Fwd",
+            "g.out",
+        ],
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("names.c"), "{text}");
+    assert!(text.contains("int t;"), "{text}");
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        assert!(
+            line.trim().is_empty() || line.contains(".debug_names not created by gdb"),
+            "{line}"
+        );
+    }
+}
+
+/// Two objects with the same type units: the entries refer to the copy
+/// that was kept, whichever object has an index.
+#[test]
+fn debug_names_from_dies_follow_type_unit_groups() {
+    let Some(compilers) = clang() else { return };
+    let dir = scratch("debug-names-dies-groups");
+    let (_, cxx) = &compilers;
+    // The second object has a type unit of its own before its copy of the
+    // common one.
+    let source = "#ifdef OWN\nstruct Own { char own; } own;\n#endif\n\
+                  struct Common { int field; }; extern \"C\" Common FN(Common c) { return c; }\n";
+    fs::write(dir.join("group.cc"), source).unwrap();
+    for (object, function, extra) in [
+        ("i1.o", "-DFN=one", Some("-gpubnames")),
+        ("i2.o", "-DFN=_start -DOWN", Some("-gpubnames")),
+        ("p1.o", "-DFN=one", None),
+        ("p2.o", "-DFN=_start -DOWN", None),
+    ] {
+        let mut args = vec!["-c", "group.cc", "-o", object];
+        args.extend(function.split(' '));
+        args.extend(["-g", "-gdwarf-5", "-fdebug-types-section"]);
+        args.push("-fno-stack-protector");
+        args.extend(extra);
+        run_ok(&dir, cxx, &args);
+    }
+    let pairs = [
+        ["p1.o", "p2.o"],
+        ["i1.o", "i2.o"],
+        ["i1.o", "p2.o"],
+        ["p1.o", "i2.o"],
+    ];
+    let count = if indexes_type_units(cxx) { 4 } else { 1 };
+    for [first, second] in pairs.into_iter().take(count) {
+        for (pair, order) in [([first, second], "a"), ([second, first], "b")] {
+            let out = format!("{}{}{order}.out", &first[..2], &second[..2]);
+            let (index, stderr) = link_names(&dir, &pair, &[], &out);
+            assert_eq!(stderr, "", "{out}");
+            assert_eq!((index.units, index.local_types), (2, 2), "{out}");
+            for name in ["Common", "Own"] {
+                let entries = &index.names[name];
+                assert_eq!(entries.len(), 1, "{out}: {name}: {entries:?}");
+                assert_eq!(entries[0].0, 0x13, "{out}: {name}");
+            }
+            verify_names(&dir, &out);
+        }
+    }
+}
+
+/// Skeletons of split DWARF have their DIEs elsewhere: they are left out
+/// without a warning, and so is a table with nothing else in it.
+#[test]
+fn debug_names_skip_split_dwarf_skeletons() {
+    let Some(compilers) = compilers() else { return };
+    let dir = scratch("debug-names-dies-split");
+    for version in ["-gdwarf-4", "-gdwarf-5"] {
+        let flags = ["-g", version, "-O1", "-gsplit-dwarf"];
+        let split = compile_names(&dir, &compilers, "split", &flags);
+        let plain = compile_names(&dir, &compilers, "plain", &["-g", version, "-O1"]);
+        let output = qld(
+            &dir,
+            &[
+                &split[0],
+                &split[1],
+                "-e",
+                "_start",
+                "--debug-names",
+                "-o",
+                "s.out",
+            ],
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        assert!(!has_section(&dir.join("s.out"), b".debug_names"));
+        let (index, stderr) = link_names(&dir, &[&split[0], &plain[1]], &[], "mixed.out");
+        assert_eq!(stderr, "");
+        assert_eq!(index.units, 1);
+        assert!(index.names.contains_key("c_function"));
+        assert!(!index.names.contains_key("_start"));
+    }
+}
+
+/// A unit in assembly: a DWARF 5 header, a compilation unit DIE without
+/// attributes, and `dies`. Its abbreviations are [`ASM_ABBREVS`].
+fn asm_unit(dies: &str) -> String {
+    format!(
+        ".section .debug_info,\"\",@progbits\n.Lunit:\n\
+         .long .Lend - .Lstart\n.Lstart:\n.short 5\n.byte 1, 8\n.long .debug_abbrev\n\
+         .uleb128 1\n{dies}\n.byte 0\n.Lend:\n{ASM_ABBREVS}"
+    )
+}
+
+/// 1: compile unit; 2: abstract subprogram with an inline name; 3:
+/// subprogram with `DW_AT_abstract_origin` (`ref_addr`) and an address; 4:
+/// variable with `DW_FORM_string` name through `DW_FORM_indirect` and a
+/// location; 5: base type with a `DW_FORM_strp` name.
+const ASM_ABBREVS: &str = "
+.section .debug_abbrev,\"\",@progbits
+.uleb128 1, 0x11
+.byte 1, 0, 0
+.uleb128 2, 0x2e
+.byte 0
+.uleb128 0x03, 0x08, 0x6e, 0x08, 0, 0
+.uleb128 3, 0x2e
+.byte 0
+.uleb128 0x31, 0x10, 0x11, 0x01, 0, 0
+.uleb128 4, 0x34
+.byte 0
+.uleb128 0x03, 0x16, 0x02, 0x18, 0, 0
+.uleb128 5, 0x24
+.byte 0
+.uleb128 0x03, 0x0e, 0, 0
+.byte 0
+";
+
+fn assemble(dir: &Path, cc: &Path, name: &str, source: &str) {
+    fs::write(dir.join(format!("{name}.s")), source).unwrap();
+    let (input, output) = (format!("{name}.s"), format!("{name}.o"));
+    run_ok(dir, cc, &["-c", &input, "-o", &output]);
+}
+
+/// Link-time optimization leaves a function's name in another object's
+/// debug information, behind a `DW_FORM_ref_addr` to a global symbol. No
+/// input has a `.debug_str` here, so the names get one.
+#[test]
+fn debug_names_follow_references_to_other_objects() {
+    let Some((cc, _)) = compilers() else { return };
+    let dir = scratch("debug-names-dies-refs");
+    let early = asm_unit(
+        ".globl die\ndie:\n.uleb128 2\n.asciz \"far\"\n.asciz \"_Z3farv\"\n\
+         .uleb128 4, 8\n.asciz \"sv\"\n.uleb128 9\n.byte 3\n.quad 0",
+    );
+    assemble(&dir, &cc, "early", &early);
+    let late = asm_unit(".uleb128 3\n.long die\n.quad _start");
+    assemble(
+        &dir,
+        &cc,
+        "late",
+        &format!(".text\n.globl _start\n_start: ret\n{late}"),
+    );
+    for objects in [["late.o", "early.o"], ["early.o", "late.o"]] {
+        let (index, stderr) = link_names(&dir, &objects, &[], "out");
+        assert_eq!(stderr, "");
+        let names: Vec<&str> = index.names.keys().map(String::as_str).collect();
+        assert_eq!(names, ["_Z3farv", "far", "sv"]);
+        assert_eq!(index.names["far"][0].0, 0x2e);
+        assert_eq!(index.units, 2);
+    }
+    // The section made for the strings keeps its place when others are
+    // compressed.
+    qld(
+        &dir,
+        &[
+            "early.o",
+            "late.o",
+            "-e",
+            "_start",
+            "--debug-names",
+            "--compress-debug-sections=zlib",
+            "-o",
+            "z.out",
+        ],
+    );
+    assert_eq!(
+        section_bytes(&dir.join("z.out"), b".debug_str"),
+        section_bytes(&dir.join("out"), b".debug_str")
+    );
+}
+
+/// A unit that cannot be read is reported and left out; the others stay.
+#[test]
+fn debug_names_leave_malformed_units_out() {
+    let Some(compilers) = compilers() else { return };
+    let dir = scratch("debug-names-dies-bad");
+    let good = compile_names(&dir, &compilers, "good", &["-g", "-O1"]);
+    for (name, dies, problem) in [
+        ("abbrev", ".uleb128 99", "abbreviation code (not found)"),
+        ("strp", ".uleb128 5\n.long 0x7fffffff", "string offset"),
+        ("form", ".uleb128 4, 0x7e", "attribute form (unknown)"),
+        (
+            "block",
+            ".uleb128 4, 8\n.asciz \"v\"\n.uleb128 0xffffff",
+            "truncated",
+        ),
+        ("string", ".uleb128 4, 8\n.byte 1", "unterminated string"),
+    ] {
+        // Without the trailing null entry where it would be read as data.
+        let source = asm_unit(dies).replace("\n.byte 0\n.Lend", "\n.Lend");
+        assemble(&dir, &compilers.0, name, &source);
+        let object = format!("{name}.o");
+        let (index, stderr) = link_names(&dir, &[&good[0], &object, &good[1]], &[], "bad.out");
+        assert_eq!(index.units, 2, "{name}");
+        assert!(index.names.contains_key("c_function"), "{name}");
+        assert!(
+            stderr.contains(&format!(
+                "{object}:(.debug_info): malformed DWARF ({problem}"
+            )) && stderr.contains("--debug-names leaves the unit out"),
+            "{name}: {stderr}"
+        );
+    }
+    // References that go in circles or nowhere give no name.
+    let circle = asm_unit("circle:\n.uleb128 3\n.long circle\n.quad 0");
+    assemble(&dir, &compilers.0, "circle", &circle);
+    let nowhere = asm_unit(".uleb128 3\n.long .debug_info + 0x7ffffff0\n.quad 0");
+    assemble(&dir, &compilers.0, "nowhere", &nowhere);
+    let objects = [&good[0][..], "circle.o", "nowhere.o", &good[1]];
+    let (index, stderr) = link_names(&dir, &objects, &[], "refs.out");
+    assert_eq!((index.units, &stderr[..]), (2, ""));
+}
+
+// ---------------------------------------------------------------------------
 // --separate-debug-file
 // ---------------------------------------------------------------------------
 
@@ -1117,13 +1753,33 @@ fn separate_debug_file_takes_a_path_and_is_deterministic() {
 #[test]
 fn malformed_debug_info_never_crashes() {
     let Some((cc, cxx)) = compilers() else { return };
-    let dir = scratch("malformed");
     let pubnames = if driver_is_clang(&cxx) {
         "-gpubnames"
     } else {
         "-ggnu-pubnames"
     };
-    compile(&dir, &cc, &cxx, &["-g", "-O1", pubnames]);
+    corrupt_and_link(&cc, &cxx, "malformed", &["-g", "-O1", pubnames]);
+}
+
+/// The same for objects without any index, whose DIEs are read.
+#[test]
+fn malformed_dies_never_crash() {
+    let Some((cc, cxx)) = compilers() else { return };
+    let v4 = ["-g", "-gdwarf-4", "-O2", "-gz=none"];
+    corrupt_and_link(&cc, &cxx, "malformed-dies-4", &v4);
+    let v5 = [
+        "-g",
+        "-gdwarf-5",
+        "-O2",
+        "-fdebug-types-section",
+        "-gz=none",
+    ];
+    corrupt_and_link(&cc, &cxx, "malformed-dies-5", &v5);
+}
+
+fn corrupt_and_link(cc: &Path, cxx: &Path, name: &str, flags: &[&str]) {
+    let dir = scratch(name);
+    compile(&dir, cc, cxx, flags);
     let object = fs::read(dir.join("b.o")).unwrap();
     // The file ranges of the debug sections and their relocations.
     let ranges: Vec<(usize, usize)> = {
