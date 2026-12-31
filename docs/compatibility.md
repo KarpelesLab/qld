@@ -948,9 +948,30 @@ vlink is the reference for the output format, GNU ld for the command line.
   symbol types, and no alignment above a longword; a weak definition or
   reference becomes an ordinary one. Sections that are not loaded, such as
   debugging information, are left out.
-- **Base-relative data** (`HUNK_DREL16`, `EXT_DEXT16`, "small data") is not
-  linked: a module that uses it is an error when it is needed, and `-r` with
-  Hunk output passes it through.
+- **Small data** (`HUNK_DREL*`, `EXT_DEXT*`) is linked as the vlink, SAS/C
+  and DICE manuals describe it: `__MERGED`, and all sections base-relative
+  relocations refer to (with the others of their name), are one hunk, and
+  the base pointer is 0x7ffe bytes into it. `.sdata` and `.sbss` belong to
+  it too, so that ELF objects can use it, and so do all common symbols once
+  a base-relative reference names one. A linker script places the sections
+  itself; the first output section with small data is then the one that can
+  be addressed.
+  - A displacement that does not fit its field is an error that names the
+    symbol, as are base-relative references to code, to absolute symbols and
+    to other hunks. The hunk is limited to 16 MiB.
+  - The offset a field holds into a hunk of its own module is unsigned, as
+    in vlink, unless it is past the end of that hunk; then it is negative
+    (vlink's `-sdoffs-signed`). One in an `EXT_DEXT*` reference is signed.
+  - Defined when an input refers to them: `_LinkerDB`; `__BSSBAS` and
+    `__BSSLEN` (SAS/C, also with three underscores); `__DATA_BAS`,
+    `__ABSOLUTE_BAS`, `__DATA_LEN`, `__BSS_LEN` and `__RESIDENT`, which is 0
+    (DICE). Lengths are in longwords. Without small data all are 0. vlink's
+    others are left undefined: PhxAss's `_DATA_BAS_`, `_DATA_LEN_` and
+    `_BSS_LEN_`, whose unit is not documented, and `_RESLEN`, `_RESBASE` and
+    `_NEWDATAL`, which are for resident programs.
+  - ELF has no base-relative relocation for m68k, and the vasm and vlink
+    manuals name none, so ELF objects can only use `_LinkerDB`. Other
+    outputs than Hunk ones refuse the relocations.
 - **Overlays** (`HUNK_OVERLAY`) are a non-goal. The overlay table is only
   half of the scheme: the program has to carry the overlay supervisor that
   reads it, and which symbols go through it is chosen by the overlay tree of

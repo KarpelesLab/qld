@@ -140,14 +140,15 @@ are loaded (`src/hunk/object.rs`).
 | Item | Scope |
 | --- | --- |
 | Load file blocks | `HUNK_HEADER`, `HUNK_CODE`, `HUNK_DATA`, `HUNK_BSS`, `HUNK_RELOC32`, `HUNK_SYMBOL`, `HUNK_END` |
-| Hunks | one per input section name, or per output section with a linker script; code, data, then bss, each in order of first appearance |
+| Hunks | one per input section name, or per output section with a linker script, and one for small data; code, data, then bss, each in order of first appearance |
 | Relocations | `HUNK_RELOC32`, hunk-relative, grouped by target hunk; with `--hunk-short-relocs`, 16-bit entries in block 1015 (AmigaOS 2.04 and later) for offsets that fit |
 | Sizes | longwords; a block omits trailing all-zero longwords, except one a relocation names |
 | Symbols | `HUNK_SYMBOL`: globals first, then locals, each in address order |
+| Small data | `__MERGED`, `.sdata`, `.sbss` and all sections base-relative relocations (`HUNK_DREL32`/`16`/`8`, `EXT_DEXT32`/`16`/`8`) refer to: one hunk, data then bss, addressed from 0x7ffe bytes into it; `_LinkerDB` and the SAS/C and DICE startup symbols |
 | Memory | chip, fast or any `MEMF_*` mask, from section names (`.data_chip`, `data_c`, `.data.MEMF_CHIP`) or `--hunkattr SECTION=MASK` |
-| Object output (`-r`) | one `HUNK_UNIT`: `HUNK_NAME`, contents, `HUNK_RELOC32`/`16`/`8`, `HUNK_RELRELOC32`, `HUNK_ABSRELOC16`, `HUNK_EXT`, `HUNK_SYMBOL` |
+| Object output (`-r`) | one `HUNK_UNIT`: `HUNK_NAME`, contents, `HUNK_RELOC32`/`16`/`8`, `HUNK_RELRELOC32`, `HUNK_ABSRELOC16`, `HUNK_DREL32`/`16`/`8`, `HUNK_EXT`, `HUNK_SYMBOL`; data and bss of one name stay separate hunks |
 | Object input | `HUNK_UNIT` files; several units in one file, `HUNK_LIB` with `HUNK_INDEX`, and Hunk members of `ar` archives link like an archive |
-| Not supported | base-relative (`HUNK_DREL*`, `EXT_DEXT*`) relocations in a load file, PowerPC hunks, overlays |
+| Not supported | resident programs (`_RESLEN`), base-relative relocations in an output that is not Hunk, PowerPC hunks, overlays |
 
 Validated against vlink 0.18a with objects from vasm 2.0f: the whole load
 file, including relocated code and data bytes, is compared byte for byte
@@ -158,7 +159,8 @@ with GNU as runs under `vamos` to the exit status it computes
 `-r` and Hunk input came after vasm and vlink were withdrawn: they follow
 vlink's and vasm's manuals and are checked with amitools, on object files
 the tests write themselves (`tests/hunk/`), and by relinking the vlink
-corpus through Hunk objects.
+corpus through Hunk objects. Small data follows the vlink, vasm, SAS/C and
+DICE manuals, and `vamos` runs a program that uses it.
 
 ## Relocatable output
 

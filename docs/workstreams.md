@@ -673,8 +673,9 @@ still compared byte for byte.
 
 - **W55 (Hunk/m68k):** done: a hunk per section name, memory attributes,
   short relocations, Hunk objects and libraries as input and Hunk objects
-  as `-r` output; the m68k PLT forms and `--got=` models. The hooks outside
-  `src/hunk/` are `RuleSet::by_name`, the conversion in the file table
+  as `-r` output, small data; the m68k PLT forms and `--got=` models. The
+  hooks outside `src/hunk/` are `RuleSet::by_name`, `Placement::small_data` with
+  `Kind::SmallData` and `Value::SmallData`, the conversion in the file table
   (`src/input/table.rs`), and the `-r` branch in `src/elf/link.rs`.
 
 - **W51 (diagnostics):** the GNU wording is done (W60); a truncated object
