@@ -170,13 +170,6 @@ fn looks_like_binary_input(path: &Path) -> bool {
 /// file system.
 type Provider = Option<Arc<dyn InputProvider>>;
 
-fn read_file(provider: &Provider, path: &Path) -> Result<Vec<u8>> {
-    if let Some(data) = provider.as_ref().and_then(|p| p.read(path)) {
-        return Ok(data.to_vec());
-    }
-    std::fs::read(path).map_err(|e| Error::io(path, e))
-}
-
 /// Reads up to 4 KiB of a file to identify it; `None` when unreadable.
 fn sniff(provider: &Provider, path: &Path) -> Option<FileFormat> {
     if let Some(data) = provider.as_ref().and_then(|p| p.read(path)) {
@@ -278,9 +271,20 @@ fn input_list(keyword: &str, list: &[InputFile], out: &mut Vec<u8>) -> Result<()
 
 /// Reads `INCLUDE`d scripts from the link's input provider, then from the
 /// file system.
-struct IncludeReader {
+pub(crate) struct IncludeReader {
     provider: Provider,
     files: FsReader,
+}
+
+impl IncludeReader {
+    pub(crate) fn new(options: &LinkOptions) -> Self {
+        Self {
+            provider: options.input_provider.clone(),
+            files: FsReader {
+                search_dirs: options.search_paths.clone(),
+            },
+        }
+    }
 }
 
 impl ScriptReader for IncludeReader {
@@ -309,18 +313,11 @@ struct Loader<'o> {
     entry: Option<Vec<u8>>,
     output_format: Option<crate::args::OutputFormat>,
     startup: Vec<PathBuf>,
-    /// The `-b binary` files read.
-    binaries: Vec<PathBuf>,
 }
 
 impl Loader<'_> {
     fn parse(&self, data: &[u8], path: &Path) -> Result<Script> {
-        let mut reader = IncludeReader {
-            provider: self.options.input_provider.clone(),
-            files: FsReader {
-                search_dirs: self.out.search_paths.clone(),
-            },
-        };
+        let mut reader = IncludeReader::new(&self.out);
         parse_script(data, path, &mut reader).map_err(|e| Error::Script(Box::new(e)))
     }
 
@@ -449,7 +446,6 @@ pub(crate) fn prepare_with(
         entry: None,
         output_format: None,
         startup: Vec::new(),
-        binaries: Vec::new(),
     };
     loader.out.inputs.clear();
     // Script lookup sees the input provider's files too.
@@ -464,6 +460,7 @@ pub(crate) fn prepare_with(
             position,
         });
     }
+    let mut files = Vec::new();
     // Files a `-T` script names literally, which GNU ld loads when it
     // reaches the script: (insertion point, names).
     let mut moves: Vec<(usize, Vec<Vec<u8>>)> = Vec::new();
@@ -479,7 +476,7 @@ pub(crate) fn prepare_with(
                 let found = search.find_script(path).ok_or_else(|| {
                     Error::NotFound(format!("cannot open linker script file {}", path.display()))
                 })?;
-                let data = read_file(&provider, &found)?;
+                let data = options.read_input(&found)?;
                 let script = loader.parse(&data, &found)?;
                 let named = literal_file_names(&script);
                 if !named.is_empty() {
@@ -494,12 +491,13 @@ pub(crate) fn prepare_with(
                         ..spec.clone()
                     });
                 }
+                files.extend_from_slice(&script.files);
                 loader.scripts.push((script, true));
             }
             // Defer wrapping until later inputs and scripts have selected
             // the class and byte order. The raw data never names a target.
             InputKind::File(path) if spec.attrs.format == InputFormat::Binary => {
-                loader.binaries.push(path.clone());
+                files.push(path.clone());
                 loader.out.inputs.push(spec.clone());
             }
             InputKind::Bytes { .. } if spec.attrs.format == InputFormat::Binary => {
@@ -511,7 +509,7 @@ pub(crate) fn prepare_with(
             {
                 // An implicit script. Scripts with only input lists are left
                 // to the input stage, which also reports syntax errors.
-                let data = read_file(&provider, path)?;
+                let data = options.read_input(path)?;
                 let Ok(script) = loader.parse(&data, path) else {
                     loader.out.inputs.push(spec.clone());
                     continue;
@@ -529,6 +527,7 @@ pub(crate) fn prepare_with(
                         ..spec.clone()
                     });
                 }
+                files.extend_from_slice(&script.files);
                 loader.scripts.push((script, false));
             }
             // An in-memory linker script is an implicit script, as a file
@@ -553,6 +552,9 @@ pub(crate) fn prepare_with(
                         ..spec.clone()
                     });
                 }
+                // The script itself came from bytes. Its INCLUDEs may
+                // still be disk files.
+                files.extend(script.files.iter().skip(1).cloned());
                 loader.scripts.push((script, false));
             }
             _ => loader.out.inputs.push(spec.clone()),
@@ -574,8 +576,6 @@ pub(crate) fn prepare_with(
             }
         }
     }
-    let mut files = std::mem::take(&mut loader.binaries);
-    files.extend(loader.scripts.iter().flat_map(|(s, _)| s.files.clone()));
     let mut warnings = Vec::new();
     let ordering = match options.section_ordering_files.last() {
         Some(path) => {
@@ -627,7 +627,7 @@ pub(crate) fn prepare_with(
         if spec.attrs.format == InputFormat::Binary {
             match &spec.kind {
                 InputKind::File(path) => {
-                    let bytes = read_file(&provider, path)?;
+                    let bytes = options.read_input(path)?;
                     *spec = binary_input(kind, spec, path, &bytes)?;
                 }
                 InputKind::Bytes { name, data } => *spec = binary_input(kind, spec, name, data)?,
@@ -782,13 +782,8 @@ fn section_ordering(
     let found = search.find_script(path).ok_or_else(|| {
         Error::NotFound(format!("cannot open linker script file {}", path.display()))
     })?;
-    let data = read_file(&loader.options.input_provider, &found)?;
-    let mut reader = IncludeReader {
-        provider: loader.options.input_provider.clone(),
-        files: FsReader {
-            search_dirs: loader.out.search_paths.clone(),
-        },
-    };
+    let data = loader.options.read_input(&found)?;
+    let mut reader = IncludeReader::new(&loader.out);
     let script = parse_section_ordering(&data, &found, &mut reader)
         .map_err(|e| Error::Script(Box::new(e)))?;
     for command in &script.commands {

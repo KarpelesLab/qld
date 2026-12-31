@@ -235,10 +235,6 @@ fn link_as<F: crate::elf::read::ElfFormat>(
         script = Some(default);
     }
     options.check_cancelled()?;
-    depfile::trace(options, &table);
-    let dependencies = depfile::DependencyFile::new(options, &prepared.files, &table);
-    let dependencies = dependencies.as_ref();
-
     let threads = input_sized_threads::<F>(options, &table, own_pools);
     if own_pools
         && threads == Some(MAX_DEFAULT_THREADS)
@@ -254,7 +250,8 @@ fn link_as<F: crate::elf::read::ElfFormat>(
                 &mut inputs,
                 &internal,
                 script,
-                dependencies,
+                &table,
+                &prepared.files,
                 &lap,
                 &report_times,
                 &narrow,
@@ -266,7 +263,8 @@ fn link_as<F: crate::elf::read::ElfFormat>(
             &mut inputs,
             &internal,
             script,
-            dependencies,
+            &table,
+            &prepared.files,
             &lap,
             &report_times,
             &narrow,
@@ -334,7 +332,7 @@ fn read_retained(options: &LinkOptions) -> Result<Option<std::collections::HashS
     let Some(path) = &options.retain_symbols_file else {
         return Ok(None);
     };
-    let text = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+    let text = options.read_input(path)?;
     Ok(Some(
         text.split(u8::is_ascii_whitespace)
             .filter(|name| !name.is_empty())
@@ -552,7 +550,8 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     inputs: &mut inputs::Inputs<'a, F>,
     internal: &InternalNames,
     script: Option<&'a super::script_layout::LayoutScript>,
-    dependencies: Option<&depfile::DependencyFile>,
+    table: &FileTable,
+    scripts: &[std::path::PathBuf],
     lap: &(dyn Fn(&str) + Sync),
     report_times: &(dyn Fn() -> Result<()> + Sync),
     narrow: &Narrow,
@@ -560,7 +559,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     // Before the hook that tells the caller the output is complete.
     let complete = |output: OutputFile, debug: Option<OutputFile>| -> Result<()> {
         crate::diag::check_errors(options, diagnostics)?;
-        if let Some(dependencies) = dependencies {
+        if let Some(dependencies) = depfile::DependencyFile::new(options, scripts, table) {
             dependencies.write()?;
         }
         report_times()?;
@@ -599,6 +598,8 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
                 narrow.run(|| super::lto::resolve_again(options, &rules, inputs))?;
         }
     }
+    // Trace the complete set, including libraries requested by .deplibs.
+    depfile::trace(options, table);
     // ARMv8-M entry functions get their secure gateway veneers.
     let mut gateways = cmse::Gateways::default();
     if F::WORD_SIZE == 4

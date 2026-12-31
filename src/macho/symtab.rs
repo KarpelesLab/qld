@@ -128,7 +128,7 @@ impl ExportFilter {
         let darwin = &options.darwin;
         let read = |paths: &[std::path::PathBuf], out: &mut Vec<Vec<u8>>| -> crate::Result<()> {
             for path in paths {
-                let text = std::fs::read(path).map_err(|e| crate::Error::io(path, e))?;
+                let text = options.read_input(path)?;
                 for line in text.split(|&b| b == b'\n') {
                     let line = match line.iter().position(|&b| b == b'#') {
                         Some(hash) => line.get(..hash).unwrap_or(&[]),

@@ -1275,3 +1275,90 @@ fn promoted_warnings_fail_only_the_current_link() {
     qld::link_to_memory(&options, &sink).unwrap();
     assert_eq!(sink.error_count(), 1);
 }
+
+#[test]
+fn elf_control_files_respect_the_input_provider() {
+    let dir = scratch("control-files");
+    let version = dir.join("exports.ver");
+    std::fs::write(&version, b"bad on-disk version script").unwrap();
+    let files = MemoryFiles::new()
+        .with(version.clone(), &b"{ global: answer; local: *; };"[..])
+        .with("exports.list", &b"{ answer; };"[..])
+        .with("dynamic.list", &b"{ answer; };"[..])
+        .with("keep.list", &b"_start\nanswer\n"[..])
+        .with("order.list", &b"answer\n_start\n"[..])
+        .with("calls.list", &b"_start answer 1\n"[..]);
+    let mut options = in_memory_options(7);
+    options.input_provider = Some(Arc::new(files));
+    options.version_scripts.push(version);
+    options
+        .export_dynamic_symbol_lists
+        .push("exports.list".into());
+    options.dynamic_lists.push("dynamic.list".into());
+    options.retain_symbols_file = Some("keep.list".into());
+    options.symbol_ordering_file = Some("order.list".into());
+    let deps = dir.join("out.d");
+    options.dependency_file = Some(deps.clone());
+    qld::link_to_memory(&options, &Collect::new()).unwrap();
+    assert_eq!(std::fs::read_to_string(&deps).unwrap(), "a.out:\n");
+    options.symbol_ordering_file = None;
+    options.call_graph_ordering_file = Some("calls.list".into());
+    qld::link_to_memory(&options, &Collect::new()).unwrap();
+}
+
+#[test]
+fn print_output_format_follows_provider_includes() {
+    let argv = ["ld", "--print-output-format", "-Lvirtual", "-T", "main.ld"];
+    let qld::args::ParseOutcome::Print(mut request) =
+        qld::parse_gnu_with(&argv, &qld::args::NoFiles).unwrap()
+    else {
+        panic!("expected a print request");
+    };
+    request.options_mut().input_provider = Some(Arc::new(
+        MemoryFiles::new()
+            .with("main.ld", &b"INCLUDE target.ld"[..])
+            .with("virtual/target.ld", &b"OUTPUT_FORMAT(elf32-i386)"[..]),
+    ));
+    assert_eq!(request.text().unwrap(), b"elf32-i386\n");
+}
+
+#[test]
+fn dependency_paths_follow_the_source_of_the_bytes() {
+    let dir = scratch("input-sources");
+    let disk = dir.join("misc.ld");
+    let shadowed = dir.join("image.ld");
+    let object = dir.join("object.o");
+    std::fs::write(&disk, "ENTRY(_start)").unwrap();
+    std::fs::write(&shadowed, "irrelevant").unwrap();
+    std::fs::write(&object, "irrelevant").unwrap();
+    let mut options = LinkOptions::new();
+    options.kind = OutputKind::StaticExecutable;
+    options.push_input(
+        InputKind::bytes(
+            shadowed,
+            format!(
+                "INCLUDE \"{}\"\nSECTIONS {{ .text 0x1000 : {{ *(.text) }} }}",
+                disk.display()
+            )
+            .into_bytes(),
+        ),
+        InputAttrs::default(),
+    );
+    options.push_input(
+        InputKind::bytes(object, objects::main_object()),
+        InputAttrs::default(),
+    );
+    options.push_input(
+        InputKind::bytes("answer.o", objects::answer_object(7)),
+        InputAttrs::default(),
+    );
+    let deps = dir.join("out.d");
+    options.dependency_file = Some(deps.clone());
+    qld::link_to_memory(&options, &Collect::new()).unwrap();
+    let text = std::fs::read_to_string(deps).unwrap();
+    assert!(text.contains("misc.ld"), "{text}");
+    assert!(
+        !text.contains("image.ld") && !text.contains("object.o"),
+        "{text}"
+    );
+}

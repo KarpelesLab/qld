@@ -468,7 +468,7 @@ fn link_arch_once(
         sectcreate_data.push(data);
     }
     let order = match &options.darwin.order_file {
-        Some(path) => layout::read_order_file(path, arch.name().unwrap_or(""))?,
+        Some(path) => layout::read_order_file(options, path, arch.name().unwrap_or(""))?,
         None => hashbrown::HashMap::new(),
     };
     let mut layout = layout::plan(&link, &sizes, &commons, &sectcreate, &order)?;

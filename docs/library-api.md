@@ -73,7 +73,13 @@ doctests.
     named on the command line.
   - `MemoryFiles` / `InputProvider` (`LinkOptions::input_provider`) serve
     files by path, ahead of the disk. This covers `-l` search, scripts and
-    thin archive members.
+    thin archive members. The provider also supplies ELF version scripts,
+    dynamic and export lists, ordering and retention files, PE module
+    definitions and Mach-O order and export lists. Argument expansion,
+    including response files, uses the parser's file reader.
+    `--dependency-file` lists disk inputs, including external thin archive
+    members and libraries discovered through `.deplibs`. Paths served from
+    memory and temporary objects from LTO are omitted.
   - `link_to_memory` or `OutputBuffer` (`LinkOptions::output_buffer`) return
     the output image. With ELF `--separate-debug-file`, set
     `LinkOptions::separate_debug_buffer` to another `OutputBuffer` to

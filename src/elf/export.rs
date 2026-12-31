@@ -386,7 +386,7 @@ impl Exports {
 pub fn read_scripts(options: &LinkOptions) -> Result<(Option<VersionScript>, DynamicList)> {
     let mut nodes = Vec::new();
     for path in &options.version_scripts {
-        let data = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+        let data = options.read_input(path)?;
         nodes.extend(
             crate::script::parse_version_script(&data, path)
                 .map_err(|e| Error::Script(Box::new(e)))?,
@@ -411,7 +411,7 @@ pub fn read_scripts(options: &LinkOptions) -> Result<(Option<VersionScript>, Dyn
         .iter()
         .chain(&options.export_dynamic_symbol_lists)
     {
-        let data = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+        let data = options.read_input(path)?;
         for node in crate::script::parse_version_script(&data, path)
             .map_err(|e| Error::Script(Box::new(e)))?
         {

@@ -2050,9 +2050,11 @@ pub struct LinkOptions {
     /// [`MemoryFiles`](crate::input::source::MemoryFiles) and
     /// [`InputProvider`](crate::input::source::InputProvider).
     ///
-    /// The ELF driver uses it. Files read outside the input list (`-T`
-    /// scripts, version scripts, dynamic lists) still come from the file
-    /// system; so do all inputs of PE and Mach-O links.
+    /// ELF, PE and Mach-O input files use this overlay. It also supplies
+    /// ELF scripts and INCLUDEs, version, export and dynamic lists, symbol
+    /// ordering and retention files, PE module definitions, and Mach-O
+    /// order files and export lists. Files expanded during argument parsing
+    /// (such as response files) use the parser's file reader.
     pub input_provider: Option<std::sync::Arc<dyn crate::input::source::InputProvider>>,
     /// Hand the output image to this buffer instead of writing the output
     /// file; see [`OutputBuffer`]. `None` by default.
@@ -2384,6 +2386,15 @@ impl LinkOptions {
         self.output_backing = std::env::var("QLD_OUTPUT_BACKING")
             .ok()
             .and_then(|value| OutputBacking::from_name(value.trim()));
+    }
+
+    /// Read a small auxiliary input through the same overlay as objects.
+    pub(crate) fn read_input(&self, path: &Path) -> crate::Result<Vec<u8>> {
+        self.check_cancelled()?;
+        if let Some(data) = self.input_provider.as_ref().and_then(|p| p.read(path)) {
+            return Ok(data.to_vec());
+        }
+        std::fs::read(path).map_err(|e| crate::Error::io(path, e))
     }
 
     /// Writes `text` to [`map_output`](Self::map_output), if there is one.

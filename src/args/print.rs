@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::script::{CommandKind, FsReader, Script, ScriptReader, parse_script};
+use crate::script::{CommandKind, Script, ScriptReader, parse_script};
 use crate::target::{Architecture, BinaryFormat, Endianness, OperatingSystem, Target};
 
 use super::emulation;
@@ -223,13 +223,8 @@ fn read_scripts(options: &LinkOptions) -> Result<Vec<ScriptFile>> {
         let path = search.find_script(name).ok_or_else(|| {
             Error::NotFound(format!("cannot open linker script file {}", name.display()))
         })?;
-        let data = match options.input_provider.as_ref().and_then(|p| p.read(&path)) {
-            Some(data) => data.to_vec(),
-            None => std::fs::read(&path).map_err(|e| Error::io(&path, e))?,
-        };
-        let mut includes = FsReader {
-            search_dirs: options.search_paths.clone(),
-        };
+        let data = options.read_input(&path)?;
+        let mut includes = crate::elf::script_layout::load::IncludeReader::new(options);
         let script =
             parse_script(&data, &path, &mut includes).map_err(|e| Error::Script(Box::new(e)))?;
         scripts.push(ScriptFile { path, data, script });

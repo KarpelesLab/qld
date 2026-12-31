@@ -175,12 +175,13 @@ pub fn from_objects<F: crate::elf::read::ElfFormat>(
 /// `caller callee count`.
 pub fn from_file<F: crate::elf::read::ElfFormat>(
     refs: &Refs<'_, '_, F>,
+    options: &crate::LinkOptions,
     path: &Path,
     warn: bool,
     ignore_undefined: bool,
     diagnostics: &dyn DiagnosticSink,
 ) -> Result<Profile> {
-    let text = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+    let text = options.read_input(path)?;
     // Every symbol of every object by name; later files win (lld's map).
     let mut names: hashbrown::HashMap<&[u8], (usize, usize), foldhash::fast::FixedState> =
         hashbrown::HashMap::with_hasher(foldhash::fast::FixedState::default());

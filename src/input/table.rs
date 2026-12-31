@@ -54,6 +54,7 @@ pub struct InputFile {
     end: usize,
     format: FileFormat,
     converted: bool,
+    disk_input: bool,
 }
 
 impl InputFile {
@@ -74,6 +75,14 @@ impl InputFile {
     #[must_use]
     pub fn parent(&self) -> Option<FileId> {
         self.parent
+    }
+
+    /// True for filesystem dependencies, including external members of
+    /// thin archives. Inline members, supplied bytes and generated objects
+    /// have no independent path to watch.
+    #[must_use]
+    pub(crate) fn is_dependency(&self) -> bool {
+        self.disk_input
     }
 
     /// The contents.
@@ -230,6 +239,7 @@ impl FileTable {
     }
 
     fn whole(&self, path: PathBuf, backing: Backing) -> Result<InputFile> {
+        let disk_input = !matches!(backing, Backing::Shared(_));
         let mut backing = backing;
         let mut format = identify_with(backing.bytes(), self.gcc_lto_probe);
         let converted = format == FileFormat::Hunk;
@@ -246,6 +256,7 @@ impl FileTable {
             end,
             format,
             converted,
+            disk_input,
         })
     }
 
@@ -266,6 +277,15 @@ impl FileTable {
     pub fn load_path(&self, path: &Path) -> Result<FileId> {
         let backing = self.open(path)?;
         self.push(self.whole(path.to_path_buf(), backing)?)
+    }
+
+    /// Adds an intermediate file produced by this link, such as a plugin's
+    /// native object. Its temporary path is not a build dependency.
+    #[cfg(feature = "plugin")]
+    pub(crate) fn load_generated(&self, path: &Path) -> Result<FileId> {
+        let mut file = self.whole(path.to_path_buf(), self.open(path)?)?;
+        file.disk_input = false;
+        self.push(file)
     }
 
     /// Adds in-memory contents under `name`.
@@ -339,6 +359,7 @@ impl FileTable {
             end: file.end,
             format: file.format,
             converted: file.converted,
+            disk_input: file.disk_input,
         };
         let copies: Vec<Option<Result<InputFile>>> = repeat_of
             .iter()
@@ -440,6 +461,7 @@ impl FileTable {
                         start: 0,
                         format,
                         converted: true,
+                        disk_input: false,
                     }));
                 }
                 InputFile {
@@ -451,6 +473,7 @@ impl FileTable {
                     end,
                     format,
                     converted: parent.converted,
+                    disk_input: false,
                 }
             }
             MemberData::External { .. } => {

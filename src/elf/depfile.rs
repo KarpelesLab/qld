@@ -34,16 +34,21 @@ fn read_files(options: &LinkOptions, scripts: &[PathBuf], table: &FileTable) -> 
         .version_scripts
         .iter()
         .chain(&options.dynamic_lists)
+        .chain(&options.export_dynamic_symbol_lists)
+        .chain(&options.retain_symbols_file)
+        .chain(&options.symbol_ordering_file)
+        .chain(&options.call_graph_ordering_file)
         .chain(scripts)
+        .filter(|path| !table.provider().is_some_and(|p| p.contains(path)) && path.exists())
         .cloned();
     let inputs = table
         .iter()
-        .filter(|(_, file)| file.parent().is_none())
+        .filter(|(_, file)| file.is_dependency())
         .map(|(_, file)| file.path().to_path_buf());
     let mut seen = HashSet::new();
     named
         .chain(inputs)
-        .filter(|path| seen.insert(path.clone()) && path.exists())
+        .filter(|path| seen.insert(path.clone()))
         .collect()
 }
 
@@ -117,10 +122,7 @@ pub fn trace(options: &LinkOptions, table: &FileTable) {
     }
     let mut text = String::new();
     for (_, file) in table.iter() {
-        if file.parent().is_none()
-            && !matches!(file.format(), FileFormat::Text(_))
-            && file.path().exists()
-        {
+        if file.is_dependency() && !matches!(file.format(), FileFormat::Text(_)) {
             text.push_str(&file.path().display().to_string());
             text.push('\n');
         }

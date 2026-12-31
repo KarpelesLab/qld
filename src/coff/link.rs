@@ -388,13 +388,13 @@ fn link_once<'a>(
     // and the `.def` file name are the ARM64EC half's.
     let mut native_requests = native_directives.exports.clone();
     if is_hybrid && let Some(path) = &pe.native_def {
-        native_requests.extend(def_exports(path)?);
+        native_requests.extend(def_exports(options, path)?);
     }
     let mut requests = directives.exports.clone();
     if is_ec {
         requests.extend(command_line_exports(pe, &crate::diag::Collect::new()));
         if let Some(path) = &pe.def_file {
-            requests.extend(def_exports(path)?);
+            requests.extend(def_exports(options, path)?);
         }
     }
     let ec_aliases = if is_ec {
@@ -561,7 +561,7 @@ fn link_once<'a>(
     // or everything a DLL defines.
     requests.extend(command_line_exports(pe, diagnostics));
     if let Some(path) = &pe.def_file {
-        requests.extend(def_exports(path)?);
+        requests.extend(def_exports(options, path)?);
     }
     let dll_name = pe
         .implib_dll_name
@@ -1253,11 +1253,8 @@ fn command_line_exports(pe: &PeOptions, diagnostics: &dyn DiagnosticSink) -> Vec
 }
 
 /// The `EXPORTS` entries of a module-definition file.
-fn def_exports(path: &std::path::Path) -> Result<Vec<ExportRequest>> {
-    let text = std::fs::read(path).map_err(|error| Error::Io {
-        path: Some(path.to_path_buf()),
-        source: error,
-    })?;
+fn def_exports(options: &LinkOptions, path: &std::path::Path) -> Result<Vec<ExportRequest>> {
+    let text = options.read_input(path)?;
     let definition = super::read::parse_module_definition(&text, super::read::Source::new(path))?;
     Ok(definition
         .exports

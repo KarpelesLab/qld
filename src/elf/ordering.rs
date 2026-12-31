@@ -187,11 +187,12 @@ pub fn reorders(name: &[u8]) -> bool {
 ///
 /// Returns [`Error::Io`] if the file cannot be read.
 pub fn read_symbol_ordering_file(
+    options: &LinkOptions,
     path: &Path,
     warn: bool,
     diagnostics: &dyn DiagnosticSink,
 ) -> Result<Vec<Vec<u8>>> {
-    let text = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+    let text = options.read_input(path)?;
     let mut seen: hashbrown::HashSet<&[u8], foldhash::fast::FixedState> =
         hashbrown::HashSet::with_hasher(foldhash::fast::FixedState::default());
     let mut names = Vec::new();
@@ -252,7 +253,9 @@ pub fn for_link<F: crate::elf::read::ElfFormat>(
     let mut graph_sections = 0usize;
     if algorithm != CallGraphSort::None {
         let profile = match &options.call_graph_ordering_file {
-            Some(path) => callgraph::from_file(refs, path, warn, ignore_undefined, diagnostics)?,
+            Some(path) => {
+                callgraph::from_file(refs, options, path, warn, ignore_undefined, diagnostics)?
+            }
             None => callgraph::from_objects(refs, diagnostics)?,
         };
         if !profile.is_empty() {
@@ -271,7 +274,7 @@ pub fn for_link<F: crate::elf::read::ElfFormat>(
         }
     }
     if let Some(path) = &options.symbol_ordering_file {
-        let names = read_symbol_ordering_file(path, warn, diagnostics)?;
+        let names = read_symbol_ordering_file(options, path, warn, diagnostics)?;
         symbol_order(
             refs,
             &names,

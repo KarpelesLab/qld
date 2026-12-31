@@ -335,8 +335,12 @@ pub fn atom_location(link: &Link<'_>, atom: usize) -> (usize, usize) {
 /// # Errors
 ///
 /// [`Error::Io`] when the file cannot be read.
-pub fn read_order_file(path: &std::path::Path, arch: &str) -> Result<HashMap<Vec<u8>, usize>> {
-    let text = std::fs::read(path).map_err(|error| Error::io(path, error))?;
+pub fn read_order_file(
+    options: &crate::LinkOptions,
+    path: &std::path::Path,
+    arch: &str,
+) -> Result<HashMap<Vec<u8>, usize>> {
+    let text = options.read_input(path)?;
     let mut order = HashMap::new();
     for line in text.split(|&b| b == b'\n') {
         let line = match line.iter().position(|&b| b == b'#') {

@@ -1697,3 +1697,62 @@ fn required_symbols_and_relocatable_gc_need_real_definitions() {
         assert!(!names.contains("_start"), "{linker} {names}");
     }
 }
+
+#[test]
+fn dependencies_include_late_libraries_thin_members_and_control_files() {
+    require!("as", "ar");
+    let dir = scratch("complete-deps");
+    assemble(&dir, "extra", &function("extra", &[]));
+    assemble(&dir, "third", &function("third", &[]));
+    assemble(
+        &dir,
+        "main",
+        &(function("_start", &["extra", "third"]) + &deplibs(&["extra"])),
+    );
+    run_ok(&dir, "ar", &["rcs", "libextra.a", "extra.o"]);
+    run_ok(&dir, "ar", &["rcsT", "libthird.a", "third.o"]);
+    fs::write(dir.join("retained"), "_start\n").unwrap();
+    fs::write(dir.join("exports"), "{ extra; };\n").unwrap();
+    fs::write(dir.join("order"), "_start\n").unwrap();
+    let trace = run_ok(
+        &dir,
+        QLD,
+        &[
+            "--dependent-libraries",
+            "-L.",
+            "-t",
+            "--dependency-file=out.d",
+            "-o",
+            "out",
+            "main.o",
+            "libthird.a",
+            "--export-dynamic-symbol-list=exports",
+            "--retain-symbols-file=retained",
+            "--symbol-ordering-file=order",
+        ],
+    );
+    assert!(
+        trace.lines().any(|line| line.ends_with("libextra.a")),
+        "{trace}"
+    );
+    let deps = fs::read_to_string(dir.join("out.d")).unwrap();
+    let rule = deps.split_once("\n\n").unwrap().0;
+    for name in [
+        "libextra.a",
+        "libthird.a",
+        "main.o",
+        "third.o",
+        "retained",
+        "exports",
+        "order",
+    ] {
+        assert_eq!(
+            rule.lines()
+                .filter(|line| line.trim_end_matches([' ', '\\']).ends_with(name))
+                .count(),
+            1,
+            "{name}: {deps}"
+        );
+    }
+    assert!(!rule.contains("extra.o"), "{deps}");
+}

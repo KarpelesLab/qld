@@ -980,7 +980,7 @@ mod plugin_link {
         let objects = output
             .files
             .iter()
-            .map(|path| table.load_path(path))
+            .map(|path| table.load_generated(path))
             .collect::<Result<Vec<_>>>()?;
         let live: Vec<bool> = (0..inputs.files.len())
             .map(|index| resolution.is_live(FileId::new(index)))
