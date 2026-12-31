@@ -1661,8 +1661,13 @@ pub struct LinkOptions {
     /// `--gnu2-tls-tag` (default) / `--no-gnu2-tls-tag`: the same for
     /// `GLIBC_ABI_GNU2_TLS` and TLS descriptors.
     pub gnu2_tls_tag: bool,
-    /// `--apply-dynamic-relocs`: also write addends into the output.
+    /// `--apply-dynamic-relocs`: also write the addends of `Elf_Rela`
+    /// dynamic relocations into their places.
     pub apply_dynamic_relocs: bool,
+    /// `--no-apply-dynamic-relocs`: leave the places of `Elf_Rela` dynamic
+    /// relocations zero, those of relative ones included. Without either
+    /// option these hold their link-time address, as in GNU ld.
+    pub no_apply_dynamic_relocs: bool,
     /// `DT_FLAGS` / `DT_FLAGS_1` bits from `-z` keywords.
     pub dynamic_flags: DynamicFlags,
     /// `-z start-stop-gc` (`Some(true)`) / `-z nostart-stop-gc`.
@@ -2084,6 +2089,7 @@ impl LinkOptions {
             gnu_tls_tag: Default::default(),
             gnu2_tls_tag: Default::default(),
             apply_dynamic_relocs: Default::default(),
+            no_apply_dynamic_relocs: Default::default(),
             dynamic_flags: Default::default(),
             start_stop_gc: Default::default(),
             start_stop_visibility: Default::default(),

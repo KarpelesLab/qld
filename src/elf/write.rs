@@ -380,13 +380,17 @@ pub fn write<F: crate::elf::read::ElfFormat>(input: &WriteInput<'_, '_, '_, F>) 
         diagnostics: &collected,
     };
     let landing_pads = super::landing_pads::unneeded(&local);
+    let place_values = super::addends::PlaceValues::new(&local);
     file.write_chunks(&ranges, |index, out| {
-        let Some(&(_, chunk)) = chunks.get(index) else {
+        let Some(&(range, chunk)) = chunks.get(index) else {
             return Err(Error::Internal("chunk index out of range".into()));
         };
         write_chunk(&local, chunk, out)?;
         if let Chunk::Input(id) | Chunk::PaddedInput(id, _) = chunk {
             landing_pads.apply(id, out);
+        }
+        if let Some(place_values) = &place_values {
+            place_values.apply::<F>(range, out);
         }
         Ok(())
     })?;
@@ -1321,15 +1325,15 @@ fn write_rela_plt<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8
 
 /// One dynamic relocation before it is encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct DynReloc {
+pub(super) struct DynReloc {
     /// Sort class: relative relocations first, `IRELATIVE` last.
     class: u8,
     symbol: u32,
-    offset: u64,
-    r_type: u32,
-    addend: i64,
+    pub(super) offset: u64,
+    pub(super) r_type: u32,
+    pub(super) addend: i64,
     /// A relative relocation that `.relr.dyn` can hold.
-    packable: bool,
+    pub(super) packable: bool,
 }
 
 fn dyn_reloc(arch: Arch, offset: u64, symbol: u32, kind: DynKind, addend: i64) -> DynReloc {
@@ -1350,7 +1354,7 @@ fn dyn_reloc(arch: Arch, offset: u64, symbol: u32, kind: DynKind, addend: i64) -
 
 /// Every dynamic relocation of the output except `.rela.plt`'s, unsorted:
 /// GOT entries, copy relocations, and input sections (in parallel).
-fn collect_dyn_relocs<F: crate::elf::read::ElfFormat>(
+pub(super) fn collect_dyn_relocs<F: crate::elf::read::ElfFormat>(
     addresses: &Addresses<'_, '_, F>,
     context: &Context,
     plan: &DynamicPlan,

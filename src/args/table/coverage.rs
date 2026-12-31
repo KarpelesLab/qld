@@ -174,7 +174,6 @@ const SETS_DEFAULT: &[&str] = &[
     "merge-exidx-entries",
     "gnu-tls-tag",
     "gnu2-tls-tag",
-    "no-apply-dynamic-relocs",
     "Bno-symbolic",
     "no-export-dynamic",
     "no-warn-common",

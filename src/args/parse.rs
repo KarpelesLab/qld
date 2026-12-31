@@ -1211,7 +1211,10 @@ impl GnuParser {
                     other => return Err(bad_value(m, other)),
                 };
             }
-            Action::ApplyDynamicRelocs(on) => o.apply_dynamic_relocs = on,
+            Action::ApplyDynamicRelocs(on) => {
+                o.apply_dynamic_relocs = on;
+                o.no_apply_dynamic_relocs = !on;
+            }
             Action::FixCortexA53Erratum843419 => o.fix_cortex_a53_843419 = true,
             Action::FixCortexA53Erratum835769 => o.aarch64.fix_cortex_a53_835769 = true,
             Action::Z => {

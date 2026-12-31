@@ -99,6 +99,64 @@ fn needed(dir: &Path, file: &str) -> Vec<String> {
         .collect()
 }
 
+/// A linked x86-64 file.
+struct Image {
+    bytes: Vec<u8>,
+    /// Name, address, file offset and size of each section.
+    sections: Vec<(String, u64, u64, u64)>,
+}
+
+impl Image {
+    fn read(dir: &Path, file: &str) -> Self {
+        let bytes = fs::read(dir.join(file)).unwrap();
+        let at = |offset: u64, size: usize| -> u64 {
+            let start = offset as usize;
+            let mut word = [0; 8];
+            word[..size].copy_from_slice(&bytes[start..start + size]);
+            u64::from_le_bytes(word)
+        };
+        let (table, count, names) = (at(40, 8), at(60, 2), at(62, 2));
+        let header = |index: u64| table + index * 64;
+        let strings = at(header(names) + 24, 8);
+        let name = |index: u64| {
+            let start = (strings + at(header(index), 4)) as usize;
+            let end = bytes[start..].iter().position(|&b| b == 0).unwrap();
+            String::from_utf8(bytes[start..start + end].to_vec()).unwrap()
+        };
+        let sections = (0..count)
+            .map(|index| {
+                let field = |offset| at(header(index) + offset, 8);
+                (name(index), field(16), field(24), field(32))
+            })
+            .collect();
+        Self { bytes, sections }
+    }
+
+    fn section(&self, name: &str) -> Option<&(String, u64, u64, u64)> {
+        self.sections.iter().find(|section| section.0 == name)
+    }
+
+    /// The contents of a section, as 64-bit words.
+    fn words(&self, name: &str) -> Vec<u64> {
+        let &(_, _, offset, size) = self.section(name).unwrap_or_else(|| panic!("no {name}"));
+        self.bytes[offset as usize..(offset + size) as usize]
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .collect()
+    }
+
+    /// The 64-bit word at `address`.
+    fn word(&self, address: u64) -> u64 {
+        let &(_, start, offset, _) = self
+            .sections
+            .iter()
+            .find(|&&(_, start, _, size)| start != 0 && (start..start + size).contains(&address))
+            .unwrap_or_else(|| panic!("nothing at {address:#x}"));
+        let at = (offset + address - start) as usize;
+        u64::from_le_bytes(self.bytes[at..at + 8].try_into().unwrap())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // --copy-dt-needed-entries
 // ---------------------------------------------------------------------------
@@ -268,4 +326,131 @@ fn dependent_libraries_are_linked() {
         &["-r", "-oout", "main.o", "--dependent-libraries"],
     );
     assert!(run_ok(&dir, "readelf", &["-WS", "out"]).contains(".deplibs"));
+}
+
+// ---------------------------------------------------------------------------
+// --apply-dynamic-relocs
+// ---------------------------------------------------------------------------
+
+/// The type, addend and contents of the place of every relocation in
+/// `.rela.dyn` of the x86-64 `file`, sorted.
+fn relocation_places(dir: &Path, file: &str) -> Vec<(u32, i64, u64)> {
+    let elf = Image::read(dir, file);
+    let mut places: Vec<(u32, i64, u64)> = elf
+        .words(".rela.dyn")
+        .chunks_exact(3)
+        .map(|entry| (entry[1] as u32, entry[2] as i64, elf.word(entry[0])))
+        .collect();
+    places.sort_unstable();
+    places
+}
+
+/// `R_X86_64_RELATIVE`.
+const RELATIVE: u32 = 8;
+
+/// The places of dynamic relocations hold the addend with the option, zero
+/// with its opposite (lld's default), and without either what GNU ld
+/// writes: the address in those of relative relocations.
+#[test]
+fn dynamic_relocation_places() {
+    require!("as");
+    let dir = scratch("apply-dynamic-relocs");
+    assemble(
+        &dir,
+        "lib",
+        "
+    .text
+f:  movq local@GOTPCREL(%rip), %rax
+    movq extern_data@GOTPCREL(%rip), %rax
+    movq tls_local@GOTTPOFF(%rip), %rax
+    .data
+    .quad 1
+    .balign 8
+local:
+    .quad local + 4
+    .quad extern_data + 24
+    .section .tdata,\"awT\",@progbits
+    .quad 1
+tls_local:
+    .quad 2
+",
+    );
+    let places = |linker: &str, args: &[&str]| {
+        let common = ["-shared", "--no-relax", "-olib.so", "lib.o"];
+        run_ok(&dir, linker, &[&common, args].concat());
+        relocation_places(&dir, "lib.so")
+    };
+    for linker in linkers("ld.lld") {
+        let applied = places(linker, &["--apply-dynamic-relocs"]);
+        assert_eq!(applied.len(), 5, "{linker}: {applied:?}");
+        for (kind, addend, word) in applied {
+            assert_eq!(word, addend as u64, "{linker}: type {kind}");
+        }
+        for (kind, _, word) in places(linker, &["--no-apply-dynamic-relocs"]) {
+            assert_eq!(word, 0, "{linker}: type {kind}");
+        }
+    }
+    for linker in linkers("ld.bfd") {
+        for (kind, addend, word) in places(linker, &[]) {
+            let expected = if kind == RELATIVE { addend as u64 } else { 0 };
+            assert_eq!(word, expected, "{linker}: type {kind}");
+        }
+    }
+    // `.relr.dyn` has no addends: they stay in the places.
+    let pack = ["-zpack-relative-relocs", "--no-apply-dynamic-relocs"];
+    places(QLD, &pack);
+    let packed = fs::read(dir.join("lib.so")).unwrap();
+    places(QLD, &pack[..1]);
+    assert!(packed == fs::read(dir.join("lib.so")).unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// -z keep-text-section-prefix
+// ---------------------------------------------------------------------------
+
+/// The code sections the compiler sets apart get output sections of their
+/// own, in the order they appear.
+#[test]
+fn text_section_prefixes() {
+    require!("as");
+    let dir = scratch("text-prefix");
+    let sections: String = [
+        ".text.unlikely.f",
+        ".text.hot.",
+        ".text.hotter",
+        ".text.split.g",
+        ".text.hot.h",
+        ".text.unlikely",
+        ".text.k",
+    ]
+    .iter()
+    .map(|name| format!(".section {name},\"ax\",@progbits\n.quad 1\n"))
+    .collect();
+    assemble(&dir, "lib", &format!(".text\n.quad 0\n{sections}"));
+    for linker in linkers("ld.lld") {
+        let text = |args: &[&str]| -> Vec<(String, u64)> {
+            let args = [&["-shared", "-olib.so", "lib.o"], args].concat();
+            run_ok(&dir, linker, &args);
+            Image::read(&dir, "lib.so")
+                .sections
+                .into_iter()
+                .filter(|(name, ..)| name.starts_with(".text"))
+                .map(|(name, .., size)| (name, size))
+                .collect()
+        };
+        let expected = [
+            (".text", 24),
+            (".text.unlikely", 16),
+            (".text.hot", 16),
+            (".text.split", 8),
+        ];
+        let expected = expected.map(|(name, size)| (name.to_owned(), size));
+        assert_eq!(text(&["-zkeep-text-section-prefix"]), expected, "{linker}");
+        for args in [
+            &[][..],
+            &["-zkeep-text-section-prefix", "-znokeep-text-section-prefix"],
+        ] {
+            assert_eq!(text(args), [(".text".to_owned(), 64)], "{linker}");
+        }
+    }
 }

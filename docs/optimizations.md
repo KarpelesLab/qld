@@ -99,7 +99,8 @@ disables this.
 - `--call-graph-profile-sort` using `.llvm.call-graph-profile` or a supplied
   call graph, with the C³ heuristic
 - `.text.hot.*`, `.text.unlikely.*` and `.text.startup.*` grouping, as in
-  GNU ld's default script (`-z keep-text-section-prefix`)
+  GNU ld's default script, or in output sections of their own
+  (`-z keep-text-section-prefix`)
 
 ## LTO
 

@@ -133,6 +133,26 @@ impl UniqueSections {
     }
 }
 
+/// `-z keep-text-section-prefix`: the output section that lld gives code
+/// the compiler set apart, or `None` for what goes in `.text`.
+fn text_prefix(name: &[u8]) -> Option<&'static [u8]> {
+    const PREFIXES: [&[u8]; 6] = [
+        b".text.hot",
+        b".text.unknown",
+        b".text.unlikely",
+        b".text.startup",
+        b".text.exit",
+        b".text.split",
+    ];
+    let rest = name.strip_prefix(b".text.")?;
+    PREFIXES.into_iter().find(|prefix| {
+        prefix
+            .get(6..)
+            .and_then(|word| rest.strip_prefix(word))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"."))
+    })
+}
+
 /// Assigns output sections to every live input section. `refit` is for the
 /// script engine ([`crate::elf::script_layout::refit`]).
 #[must_use]
@@ -153,6 +173,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
 
     // Parallel: match rules, and collect orphans per file.
     let unique = &UniqueSections::new(options);
+    let keep_text = options.keep_text_section_prefix;
     let orphans: Vec<Vec<Orphan<'a>>> = {
         let outs = split_per_file(&sections.count, &mut out);
         let subs = split_per_file(&sections.count, &mut sub);
@@ -197,6 +218,11 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                         rules.place(section.name, file_name)
                     };
                     let assigned = match rule {
+                        Some(_) if keep_text && let Some(name) = text_prefix(section.name) => {
+                            // After `.text`, in order of appearance.
+                            let class = orphan_class(header.sh_flags, header.sh_type);
+                            Assigned::Orphan(name, class, unique.orphan(section))
+                        }
                         Some(placement) => Assigned::Rule(placement.output, placement.input),
                         None => Assigned::Orphan(
                             section.name,

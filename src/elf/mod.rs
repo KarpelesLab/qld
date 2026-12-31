@@ -70,6 +70,7 @@
 //! count; fixtures check this byte for byte.
 
 pub mod absolute;
+mod addends;
 pub mod arch;
 pub mod binary_input;
 pub mod common;

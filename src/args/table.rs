@@ -1431,14 +1431,14 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         F,
         A::ApplyDynamicRelocs(true),
         "",
-        "Also write the link-time value of dynamic relocations",
+        "Write the addends of dynamic relocations in place",
     ),
     imp(
         "no-apply-dynamic-relocs",
         F,
         A::ApplyDynamicRelocs(false),
         "",
-        "Do not write dynamic relocation values (default)",
+        "Leave the places of dynamic relocations zero",
     ),
     imp(
         "fix-cortex-a53-843419",

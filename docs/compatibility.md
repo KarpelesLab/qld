@@ -138,8 +138,6 @@ above `--warn-*` are in `qld --help` too.
 | --- | --- |
 | `--warn-backrefs`, `--warn-backrefs-exclude` | No warning |
 | `--ignore-data-address-equality`, `--ignore-function-address-equality` | `--icf=safe` folds no more than without them |
-| `--apply-dynamic-relocs` | The places of dynamic relocations hold what they hold without the option |
-| `-z keep-text-section-prefix` | `.text.hot`, `.text.unlikely` and the like are grouped inside `.text`, in GNU ld's order (which warns that it ignores the keyword) |
 | `-z noextern-protected-data` | Protected data is treated as without it |
 | `-z mark-plt` | No `DT_X86_64_PLT` tags; the dynamic linker then does not rewrite the PLT |
 | `--warn-*` and `--error-*` options GNU ld has for sections, segments, `once`, constructors, executable stacks and IFUNC text relocations | No diagnostic, whether the option asks for it or GNU ld gives it by default |
@@ -334,6 +332,12 @@ succeed. The error message names the missing search path.
 
 ### Dynamic linking and `-r`
 
+- **`--apply-dynamic-relocs`** writes the addends of `Elf_Rela` dynamic
+  relocations into their places, for every architecture, as in lld.
+  `--no-apply-dynamic-relocs` leaves the places zero, which is lld's
+  default and an AArch64 option of GNU ld. Without either, qld does what
+  GNU ld does: the place of a relative relocation holds its address, the
+  others hold zero.
 - **`--dependent-libraries`** links the libraries that objects name in
   `.deplibs` sections (Clang's `#pragma comment(lib, …)`), looked up and
   placed as lld does it. lld does this by default; qld, like GNU ld, only
@@ -397,6 +401,12 @@ succeed. The error message names the missing search path.
 - **Compressed debug output** uses zlib level 1 below `-O2`, so a section
   that barely compresses can end up stored uncompressed where GNU ld
   compresses it, or the reverse.
+
+- **`-z keep-text-section-prefix`** gives `.text.hot`, `.text.unknown`,
+  `.text.unlikely`, `.text.startup`, `.text.exit` and `.text.split`
+  sections output sections of their own after `.text`, as in lld and gold.
+  GNU ld ignores it with a warning. It has no effect on a `-T` script or on
+  relocatable output, where qld follows the script or GNU ld.
 
 ### LTO plugins
 
