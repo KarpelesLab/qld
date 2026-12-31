@@ -77,9 +77,7 @@ impl Prepared {
             .options
             .target
             .is_some_and(|target| target.os == crate::target::OperatingSystem::None);
-        let Some(text) = super::defaults::relocatable_script(arch, embedded) else {
-            return Ok(None);
-        };
+        let text = super::defaults::relocatable_script(arch, embedded);
         let default = parse_script(
             text.as_bytes(),
             Path::new("<default script>"),

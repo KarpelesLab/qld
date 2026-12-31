@@ -375,8 +375,8 @@ struct RelocatableParams {
     got: &'static [&'static str],
 }
 
-/// The parameters of `arch`, or `None` when it has no `-r` script.
-fn relocatable_params(arch: Arch) -> Option<RelocatableParams> {
+/// The parameters of `arch`.
+fn relocatable_params(arch: Arch) -> RelocatableParams {
     let base = RelocatableParams {
         prefixes: &[".rela"],
         relr: false,
@@ -386,7 +386,7 @@ fn relocatable_params(arch: Arch) -> Option<RelocatableParams> {
         iplt: false,
         got: &[".got", ".got.plt"],
     };
-    Some(match arch {
+    match arch {
         Arch::X86_64 | Arch::X32 => RelocatableParams {
             relr: true,
             text_plt: &[".plt", ".plt.got", ".plt.sec"],
@@ -445,23 +445,27 @@ fn relocatable_params(arch: Arch) -> Option<RelocatableParams> {
             got: &[".got"],
             ..base
         },
-        Arch::M68k => return None,
-    })
+        Arch::M68k => RelocatableParams {
+            text_plt: &[".plt", ".iplt"],
+            iplt: true,
+            got: &[".got"],
+            ..base
+        },
+    }
 }
 
 /// The built-in layout of relocatable output (`-r`) for `arch`, after GNU
 /// ld's per-emulation `.xr` scripts: every output section at address 0, in
-/// GNU ld's order (2.46's for the x86 family, 2.47's elsewhere), with `-r`'s narrower patterns (`.text.*`
-/// sections stay apart); what it does not name is an orphan, written after
-/// it in input order. `None` for m68k, whose `-r` output keeps the order of
-/// first appearance.
+/// GNU ld's order (2.46's for the x86 family, 2.47's elsewhere), with `-r`'s
+/// narrower patterns (`.text.*` sections stay apart); what it does not name
+/// is an orphan, written after it in input order.
 ///
 /// With `embedded` (a bare-metal emulation), Arm takes the `armelf` script,
 /// which adds `.persistent`, `.noinit` and `.stack`, and AArch64 the
 /// `aarch64elf` one, which adds `.stack`.
 #[must_use]
-pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
-    let params = relocatable_params(arch)?;
+pub fn relocatable_script(arch: Arch, embedded: bool) -> String {
+    let params = relocatable_params(arch);
     let arm = arch.is_arm();
     let x86 = matches!(arch, Arch::X86_64 | Arch::I386 | Arch::X32);
     let ppc = matches!(arch, Arch::Ppc64 | Arch::Ppc64Be);
@@ -528,7 +532,14 @@ pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
     if params.relr {
         s.push_str(".relr.dyn : { *(.relr.dyn) }\n");
     }
-    s.push_str(".init 0 : { KEEP (*(SORT_NONE(.init))) }\n");
+    // The backend's own fill, which gaps in other code get, is `nop`s where
+    // the script names none, but for Arm and m68k.
+    let fill = if arch == Arch::M68k {
+        " =0x4e714e71"
+    } else {
+        ""
+    };
+    let _ = writeln!(s, ".init 0 : {{ KEEP (*(SORT_NONE(.init))) }}{fill}");
     for name in params.text_plt {
         if arch == Arch::AArch64 && !embedded {
             let _ = writeln!(s, "{name} 0 : ALIGN(16) {{ *({name}) }}");
@@ -539,10 +550,8 @@ pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
     if arm {
         s.push_str(".gnu.sgstubs : { *(.gnu.sgstubs*) }\n");
     }
-    s.push_str(
-        ".text 0 : { *(.text .stub) *(.gnu.warning) }\n\
-         .fini 0 : { KEEP (*(SORT_NONE(.fini))) }\n",
-    );
+    let _ = writeln!(s, ".text 0 : {{ *(.text .stub) *(.gnu.warning) }}{fill}");
+    let _ = writeln!(s, ".fini 0 : {{ KEEP (*(SORT_NONE(.fini))) }}{fill}");
     plain(&mut s, ".rodata");
     plain(&mut s, ".rodata1");
     if params.small_data {
@@ -656,7 +665,7 @@ pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
         keep(&mut s, ".gnu.attributes");
     }
     s.push_str("}\n");
-    Some(s)
+    s
 }
 
 #[cfg(test)]
@@ -708,35 +717,32 @@ mod tests {
             Ppc64,
             Ppc64Be,
             S390x,
+            M68k,
         ] {
             for embedded in [false, true] {
-                let text = relocatable_script(arch, embedded).expect("a script");
+                let text = relocatable_script(arch, embedded);
                 parse_script(text.as_bytes(), Path::new("default"), &mut NoIncludes)
                     .unwrap_or_else(|e| panic!("{e}\n{text}"));
             }
         }
-        assert_eq!(relocatable_script(M68k, false), None);
         // The x86-64 order, which the other scripts vary.
-        let names = statement_names(&relocatable_script(X86_64, false).unwrap());
+        let names = statement_names(&relocatable_script(X86_64, false));
         assert_eq!(names.len(), 95);
         let at = |name: &str| names.iter().position(|n| n == name).expect(name);
         assert!(at(".text") < at(".rodata") && at(".rodata") < at(".eh_frame"));
         assert!(at(".got.plt") < at(".data") && at(".bss") < at(".lbss"));
         // i386 has no large-model sections; Arm has its exception tables
         // after `.rodata1` and its attributes last.
-        let names = statement_names(&relocatable_script(I386, false).unwrap());
+        let names = statement_names(&relocatable_script(I386, false));
         assert_eq!(names.len(), 89);
         assert!(!names.iter().any(|n| n == ".lbss" || n == ".rela.text"));
-        let names = statement_names(&relocatable_script(Arm, true).unwrap());
+        let names = statement_names(&relocatable_script(Arm, true));
         assert_eq!(names.len(), 107);
         let at = |name: &str| names.iter().position(|n| n == name).expect(name);
         assert_eq!(at(".ARM.extab"), at(".rodata1") + 1);
         assert_eq!(at(".ARM.exidx"), at(".rodata1") + 2);
         assert_eq!(at(".ARM.attributes"), names.len() - 2);
-        assert_eq!(
-            statement_names(&relocatable_script(Arm, false).unwrap()).len(),
-            104
-        );
+        assert_eq!(statement_names(&relocatable_script(Arm, false)).len(), 104);
         // The others, by the number of statements in GNU ld 2.47's scripts
         // and by what each has of its own.
         for (arch, embedded, count, run) in [
@@ -758,8 +764,9 @@ mod tests {
             ),
             (Ppc64Be, false, 106, &[".toc", ".toc", ".sdata", ".tocbss"]),
             (S390x, false, 85, &[".dynamic", ".got", ".data", ".data1"]),
+            (M68k, false, 86, &[".init", ".plt", ".iplt", ".text"]),
         ] {
-            let names = statement_names(&relocatable_script(arch, embedded).unwrap());
+            let names = statement_names(&relocatable_script(arch, embedded));
             assert_eq!(names.len(), count, "{arch:?} {names:?}");
             assert!(
                 names.windows(run.len()).any(|w| w == run),

@@ -80,19 +80,11 @@ pub fn for_options(options: &LinkOptions) -> Option<String> {
     Some(Writer::new(options, arch, target).script())
 }
 
-/// The layout of `-r` output: GNU ld's order where qld has it (everywhere
-/// but m68k), and the order of first appearance elsewhere.
+/// The layout of `-r` output, in GNU ld's order.
 fn relocatable(arch: Arch, target: Target) -> String {
-    let mut text = String::from("/* Script for -r */\n");
     let embedded = target.os == crate::target::OperatingSystem::None;
-    match super::script_layout::defaults::relocatable_script(arch, embedded) {
-        Some(script) => text.push_str(&script),
-        None => text.push_str(
-            "/* Sections keep their names and are written in the order in which\n   \
-             the inputs first name them. */\n",
-        ),
-    }
-    text
+    let script = super::script_layout::defaults::relocatable_script(arch, embedded);
+    format!("/* Script for -r */\n{script}")
 }
 
 /// What the layout does with a rule's sections.

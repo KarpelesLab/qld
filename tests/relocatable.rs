@@ -2037,11 +2037,9 @@ fn verbose_prints_the_relocatable_script() {
     if compared == 0 {
         skip("no GNU ld to compare the -r scripts with");
     }
-    // The bare-metal AArch64 script has a stack; m68k has no script.
+    // The bare-metal AArch64 script has a stack.
     let elf = names(&script(this, "aarch64elf").expect("aarch64elf"));
     assert!(elf.iter().any(|name| name == ".stack"), "{elf:?}");
-    let m68k = script(this, "m68kelf").expect("m68kelf");
-    assert!(m68k.contains("order in which"), "{m68k}");
 }
 
 /// A reference from a debug section to a discarded COMDAT copy goes to

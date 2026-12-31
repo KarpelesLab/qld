@@ -496,3 +496,103 @@ fn processors_mix_like_in_gnu_ld() {
         }
     }
 }
+
+/// `-r` output has GNU ld's sections in GNU ld's order, with GNU ld's
+/// contents: an object that names its sections in about the reverse of the
+/// order, and compiled C with debug information. Of the sections the
+/// script does not name only the contents are compared: GNU ld 2.42 puts
+/// them after others of their kind, and 2.46 after all. `.interp` and
+/// `.note.GNU-stack` moved in between too.
+#[test]
+fn relocatable_output_is_laid_out_like_gnu_ld() {
+    let Some(tools) = tools() else { return };
+    let dir = scratch("relocatable-order");
+    let named = [
+        ".debug_str",
+        ".comment",
+        ".debug_macinfo",
+        ".bss",
+        ".data1",
+        ".data",
+        ".got",
+        ".jcr",
+        ".tbss",
+        ".tdata",
+        ".gcc_except_table",
+        ".rodata1",
+        ".rodata",
+        ".fini",
+        ".text",
+        ".init",
+        ".note.gnu.build-id",
+    ];
+    let mut asm = String::from("\t.section .mine,\"aw\"\n\t.long 1\n");
+    for (index, name) in named.iter().enumerate() {
+        let (flags, kind) = match *name {
+            ".text" | ".init" | ".fini" => ("ax", "@progbits"),
+            ".rodata" | ".rodata1" | ".gcc_except_table" => ("a", "@progbits"),
+            ".note.gnu.build-id" => ("a", "@note"),
+            ".comment" | ".debug_macinfo" | ".debug_str" => ("", "@progbits"),
+            ".tdata" => ("awT", "@progbits"),
+            ".tbss" => ("awT", "@nobits"),
+            ".bss" => ("aw", "@nobits"),
+            _ => ("aw", "@progbits"),
+        };
+        let byte = if kind == "@nobits" { 0 } else { index + 1 };
+        asm.push_str(&format!(
+            "\t.section {name},\"{flags}\",{kind}\n\t.balign 8\n\t.byte {byte}\n"
+        ));
+    }
+    // Two copies leave gaps, which GNU ld fills with `nop`s in some code.
+    asm.push_str("\t.section .text.apart,\"ax\",@progbits\n\t.balign 8\n\t.byte 0x55\n");
+    fs::write(dir.join("s.s"), asm).unwrap();
+    run_ok(&dir, &tools.cc, &["-c", "s.s", "-o", "s.o"]);
+    let c = "extern int far(int); static const char s[] = \"text\"; int d = 3; int b;\n\
+             __thread int t = 1; int f(int x) { return far(x + d + b + t) + s[x & 3]; }\n";
+    compile(tools, &dir, "c.c", c, "c.o", &["-g", "-ffunction-sections"]);
+    let ld = run(&dir, &tools.cc, &["-print-prog-name=ld"]);
+    let ld = find(String::from_utf8_lossy(&ld.stdout).trim()).expect("the compiler's ld");
+    let qld = PathBuf::from(env!("CARGO_BIN_EXE_qld"));
+    for inputs in [&["s.o", "s.o"][..], &["c.o", "s.o"], &["s.o", "c.o"]] {
+        let mut orphans: Vec<Option<Vec<u8>>> = Vec::new();
+        let [gnu, ours] = [(&ld, "g.o"), (&qld, "q.o")].map(|(linker, out)| {
+            let args = [&["-m", "m68kelf", "-r", "-o", out][..], inputs].concat();
+            run_ok(&dir, linker, &args);
+            let image = Image::parse(fs::read(dir.join(out)).unwrap());
+            let others = [".debug_info", ".eh_frame"];
+            for orphan in [".mine", ".text.apart", ".text.f"] {
+                orphans.push(image.find(orphan).map(|_| image.contents(orphan).to_vec()));
+            }
+            image
+                .sections
+                .iter()
+                .filter(|s| named.contains(&s.name.as_str()) || others.contains(&s.name.as_str()))
+                .map(|section| {
+                    // `SHT_NOBITS`, and the version of the linker.
+                    let compared = section.kind != 8 && section.name != ".comment";
+                    let contents = compared.then(|| image.contents(&section.name).to_vec());
+                    (section.name.clone(), contents)
+                })
+                .collect::<Vec<_>>()
+        });
+        assert!(gnu.len() >= named.len(), "{gnu:?}");
+        assert_eq!(ours, gnu, "{inputs:?} (GNU ld right)");
+        let (theirs, ours) = orphans.split_at(3);
+        assert_eq!(ours, theirs, "{inputs:?} (GNU ld right)");
+    }
+    // The scripts themselves.
+    let [gnu, ours] = [&ld, &qld].map(|linker| {
+        let output = run(&dir, linker, &["-m", "m68kelf", "-r", "--verbose"]);
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .skip_while(|line| !line.starts_with("SECTIONS"))
+            .map(str::trim_start)
+            .filter(|line| line.starts_with('.') && line.contains(':'))
+            .filter_map(|line| line.split([' ', '\t', ':']).next())
+            .filter(|name| ![".interp", ".note.GNU-stack"].contains(name))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    assert!(gnu.len() > 70, "{gnu:?}");
+    assert_eq!(ours, gnu, "(GNU ld right)");
+}

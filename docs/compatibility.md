@@ -277,9 +277,7 @@ succeed. The error message names the missing search path.
   `.plt.got` entries exist, and calls to undefined weak symbols in static PIEs
   go through `.plt.got`; copy-relocated aliases share one copy (lld style).
 - Imports appear in `.symtab` as `name@VERSION`.
-- **`-r`:** on m68k, output sections appear in first-appearance order
-  (GNU uses its script order, as qld does elsewhere); `SHF_MERGE` sections
-  are concatenated, not deduplicated; with `--gc-sections`, unreferenced
+- **`-r`:** `SHF_MERGE` sections are concatenated, not deduplicated; with `--gc-sections`, unreferenced
   common symbols are kept; `--defsym x=sym+off` makes `x` relative to
   `sym`'s section (GNU makes it absolute).
 - **`-r` and `.eh_frame`:** as in GNU ld, the input sections are kept
@@ -481,8 +479,7 @@ differences:
     sizes the data segment); qld keeps the page offset of
     `DATA_SEGMENT_ALIGN`.
   - For `-r` the script is GNU ld's section order (the output section
-    statements of GNU ld's `.xr` script of the emulation, in its order);
-    m68k prints a comment (sections keep the order of first appearance). PE/COFF and Mach-O
+    statements of GNU ld's `.xr` script of the emulation, in its order). PE/COFF and Mach-O
     emulations print no script. The lines GNU ld adds while
     linking (`attempt to open ...`) are not printed, and a command line
     with only `-T` scripts and `--verbose` or `--print-output-format`
@@ -503,8 +500,7 @@ differences:
   and `. = ALIGN(n)` pads as GNU does. Without a script, `-r` uses GNU's
   built-in section order (the `.xr` script of the emulation; `-m armelf`
   and `-m armelfb` take the bare-metal one, with `.persistent`, `.noinit`
-  and `.stack`, and `-m aarch64elf` one with `.stack`); m68k keeps
-  first-appearance order. The order is that of GNU ld 2.46 for the x86
+  and `.stack`, and `-m aarch64elf` one with `.stack`). The order is that of GNU ld 2.46 for the x86
   family and of 2.47 elsewhere. The two differ in one statement: 2.47
   places `.note.GNU-stack` before the debug sections, where 2.46 has it
   among the orphans. Older versions also put `.interp` first, and
@@ -675,9 +671,6 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   holds output section statements, and theirs go before the first input
   section description of the output section of that name in the layout,
   given by `-T` or built in. The last file named counts, with a warning.
-  For m68k, whose `-r` layout is not built in, `-r` without a script makes
-  the output sections the file names first and does not require them to
-  exist.
 
 - **`--symbol-ordering-file`** follows lld, including its warnings and
   `--no-warn-symbol-ordering`. Ties keep input order, where lld's order is
@@ -1189,8 +1182,9 @@ vlink is the reference for the output format, GNU ld for the command line.
   thunks, and none are planned: GNU ld's m68k backend has no stubs either
   ("relocation truncated to fit"); the remedy is a long branch in the
   source (`bsr.l` on a 68020, `jsr` on a 68000).
-- Gaps in m68k code are zero-filled, as GNU ld's m68k backend leaves them,
-  not `nop`-filled.
+- Gaps in m68k code are zero-filled in final links, as vlink leaves them.
+  GNU ld's built-in script fills those of `.init`, `.text` and `.fini` with
+  `nop`s, which qld does in `-r` output.
 
 ### m68k Linux ELF (`m68kelf`)
 

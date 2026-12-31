@@ -2240,8 +2240,8 @@ impl Arch {
             // GNU ld fills gaps in Arm code with zeros: no one instruction
             // is a `nop` in both A32 and Thumb.
             Self::Arm | Self::ArmBe => out.fill(0),
-            // GNU ld's `m68kelf` sets no `NOP` fill, so gaps in m68k code
-            // are zeros; vlink pads the same way.
+            // GNU ld's m68k backend pads with zeros, as vlink does; only its
+            // built-in scripts name a fill, which `-r` output follows.
             Self::M68k => out.fill(0),
             Self::X86_64 | Self::X32 => x86_64::write_nops(out),
             Self::AArch64 => aarch64::write_nops(out),

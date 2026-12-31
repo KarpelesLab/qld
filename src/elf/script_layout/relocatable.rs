@@ -3,9 +3,7 @@
 //! A relocatable link has no addresses, but GNU ld still runs a script: the
 //! one `-T` names (the Linux kernel links every module with
 //! `-r -T scripts/module.lds`), or else its built-in relocatable layout
-//! ([`super::defaults::relocatable_script`], for every architecture but
-//! m68k). Either way,
-//! output section statements collect the input sections their patterns
+//! ([`super::defaults::relocatable_script`]). Either way, output section statements collect the input sections their patterns
 //! match, in description order and with `SORT_*` applied; `/DISCARD/`
 //! removes sections; data commands, `FILL` and assignments to `.` add
 //! bytes; and symbol assignments define symbols relative to their output
