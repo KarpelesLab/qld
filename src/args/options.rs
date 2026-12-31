@@ -2048,7 +2048,8 @@ pub struct LinkOptions {
     /// [`CancelToken`]. `None` by default.
     pub cancel: Option<CancelToken>,
     /// Receives the link map of `-M` / `--print-map`, and the `--cref`
-    /// table when no `-Map` file was named. `None` by default, which drops
+    /// table when no `-Map` file was named. Also receives `--trace` input
+    /// names and `--time-trace=-` JSON. `None` by default, which drops
     /// that text: a library link writes nothing to the process's standard
     /// output. See [`LinkOptions::use_process_defaults`].
     pub map_output: Option<TextOutput>,

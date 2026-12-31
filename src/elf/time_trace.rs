@@ -72,7 +72,7 @@ impl<'o> TimeTrace<'o> {
         );
         let path = match &self.options.path {
             Some(path) if path.as_os_str() == "-" => {
-                args::TextOutput::stdout().write(&text);
+                options.print_text(&text);
                 return Ok(());
             }
             Some(path) => path.clone(),

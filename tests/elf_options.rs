@@ -1154,6 +1154,8 @@ fn times() {
             assert!(output.stderr.is_empty(), "{linker}");
         }
     }
+    let trace = run_ok(&dir, QLD, &["-oout", "a.o", "--time-trace=-"]);
+    assert!(trace.starts_with(r#"{"traceEvents":["#), "{trace}");
     for linker in linkers("ld.lld") {
         for (option, file) in [
             ("--time-trace", "out.time-trace"),

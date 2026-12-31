@@ -443,6 +443,24 @@ fn the_link_map_goes_to_a_caller_supplied_writer() {
     assert!(text.contains("main.o"), "{text}");
 }
 
+#[test]
+fn time_trace_to_dash_uses_the_callers_writer() {
+    let mut options = in_memory_options(5);
+    let mut trace = qld::args::TimeTrace::default();
+    trace.path = Some("-".into());
+    trace.granularity = 0;
+    options.time_trace = Some(trace);
+    let text = Arc::new(std::sync::Mutex::new(String::new()));
+    let collected = Arc::clone(&text);
+    options.map_output = Some(qld::args::TextOutput::new(move |part| {
+        collected.lock().unwrap().push_str(part);
+    }));
+    link_to_memory(&mut options).unwrap();
+    let text = text.lock().unwrap();
+    assert!(text.starts_with(r#"{"traceEvents":["#), "{text}");
+    assert!(text.contains(r#""name":"link""#), "{text}");
+}
+
 /// Stage timings, those of symbol resolution included, go to
 /// `LinkOptions::timing` and nowhere else.
 #[test]
