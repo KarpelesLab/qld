@@ -1785,6 +1785,12 @@ pub fn write_dynsym<F: ElfFormat>(
                 );
                 return;
             }
+            let arch_other = match (addresses.synth.arch, target.def) {
+                (crate::elf::arch::Arch::Ppc64, Def::Section { .. }) if !copy => {
+                    raw.st_other & crate::elf::arch::ppc64::STO_PPC64_LOCAL_MASK
+                }
+                _ => arch_other,
+            };
             let (binding, kind, size, shndx) = match target.def {
                 // A copy keeps the library definition's binding, as in GNU ld.
                 _ if copy => (

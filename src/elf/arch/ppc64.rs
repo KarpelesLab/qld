@@ -685,6 +685,11 @@ pub fn multi_toc_call(r_type: u32, via_plt: bool, st_other: u8) -> bool {
     call_type(r_type) == R_PPC64_REL24_NOTOC && (via_plt || insn::local_entry_offset(st_other) != 0)
 }
 
+/// The bits of `st_other` that locate a function's local entry point
+/// (`STO_PPC64_LOCAL_MASK`), which the `.dynsym` entry of a symbol the
+/// output defines keeps, as in GNU ld and lld.
+pub const STO_PPC64_LOCAL_MASK: u8 = 0xe0;
+
 /// What an absolute relocation of type `r_type` adds to the address of a
 /// symbol with `st_other`: its local entry point offset for
 /// `R_PPC64_ADDR64_LOCAL`, nothing for the others.

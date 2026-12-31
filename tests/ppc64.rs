@@ -216,6 +216,17 @@ fn link_and_compare(tools: &Tools, dir: &Path, out: &str, args: &[&str]) -> elf:
         run_ok(dir, linker, &theirs);
         let their_elf = elf::Elf::read(&dir.join(&reference));
         canon::assert_equivalent(name, &their_elf, &our_elf);
+        // Where the local entry point of each exported function is.
+        for theirs in their_elf.dynsyms.iter().filter(|s| s.shndx != 0) {
+            let ours = our_elf.dynsyms.iter().find(|s| s.name == theirs.name);
+            if let Some(ours) = ours.filter(|s| s.shndx != 0) {
+                assert_eq!(
+                    ours.other, theirs.other,
+                    "{name}: st_other of {}",
+                    ours.name
+                );
+            }
+        }
     }
     our_elf
 }
