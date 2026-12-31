@@ -19,6 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use hashbrown::HashMap;
 use rayon::prelude::*;
 
 use crate::args::{InputAttrs, InputKind, LinkOptions};
@@ -74,6 +75,8 @@ pub struct InternalNames {
     /// The function each export thunk among them stands for, by the
     /// thunk's name.
     pub thunk_targets: Vec<(Vec<u8>, Vec<u8>)>,
+    /// What `--wrap` makes of the names inputs refer to.
+    pub wrap: HashMap<Vec<u8>, Vec<u8>>,
 }
 
 impl InternalNames {
@@ -143,6 +146,8 @@ pub struct CoffInput<'a> {
     /// What a generated object holds of the import tables of an ARM64X
     /// image.
     pub part: Option<imports::Part>,
+    /// What `--wrap` makes of the names the input refers to.
+    pub wrap: Option<&'a HashMap<Vec<u8>, Vec<u8>>>,
 }
 
 impl<'a> CoffInput<'a> {
@@ -213,6 +218,9 @@ impl<'a> ResolveFile<'a> for CoffInput<'a> {
         };
         let object = CoffObject::parse(file.data(), source_of(file))?;
         let mut parsed = Box::new(ParsedObject::parse(object)?);
+        if let Some(table) = self.wrap {
+            parsed.wrap(table);
+        }
         if let Some(context) = &self.ec {
             if self.native {
                 parsed.make_native();
@@ -351,6 +359,7 @@ pub fn collect<'a>(
             ec: None,
             native: false,
             part: None,
+            wrap: None,
         }],
         ordinal: 0,
         depth: 0,
@@ -373,6 +382,11 @@ pub fn collect<'a>(
         let context = Arc::new(ec::Context { table, lazy });
         for file in &mut walker.files {
             file.ec = Some(Arc::clone(&context));
+        }
+    }
+    if !internal.wrap.is_empty() {
+        for file in &mut walker.files {
+            file.wrap = Some(&internal.wrap);
         }
     }
     Ok(Inputs {
@@ -441,6 +455,7 @@ impl<'a> Walker<'a, '_> {
             ec: None,
             native: false,
             part: None,
+            wrap: None,
         }
     }
 

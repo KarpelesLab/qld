@@ -21,8 +21,8 @@
 //! and the header options (`__section_alignment__`, `__subsystem__`, ...)
 //! are defined without it.
 //!
-//! With `INSERT`, a script named as an input, or `-Ttext` and its kin, the
-//! layout underneath is the built-in one, as a script
+//! With `INSERT`, a script named as an input, `--defsym`, or `-Ttext` and its
+//! kin, the layout underneath is the built-in one, as a script
 //! ([`super::layout::default_script`]).
 //!
 //! Commands that have no meaning in a PE image are refused by name; see
@@ -33,7 +33,9 @@
 pub mod engine;
 pub mod place;
 
-use crate::args::{InputFormat, LinkOptions};
+use std::sync::Arc;
+
+use crate::args::{InputAttrs, InputFormat, InputKind, InputSpec, LinkOptions};
 use crate::elf::script_layout::load::prepare_with;
 use crate::elf::script_layout::plan::{Item, LayoutScript, OutputStmt};
 use crate::error::{Error, Result};
@@ -83,7 +85,7 @@ impl Prepared {
 ///
 /// # Errors
 ///
-/// I/O and syntax errors of the scripts, and [`Error::Unimplemented`] for
+/// I/O and syntax errors of the scripts and of `--defsym`, and [`Error::Unimplemented`] for
 /// what PE output does not support ([`check`]) and for `-b binary`.
 pub fn prepare(options: &LinkOptions, machine: Machine) -> Result<Prepared> {
     if options
@@ -93,7 +95,22 @@ pub fn prepare(options: &LinkOptions, machine: Machine) -> Result<Prepared> {
     {
         return Err(Error::Unimplemented("-b binary for PE/COFF".into()));
     }
-    let inner = prepare_with(options, &|_| super::layout::default_script(machine))?;
+    let default = |_: &LinkOptions| super::layout::default_script(machine);
+    let mut inner = prepare_with(options, &default)?;
+    if inner.script.is_none() && !options.defsym.is_empty() {
+        // The engine is what evaluates `--defsym`, which the loader puts in
+        // front of any script there is.
+        let mut options = options.clone();
+        options.inputs.push(InputSpec {
+            kind: InputKind::Bytes {
+                name: "--defsym".into(),
+                data: Arc::from(&b"ASSERT (1, \"\")"[..]),
+            },
+            attrs: InputAttrs::default(),
+            position: options.inputs.len(),
+        });
+        inner = prepare_with(&options, &default)?;
+    }
     if let Some(script) = &inner.script {
         check(script)?;
     }

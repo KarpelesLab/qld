@@ -350,6 +350,7 @@ pub(crate) enum PeFlag {
     HighEntropyVa,
     Tsaware,
     NoSeh,
+    AppContainer,
     ForceInteg,
     NoIsolation,
     NoBind,
@@ -482,7 +483,6 @@ const LTO: &str = "qld does LTO through a -plugin only";
 const PE_V1: &str = "qld emits version 2 runtime pseudo-relocations only";
 const PE_BASE_FILE: &str = "writing a base file for dlltool is not supported";
 const PE_SEARCH_PREFIX: &str = "qld does not search for DLLs by name prefix";
-const PE_OLD_CODE: &str = "linking against pre-2000 MS import libraries is not supported";
 const PE_COMPAT_IMPLIB: &str = "import libraries with undecorated aliases are not supported";
 const PE_UNDERSCORE: &str = "the symbol prefix follows the target, and x86-64 PE has none";
 const PE_DEFAULT_BASE: &str = "use --image-base to choose the image base";
@@ -491,7 +491,6 @@ const PE_DELAYLOAD: &str = "delay-loaded imports are not supported yet";
 const PE_XLINK: &str = "passing options through to link.exe is not supported";
 const PE_GUARD: &str = "Control Flow Guard is not supported";
 const PE_LOAD_FLAG: &str = "the dependent load flag is not supported";
-const PE_APPCONTAINER: &str = "AppContainer images are not supported";
 const PE_FUNCTIONPADMIN: &str = "hot-patchable prologue padding is not supported";
 const PE_EXE_SUFFIX: &str = "qld writes the output file it was given, with no added suffix";
 const INCREMENTAL: &str = "incremental linking is not supported";
@@ -2705,11 +2704,23 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Truncate section names to eight bytes in the image",
     ),
+    imp(
+        "appcontainer",
+        F,
+        A::Pe(P::Flag(PeFlag::AppContainer, true)),
+        "",
+        "Mark the image as one that runs in an AppContainer",
+    ),
     ign("enable-extra-pe-debug", F),
+    ign("enable-extra-pep-debug", F),
+    // Interworking with old Arm code, which qld makes no image for.
+    ign("support-old-code", F),
+    // Control Flow Guard is off, as these ask.
+    ign("no-guard-cf", F),
+    ign("no-guard-longjmp", F),
     ign("full-shutdown", F),
     uns("base-file", V, PE_BASE_FILE),
     uns("dll-search-prefix", V, PE_SEARCH_PREFIX),
-    uns("support-old-code", F, PE_OLD_CODE),
     uns("compat-implib", F, PE_COMPAT_IMPLIB),
     uns("leading-underscore", F, PE_UNDERSCORE),
     uns("no-leading-underscore", F, PE_UNDERSCORE),
@@ -2719,11 +2730,8 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     uns("delayload", V, PE_DELAYLOAD),
     uns("Xlink", V, PE_XLINK),
     uns("guard-cf", F, PE_GUARD),
-    uns("no-guard-cf", F, PE_GUARD),
     uns("guard-longjmp", F, PE_GUARD),
-    uns("no-guard-longjmp", F, PE_GUARD),
     uns("dependent-load-flag", V, PE_LOAD_FLAG),
-    uns("appcontainer", F, PE_APPCONTAINER),
     uns("functionpadmin", OV, PE_FUNCTIONPADMIN),
     uns("force-exe-suffix", F, PE_EXE_SUFFIX),
 ];

@@ -166,13 +166,16 @@ pub fn link_with(
         _ => options,
     };
     let entry_root = entry_symbol(options, pe);
-    let mut internal = InternalNames::new(options, Some(&entry_root));
+    // An entry point that is a number needs no symbol.
+    let entry_reference = entry_address(options).is_none().then_some(&*entry_root);
+    let mut internal = InternalNames::new(options, entry_reference);
+    internal.wrap = wrap_names(&options.wrap, pe.target());
     let ec = pe.target().is_ec();
-    if ec && let Some(mangled) = ec::mangle::mangle(&entry_root) {
+    if ec && let Some(mangled) = entry_reference.and_then(ec::mangle::mangle) {
         internal.push(&mangled);
         internal.aliases.push((entry_root.clone(), mangled));
     }
-    if pe.target().is_hybrid() {
+    if pe.target().is_hybrid() && entry_reference.is_some() {
         internal.push_for(&entry_root, true);
     }
     for name in &prescan.ec.includes {
@@ -1036,11 +1039,12 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
     if options.icf != crate::args::IcfMode::None {
         return unimplemented("--icf");
     }
-    if !options.wrap.is_empty() {
-        return unimplemented("--wrap");
+    if !options.wrap.is_empty() && machine.is_ec() {
+        // Each function has two names there, which refer to one another.
+        return unimplemented("--wrap for ARM64EC and ARM64X");
     }
-    if !options.defsym.is_empty() {
-        return unimplemented("--defsym");
+    if !options.defsym.is_empty() && machine.is_ec() {
+        return unimplemented("--defsym for ARM64EC and ARM64X");
     }
     // Options that only an ELF output can honor. Accepting them silently
     // would give a PE image that quietly lacks the index, the ordering or
@@ -1091,6 +1095,20 @@ fn with_libraries(options: &LinkOptions, libraries: &[Vec<u8>]) -> LinkOptions {
     options
 }
 
+/// What `--wrap` makes of references: `sym` is `__wrap_sym`, and
+/// `__real_sym` is `sym`, each decorated for `machine`.
+fn wrap_names(names: &[String], machine: super::machine::Machine) -> HashMap<Vec<u8>, Vec<u8>> {
+    let mut table = HashMap::default();
+    for name in names {
+        let name = name.as_bytes();
+        let plain = machine.decorate(name);
+        let real = machine.decorate(&[b"__real_", name].concat());
+        table.insert(real, plain.clone());
+        table.insert(plain, machine.decorate(&[b"__wrap_", name].concat()));
+    }
+    table
+}
+
 /// The symbol the link starts from, used as a resolution root.
 ///
 /// `-e` names a COFF symbol as written (`-e _start` on i386); the default
@@ -1101,6 +1119,21 @@ fn entry_symbol(options: &LinkOptions, pe: &PeOptions) -> Vec<u8> {
     }
     let gui = pe.subsystem == Some(IMAGE_SUBSYSTEM_WINDOWS_GUI);
     pe.target().default_entry(pe.dll, gui)
+}
+
+/// The address `-e` gives in place of a symbol, which starts with a digit.
+fn entry_address(options: &LinkOptions) -> Option<u64> {
+    let entry = options.entry.as_deref()?;
+    entry
+        .starts_with(|first: char| first.is_ascii_digit())
+        .then_some(())?;
+    if let Some(digits) = entry.strip_prefix("0x").or(entry.strip_prefix("0X")) {
+        u64::from_str_radix(digits, 16).ok()
+    } else if let Some(digits) = entry.strip_prefix('0').filter(|rest| !rest.is_empty()) {
+        u64::from_str_radix(digits, 8).ok()
+    } else {
+        entry.parse().ok()
+    }
 }
 
 /// The subsystem of the image: `--subsystem` if given, otherwise inferred
@@ -1159,6 +1192,14 @@ fn entry_rva(
         if let Some(Value::Address { rva, .. }) = addresses.by_name_in(&symbol(name), native) {
             return rva;
         }
+    }
+    // As GNU ld computes it: 0 is no entry point, and an address outside
+    // of the image wraps around.
+    if let Some(address) = entry_address(options) {
+        return match address {
+            0 => 0,
+            _ => address.wrapping_sub(addresses.image_base) as u32,
+        };
     }
     let shown = candidates
         .first()

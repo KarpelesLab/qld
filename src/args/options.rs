@@ -881,6 +881,8 @@ pub struct PeArgs {
     pub tsaware: bool,
     /// `--no-seh` / `--disable-no-seh` (default).
     pub no_seh: bool,
+    /// `--appcontainer`: the image runs in an AppContainer.
+    pub appcontainer: bool,
     /// `--forceinteg` / `--disable-forceinteg` (default).
     pub forceinteg: bool,
     /// `--no-isolation` / `--disable-no-isolation` (default).
@@ -1003,6 +1005,7 @@ impl Default for PeArgs {
             high_entropy_va: true,
             tsaware: false,
             no_seh: false,
+            appcontainer: false,
             forceinteg: false,
             no_isolation: false,
             no_bind: false,

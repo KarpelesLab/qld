@@ -1318,6 +1318,7 @@ impl GnuParser {
                 PeFlag::HighEntropyVa => pe.high_entropy_va = on,
                 PeFlag::Tsaware => pe.tsaware = on,
                 PeFlag::NoSeh => pe.no_seh = on,
+                PeFlag::AppContainer => pe.appcontainer = on,
                 PeFlag::ForceInteg => pe.forceinteg = on,
                 PeFlag::NoIsolation => pe.no_isolation = on,
                 PeFlag::NoBind => pe.no_bind = on,

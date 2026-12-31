@@ -141,14 +141,20 @@ pub fn build(addresses: &Addresses<'_, '_>, layout: &Layout, long_names: bool) -
                     aux: None,
                 });
             }
-            Some(Value::Absolute(value)) => defined.push(Entry {
-                name,
-                value: u32::try_from(value).unwrap_or(0),
-                // IMAGE_SYM_ABSOLUTE.
-                section: -1,
-                storage_class: IMAGE_SYM_CLASS_EXTERNAL,
-                aux: None,
-            }),
+            // The table has no room for a wider value: GNU ld leaves the
+            // symbol out too.
+            Some(Value::Absolute(value)) => {
+                if let Ok(value) = u32::try_from(value) {
+                    defined.push(Entry {
+                        name,
+                        value,
+                        // IMAGE_SYM_ABSOLUTE.
+                        section: -1,
+                        storage_class: IMAGE_SYM_CLASS_EXTERNAL,
+                        aux: None,
+                    });
+                }
+            }
             None => {
                 // Only symbols the link actually referred to are worth
                 // recording as undefined.

@@ -112,6 +112,8 @@ pub struct PeOptions {
     pub tsaware: bool,
     /// `--no-seh`.
     pub no_seh: bool,
+    /// `--appcontainer`.
+    pub appcontainer: bool,
     /// `--forceinteg`.
     pub forceinteg: bool,
     /// `--no-isolation`.
@@ -235,6 +237,7 @@ impl PeOptions {
             high_entropy_va: true,
             tsaware: false,
             no_seh: false,
+            appcontainer: false,
             forceinteg: false,
             no_isolation: false,
             no_bind: false,
@@ -343,6 +346,7 @@ impl PeOptions {
             high_entropy_va: pe.high_entropy_va,
             tsaware: pe.tsaware,
             no_seh: pe.no_seh,
+            appcontainer: pe.appcontainer,
             forceinteg: pe.forceinteg,
             no_isolation: pe.no_isolation,
             no_bind: pe.no_bind,

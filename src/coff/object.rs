@@ -9,6 +9,8 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use hashbrown::HashMap;
+
 use crate::error::Result;
 use crate::symbols::{DefinitionKind, SymbolName, SymbolUse};
 
@@ -433,6 +435,22 @@ impl<'a> ParsedObject<'a> {
     /// native namespace of an ARM64X link.
     pub fn split_marked(&mut self) {
         self.rename(|name| super::ec::hybrid::marked(name.bytes()));
+    }
+
+    /// Redirects the references `--wrap` names: what the object needs from
+    /// elsewhere, and not what it defines and uses itself.
+    pub fn wrap(&mut self, table: &'a HashMap<Vec<u8>, Vec<u8>>) {
+        if table.is_empty() {
+            return;
+        }
+        for (global, name) in self.globals.iter_mut().zip(&mut self.names) {
+            if matches!(global.kind, GlobalKind::Undefined | GlobalKind::Weak { .. })
+                && let Some(new) = table.get(global.name.bytes())
+            {
+                global.name = SymbolName::new(new);
+                *name = global.name;
+            }
+        }
     }
 
     fn rename(&mut self, new: impl Fn(SymbolName<'a>) -> SymbolName<'a>) {
