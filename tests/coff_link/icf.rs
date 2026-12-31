@@ -171,7 +171,11 @@ fn check_catch(gxx: &str, target: Target, is_64: bool, name: &str) {
     argv.push("--icf=all".to_owned());
     argv.push("--print-icf-sections".to_owned());
     let folds = link(&options_for(&argv, &dir.join("catch.exe"), target));
-    assert!(is_folded(&folds, "_Z5int_ai", "_Z5int_bi"), "{folds:?}");
+    // The i386 exception tables of an object may all be in one section, at
+    // whose parts the functions then point.
+    if is_64 {
+        assert!(is_folded(&folds, "_Z5int_ai", "_Z5int_bi"), "{folds:?}");
+    }
     assert!(!is_folded(&folds, "_Z5int_ai", "_Z3dbli"), "{folds:?}");
     if is_64 {
         check_pdata(&dir.join("catch.exe"));
@@ -203,8 +207,9 @@ fn i386_icf_compares_exception_tables() {
     check_catch(&gxx, i386_target(), false, "i386-icf-catch");
 }
 
-/// Clang's objects, against lld: with `.llvm_addrsig`, `safe` folds what is
-/// not in it; the folds are lld's.
+/// Objects as MSVC makes them, against lld: with `.llvm_addrsig`, `safe`
+/// folds what is not in it; the folds are lld's. (lld wants the names of the
+/// sections to be equal too, which those of MinGW targets never are.)
 #[test]
 fn icf_matches_lld() {
     if tool("clang").is_none() || tool("ld.lld").is_none() {
@@ -213,12 +218,11 @@ fn icf_matches_lld() {
     }
     let dir = scratch("icf-lld");
     let source = PAIRS.replace("int main(void)", "int start(void)")
-        + "int printf(const char *format, ...) { return format[0]; }\n\
-           const char *const name_a[] = {\"x\"};\n";
+        + "int printf(const char *format, ...) { return format[0]; }\n";
     std::fs::write(dir.join("pairs.c"), source).unwrap();
-    for (triple, emulation, target) in [
-        ("x86_64-w64-windows-gnu", "i386pep", pe_target()),
-        ("i686-w64-windows-gnu", "i386pe", i386_target()),
+    for (triple, emulation, target, start) in [
+        ("x86_64-pc-windows-msvc", "i386pep", pe_target(), "start"),
+        ("i686-pc-windows-msvc", "i386pe", i386_target(), "_start"),
     ] {
         let target_flag = format!("--target={triple}");
         let args = [
@@ -238,42 +242,37 @@ fn icf_matches_lld() {
         }
         for mode in ["safe", "all"] {
             let icf = format!("--icf={mode}");
-            let common = ["-m", emulation, "-e", "start", icf.as_str()];
+            let common = ["-m", emulation, "-e", start, icf.as_str()];
             let mut argv: Vec<String> = common.iter().map(|word| (*word).to_owned()).collect();
-            argv.push("--print-icf-sections".to_owned());
             argv.push(dir.join("pairs.o").to_str().unwrap().to_owned());
-            let folds = link(&options_for(&argv, &dir.join("qld.exe"), target));
-            assert!(is_folded(&folds, "branch_a", "branch_b"), "{folds:?}");
-            assert_eq!(
-                is_folded(&folds, "address_a", "address_b"),
-                mode == "all",
-                "{folds:?}"
-            );
-            let args = [&common[..], &["--verbose", "pairs.o", "-o", "lld.exe"]].concat();
-            let Some(lld) = run("ld.lld", &args, &dir) else {
+            link(&options_for(&argv, &dir.join("qld.exe"), target));
+            let args = [&common[..], &["pairs.o", "-o", "lld.exe"]].concat();
+            if run("ld.lld", &args, &dir).is_none() {
+                return;
+            }
+            // Whether the two functions of each pair have one address.
+            let folded = |file: &str| -> Option<Vec<bool>> {
+                let text = readobj(&dir, file, &["--symbols"])?;
+                let value = |name: String| -> String {
+                    let at = [format!("Name: {name}\n"), format!("Name: _{name}\n")]
+                        .iter()
+                        .find_map(|line| text.find(line.as_str()))
+                        .unwrap_or_else(|| panic!("{name}: {text}"));
+                    let (_, rest) = text[at..].split_once("Value: ").unwrap();
+                    rest.lines().next().unwrap().to_owned()
+                };
+                let pairs = ["branch", "calls", "address"].iter();
+                Some(
+                    pairs
+                        .map(|pair| value(format!("{pair}_a")) == value(format!("{pair}_b")))
+                        .collect(),
+                )
+            };
+            let Some(ours) = folded("qld.exe") else {
                 return;
             };
-            let text = String::from_utf8_lossy(&lld.stdout).into_owned()
-                + &String::from_utf8_lossy(&lld.stderr);
-            let theirs = text.lines().filter_map(|line| {
-                let name = line.trim().strip_prefix("Removed ")?;
-                Some(name.trim_start_matches('_').to_owned())
-            });
-            let mut theirs: Vec<String> = theirs.filter(|name| !name.is_empty()).collect();
-            theirs.sort();
-            let mut ours: Vec<String> = folds
-                .iter()
-                .filter(|(kept, _)| kept.starts_with(".text"))
-                .flat_map(|(_, folded)| folded)
-                .map(|name| name.rsplit(['$', '_']).next().unwrap().to_owned())
-                .collect();
-            ours.sort();
-            assert!(!theirs.is_empty(), "{text}");
-            let theirs: Vec<String> = theirs
-                .iter()
-                .map(|name| name.rsplit('_').next().unwrap().to_owned())
-                .collect();
-            assert_eq!(ours, theirs, "{mode}: {folds:?}\n{text}");
+            assert_eq!(ours, [true, true, mode == "all"], "{triple} {mode}");
+            assert_eq!(Some(ours), folded("lld.exe"), "{triple} {mode}");
         }
     }
 }

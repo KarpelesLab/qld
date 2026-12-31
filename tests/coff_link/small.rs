@@ -203,8 +203,10 @@ fn base_file() {
     let read = |name: &str| {
         let bytes = std::fs::read(dir.join(name)).unwrap();
         let mut sites: Vec<u64> = bytes
-            .chunks_exact(8)
-            .map(|site| u64::from_le_bytes(site.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|site| u64::from_le_bytes(*site))
             .collect();
         sites.sort_unstable();
         sites
@@ -329,9 +331,9 @@ fn functionpadmin() {
     }
     let dir = scratch("functionpadmin");
     let source = "\
-int __attribute__((noinline)) one(void) { return 1; }\n\
-int __attribute__((noinline)) two(void) { return 2; }\n\
-int start(void) { return one() + two(); }\n";
+int __attribute__((noinline)) first(void) { return 1; }\n\
+int __attribute__((noinline)) second(void) { return 2; }\n\
+int start(void) { return first() + second(); }\n";
     std::fs::write(dir.join("pad.c"), source).unwrap();
     let arm64 = Target::new(
         BinaryFormat::Pe,
@@ -377,7 +379,12 @@ int start(void) { return one() + two(); }\n";
             return;
         }
         let object = dir.join("pad.o");
-        let common = ["-m", emulation, "-e", "start", option];
+        let start = if emulation == "i386pe" {
+            "_start"
+        } else {
+            "start"
+        };
+        let common = ["-m", emulation, "-e", start, option];
         let args = [&common[..], &[object.to_str().unwrap()]].concat();
         link(&args, &dir.join("qld.exe"), target);
         let args = [&common[..], &["pad.o", "-o", "lld.exe"]].concat();
@@ -395,7 +402,7 @@ int start(void) { return one() + two(); }\n";
                 let (_, rest) = text[at..].split_once("Value: ").unwrap();
                 rest.lines().next().unwrap().parse().unwrap()
             };
-            let places = ["one", "two", "start"].map(value);
+            let places = ["first", "second", "start"].map(value);
             Some(places.windows(2).map(|pair| pair[1] - pair[0]).collect())
         };
         let Some(ours) = gaps("qld.exe") else {

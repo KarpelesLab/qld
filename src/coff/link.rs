@@ -116,6 +116,12 @@ pub fn link_with(
     let prepared = script::prepare(options, pe.target())?;
     let options = prepared.options();
     check_supported(options, pe)?;
+    let relocatable = options.kind == OutputKind::Relocatable;
+    if relocatable && prepared.script().is_some() {
+        return Err(Error::Unimplemented(
+            "-r with a linker script for PE/COFF".into(),
+        ));
+    }
     if pe.target().is_ec() && prepared.script().is_some() {
         return Err(Error::Unimplemented(
             "linker scripts for ARM64EC and ARM64X images for PE/COFF".into(),
@@ -171,7 +177,8 @@ pub fn link_with(
     };
     let entry_root = entry_symbol(options, pe);
     // An entry point that is a number needs no symbol.
-    let entry_reference = entry_address(options).is_none().then_some(&*entry_root);
+    let entry_reference =
+        (!relocatable && entry_address(options).is_none()).then_some(&*entry_root);
     let mut internal = InternalNames::new(options, entry_reference);
     internal.wrap = wrap_names(&options.wrap, pe.names());
     let ec = pe.target().is_ec();
@@ -193,7 +200,9 @@ pub fn link_with(
             internal.names.push((name, use_));
         }
     }
-    let extra_libraries = prescan.libraries().wanted_libraries(pe.no_default_lib);
+    // The directives go into the output of `-r`, for the final link.
+    let no_libraries = pe.no_default_lib || relocatable;
+    let extra_libraries = prescan.libraries().wanted_libraries(no_libraries);
     let options = if extra_libraries.is_empty() {
         options.clone()
     } else {
@@ -327,6 +336,27 @@ fn link_once<'a>(
     let mut directives = Halves::default();
     for file in files {
         directives.add_from(file)?;
+    }
+    if options.kind == OutputKind::Relocatable {
+        if errors > 0 && !options.noinhibit_exec {
+            return Err(Error::Reported { errors });
+        }
+        trace_symbols(files, &resolution, options, diagnostics);
+        let commons = if options.define_common {
+            let directives = [&directives.ec, &directives.native];
+            allocate_commons(&symbols, files, &resolution, directives)
+        } else {
+            Vec::new()
+        };
+        super::relocatable::write(&super::relocatable::Request {
+            files,
+            symbols: &symbols,
+            resolution: &resolution,
+            commons: &commons,
+            options,
+            machine: pe.target(),
+        })?;
+        return Ok(ec::Extras::default());
     }
     let Halves {
         ec: directives,
@@ -1170,10 +1200,33 @@ fn def_exports(path: &std::path::Path) -> Result<Vec<ExportRequest>> {
 /// silently producing a different binary.
 fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
     let unimplemented = |what: &str| Err(Error::Unimplemented(format!("{what} for PE/COFF")));
-    if options.kind == OutputKind::Relocatable {
-        return unimplemented("-r");
-    }
     let machine = super::machine::Machine::from_coff(pe.machine)?;
+    if options.kind == OutputKind::Relocatable {
+        for (given, name) in [
+            (options.icf != crate::args::IcfMode::None, "--icf"),
+            (!pe.delay_load.is_empty(), "--delayload"),
+            (pe.out_implib.is_some(), "--out-implib"),
+            (pe.output_def.is_some(), "--output-def"),
+            (pe.base_file.is_some(), "--base-file"),
+        ] {
+            if given {
+                return Err(Error::Option(format!("{name} may not be used with -r")));
+            }
+        }
+        for (given, name) in [
+            (options.gc_sections, "-r with --gc-sections"),
+            (!options.defsym.is_empty(), "-r with --defsym"),
+            (
+                options.unique_orphans || !options.unique_sections.is_empty(),
+                "-r with --unique",
+            ),
+            (machine.is_ec(), "-r for ARM64EC and ARM64X"),
+        ] {
+            if given {
+                return unimplemented(name);
+            }
+        }
+    }
     // `--oformat` names a BFD target, which must be this machine's.
     if let Some(format) = &options.output_format
         && !machine.bfd_names().contains(&format.name())

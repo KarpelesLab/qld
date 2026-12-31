@@ -26,6 +26,7 @@
 //! | [`arm64`] | ARM64 relocations and range-extension thunks |
 //! | [`safeseh`] | The i386 SafeSEH handler table |
 //! | [`symtab`] | The image's COFF symbol table |
+//! | [`relocatable`] | `-r` |
 //! | [`write`](mod@write) | Headers, section contents and the image checksum |
 //! | [`link`](mod@link) | The driver |
 //!
@@ -34,8 +35,7 @@
 //! ARM64EC and ARM64X (lld's `arm64ecpe` and `arm64xpe`) are in [`ec`].
 //! 32-bit ARM is refused.
 //!
-//! Not implemented yet: `-r` and local symbols in the
-//! output symbol table.
+//! Not implemented yet: local symbols in the symbol table of an image.
 
 pub mod arm64;
 pub mod defined;
@@ -55,6 +55,7 @@ pub mod object;
 pub mod options;
 pub mod read;
 pub mod reloc;
+pub mod relocatable;
 pub mod resolve;
 pub mod safeseh;
 pub mod script;

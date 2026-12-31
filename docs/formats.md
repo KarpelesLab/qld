@@ -121,7 +121,7 @@ every output format:
 | Item | Scope |
 | --- | --- |
 | Formats | PE32+ (x86-64, ARM64, ARM64EC, ARM64X), PE32 (i386) |
-| Kinds | EXE (console/windows subsystems), DLL, with `--out-implib` |
+| Kinds | EXE (console/windows subsystems), DLL, with `--out-implib`; relocatable objects (`-r`) |
 | Imports | short and long import libraries, direct `.dll` linking, delay-loaded DLLs (`--delayload`) |
 | Exports | `.def` files, `__declspec(dllexport)` via `.drectve`, `--export-all-symbols` |
 | Runtime support | base relocations, TLS directory, load config, SEH (`.pdata`/`.xdata`), SafeSEH (i386) |

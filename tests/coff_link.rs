@@ -18,6 +18,8 @@ mod common;
 mod delay;
 #[path = "coff_link/icf.rs"]
 mod icf;
+#[path = "coff_link/relocatable.rs"]
+mod relocatable;
 #[path = "coff_link/small.rs"]
 mod small;
 
@@ -1634,28 +1636,6 @@ fn def_file_exports() {
         "a .def file must limit the exports:\n{exports}"
     );
     assert!(exports.contains("Ordinal: 7"), "{exports}");
-}
-
-/// Options a later milestone covers are refused, not silently ignored.
-#[test]
-fn unimplemented_options_are_refused() {
-    let dir = scratch("unimplemented-options");
-    let mut base = LinkOptions::new();
-    base.target = Some(pe_target());
-    base.output = Some(dir.join("out.exe"));
-    let with = |change: fn(&mut LinkOptions)| {
-        let mut options = base.clone();
-        change(&mut options);
-        options
-    };
-    for (name, options) in [("-r", with(|o| o.kind = qld::args::OutputKind::Relocatable))] {
-        let pe = PeOptions::from_link_options(&options);
-        let error = qld_link(&options, &pe).unwrap_err();
-        assert!(
-            error.contains("not implemented") || error.contains("PE/COFF"),
-            "{name}: {error}"
-        );
-    }
 }
 
 /// A short (MSVC-style) import library from `llvm-dlltool`, and a DLL named

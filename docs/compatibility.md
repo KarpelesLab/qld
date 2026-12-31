@@ -724,7 +724,7 @@ Diagnostics, map files and `--print-*` output demangle names unless
   redirected, and explicit imports (`__imp_sym`) are not. lld redirects
   those too. `--wrap` and `--defsym` are refused for ARM64EC and ARM64X.
 - `--guard-cf`, `--guard-longjmp`, `--pdb` and `--Xlink` are refused, and so
-  are `-r` and `--just-symbols` for PE.
+  is `--just-symbols` for PE.
 - `--force-exe-suffix` writes a second file, `NAME.exe`, as GNU ld does.
 - `--base-file` has 8 bytes for each address, as the GNU ld of a 64-bit host
   writes, in the order of the addresses. Those in debugging sections, which
@@ -756,8 +756,10 @@ Diagnostics, map files and `--print-*` output demangle names unless
   - `--delayload` is refused for ARM64EC and ARM64X.
 - `--icf` folds functions, unwind data and read-only COMDAT data, as lld
   does (GNU ld has no such option). Differences from lld:
-  - Functions of GCC's `-ffunction-sections` fold too; they are not COMDAT
-    sections, the only ones lld looks at.
+  - Functions of a MinGW compiler's `-ffunction-sections` fold too. lld wants
+    COMDAT sections, which GCC does not make of them, of one name, where a
+    MinGW target has `.text$f` and `.text$g`: in practice it folds only
+    objects made for MSVC.
   - `safe` works on objects without an `.llvm_addrsig` table (GCC's): what
     anything but a branch or unwind data refers to is taken to have its
     address compared. lld folds nothing of such an object.
@@ -766,6 +768,17 @@ Diagnostics, map files and `--print-*` output demangle names unless
     function no longer describe any code.
   - `--print-icf-sections` works for PE, in the words lld has for ELF.
   - `--icf` is refused for ARM64EC and ARM64X.
+- `-r` writes what GNU ld's does, and further:
+  - There is one section symbol for each output section; those of the inputs
+    are kept where their contents are not at its start.
+  - Tables of symbol indices (`.sxdata`, `.gfids$y`, `.llvm_addrsig` and the
+    like) are translated; GNU ld copies them as they are. `@feat.00` has the
+    bits that all objects have.
+  - An output with more than 65279 sections is a `/bigobj` file, which GNU ld
+    writes only for `--oformat pe-bigobj-x86-64`.
+  - `-T`, `--gc-sections`, `--defsym` and `--unique` are refused with `-r`,
+    and so is `-r` for ARM64EC and ARM64X. `--icf`, `--delayload`,
+    `--out-implib`, `--output-def` and `--base-file` are an error.
 - The import library and the `.def` file are written only once the link
   can no longer fail on its inputs.
 - Orphan sections go where GNU ld's `place_orphan` puts them. A section with

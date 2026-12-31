@@ -440,6 +440,32 @@ fn arm64_delayload() {
     assert_eq!(Some(ours), code("lld.exe"));
 }
 
+/// `-r`: the image of an object made of two is the image of the two. (Range
+/// extension thunks follow a section, so the object that needs them is the
+/// last one joined.)
+#[test]
+fn arm64_relocatable() {
+    let dir = scratch("arm64-relocatable");
+    let mut inputs = program_inputs(&dir);
+    let link = |inputs: &[PathBuf], name: &str, kind: OutputKind| {
+        let mut options = options(inputs, &dir.join(name));
+        options.kind = kind;
+        let pe = PeOptions::from_link_options(&options);
+        assert_eq!(qld_link(&options, &pe).as_deref(), Ok(""), "{name}");
+    };
+    link(&inputs, "direct.exe", OutputKind::Executable);
+    link(&inputs[..2], "both.o", OutputKind::Relocatable);
+    inputs.splice(..2, [dir.join("both.o")]);
+    link(&inputs, "joined.exe", OutputKind::Executable);
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    let (direct, joined) = (read("direct.exe"), read("joined.exe"));
+    let Some(expected) = disassembly(&dir, "direct.exe", &[]) else {
+        return;
+    };
+    assert_eq!(disassembly(&dir, "joined.exe", &[]), Some(expected));
+    assert_eq!(direct.len(), joined.len());
+}
+
 /// An ARM64 DLL and its import library, written by qld, used by the same
 /// program in place of the far functions.
 ///
