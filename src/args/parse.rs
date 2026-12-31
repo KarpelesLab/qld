@@ -1312,6 +1312,7 @@ impl GnuParser {
             Action::WhyExtract => o.why_extract = Some(path(m)?),
             Action::PrintArchiveStats => o.print_archive_stats = Some(path(m)?),
             Action::PrintSymbolCounts => o.print_symbol_counts = Some(path(m)?),
+            Action::PrintDependencies => o.print_dependencies = true,
             Action::Trace => o.trace = true,
             Action::Verbose => o.verbose = true,
             Action::PrintOutputFormat => self.print_output_format = true,

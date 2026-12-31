@@ -1,7 +1,7 @@
 //! Symbol cross-reference diagnostics: `-y`/`--trace-symbol`,
-//! `--warn-common` and `--cref`.
+//! `--warn-common`, `--cref` and `--print-dependencies`.
 //!
-//! All three read what resolution saw: each live file's global symbol names
+//! These reports read what resolution saw: each live file's global symbol names
 //! and how it uses them, in input order.
 //!
 //! - `-y NAME` prints, for every live file that mentions `NAME`, whether it
@@ -225,4 +225,56 @@ pub fn cross_reference<F: crate::elf::read::ElfFormat>(
         |file| (file.role != InputRole::Internal).then_some(file.object.is_some()),
         ElfInput::display,
     )
+}
+
+/// Report dependencies before section GC. DSOs have no input sections
+/// here, so use their undefined dynamic symbols in symbol table order.
+pub(super) fn print_dependencies<F: crate::elf::read::ElfFormat>(
+    refs: &super::refs::Refs<'_, '_, F>,
+    options: &LinkOptions,
+) {
+    use super::refs::Def;
+
+    let names = refs.files.iter().enumerate().map(|(index, file)| {
+        (file.role != InputRole::Internal && refs.resolution.is_live(FileId::new(index)))
+            .then(|| file.display())
+    });
+    let mut report = crate::output::cref::Dependencies::new(options, refs.symbols, names);
+    let target = |id, weak| {
+        let (file, section): (_, Option<&[u8]>) = match refs.global_target(id, weak).def {
+            Def::Section { file, section, .. } => {
+                let object = refs.files.get(file)?.object.as_ref()?;
+                (file, Some(object.section(section)?.name))
+            }
+            Def::Common(_) => (refs.symbols.definition(id).file.index(), Some(b".common")),
+            Def::Absolute(_) | Def::Shared(_) => (refs.symbols.definition(id).file.index(), None),
+            Def::Linker(_) | Def::Undefined { .. } => return None,
+        };
+        Some((file, section))
+    };
+    for (index, file) in live_inputs(refs.files, refs.resolution) {
+        let ids = refs.resolution.symbol_ids(FileId::new(index));
+        let usage = |slot: usize| Some((*ids.get(slot)?, file.symbol_use(slot)));
+        if let Some(object) = &file.object {
+            for (number, input) in object.sections.iter().enumerate() {
+                if input.relocs == 0 || !refs.sections.is_live_in(index, number as u32) {
+                    continue;
+                }
+                let Some(Ok(Some(table))) = object
+                    .section(input.relocs)
+                    .map(|r| object.elf.relocation_section(input.relocs, &r.header))
+                else {
+                    continue;
+                };
+                let uses = (0..table.relocations.len()).filter_map(|i| {
+                    let symbol = table.relocations.get(i)?.symbol as usize;
+                    usage(symbol.checked_sub(object.first_global)?)
+                });
+                report.section(index, Some(input.name), uses, target);
+            }
+        } else if file.shared.is_some() {
+            report.section(index, None, (0..ids.len()).filter_map(usage), target);
+        }
+    }
+    report.finish();
 }

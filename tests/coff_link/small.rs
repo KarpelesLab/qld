@@ -790,3 +790,51 @@ fn thin_coff_archives_and_external_dependencies() {
         .to_string();
     assert!(error.contains("simple.o"), "{error}");
 }
+
+#[test]
+fn print_dependencies_in_pe_and_coff() {
+    let dir = scratch("coff-print-dependencies");
+    let Some(_) = map_input(&dir) else { return };
+    std::fs::write(
+        dir.join("calls.s"),
+        ".text\n.globl caller\ncaller: call start\ncall start\nret\n.section .text$dead,\"xr\"\ncall start\n",
+    )
+    .unwrap();
+    let compiled = Command::new(tool("clang").unwrap())
+        .current_dir(&dir)
+        .args([
+            "--target=x86_64-windows-gnu",
+            "-c",
+            "calls.s",
+            "-o",
+            "calls.o",
+        ])
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "{compiled:?}");
+    for args in [&["-r"][..], &["-e", "caller", "--gc-sections"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_qld"))
+            .current_dir(&dir)
+            .args(args)
+            .args([
+                "-m",
+                "i386pep",
+                "calls.o",
+                "simple.o",
+                "--print-dependencies",
+                "-o",
+                "out",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            concat!(
+                "# source\ttarget\ttype\tsymbol\n",
+                "calls.o:(.text)\tsimple.o:(.text)\tu\tstart\n",
+                "calls.o:(.text$dead)\tsimple.o:(.text)\tu\tstart\n",
+            )
+        );
+    }
+}

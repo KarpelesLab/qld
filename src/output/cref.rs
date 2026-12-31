@@ -1,4 +1,4 @@
-//! GNU-style symbol cross-reference tables, shared by ELF and COFF.
+//! Symbol cross-reference and dependency tables shared by ELF and COFF.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -107,4 +107,90 @@ pub(crate) fn render<'a, F: ResolveFile<'a>>(
         }
     }
     Some(text)
+}
+
+/// A mold-style dependency report. Keep input and relocation order, with
+/// one line per symbol and referring section. A generation number per
+/// symbol avoids allocating a new set for each section.
+pub(crate) struct Dependencies<'r, 'a> {
+    options: &'r LinkOptions,
+    symbols: &'r SymbolTable<'a>,
+    names: Vec<Option<String>>,
+    seen: Vec<usize>,
+    generation: usize,
+    text: String,
+}
+
+impl<'r, 'a> Dependencies<'r, 'a> {
+    pub(crate) fn new(
+        options: &'r LinkOptions,
+        symbols: &'r SymbolTable<'a>,
+        names: impl Iterator<Item = Option<String>>,
+    ) -> Self {
+        Self {
+            options,
+            symbols,
+            names: names.collect(),
+            seen: vec![0; symbols.len()],
+            generation: 0,
+            text: String::from("# source\ttarget\ttype\tsymbol\n"),
+        }
+    }
+
+    pub(crate) fn section<'s>(
+        &mut self,
+        file: usize,
+        section: Option<&[u8]>,
+        uses: impl Iterator<Item = (SymbolId, SymbolUse)>,
+        target: impl Fn(SymbolId, bool) -> Option<(usize, Option<&'s [u8]>)>,
+    ) {
+        fn location(text: &mut String, name: &str, section: Option<&[u8]>) {
+            text.push_str(name);
+            if let Some(section) = section {
+                let _ = write!(text, ":({})", String::from_utf8_lossy(section));
+            }
+        }
+
+        let Some(Some(source)) = self.names.get(file) else {
+            return;
+        };
+        // Each section occupies more than one byte in the input tables.
+        self.generation = self.generation.saturating_add(1);
+        for (id, usage) in uses {
+            let SymbolUse::Reference { weak } = usage else {
+                continue;
+            };
+            let Some(last) = self.seen.get_mut(id.index()) else {
+                continue;
+            };
+            if *last == self.generation {
+                continue;
+            }
+            *last = self.generation;
+            let Some((other, dest)) = target(id, weak) else {
+                continue;
+            };
+            let Some(Some(name)) = self.names.get(other) else {
+                continue;
+            };
+            if file == other {
+                continue;
+            }
+            location(&mut self.text, source, section);
+            self.text.push('\t');
+            location(&mut self.text, name, dest);
+            let kind = if weak { 'w' } else { 'u' };
+            let _ = writeln!(self.text, "\t{kind}\t{}", self.symbols.name(id).display());
+            if self.text.len() >= 64 * 1024 {
+                self.options.print_text(&self.text);
+                self.text.clear();
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        if !self.text.is_empty() {
+            self.options.print_text(&self.text);
+        }
+    }
 }

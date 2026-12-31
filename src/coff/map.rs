@@ -184,3 +184,60 @@ pub(super) fn render(addresses: &Addresses<'_, '_>, options: &LinkOptions) -> St
     }
     map.finish()
 }
+
+/// Report cross-object relocations after import and alias resolution,
+/// while the referring sections are still present.
+pub(super) fn print_dependencies(
+    files: &[CoffInput<'_>],
+    symbols: &crate::symbols::SymbolTable<'_>,
+    resolution: &Resolution<'_>,
+    aliases: &hashbrown::HashMap<crate::ids::SymbolId, crate::ids::SymbolId>,
+    options: &LinkOptions,
+) {
+    use super::object::GlobalKind;
+    use crate::symbols::{DefinitionKind, ResolveFile};
+
+    let names = files.iter().enumerate().map(|(index, file)| {
+        (!file.generated && file.object().is_some() && resolution.is_live(FileId::new(index)))
+            .then(|| file.display())
+    });
+    let mut report = crate::output::cref::Dependencies::new(options, symbols, names);
+    let target = |mut id, _| {
+        for _ in 0..16 {
+            let def = symbols.definition(id);
+            if matches!(def.kind, DefinitionKind::Undefined | DefinitionKind::Lazy) {
+                id = *aliases.get(&id)?;
+                continue;
+            }
+            let file = def.file.index();
+            let object = files.get(file)?.object()?;
+            let section: Option<&[u8]> = match object.globals.get(def.index as usize)?.kind {
+                GlobalKind::Defined { section, .. } => Some(&object.section(section)?.name),
+                GlobalKind::Absolute(_) => None,
+                GlobalKind::Common(_) => Some(b".common"),
+                _ => return None,
+            };
+            return Some((file, section));
+        }
+        None
+    };
+    for index in resolution.live_files() {
+        let Some(file) = files.get(index.index()).filter(|file| !file.generated) else {
+            continue;
+        };
+        let Some(object) = file.object() else {
+            continue;
+        };
+        let ids = resolution.symbol_ids(index);
+        for section in object.sections.iter().filter(|s| s.is_live()) {
+            let uses = super::gc::relocations(object, section).filter_map(|(_, _, record)| {
+                let &RecordTarget::Global(slot) = object.targets.get(record as usize)? else {
+                    return None;
+                };
+                Some((*ids.get(slot as usize)?, file.symbol_use(slot as usize)))
+            });
+            report.section(index.index(), Some(&section.name), uses, target);
+        }
+    }
+    report.finish();
+}

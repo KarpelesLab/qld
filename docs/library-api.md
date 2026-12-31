@@ -56,7 +56,8 @@ doctests.
 - **Typed options:** ICF mode, orphan handling, section sorting, debug
   compression, start-stop visibility and `--oformat` are enums, not strings.
 - **Hermetic by default:** a `LinkOptions::new()` link prints nothing and
-  reads no environment variable. Map, `--cref`, `--trace` and `--time-trace=-` text goes to
+  reads no environment variable. Map, `--cref`, `--trace`,
+  `--print-dependencies` and `--time-trace=-` text goes to
   `LinkOptions::map_output`, stage timings (symbol resolution's included)
   to `LinkOptions::timing`, what `-v` asks of a Mach-O link and the late
   messages of an LTO plugin's threads to `LinkOptions::notice_output`, and

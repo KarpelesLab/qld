@@ -410,8 +410,15 @@ fn link_once<'a>(
             return Err(Error::Reported { errors });
         }
         trace_symbols(files, &resolution, options, diagnostics);
+        let aliases = if options.gc_sections || options.print_dependencies {
+            alias_table(&symbols, files, &resolution, &directives.ec)
+        } else {
+            HashMap::default()
+        };
+        if options.print_dependencies {
+            super::map::print_dependencies(files, &symbols, &resolution, &aliases, options);
+        }
         let gc = if options.gc_sections {
-            let aliases = alias_table(&symbols, files, &resolution, &directives.ec);
             // Directives are copied for the final link. Keep their targets
             // even if no code in this partial link refers to them yet.
             let mut roots: Vec<_> = directives
@@ -670,6 +677,9 @@ fn link_once<'a>(
         return Err(Error::Reported { errors });
     }
 
+    if options.print_dependencies {
+        super::map::print_dependencies(files, &symbols, &resolution, &aliases, options);
+    }
     warn_delayed(pe, files, &resolution, diagnostics);
     trace_symbols(files, &resolution, options, diagnostics);
     let commons = allocate_commons(

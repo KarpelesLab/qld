@@ -2011,6 +2011,9 @@ pub struct LinkOptions {
     /// `--print-symbol-counts=FILE`: global definitions per file and member
     /// counts per archive. With `-` the report goes to [`Self::map_output`].
     pub print_symbol_counts: Option<PathBuf>,
+    /// `--print-dependencies`: write cross-file symbol dependencies per
+    /// input section to [`Self::map_output`] before garbage collection.
+    pub print_dependencies: bool,
     /// `-t` / `--trace`: print each input file as it is processed.
     pub trace: bool,
     /// `-y` / `--trace-symbol` names.
@@ -2328,6 +2331,7 @@ impl LinkOptions {
             why_extract: None,
             print_archive_stats: None,
             print_symbol_counts: None,
+            print_dependencies: false,
             trace: Default::default(),
             trace_symbols: Default::default(),
             verbose: Default::default(),

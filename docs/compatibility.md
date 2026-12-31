@@ -330,6 +330,16 @@ succeed. The error message names the missing search path.
   With several references, qld reports the first strong reference from an
   earlier round, falling back to a common definition. A linker root such as
   `-u` appears as `<internal>`. LTO and dependent libraries can add passes.
+- **`--print-dependencies`** prints a mold-style table to standard output
+  (the library's `map_output` sink). Each tab-separated row names the
+  referring input section, defining input section, reference type (`u`
+  for regular, `w` for weak) and symbol. A shared library or absolute
+  definition has only a file name. Common definitions use `.common`.
+  qld prints one row per symbol per referring section in relocation order,
+  excluding same-file and unresolved references. For shared libraries,
+  undefined dynamic symbols supply the references. The report precedes
+  section GC and also works with `-r`. Use `-ffunction-sections` when
+  compiling for function-level detail. Use `--dependency-file` for make rules.
 - **`--print-symbol-counts=FILE`** writes GNU gold's input statistics,
   or sends them to the text output with `-`. A `symbols NAME DEFINED SELECTED`
   line reports global definitions offered by a live input and the number
@@ -827,6 +837,9 @@ Diagnostics, map files and `--print-*` output demangle names unless
   included scripts and module definitions read during the link.
 - `--why-extract`, `--print-archive-stats` and `--print-symbol-counts`
   use the same formats as ELF.
+- `--print-dependencies` reports cross-object references before GC
+  in the ELF report format. It follows weak and alternate names and
+  excludes linker-generated inputs.
 - Thin COFF archives work with and without a symbol index. qld reads
   member headers up front to recognize import libraries, including
   delay-load helpers. All referenced files must therefore be available,

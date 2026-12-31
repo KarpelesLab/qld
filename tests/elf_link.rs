@@ -3891,3 +3891,77 @@ fn symbol_counts_distinguish_overridden_weak_and_common_definitions() {
         assert_eq!(output.stdout, b"symbols a.o 3 1\nsymbols b.o 1 1\n");
     }
 }
+
+#[test]
+fn print_dependencies_lists_cross_file_relocations_before_gc() {
+    require!("as", "ar");
+    let dir = scratch("print-dependencies");
+    assemble(
+        &dir,
+        "user",
+        ".globl _start, here\n.weak optional, missing\n_start: call foo\ncall foo\ncall here\nret\nhere: ret\n\
+         .section .text.dead,\"ax\"\ncall foo\ncall optional\ncall missing\n.quad common\n",
+    );
+    assemble(&dir, "foo", ".globl foo\nfoo: ret\n");
+    assemble(
+        &dir,
+        "extra",
+        ".globl optional\noptional: ret\n.comm common,8,8\n",
+    );
+    run_ok(&dir, "ar", &["crs", "members.a", "foo.o"]);
+    for args in [&["-r"][..], &["--gc-sections"]] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_qld"))
+            .current_dir(&dir)
+            .args(args)
+            .args([
+                "user.o",
+                "members.a",
+                "extra.o",
+                "--print-dependencies",
+                "-o",
+                "out",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            concat!(
+                "# source\ttarget\ttype\tsymbol\n",
+                "user.o:(.text)\tmembers.a(foo.o):(.text)\tu\tfoo\n",
+                "user.o:(.text.dead)\tmembers.a(foo.o):(.text)\tu\tfoo\n",
+                "user.o:(.text.dead)\textra.o:(.text)\tw\toptional\n",
+                "user.o:(.text.dead)\textra.o:(.common)\tu\tcommon\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn print_dependencies_uses_file_names_for_shared_libraries() {
+    require!("as");
+    let dir = scratch("print-dependencies-shared");
+    assemble(&dir, "user", ".globl start\nstart: call foo@PLT\nret\n");
+    assemble(&dir, "foo", ".globl foo\nfoo: ret\n");
+    qld_ok(&dir, &["-shared", "user.o", "-o", "user.so"]);
+    qld_ok(&dir, &["-shared", "foo.o", "-o", "foo.so"]);
+    for (input, source) in [("user.o", "user.o:(.text)"), ("user.so", "user.so")] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_qld"))
+            .current_dir(&dir)
+            .args([
+                "-shared",
+                input,
+                "foo.so",
+                "--print-dependencies",
+                "-o",
+                "out",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("# source\ttarget\ttype\tsymbol\n{source}\tfoo.so\tu\tfoo\n"),
+        );
+    }
+}

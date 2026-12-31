@@ -649,6 +649,17 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         report_gnu_warnings(files, &symbols, diagnostics);
         xref::trace_symbols(files, &resolution, options, diagnostics);
         xref::warn_common(files, &resolution, options, diagnostics);
+        if options.print_dependencies {
+            xref::print_dependencies(
+                &Refs {
+                    files,
+                    symbols: &symbols,
+                    resolution: &resolution,
+                    sections: &sections,
+                },
+                options,
+            );
+        }
         let cref = xref::cross_reference(files, &symbols, &resolution, options);
         (errors, cref)
     });

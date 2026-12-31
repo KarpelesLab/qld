@@ -265,6 +265,7 @@ pub(crate) enum Action {
     WhyExtract,
     PrintArchiveStats,
     PrintSymbolCounts,
+    PrintDependencies,
     Trace,
     Verbose,
     PrintOutputFormat,
@@ -2425,7 +2426,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "FILE",
         "Write definition counts per input file and member counts per archive to FILE",
     ),
-    uns("print-dependencies", F, REPORT),
+    imp(
+        "print-dependencies",
+        F,
+        A::PrintDependencies,
+        "",
+        "List symbol dependencies between input sections before garbage collection",
+    ),
     ign("check-dynamic-relocations", F),
     ign("no-check-dynamic-relocations", F),
     // ---- Threads and process behavior ----
