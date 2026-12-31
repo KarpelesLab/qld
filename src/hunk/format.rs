@@ -33,9 +33,9 @@ pub const HUNK_DATA: u32 = 1002;
 pub const HUNK_BSS: u32 = 1003;
 /// `HUNK_RELOC32`: 32-bit absolute relocations, longword counts and offsets.
 pub const HUNK_RELOC32: u32 = 1004;
-/// `HUNK_RELOC16`: 16-bit absolute relocations (object files).
+/// `HUNK_RELOC16`: 16-bit PC-relative relocations (object files).
 pub const HUNK_RELOC16: u32 = 1005;
-/// `HUNK_RELOC8`: 8-bit absolute relocations (object files).
+/// `HUNK_RELOC8`: 8-bit PC-relative relocations (object files).
 pub const HUNK_RELOC8: u32 = 1006;
 /// `HUNK_EXT`: external definitions and references (object files).
 pub const HUNK_EXT: u32 = 1007;
@@ -51,9 +51,9 @@ pub const HUNK_HEADER: u32 = 1011;
 pub const HUNK_OVERLAY: u32 = 1013;
 /// `HUNK_BREAK`: ends one overlay node.
 pub const HUNK_BREAK: u32 = 1014;
-/// `HUNK_DREL32`: 32-bit relocations with 16-bit offsets. In a load file
-/// this number is [`HUNK_RELOC32SHORT`]'s older spelling, which is what
-/// vlink writes for OS 2.0 compatibility.
+/// `HUNK_DREL32`: 32-bit base-relative relocations in an object file. In a
+/// load file the number stands for [`HUNK_RELOC32SHORT`], under which
+/// AmigaOS 2.04's loader first knew it.
 pub const HUNK_DREL32: u32 = 1015;
 /// `HUNK_DREL16`.
 pub const HUNK_DREL16: u32 = 1016;
@@ -158,8 +158,11 @@ pub enum RelocForm {
     /// release loads. vlink's default, and qld's.
     #[default]
     Long,
-    /// [`HUNK_RELOC32SHORT`]: 16-bit counts and offsets, padded to a
-    /// longword. Needs AmigaOS 3.0 (`-hunkattr`-style short relocs).
+    /// 16-bit counts and offsets, padded to a longword, for the
+    /// relocations whose offset and target fit; [`HUNK_RELOC32`] for the
+    /// rest. The block has number [`HUNK_DREL32`], which every loader from
+    /// AmigaOS 2.04 on takes for [`HUNK_RELOC32SHORT`]; the latter's own
+    /// number needs AmigaOS 3.0.
     Short,
 }
 
@@ -323,56 +326,83 @@ fn is_zero(bytes: &[u8]) -> bool {
 
 /// Writes the relocation blocks of one hunk, if it has any.
 fn write_relocs(out: &mut Vec<u8>, relocs: &[(u32, Vec<u32>)], form: RelocForm) -> Result<()> {
+    match form {
+        RelocForm::Long => write_long_relocs(out, HUNK_RELOC32, relocs),
+        RelocForm::Short => {
+            let mut short: Vec<(u16, Vec<u16>)> = Vec::new();
+            let mut long: Vec<(u32, Vec<u32>)> = Vec::new();
+            for (target, offsets) in relocs {
+                let Ok(target16) = u16::try_from(*target) else {
+                    long.push((*target, offsets.clone()));
+                    continue;
+                };
+                let (mut fit, mut rest) = (Vec::new(), Vec::new());
+                for &offset in offsets {
+                    match u16::try_from(offset) {
+                        Ok(offset) => fit.push(offset),
+                        Err(_) => rest.push(offset),
+                    }
+                }
+                short.push((target16, fit));
+                long.push((*target, rest));
+            }
+            write_short_relocs(out, &short);
+            write_long_relocs(out, HUNK_RELOC32, &long)
+        }
+    }
+}
+
+/// Writes a relocation block with longword counts and offsets, unless
+/// `relocs` is empty.
+pub(super) fn write_long_relocs(
+    out: &mut Vec<u8>,
+    block: u32,
+    relocs: &[(u32, Vec<u32>)],
+) -> Result<()> {
     if relocs.iter().all(|(_, offsets)| offsets.is_empty()) {
         return Ok(());
     }
-    match form {
-        RelocForm::Long => {
-            put(out, HUNK_RELOC32);
-            for (target, offsets) in relocs {
-                if offsets.is_empty() {
-                    continue;
-                }
-                let count = u32::try_from(offsets.len()).map_err(|_| {
-                    Error::Limit("too many Hunk relocations for one target hunk".into())
-                })?;
-                put(out, count);
-                put(out, *target);
-                for &offset in offsets {
-                    put(out, offset);
-                }
-            }
-            put(out, 0);
+    put(out, block);
+    for (target, offsets) in relocs {
+        if offsets.is_empty() {
+            continue;
         }
-        RelocForm::Short => {
-            put(out, HUNK_RELOC32SHORT);
-            let start = out.len();
-            for (target, offsets) in relocs {
-                if offsets.is_empty() {
-                    continue;
-                }
-                let count = u16::try_from(offsets.len()).map_err(|_| {
-                    Error::Limit("too many Hunk short relocations for one target hunk".into())
-                })?;
-                let target = u16::try_from(*target)
-                    .map_err(|_| Error::Limit("too many hunks for short relocations".into()))?;
-                out.extend_from_slice(&count.to_be_bytes());
-                out.extend_from_slice(&target.to_be_bytes());
-                for &offset in offsets {
-                    let offset = u16::try_from(offset).map_err(|_| {
-                        Error::Limit("a Hunk short relocation offset is over 64 KiB".into())
-                    })?;
-                    out.extend_from_slice(&offset.to_be_bytes());
-                }
-            }
-            out.extend_from_slice(&0u16.to_be_bytes());
-            // The block is padded to a longword boundary.
-            if !out.len().wrapping_sub(start).is_multiple_of(4) {
-                out.extend_from_slice(&0u16.to_be_bytes());
+        let count = u32::try_from(offsets.len())
+            .map_err(|_| Error::Limit("too many Hunk relocations for one target hunk".into()))?;
+        put(out, count);
+        put(out, *target);
+        for &offset in offsets {
+            put(out, offset);
+        }
+    }
+    put(out, 0);
+    Ok(())
+}
+
+/// Writes a relocation block with 16-bit counts and offsets, unless
+/// `relocs` is empty.
+fn write_short_relocs(out: &mut Vec<u8>, relocs: &[(u16, Vec<u16>)]) {
+    if relocs.iter().all(|(_, offsets)| offsets.is_empty()) {
+        return;
+    }
+    put(out, HUNK_DREL32);
+    let start = out.len();
+    for (target, offsets) in relocs {
+        // The count is a word too, so a long list takes several entries.
+        for offsets in offsets.chunks(usize::from(u16::MAX)) {
+            let count = u16::try_from(offsets.len()).unwrap_or(u16::MAX);
+            out.extend_from_slice(&count.to_be_bytes());
+            out.extend_from_slice(&target.to_be_bytes());
+            for offset in offsets {
+                out.extend_from_slice(&offset.to_be_bytes());
             }
         }
     }
-    Ok(())
+    out.extend_from_slice(&0u16.to_be_bytes());
+    // The block is padded to a longword boundary.
+    if !out.len().wrapping_sub(start).is_multiple_of(4) {
+        out.extend_from_slice(&0u16.to_be_bytes());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +476,15 @@ impl<'b> Reader<'b> {
             .ok_or_else(|| self.truncated("a block's contents"))?;
         self.at = end;
         Ok(bytes)
+    }
+
+    /// `count` longwords.
+    pub(super) fn longs(&mut self, count: u32) -> Result<Vec<u32>> {
+        let len = (count as usize)
+            .checked_mul(4)
+            .ok_or_else(|| self.truncated("a list of longwords"))?;
+        let (words, _) = self.bytes(len)?.as_chunks::<4>();
+        Ok(words.iter().map(|word| u32::from_be_bytes(*word)).collect())
     }
 
     /// A name: a longword count of longwords, then the padded characters.
@@ -551,10 +590,7 @@ pub fn read(data: &[u8], file: &Path) -> Result<LoadFile> {
                         break;
                     }
                     let target = r.long()?;
-                    let mut offsets = Vec::with_capacity(count as usize);
-                    for _ in 0..count {
-                        offsets.push(r.long()?);
-                    }
+                    let offsets = r.longs(count)?;
                     hunk.relocs.push((target, offsets));
                 },
                 HUNK_RELOC32SHORT | HUNK_DREL32 => {
@@ -565,7 +601,7 @@ pub fn read(data: &[u8], file: &Path) -> Result<LoadFile> {
                             break;
                         }
                         let target = u32::from(r.word()?);
-                        let mut offsets = Vec::with_capacity(count as usize);
+                        let mut offsets = Vec::with_capacity(usize::from(count));
                         for _ in 0..count {
                             offsets.push(u32::from(r.word()?));
                         }
@@ -667,6 +703,31 @@ mod tests {
         let bytes = write(&sample(), RelocForm::Short).expect("write");
         let file = read(&bytes, Path::new("test.hunk")).expect("read");
         assert_eq!(file.hunks[0].relocs, vec![(1, vec![4])]);
+    }
+
+    #[test]
+    fn short_relocs_leave_what_does_not_fit_to_long_ones() {
+        let hunk = Hunk {
+            alloc: 0x2_0000,
+            data: vec![1; 0x2_0000],
+            relocs: vec![(0, vec![2, 0xffff, 0x1_0000]), (0x1_0000, vec![8])],
+            ..Hunk::default()
+        };
+        let mut out = Vec::new();
+        write_relocs(&mut out, &hunk.relocs, RelocForm::Short).expect("write");
+        let words: Vec<u16> = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|w| u16::from_be_bytes(*w))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                0, 1015, 2, 0, 2, 0xffff, 0, 0, // short: count, target, offsets, end, pad
+                0, 1004, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 8, 0, 0,
+            ]
+        );
     }
 
     #[test]

@@ -518,7 +518,9 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     }
 
     let mode = Mode::new(options, files.iter().any(|f| f.shared.is_some()));
-    let rule_set = RuleSet::for_link(script, diagnostics, super::arch::Arch::of(options, files));
+    let mut rule_set =
+        RuleSet::for_link(script, diagnostics, super::arch::Arch::of(options, files));
+    rule_set.by_name = script.is_none() && crate::hunk::wanted(options);
     // Which shared objects the output needs and where input sections go are
     // independent passes; neither keeps every thread busy.
     let (needed, mut placement) = narrow.run(|| {
@@ -1634,6 +1636,8 @@ fn entry_address<F: crate::elf::read::ElfFormat>(
         .and_then(|id| addresses.globals.get(id.index()).copied());
     match found {
         Some(value) => value,
+        // AmigaDOS starts the first hunk, whatever its symbols are called.
+        None if options.entry.is_none() && crate::hunk::wanted(options) => 0,
         None => {
             let text = addresses.layout.by_name(b".text").map_or(0, |s| s.addr);
             diagnostics.emit(Diagnostic::warning(format!(

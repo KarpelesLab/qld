@@ -1008,6 +1008,21 @@ impl GnuParser {
                     other => return Err(bad_value(m, other)),
                 };
             }
+            Action::HunkAttribute => {
+                let spec = text(m)?;
+                let value = spec
+                    .rsplit_once('=')
+                    .and_then(|(section, mask)| Some((section, parse_int(mask)?)))
+                    .and_then(|(section, mask)| Some((section, u32::try_from(mask).ok()?)));
+                let Some((section, mask)) = value else {
+                    return Err(Error::Option(format!(
+                        "{}: expected SECTION=MASK, got: {spec}",
+                        m.spelling
+                    )));
+                };
+                o.hunk_attributes.push((section.to_owned(), mask));
+            }
+            Action::HunkShortRelocs(on) => o.hunk_short_relocs = on,
             Action::ImageBase => o.image_base = Some(integer(m)?),
             Action::SectionStart => {
                 let spec = text(m)?;

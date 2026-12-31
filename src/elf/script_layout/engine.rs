@@ -3153,6 +3153,7 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         end: 0,
         section_symbols,
         fill_patterns: engine.fill_patterns,
+        by_name: false,
         script_symbols,
         warnings,
         phoff: result.phoff,

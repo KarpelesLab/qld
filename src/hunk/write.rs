@@ -38,7 +38,7 @@ use crate::elf::arch::m68k::{
     R_68K_8, R_68K_16, R_68K_32, R_68K_GNU_VTENTRY, R_68K_GNU_VTINHERIT, R_68K_NONE, R_68K_PC8,
     R_68K_PC16, R_68K_PC32, R_68K_PLT8, R_68K_PLT16, R_68K_PLT32,
 };
-use crate::elf::layout::{Member, Trailer};
+use crate::elf::layout::{Member, OutSection, Trailer};
 use crate::elf::read::SectionIndex;
 use crate::elf::read::consts::{SHF_EXECINSTR, SHT_NOBITS};
 use crate::elf::refs::Def;
@@ -48,9 +48,15 @@ use crate::elf::write::WriteInput;
 use crate::error::{Error, Result};
 
 use super::format::{self, Kind, MemFlags, RelocForm};
+use super::memory;
 
 /// Where one hunk came from.
 struct Plan {
+    /// Where its first input section is in link order; [`usize::MAX`] for
+    /// one without input sections.
+    first: usize,
+    /// Its memory attribute.
+    memory: MemFlags,
     /// Its position in [`crate::elf::layout::Layout::sections`].
     position: usize,
     /// What it holds.
@@ -94,14 +100,19 @@ pub fn render<F: crate::elf::read::ElfFormat>(
             Kind::Data
         };
         plans.push(Plan {
+            first: first_input(input, section),
+            memory: memory_of(input, section)?,
             position,
             kind,
             addr: section.addr,
             size: section.size,
         });
     }
-    // Code, then data, then bss; layout order inside each group.
-    plans.sort_by_key(|plan| plan.kind);
+    // Code, then data, then bss. Inside each group the hunks are in the
+    // order of the script, or without one in the order their names first
+    // appear in the inputs: AmigaDOS enters the first hunk, which must be
+    // the one the first object starts with, whatever its section is called.
+    plans.sort_by_key(|plan| (plan.kind, if layout.by_name { plan.first } else { 0 }));
     if plans.is_empty() {
         return Err(Error::Internal(
             "an AmigaOS Hunk load file needs at least one hunk".into(),
@@ -132,7 +143,7 @@ pub fn render<F: crate::elf::read::ElfFormat>(
             kind: plan.kind,
             alloc: plan.size,
             data,
-            memory: MemFlags::Any,
+            memory: plan.memory,
             relocs: Vec::new(),
             symbols: Vec::new(),
         });
@@ -142,7 +153,62 @@ pub fn render<F: crate::elf::read::ElfFormat>(
     if input.options.strip != crate::args::StripMode::All {
         collect_symbols(input, &plans, &mut hunks);
     }
-    format::write(&hunks, RelocForm::Long)
+    let form = if input.options.hunk_short_relocs {
+        RelocForm::Short
+    } else {
+        RelocForm::Long
+    };
+    format::write(&hunks, form)
+}
+
+/// The link position of the first input section of an output section.
+fn first_input<F: crate::elf::read::ElfFormat>(
+    input: &WriteInput<'_, '_, '_, F>,
+    section: &OutSection<'_>,
+) -> usize {
+    let merged = &input.addresses.merged;
+    section
+        .members
+        .iter()
+        .filter_map(|placed| match placed.member {
+            Member::Input(id) => Some(id.index()),
+            Member::Merge(group) => merged.group_first.get(group as usize).map(|id| id.index()),
+            Member::Synthetic(_) => None,
+        })
+        .min()
+        .unwrap_or(usize::MAX)
+}
+
+/// The memory attribute of an output section: what its input sections ask
+/// for together, by name or `--hunkattr` ([`memory`]), or its own name when
+/// it has none.
+fn memory_of<F: crate::elf::read::ElfFormat>(
+    input: &WriteInput<'_, '_, '_, F>,
+    section: &OutSection<'_>,
+) -> Result<MemFlags> {
+    let overrides = &input.options.hunk_attributes;
+    let refs = &input.addresses.refs;
+    let mut mask = memory::of_section(section.name, overrides);
+    for placed in &section.members {
+        let Member::Input(id) = placed.member else {
+            continue;
+        };
+        let name = refs.sections.locate(id).and_then(|(file, index)| {
+            let object = refs.files.get(file)?.object.as_ref()?;
+            Some(object.section(index)?.name)
+        });
+        if let Some(name) = name {
+            mask |= memory::of_section(name, overrides);
+        }
+    }
+    if mask & memory::MEMF_CHIP != 0 && mask & memory::MEMF_FAST != 0 {
+        return Err(Error::Option(format!(
+            "section `{}' of the AmigaOS Hunk output holds input sections for chip memory and \
+             for fast memory",
+            String::from_utf8_lossy(section.name)
+        )));
+    }
+    Ok(memory::flags(mask))
 }
 
 /// One 32-bit absolute field that the loader must adjust.

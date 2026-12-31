@@ -1410,6 +1410,13 @@ pub struct LinkOptions {
     pub be8: bool,
     /// m68k `--got=`: how the GOT is arranged around the GOT pointer.
     pub got_type: GotType,
+    /// `--hunkattr SECTION=MASK` for AmigaOS Hunk output: the `MEMF_*` mask
+    /// of the input sections of that name, in order. vlink's `-hunkattr`.
+    pub hunk_attributes: Vec<(String, u32)>,
+    /// `--hunk-short-relocs` for AmigaOS Hunk output: 16-bit relocation
+    /// offsets where they fit, which AmigaOS 2.04 and later load. vlink's
+    /// `-Rshort`, a spelling GNU ld's `-R` takes.
+    pub hunk_short_relocs: bool,
     /// RISC-V `--relax-gp`: relax absolute accesses within 2 KiB of
     /// `__global_pointer$` to `gp`-relative ones (off by default, as in
     /// lld).
@@ -1729,6 +1736,8 @@ impl LinkOptions {
             opd_optimize: Default::default(),
             be8: Default::default(),
             got_type: Default::default(),
+            hunk_attributes: Default::default(),
+            hunk_short_relocs: Default::default(),
             relax_gp: Default::default(),
             image_base: Default::default(),
             section_starts: Default::default(),

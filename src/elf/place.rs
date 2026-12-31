@@ -296,6 +296,9 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         script: None,
     };
     placement.compute_flags(files, sections);
+    if rules.by_name {
+        placement.keep_first_code(files, sections);
+    }
     placement
 }
 
@@ -354,6 +357,28 @@ impl FlagFold {
 }
 
 impl Placement<'_> {
+    /// Marks the first live code section as a GC root: a load file without
+    /// an entry point is entered where its first section starts
+    /// ([`crate::hunk`]).
+    fn keep_first_code<F: crate::elf::read::ElfFormat>(
+        &mut self,
+        files: &[ElfInput<'_, F>],
+        sections: &Sections,
+    ) {
+        let first = files.iter().enumerate().find_map(|(file, input)| {
+            let object = input.object.as_ref()?;
+            let index = object.sections.iter().enumerate().find_map(|(index, s)| {
+                let index = u32::try_from(index).ok()?;
+                let code = s.header.sh_flags & SHF_EXECINSTR != 0 && s.header.sh_size != 0;
+                (code && sections.is_live(sections.id(file, index)?)).then_some(index)
+            })?;
+            sections.id(file, index)
+        });
+        if let Some(slot) = first.and_then(|id| self.keep.get_mut(id.index())) {
+            *slot = true;
+        }
+    }
+
     /// Computes each output section's type and flags from its live input
     /// sections. Placement does this once; the driver repeats it after
     /// garbage collection, since GNU ld decides flags from the sections that

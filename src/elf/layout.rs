@@ -300,6 +300,9 @@ pub struct Layout<'a> {
     pub section_symbols: u32,
     /// Fill patterns used by [`OutSection::fills`].
     pub fill_patterns: Vec<Vec<u8>>,
+    /// Whether every input section name got its own output section
+    /// ([`super::rules::RuleSet::by_name`]).
+    pub by_name: bool,
     /// Values of linker script symbols, by slot.
     pub script_symbols: Vec<crate::elf::script_layout::ScriptSymbol>,
     /// Warnings from layout, emitted once by the writer.
@@ -1699,6 +1702,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         end,
         section_symbols,
         fill_patterns: Vec::new(),
+        by_name: input.rules.by_name,
         script_symbols: Vec::new(),
         warnings: Vec::new(),
         phoff: kind.ehdr_size(),

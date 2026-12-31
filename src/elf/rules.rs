@@ -597,6 +597,11 @@ pub struct RuleSet<'r> {
     indexed: bool,
     /// For each orphan class, the output rule it follows.
     holds: Vec<(OrphanClass, u16)>,
+    /// Every input section name gets an output section of its own: a rule
+    /// applies only to the sections named like its output, and the others
+    /// are orphans. vlink's placement, for AmigaOS Hunk output
+    /// ([`crate::hunk`]).
+    pub by_name: bool,
     /// The linker script plan, when scripts drive layout.
     pub script: Option<&'r crate::elf::script_layout::LayoutScript>,
     /// Where layout reports script problems (region overflows, failed
@@ -702,6 +707,7 @@ impl<'r> RuleSet<'r> {
             index,
             indexed,
             holds,
+            by_name: false,
             script: None,
             diagnostics: None,
         }
@@ -741,10 +747,11 @@ impl<'r> RuleSet<'r> {
         if !pattern.matches(name) {
             return None;
         }
-        let rule = self
-            .outputs
-            .get(usize::from(*output))
-            .and_then(|o| o.inputs.get(usize::from(*input)))?;
+        let output_rule = self.outputs.get(usize::from(*output))?;
+        if self.by_name && output_rule.name.as_bytes() != name {
+            return None;
+        }
+        let rule = output_rule.inputs.get(usize::from(*input))?;
         let applies = match rule.files {
             FileFilter::Any => true,
             FileFilter::NotCrtBeginEnd => {

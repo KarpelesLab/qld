@@ -29,6 +29,7 @@
 //! from and so are always `MEMF_PUBLIC` ([`format::MemFlags`]).
 
 pub mod format;
+pub mod memory;
 pub mod write;
 
 use crate::args::{LinkOptions, OutputKind};
