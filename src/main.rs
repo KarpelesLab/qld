@@ -81,10 +81,8 @@ fn run(args: &[OsString], launch: Launch) -> u8 {
                 sink.flush();
                 // The status the parent exits with, and only the first
                 // `notify` counts, so it has to be the real one here. The
-                // output is complete, so the link succeeded; what is left
-                // is `--fatal-warnings`, which promotes warnings to errors
-                // inside the sink without stopping the link, and
-                // `--noinhibit-exec`, which writes the output anyway.
+                // output may have been requested despite errors by
+                // `--noinhibit-exec`.
                 child.notify(u8::from(sink.error_count() != 0));
             }))
         }
@@ -92,8 +90,7 @@ fn run(args: &[OsString], launch: Launch) -> u8 {
     let result = run_link(args, hook, &diagnostics);
     diagnostics.flush();
     match result {
-        // `--fatal-warnings` turns link-time warnings into errors inside the
-        // sink, which the backends do not see.
+        // Even a requested output after errors leaves a failure status.
         Ok(code) if diagnostics.error_count() == 0 => code,
         Ok(_) => 1,
         // Every error was printed above; GNU ld and lld add no summary.
@@ -170,6 +167,10 @@ fn run_link(
     // in the sink; `run` fails the link when any error reached it.
     for warning in warnings {
         diagnostics.emit(Diagnostic::warning(warning));
+    }
+    let errors = diagnostics.error_count();
+    if errors != 0 && !options.noinhibit_exec {
+        return Ok(1);
     }
     qld::link(&options, diagnostics)?;
     Ok(0)

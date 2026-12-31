@@ -1267,6 +1267,10 @@ impl OutputBuffer {
         Self::default()
     }
 
+    pub(crate) fn same_buffer(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.image, &other.image)
+    }
+
     /// Stores the output image, replacing any earlier one. Link drivers call
     /// this when the output is complete.
     pub fn store(&self, image: Vec<u8>) {
@@ -1940,6 +1944,11 @@ pub struct LinkOptions {
     /// (`Some(None)`: the output path plus `.dbg`) and link it from the
     /// output with `.gnu_debuglink`, as mold does.
     pub separate_debug_file: Option<Option<PathBuf>>,
+    /// Capture the ELF debug companion in memory when
+    /// [`separate_debug_file`](Self::separate_debug_file) is enabled.
+    /// Its file name still appears in `.gnu_debuglink`. Use a different
+    /// buffer from [`output_buffer`](Self::output_buffer).
+    pub separate_debug_buffer: Option<OutputBuffer>,
     /// `--dependency-file`.
     pub dependency_file: Option<PathBuf>,
     /// `--print-memory-usage`: print how full each `MEMORY` region is.
@@ -2004,6 +2013,10 @@ pub struct LinkOptions {
     pub color: ColorChoice,
     /// `--noinhibit-exec`: write the output even after errors.
     pub noinhibit_exec: bool,
+    /// `--atomic-output`: replace a regular output with one rename, so
+    /// concurrent readers always see a complete file. This can cause a
+    /// synchronous flush on some file systems. Off by default.
+    pub atomic_output: bool,
     /// The PE/COFF options of GNU ld's MinGW emulations. Only PE links read
     /// them.
     pub pe: PeArgs,
@@ -2276,6 +2289,7 @@ impl LinkOptions {
             s390_pgste: Default::default(),
             debug_names: Default::default(),
             separate_debug_file: Default::default(),
+            separate_debug_buffer: None,
             dependency_file: Default::default(),
             print_memory_usage: Default::default(),
             no_check_sections: Default::default(),
@@ -2301,6 +2315,7 @@ impl LinkOptions {
             error_limit: Default::default(),
             color: Default::default(),
             noinhibit_exec: Default::default(),
+            atomic_output: false,
             pe: Default::default(),
             darwin: Default::default(),
             plugins: Default::default(),

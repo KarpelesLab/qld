@@ -255,7 +255,13 @@ succeed. The error message names the missing search path.
   and mold, hard links to the old output are not updated, and a symlink at
   the output path is replaced rather than followed. Paths that are pipes or
   devices (anything under `/dev` or `/proc`, such as `-o /dev/stdout`) are
-  written into directly.
+  written into directly. For regular files, qld normally unlinks the old
+  output immediately before renaming the completed file. Use
+  `--atomic-output` to replace it in a single rename so concurrent readers
+  always see a complete file. This can trigger a synchronous flush on
+  btrfs and ext4. `--no-atomic-output` restores the default. The ELF
+  driver completes maps, dependency files, traces and debug companions
+  before publishing the main output. Each file is committed separately.
 - **Build ID values.** `--build-id=md5` and `--build-id=sha1` produce digests
   of the right length and kind, but not the same values as GNU ld: qld hashes
   1 MiB blocks in parallel and then hashes the block digests.

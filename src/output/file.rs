@@ -156,6 +156,11 @@ impl OutputOptions {
     #[must_use]
     pub fn for_link(options: &LinkOptions) -> Self {
         Self {
+            replace: if options.atomic_output {
+                ReplaceStrategy::Atomic
+            } else {
+                ReplaceStrategy::Rename
+            },
             capture: options.output_buffer.clone(),
             cancel: options.cancel.clone(),
             backing: options
@@ -319,8 +324,8 @@ enum Destination {
 /// - [`ReplaceStrategy::Unlink`] removes the existing file first and creates
 ///   the new one at the final path (GNU ld's approach). It is as fast as
 ///   `Rename`, but the output path is missing or partial while the link
-///   runs. It is also the fallback when no temporary file can be created in
-///   the output directory.
+///   runs. This requires explicit selection. A temporary file creation
+///   error with the other strategies leaves the previous output intact.
 ///
 /// The temporary-file strategies cost a hidden temporary file left behind
 /// if the process is killed (`SIGKILL`, or a panic with `panic = "abort"`),
@@ -421,7 +426,7 @@ impl OutputFile {
         } else {
             let temp = match options.replace {
                 ReplaceStrategy::Rename | ReplaceStrategy::Atomic => {
-                    create_temp(path, options.mode).ok()
+                    Some(create_temp(path, options.mode).map_err(|e| Error::io(path, e))?)
                 }
                 ReplaceStrategy::Unlink => None,
             };
@@ -580,6 +585,33 @@ impl OutputFile {
             written::read_buffer(file, &mut buf, 0).map_err(|e| io_error(path, e))?;
         }
         self.storage = Storage::Buffer(buf);
+        Ok(())
+    }
+
+    /// Reads a range of the pending output without materializing the
+    /// entire file for a positional backing.
+    pub(crate) fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let range = ChunkRange::new(offset, bytes.len() as u64);
+        let len = self.len() as u64;
+        let path = self.path.as_deref();
+        let out_of_bounds = || layout_error(path, LayoutError::FieldOutOfBounds { range, len });
+        let end = range
+            .end()
+            .filter(|end| *end <= len)
+            .ok_or_else(out_of_bounds)?;
+        let image: &[u8] = match &self.storage {
+            Storage::Positional(_) => {
+                let file = destination_file(&self.destination).ok_or_else(no_file)?;
+                return written::read_buffer(file, bytes, offset).map_err(|e| io_error(path, e));
+            }
+            Storage::Mapped(map) => map,
+            Storage::Buffer(buf) => buf,
+        };
+        bytes.copy_from_slice(
+            image
+                .get(offset as usize..end as usize)
+                .ok_or_else(out_of_bounds)?,
+        );
         Ok(())
     }
 
@@ -1023,7 +1055,10 @@ fn create_temp(path: &Path, mode: FileMode) -> io::Result<(File, PathBuf)> {
     for _ in 0..16 {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut temp_name = OsString::from(".");
-        temp_name.push(name);
+        // The final component may already be close to NAME_MAX.
+        if name.as_encoded_bytes().len() <= 200 {
+            temp_name.push(name);
+        }
         temp_name.push(format!(".qld-{}-{n}.tmp", std::process::id()));
         let temp = dir.join(temp_name);
         let mut options = open_options(mode);

@@ -1492,3 +1492,55 @@ fn dynamic_export_files_use_dynamic_list_syntax() {
         assert!(!run(&dir, linker, &args).status.success(), "{linker}");
     }
 }
+
+#[test]
+fn failed_side_outputs_do_not_publish_the_executable() {
+    require!("as");
+    let dir = scratch("late-errors");
+    assemble(&dir, "start", &function("_start", &[]));
+    let out = dir.join("out");
+    for flag in [
+        "-Map=missing/out.map",
+        "--dependency-file=missing/out.d",
+        "--time-trace=missing/trace",
+        "--separate-debug-file=missing/out.dbg",
+    ] {
+        for atomic in ["--atomic-output", "--no-atomic-output"] {
+            let args = ["-o", "out", "start.o", flag, atomic];
+            let output = run(&dir, QLD, &args);
+            assert!(!output.status.success(), "{args:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("missing/"),
+                "{output:?}"
+            );
+            assert!(!out.exists(), "{args:?}");
+            fs::write(&out, b"previous").unwrap();
+            assert!(!run(&dir, QLD, &args).status.success());
+            assert_eq!(fs::read(&out).unwrap(), b"previous");
+            fs::remove_file(&out).unwrap();
+        }
+    }
+    assert!(
+        !fs::read_dir(&dir).unwrap().any(|f| f
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|s| s == "tmp"))
+    );
+    let output = run(
+        &dir,
+        QLD,
+        &[
+            "-o",
+            "out",
+            "start.o",
+            "-e",
+            "absent",
+            "--fatal-warnings",
+            "--noinhibit-exec",
+            "--atomic-output",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(fs::read(out).unwrap().starts_with(b"\x7fELF"));
+}

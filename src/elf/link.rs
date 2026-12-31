@@ -35,6 +35,7 @@ use crate::elf::read::consts::{SHF_EXECINSTR, SHT_LLVM_DEPENDENT_LIBRARIES};
 use crate::elf::read::{Elf32Be, Elf32Le, Elf64Be, Elf64Le, ElfKind};
 use crate::error::{Error, Result};
 use crate::input::FileTable;
+use crate::output::OutputFile;
 use crate::passes::IcfMode;
 #[cfg(doc)]
 use crate::symbols::resolve_symbols_with;
@@ -416,6 +417,20 @@ fn read_retained(options: &LinkOptions) -> Result<Option<std::collections::HashS
 /// Rejects options whose effect is not implemented yet, rather than
 /// silently producing a different binary.
 fn check_supported(options: &LinkOptions) -> Result<()> {
+    if let Some(path) = super::separate_debug::debug_path(options) {
+        if options.separate_debug_buffer.is_none() && path == options.output_path() {
+            return Err(Error::Option(
+                "the separate debug file must differ from the output".into(),
+            ));
+        }
+        if let (Some(main), Some(debug)) = (&options.output_buffer, &options.separate_debug_buffer)
+            && main.same_buffer(debug)
+        {
+            return Err(Error::Option(
+                "the main and separate debug buffers must be distinct".into(),
+            ));
+        }
+    }
     if let Some(format) = &options.output_format
         && !matches!(
             format.name(),
@@ -594,11 +609,16 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     narrow: &Narrow,
 ) -> Result<()> {
     // Before the hook that tells the caller the output is complete.
-    let complete = || -> Result<()> {
+    let complete = |output: OutputFile, debug: Option<OutputFile>| -> Result<()> {
+        crate::diag::check_errors(options, diagnostics)?;
         if let Some(dependencies) = dependencies {
             dependencies.write()?;
         }
         report_times()?;
+        if let Some(debug) = debug {
+            debug.finish()?;
+        }
+        output.finish()?;
         options.output_complete();
         Ok(())
     };
@@ -724,7 +744,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         if errors > 0 && !options.noinhibit_exec {
             return Err(Error::Reported { errors });
         }
-        link_relocatable(
+        let output = link_relocatable(
             options,
             diagnostics,
             files,
@@ -737,7 +757,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         )?;
         map::write_cref(options, cref.as_deref())?;
         lto.finish(diagnostics)?;
-        return complete();
+        return complete(output, None);
     }
 
     let mut placed = Placed {
@@ -755,7 +775,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         lap,
         narrow,
     };
-    if options.non_contiguous_regions && script.is_some() {
+    let (output, debug) = if options.non_contiguous_regions && script.is_some() {
         let mut refit = super::script_layout::Refit::default();
         loop {
             let result = link_placed(&mut placed, sections.clone(), &refit, Some(&refit));
@@ -764,15 +784,14 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
                 continue;
             }
             refit.report(diagnostics);
-            result?;
-            break;
+            break result?;
         }
     } else {
-        link_placed(&mut placed, sections, diagnostics, None)?;
-    }
+        link_placed(&mut placed, sections, diagnostics, None)?
+    };
     lto.finish(diagnostics)?;
     // Freeing the link's data and unmapping the inputs come after this.
-    complete()
+    complete(output, debug)
 }
 
 /// What [`link_placed`] works on: the inputs with their symbols resolved.
@@ -806,7 +825,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     mut sections: Sections,
     diagnostics: &dyn DiagnosticSink,
     refit: Option<&super::script_layout::Refit>,
-) -> Result<()> {
+) -> Result<(OutputFile, Option<OutputFile>)> {
     let Placed {
         options,
         files,
@@ -1455,7 +1474,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     let entry = entry_address(&addresses, options, mode, diagnostics);
     narrow.run(|| debug_indexes.render(&addresses, &mut prerendered))?;
     let debug_path = super::separate_debug::debug_path(options);
-    if let Some(debug_path) = &debug_path {
+    let outputs = if let Some(debug_path) = &debug_path {
         // `--separate-debug-file`: the output is laid out again without
         // the debug sections (allocated sections do not move), written,
         // and the complete layout becomes the debug file's.
@@ -1511,7 +1530,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             &linker,
             options,
         );
-        narrow.run(|| {
+        let mut output = narrow.run(|| {
             write::write(&WriteInput {
                 options,
                 addresses: &main_addresses,
@@ -1527,15 +1546,13 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
                 diagnostics,
             })
         })?;
-        let (crc, build_id) = super::separate_debug::finish_output::<F>(
-            &options.output_path(),
-            &main_layout,
-            options,
-        )?;
+        let (crc, build_id) =
+            super::separate_debug::finish_output::<F>(&mut output, &main_layout, options)?;
         drop(main_addresses);
         super::separate_debug::to_debug_file(&mut layout)?;
         let mut debug_options = options.clone();
         debug_options.output = Some(debug_path.clone());
+        debug_options.output_buffer = options.separate_debug_buffer.clone();
         debug_options.build_id = crate::args::BuildId::None;
         let debug_addresses = Addresses::new(
             refs,
@@ -1548,7 +1565,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             &linker,
             &debug_options,
         );
-        narrow.run(|| {
+        let mut debug = narrow.run(|| {
             write::write(&WriteInput {
                 options: &debug_options,
                 addresses: &debug_addresses,
@@ -1564,9 +1581,10 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
                 diagnostics,
             })
         })?;
-        super::separate_debug::finish_debug_file(debug_path, &layout, build_id.as_deref(), crc)?;
+        super::separate_debug::finish_debug_file(&mut debug, &layout, build_id.as_deref(), crc)?;
+        (output, Some(debug))
     } else {
-        narrow.run(|| {
+        let output = narrow.run(|| {
             write::write(&WriteInput {
                 options,
                 addresses: &addresses,
@@ -1584,9 +1602,10 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         })?;
         narrow.run(|| map::write(options, &addresses, &plan, cref))?;
         map::print_memory_usage(options, &layout);
-    }
+        (output, None)
+    };
     lap("write");
-    Ok(())
+    Ok(outputs)
 }
 
 /// Reports the problems with the processors `files` are for
@@ -1620,7 +1639,7 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
     internal: &InternalNames,
     script: Option<&'a super::script_layout::LayoutScript>,
     lap: &(dyn Fn(&str) + Sync),
-) -> Result<()> {
+) -> Result<OutputFile> {
     crate::hunk::check_elf_output(options, files)?;
     // A linker script places sections (`/DISCARD/` removes them) before
     // garbage collection, whose `KEEP` roots it gives.
@@ -1693,14 +1712,14 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
     if script_layout.is_some() {
         lap("script layout");
     }
-    relocatable::write(&relocatable::RelocatableInput {
+    let output = relocatable::write(&relocatable::RelocatableInput {
         options,
         refs,
         commons: commons.as_ref(),
         script: script_layout.as_ref(),
     })?;
     lap("write");
-    Ok(())
+    Ok(output)
 }
 
 /// Whether each placement output receives a non-empty live input section.

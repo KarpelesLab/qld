@@ -234,8 +234,11 @@ The final file size is known before any byte is written. The writer then:
    place. This avoids `ETXTBSY` when the old output is running, leaves the old
    output intact if the link fails, and avoids the data flush that btrfs and
    ext4 trigger when a rename replaces an existing file (measured: 45 ms
-   versus 270–550 ms for a 1 GiB output). Unlink-first and plain atomic
-   rename are available as alternative strategies.
+   versus 270–550 ms for a 1 GiB output). `--atomic-output` chooses a
+   single rename over the previous output. Both strategies require a
+   temporary file. Failure to create it leaves the previous output intact.
+   The ELF driver commits its main image only after the requested side
+   files, diagnostic checks and LTO cleanup have succeeded.
 2. Groups the output chunks into regions of about 1 MiB. Each region gets a
    zeroed buffer, and its chunks receive disjoint `&mut [u8]` slices of it
    (with the mapped backing, slices of the mapping itself).
@@ -412,8 +415,8 @@ The `qld` binary forks by default on Unix (`src/main.rs`): the parent parses
 argv, starts the same executable as a child, relays pipes, and exits with
 the status the child reports through a socket on its stdin. The child links
 with an `OutputCompleteHook` (`LinkOptions::on_output_complete`) that the
-ELF driver runs once the output is renamed into place, the map is written
-and LTO cleanup has run, before it frees its data and unmaps the inputs;
+ELF driver runs once the output is committed, before it frees its data and
+unmaps the inputs. Maps and LTO cleanup precede that commit.
 `qld::link` runs the hook on success if the driver did not. The library
 never forks.
 

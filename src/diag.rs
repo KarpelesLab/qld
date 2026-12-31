@@ -515,8 +515,8 @@ pub trait DiagnosticSink: Send + Sync {
     /// Number of diagnostics with [`Severity::Error`] seen so far. With
     /// `--fatal-warnings` a sink may count warnings here too.
     ///
-    /// The link does not call this; it is for the sink's owner. The
-    /// provided body returns 0, for a sink that does not count.
+    /// The provided body returns 0 for a sink that does not count.
+    /// A link tracks its own diagnostics independently of earlier calls.
     fn error_count(&self) -> usize {
         0
     }
@@ -527,6 +527,62 @@ pub trait DiagnosticSink: Send + Sync {
     /// Calling it more than once is safe: everything already rendered is
     /// gone from the sink.
     fn flush(&self) {}
+}
+
+/// The diagnostic policy and count of one link, independent of whether
+/// the caller's sink counts errors or is shared with other links.
+pub(crate) struct LinkDiagnostics<'a> {
+    sink: &'a dyn DiagnosticSink,
+    options: &'a crate::LinkOptions,
+    errors: AtomicUsize,
+}
+
+impl<'a> LinkDiagnostics<'a> {
+    pub(crate) fn new(options: &'a crate::LinkOptions, sink: &'a dyn DiagnosticSink) -> Self {
+        Self {
+            sink,
+            options,
+            errors: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl DiagnosticSink for LinkDiagnostics<'_> {
+    fn emit(&self, mut diagnostic: Diagnostic) {
+        if diagnostic.severity == Severity::Warning {
+            if self.options.no_warnings {
+                return;
+            }
+            if self.options.fatal_warnings {
+                diagnostic.severity = Severity::Error;
+            }
+        }
+        if diagnostic.severity == Severity::Error {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        self.sink.emit(diagnostic);
+    }
+
+    fn error_count(&self) -> usize {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    fn flush(&self) {
+        self.sink.flush();
+    }
+}
+
+/// Called just before publishing an output. Includes warnings promoted by
+/// the link's diagnostic policy after the driver's last error check.
+pub(crate) fn check_errors(
+    options: &crate::LinkOptions,
+    sink: &dyn DiagnosticSink,
+) -> crate::Result<()> {
+    let errors = sink.error_count();
+    if errors != 0 && !options.noinhibit_exec {
+        return Err(crate::Error::Reported { errors });
+    }
+    Ok(())
 }
 
 /// A sink that stores diagnostics for the caller to inspect. Used by library

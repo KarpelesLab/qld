@@ -462,7 +462,12 @@ fn fatal_warnings_fail_the_link() {
 
             let mut fatal = args.clone();
             fatal.push("--fatal-warnings");
+            std::fs::write(dir.join("out"), b"previous executable").unwrap();
             let output = qld(&dir, &fatal);
+            assert_eq!(
+                std::fs::read(dir.join("out")).unwrap(),
+                b"previous executable"
+            );
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             assert_eq!(
                 output.status.code(),

@@ -1190,3 +1190,88 @@ fn collect_survives_a_panicking_thread() {
     assert_eq!(messages, ["after", "before", "from the thread"]);
     assert!(sink.take_sorted().is_empty());
 }
+
+#[test]
+fn separate_debug_images_have_independent_destinations() {
+    use qld::args::BuildId;
+    use std::fs;
+
+    let dir = scratch("separate-debug-images");
+    let path = dir.join("prog");
+    let debug = dir.join("prog.dbg");
+    for id in [BuildId::None, BuildId::Fast, BuildId::Sha1] {
+        let mut options = in_memory_options(42);
+        options.output = Some(path.clone());
+        options.separate_debug_file = Some(None);
+        options.build_id = id;
+        qld::link(&options, &Collect::new()).unwrap();
+        let executable = fs::read(&path).unwrap();
+        let symbols = fs::read(&debug).unwrap();
+        assert_ne!(executable, symbols);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&debug).unwrap();
+
+        for (have_main, have_debug) in [(false, false), (true, false), (true, true)] {
+            if have_main {
+                fs::write(&path, b"previous executable").unwrap();
+            }
+            if have_debug {
+                fs::write(&debug, b"previous debug file").unwrap();
+            }
+            let image = qld::link_to_memory(&options, &Collect::new()).unwrap();
+            assert_eq!(image, executable);
+            assert_eq!(fs::read(&debug).unwrap(), symbols);
+            assert_eq!(path.exists(), have_main);
+            if have_main {
+                assert_eq!(fs::read(&path).unwrap(), b"previous executable");
+            }
+            fs::remove_file(&debug).unwrap();
+        }
+
+        let buffer = OutputBuffer::new();
+        options.separate_debug_buffer = Some(buffer.clone());
+        let image = qld::link_to_memory(&options, &Collect::new()).unwrap();
+        assert_eq!(image, executable);
+        assert_eq!(buffer.take().unwrap(), symbols);
+        assert!(!debug.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"previous executable");
+        if let Some(status) = run_image(&dir, "answer", &image) {
+            assert_eq!(status, 42);
+        }
+    }
+}
+
+#[test]
+fn failed_links_leave_previous_outputs_untouched() {
+    let dir = scratch("preserve-existing");
+    let path = dir.join("prog");
+    for kind in [OutputKind::StaticExecutable, OutputKind::Relocatable] {
+        let mut options = in_memory_options(7);
+        options.kind = kind;
+        options.output = Some(path.clone());
+        options.dependency_file = Some(dir.join("missing/prog.d"));
+        std::fs::write(&path, b"previous").unwrap();
+        assert!(qld::link(&options, &Collect::new()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        let buffer = OutputBuffer::new();
+        options.output_buffer = Some(buffer.clone());
+        assert!(qld::link(&options, &Collect::new()).is_err());
+        assert!(!buffer.is_filled());
+    }
+}
+
+#[test]
+fn promoted_warnings_fail_only_the_current_link() {
+    let mut options = in_memory_options(23);
+    options.entry = Some("missing".into());
+    options.fatal_warnings = true;
+    let sink = Collect::new();
+    assert!(matches!(
+        qld::link_to_memory(&options, &sink),
+        Err(qld::Error::Reported { .. })
+    ));
+    assert_eq!(sink.error_count(), 1);
+    options.no_warnings = true;
+    qld::link_to_memory(&options, &sink).unwrap();
+    assert_eq!(sink.error_count(), 1);
+}

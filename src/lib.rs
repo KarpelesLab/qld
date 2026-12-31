@@ -317,6 +317,7 @@ pub fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<(
             "in-memory output for {format:?} links"
         )));
     }
+    let diagnostics = &diag::LinkDiagnostics::new(options, diagnostics);
     let run = || match format {
         None | Some(BinaryFormat::Elf) => elf::link(options, diagnostics),
         Some(BinaryFormat::Pe) => coff::link(options, diagnostics),

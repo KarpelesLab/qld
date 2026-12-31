@@ -23,16 +23,15 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
-use crate::args::{BuildId, LinkOptions};
+use crate::args::LinkOptions;
 use crate::elf::read::consts::{PT_LOAD, PT_PHDR, SHF_ALLOC, SHT_NOBITS, SHT_NOTE};
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
+use crate::output::{OutputFile, build_id::build_id_size};
 
 use super::layout::{self, Layout, Member, Trailer};
 use super::place::Placement;
@@ -203,6 +202,8 @@ pub fn to_debug_file(layout: &mut Layout<'_>) -> Result<()> {
             .shdr_size()
             .saturating_mul((layout.sections.len() as u64).saturating_add(1)),
     )?;
+    // Reserve the CRC trailer while the image is still pending.
+    layout.file_size = layout::add(layout.file_size, 4)?;
     // Synthetic parts (the build-id note) move with their sections.
     for (kind, _, file_offset, _) in &mut layout.synthetic {
         if let Some(offset) = member_offset(layout.sections.as_slice(), *kind) {
@@ -277,16 +278,6 @@ pub fn build_id_offset(layout: &Layout<'_>) -> Option<u64> {
     member_offset(&layout.sections, Synthetic::BuildId).map(|o| o.saturating_add(16))
 }
 
-/// The size of the build ID `kind` writes.
-fn build_id_size(kind: &BuildId) -> usize {
-    match kind {
-        BuildId::None => 0,
-        BuildId::Fast | BuildId::Md5 | BuildId::Uuid => 16,
-        BuildId::Hex(bytes) => bytes.len(),
-        _ => 20,
-    }
-}
-
 /// Finishes the output: stores the CRC `.gnu_debuglink` promises (see the
 /// module documentation) and returns it with the output's build ID.
 ///
@@ -294,29 +285,21 @@ fn build_id_size(kind: &BuildId) -> usize {
 ///
 /// Returns I/O errors.
 pub fn finish_output<F: crate::elf::read::ElfFormat>(
-    path: &Path,
+    file: &mut OutputFile,
     layout: &Layout<'_>,
     options: &LinkOptions,
 ) -> Result<(u32, Option<Vec<u8>>)> {
-    let io = |e| Error::io(path, e);
-    let mut file = File::options()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(io)?;
-    let size = build_id_size(&options.build_id);
-    let build_id = match build_id_offset(layout) {
-        Some(offset) if size > 0 => {
+    let build_id = match (build_id_offset(layout), build_id_size(&options.build_id)) {
+        (Some(offset), Some(size)) => {
             let mut bytes = vec![0u8; size];
-            file.seek(SeekFrom::Start(offset)).map_err(io)?;
-            file.read_exact(&mut bytes).map_err(io)?;
+            file.read_at(offset, &mut bytes)?;
             Some(bytes)
         }
         _ => None,
     };
     let crc = match &build_id {
         Some(bytes) => crc32(bytes),
-        None => crc32_file(&mut file).map_err(io)?,
+        None => crc32_file(file, file.len())?,
     };
     let link = layout
         .sections
@@ -328,10 +311,8 @@ pub fn finish_output<F: crate::elf::read::ElfFormat>(
         .checked_add(link.size)
         .and_then(|end| end.checked_sub(4))
         .ok_or_else(|| Error::Internal(".gnu_debuglink too small".into()))?;
-    file.seek(SeekFrom::Start(at)).map_err(io)?;
     // The CRC is a word of the output, in its byte order.
-    file.write_all(&<F::Endian as crate::elf::read::Endian>::put_u32(crc))
-        .map_err(io)?;
+    file.write_at(at, &<F::Endian as crate::elf::read::Endian>::put_u32(crc))?;
     Ok((crc, build_id))
 }
 
@@ -342,25 +323,20 @@ pub fn finish_output<F: crate::elf::read::ElfFormat>(
 ///
 /// Returns I/O errors.
 pub fn finish_debug_file(
-    path: &Path,
+    file: &mut OutputFile,
     layout: &Layout<'_>,
     build_id: Option<&[u8]>,
     crc: u32,
 ) -> Result<()> {
-    let io = |e| Error::io(path, e);
-    let mut file = File::options()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(io)?;
     if let (Some(bytes), Some(offset)) = (build_id, build_id_offset(layout)) {
-        file.seek(SeekFrom::Start(offset)).map_err(io)?;
-        file.write_all(bytes).map_err(io)?;
+        file.write_at(offset, bytes)?;
     }
-    let current = crc32_file(&mut file).map_err(io)?;
-    file.seek(SeekFrom::End(0)).map_err(io)?;
-    file.write_all(&crc32_solve(current, crc)).map_err(io)?;
-    Ok(())
+    let end = file
+        .len()
+        .checked_sub(4)
+        .ok_or_else(|| Error::Internal("missing debug file CRC trailer".into()))?;
+    let current = crc32_file(file, end)?;
+    file.write_at(end as u64, &crc32_solve(current, crc))
 }
 
 // --- CRC-32 (ISO-HDLC, the polynomial of zlib and `.gnu_debuglink`) ---
@@ -489,46 +465,28 @@ pub fn crc32_solve(current: u32, desired: u32) -> [u8; 4] {
 /// Bytes read and checksummed per task.
 const CRC_BLOCK: usize = 4 << 20;
 
-/// The CRC-32 of a whole file, read in blocks that are checksummed in
-/// parallel and combined.
-fn crc32_file(file: &mut File) -> std::io::Result<u32> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut crc = 0u32;
-    let batch = rayon::current_num_threads().clamp(1, 16);
-    let mut buffers: Vec<Vec<u8>> = (0..batch).map(|_| vec![0u8; CRC_BLOCK]).collect();
-    loop {
-        let mut filled = Vec::with_capacity(batch);
-        for buffer in &mut buffers {
-            let mut len = 0usize;
-            while len < buffer.len() {
-                let Some(rest) = buffer.get_mut(len..) else {
-                    break;
-                };
-                match file.read(rest)? {
-                    0 => break,
-                    n => len = len.saturating_add(n),
-                }
-            }
-            filled.push(len);
-            if len < CRC_BLOCK {
-                break;
-            }
-        }
-        let parts: Vec<(u32, u64)> = buffers
-            .par_iter()
-            .zip(filled.par_iter())
-            .map(|(buffer, &len)| {
-                let data = buffer.get(..len).unwrap_or_default();
-                (crc32(data), len as u64)
-            })
-            .collect();
-        for (part, len) in parts {
-            crc = crc32_combine(crc, part, len);
-        }
-        if filled.last().is_none_or(|&len| len < CRC_BLOCK) {
-            return Ok(crc);
-        }
-    }
+/// Checksum the pending image up to `end` in parallel. Read positional
+/// outputs in bounded blocks, including only the bytes before the trailer.
+fn crc32_file(file: &OutputFile, end: usize) -> Result<u32> {
+    let blocks = end.div_ceil(CRC_BLOCK);
+    let parts: Result<Vec<_>> = (0..blocks)
+        .into_par_iter()
+        .map_init(
+            || vec![0; end.min(CRC_BLOCK)],
+            |buffer, index| {
+                let offset = index.saturating_mul(CRC_BLOCK);
+                let len = end.saturating_sub(offset).min(CRC_BLOCK);
+                let data = buffer
+                    .get_mut(..len)
+                    .ok_or_else(|| Error::Internal("short debug CRC buffer".into()))?;
+                file.read_at(offset as u64, data)?;
+                Ok((crc32(data), len as u64))
+            },
+        )
+        .collect();
+    Ok(parts?
+        .into_iter()
+        .fold(0, |crc, (part, len)| crc32_combine(crc, part, len)))
 }
 
 #[cfg(test)]

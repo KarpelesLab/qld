@@ -200,13 +200,15 @@ pub struct Prerendered {
     pub gnu: bool,
 }
 
-/// Writes the output file and applies the build-id.
+/// Fills the pending output and applies the build-id. The driver commits it.
 ///
 /// # Errors
 ///
 /// Returns I/O errors, [`Error::Reported`] when relocations failed, and
 /// [`Error::Internal`] for layout bugs.
-pub fn write<F: crate::elf::read::ElfFormat>(input: &WriteInput<'_, '_, '_, F>) -> Result<()> {
+pub fn write<F: crate::elf::read::ElfFormat>(
+    input: &WriteInput<'_, '_, '_, F>,
+) -> Result<OutputFile> {
     let layout = input.addresses.layout;
     if !input.options.no_warnings {
         for warning in &layout.warnings {
@@ -406,8 +408,7 @@ pub fn write<F: crate::elf::read::ElfFormat>(input: &WriteInput<'_, '_, '_, F>) 
             .map_err(|_| Error::Limit("Hunk output larger than the address space".into()))?;
         let mut out = OutputFile::create(&path, size, &options)?;
         out.write_at(0, &bytes)?;
-        out.finish()?;
-        return Ok(());
+        return Ok(out);
     }
     if let Some(format) = raw {
         let name = path.as_os_str().as_encoded_bytes().to_vec();
@@ -421,11 +422,9 @@ pub fn write<F: crate::elf::read::ElfFormat>(input: &WriteInput<'_, '_, '_, F>) 
             .map_err(|_| Error::Limit("raw output larger than the address space".into()))?;
         let mut out = OutputFile::create(&path, size, &options)?;
         out.write_at(0, &bytes)?;
-        out.finish()?;
-        return Ok(());
+        return Ok(out);
     }
-    file.finish()?;
-    Ok(())
+    Ok(file)
 }
 
 /// Emits the problems chunks reported, in input order; fails the link on

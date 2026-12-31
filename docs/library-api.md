@@ -55,7 +55,7 @@ doctests.
 - **Typed options:** ICF mode, orphan handling, section sorting, debug
   compression, start-stop visibility and `--oformat` are enums, not strings.
 - **Hermetic by default:** a `LinkOptions::new()` link prints nothing and
-  reads no environment variable. Map and `--cref` text goes to
+  reads no environment variable. Map, `--cref`, `--trace` and `--time-trace=-` text goes to
   `LinkOptions::map_output`, stage timings (symbol resolution's included)
   to `LinkOptions::timing`, what `-v` asks of a Mach-O link and the late
   messages of an LTO plugin's threads to `LinkOptions::notice_output`, and
@@ -75,8 +75,12 @@ doctests.
     files by path, ahead of the disk. This covers `-l` search, scripts and
     thin archive members.
   - `link_to_memory` or `OutputBuffer` (`LinkOptions::output_buffer`) return
-    the output image. A PE link's import library and `.def` file go to
-    `PeOptions::implib_buffer` and `PeOptions::def_buffer` when set.
+    the output image. With ELF `--separate-debug-file`, set
+    `LinkOptions::separate_debug_buffer` to another `OutputBuffer` to
+    capture the companion too. Otherwise the companion is written to its
+    named path. Its basename goes into `.gnu_debuglink` in either case.
+    PE import library and `.def` buffers currently belong to the hidden
+    backend API (`PeOptions::implib_buffer` and `PeOptions::def_buffer`).
   - A `CancelToken` (`LinkOptions::cancel`) makes the link return
     `Error::Cancelled`, leaving no output behind.
   - One input list serves every format: the ld64 front end fills
@@ -163,7 +167,6 @@ for diagnostic in diagnostics.take_sorted() {
 
 ### Extension points (post-1.0 candidates)
 
-- Custom input providers: a virtual file system for `-l` lookup and scripts
 - Symbol resolution hooks for tools that inspect or override resolution
 - Access to the final layout (addresses of symbols and sections) without
   writing an output, for tools that only need a map file or for incremental

@@ -1343,6 +1343,7 @@ impl GnuParser {
             Action::WarnRwxSegments(on) => o.warn_rwx_segments = Some(on),
             Action::ErrorRwxSegments(on) => o.error_rwx_segments = on,
             Action::NoinhibitExec => o.noinhibit_exec = true,
+            Action::AtomicOutput(value) => o.atomic_output = value,
             Action::DependencyFile => o.dependency_file = Some(path(m)?),
             Action::PrintMemoryUsage => o.print_memory_usage = true,
             Action::CheckSections(on) => o.no_check_sections = !on,

@@ -959,7 +959,9 @@ fn slot<T: Copy + Default>(table: &[T], index: usize) -> T {
 /// [`Error::Unimplemented`] for an input whose relocations are not in the
 /// form the architecture writes, and [`Error::Limit`] when the output does
 /// not fit the ELF format.
-pub fn write<F: crate::elf::read::ElfFormat>(input: &RelocatableInput<'_, '_, F>) -> Result<()> {
+pub fn write<F: crate::elf::read::ElfFormat>(
+    input: &RelocatableInput<'_, '_, F>,
+) -> Result<OutputFile> {
     let plan = plan(input)?;
     write_file(input, &plan)
 }
@@ -2548,7 +2550,7 @@ enum Chunk {
 fn write_file<'a, F: crate::elf::read::ElfFormat>(
     input: &RelocatableInput<'_, 'a, F>,
     plan: &Plan<'a>,
-) -> Result<()> {
+) -> Result<OutputFile> {
     let mut chunks: Vec<(ChunkRange, Chunk)> =
         vec![(ChunkRange::new(0, ehdr_size::<F>()), Chunk::Header)];
     for (out_index, out) in plan.outs.iter().enumerate() {
@@ -2698,8 +2700,7 @@ fn write_file<'a, F: crate::elf::read::ElfFormat>(
     if let Some(offset) = build_id {
         file.apply_build_id(&input.options.build_id, offset)?;
     }
-    file.finish()?;
-    Ok(())
+    Ok(file)
 }
 
 fn write_chunk<'a, F: crate::elf::read::ElfFormat>(

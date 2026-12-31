@@ -288,6 +288,7 @@ pub(crate) enum Action {
     WarnRwxSegments(bool),
     ErrorRwxSegments(bool),
     NoinhibitExec,
+    AtomicOutput(bool),
     DependencyFile,
     PrintMemoryUsage,
     DiscardSframe,
@@ -2323,6 +2324,20 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         A::NoinhibitExec,
         "",
         "Write the output even if errors occur",
+    ),
+    imp(
+        "atomic-output",
+        F,
+        A::AtomicOutput(true),
+        "",
+        "Replace regular output files with one atomic rename",
+    ),
+    imp(
+        "no-atomic-output",
+        F,
+        A::AtomicOutput(false),
+        "",
+        "Unlink the previous output immediately before renaming (default)",
     ),
     imp("Map", V, A::MapFile, "FILE", "Write a link map to FILE"),
     imp(
