@@ -1769,7 +1769,19 @@ pub fn add_after_lto<'a, F: crate::elf::read::ElfFormat>(
                     file.file
                         .is_some_and(|f| f.parent().is_none() && f.path() == path)
                 });
-                if present {
+                // An input script expands into objects rather than
+                // occupying a slot in walker.files. Replaying GCC's
+                // libgcc_s.so GROUP here would lose its --as-needed
+                // state by reading it with the last input's attributes.
+                let script_present = || {
+                    table.iter().any(|(_, file)| {
+                        file.parent().is_none()
+                            && file.path() == path
+                            && matches!(file.format(), FileFormat::Text(_))
+                            && !walker.script_mismatch(file.data())
+                    })
+                };
+                if present || script_present() {
                     break;
                 }
                 let id = table.load_path(&path)?;
