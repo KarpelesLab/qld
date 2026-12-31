@@ -36,7 +36,7 @@ use super::read::consts::i386::{
     IMAGE_REL_I386_ABSOLUTE, IMAGE_REL_I386_DIR32, IMAGE_REL_I386_DIR32NB, IMAGE_REL_I386_REL32,
     IMAGE_REL_I386_SECREL, IMAGE_REL_I386_SECREL7, IMAGE_REL_I386_SECTION,
 };
-use super::read::consts::relocation_name;
+use super::read::consts::{IMAGE_FILE_MACHINE_AMD64, is_arm64, relocation_name};
 
 /// `IMAGE_REL_BASED_HIGHLOW`: a 32-bit address to rebase.
 pub const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
@@ -140,6 +140,12 @@ pub struct Addresses<'i, 'a> {
     /// Symbols MinGW auto-import binds to a DLL's import address table slot
     /// rather than to a definition, mapped to the `__imp_` symbol.
     pub auto_imported: HashMap<SymbolId, SymbolId>,
+    /// In an ARM64EC image, the symbols whose alias is an anti-dependency,
+    /// which no other alias may go through.
+    pub anti: hashbrown::HashSet<SymbolId>,
+    /// In an ARM64EC image, `__imp_f` mapped to the symbol x86-64 code
+    /// means by it ([`super::ec::x64_imports`]).
+    pub x64_imports: HashMap<SymbolId, SymbolId>,
 }
 
 impl<'a> Addresses<'_, 'a> {
@@ -147,9 +153,12 @@ impl<'a> Addresses<'_, 'a> {
     #[must_use]
     pub fn value(&self, id: SymbolId) -> Option<Value> {
         let mut id = id;
-        for _ in 0..16 {
+        for hop in 0..16u32 {
             if let Some(value) = self.direct_value(id) {
                 return Some(value);
+            }
+            if hop > 0 && self.anti.contains(&id) {
+                return None;
             }
             match self.aliases.get(&id) {
                 Some(&next) if next != id => id = next,
@@ -398,7 +407,14 @@ pub fn apply(
             }
             return;
         }
-        let value = addresses.record_value(file, record);
+        let regular = addresses
+            .record_symbol(file, record)
+            .filter(|_| machine == IMAGE_FILE_MACHINE_AMD64)
+            .and_then(|id| addresses.x64_imports.get(&id));
+        let value = match regular {
+            Some(&id) => addresses.value(id),
+            None => addresses.record_value(file, record),
+        };
         let Some(value) = value else {
             let name = addresses
                 .record_symbol(file, record)
@@ -509,6 +525,15 @@ impl Site {
     }
 }
 
+/// The machine whose relocation types an object for `machine` uses:
+/// ARM64EC and ARM64X objects have ARM64's.
+fn relocation_machine(machine: u16) -> Option<Machine> {
+    if is_arm64(machine) {
+        return Some(Machine::Arm64);
+    }
+    Machine::from_coff(machine).ok()
+}
+
 /// The width in bits of the field a runtime pseudo-relocation fixes up for
 /// relocation `r_type`, or `None` when auto-import cannot handle it.
 ///
@@ -518,7 +543,7 @@ impl Site {
 /// ARM64 instruction fields cannot be patched that way, which is why
 /// Clang reaches external data through `.refptr` pointers there.
 fn pseudo_reloc_bits(machine: u16, r_type: u16) -> Option<u32> {
-    match Machine::from_coff(machine).ok()? {
+    match relocation_machine(machine)? {
         Machine::Amd64 => match r_type {
             IMAGE_REL_AMD64_ADDR64 => Some(64),
             IMAGE_REL_AMD64_ADDR32
@@ -534,7 +559,7 @@ fn pseudo_reloc_bits(machine: u16, r_type: u16) -> Option<u32> {
             IMAGE_REL_I386_DIR32 | IMAGE_REL_I386_REL32 => Some(32),
             _ => None,
         },
-        Machine::Arm64 => (r_type == IMAGE_REL_ARM64_ADDR64).then_some(64),
+        Machine::Arm64 | Machine::Arm64Ec => (r_type == IMAGE_REL_ARM64_ADDR64).then_some(64),
     }
 }
 
@@ -559,8 +584,8 @@ fn write_field(
         site,
         value,
     };
-    match Machine::from_coff(machine) {
-        Ok(Machine::Amd64) => match r_type {
+    match relocation_machine(machine) {
+        Some(Machine::Amd64) => match r_type {
             IMAGE_REL_AMD64_ABSOLUTE => Ok(()),
             IMAGE_REL_AMD64_ADDR64 => field.addr64(data, out),
             IMAGE_REL_AMD64_ADDR32 => field.addr32(data, out),
@@ -578,7 +603,7 @@ fn write_field(
             IMAGE_REL_AMD64_SECTION => field.section_index(data),
             _ => Err(unknown()),
         },
-        Ok(Machine::I386) => match r_type {
+        Some(Machine::I386) => match r_type {
             IMAGE_REL_I386_ABSOLUTE => Ok(()),
             IMAGE_REL_I386_DIR32 => field.addr32(data, out),
             IMAGE_REL_I386_DIR32NB => field.addr32nb(data),
@@ -588,11 +613,13 @@ fn write_field(
             IMAGE_REL_I386_SECTION => field.section_index(data),
             _ => Err(unknown()),
         },
-        Ok(Machine::Arm64) => match super::arm64::apply(&field, data, r_type, out) {
-            Some(result) => result,
-            None => Err(unknown()),
-        },
-        Err(_) => Err(unknown()),
+        Some(Machine::Arm64 | Machine::Arm64Ec) => {
+            match super::arm64::apply(&field, data, r_type, out) {
+                Some(result) => result,
+                None => Err(unknown()),
+            }
+        }
+        None => Err(unknown()),
     }
 }
 

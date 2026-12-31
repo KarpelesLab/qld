@@ -17,6 +17,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
@@ -29,6 +30,7 @@ use crate::input::{FileTable, InputFile, LibraryNaming, SearchContext, SearchedL
 use crate::script::{CommandKind, InputName};
 use crate::symbols::{InputPosition, ResolveFile, SymbolName, SymbolUse};
 
+use super::ec;
 use super::imports::{self, Groups};
 use super::machine::Machine;
 use super::object::ParsedObject;
@@ -59,6 +61,14 @@ pub struct InternalSymbols<'a> {
 pub struct InternalNames {
     /// Name and use of each linker-created symbol.
     pub names: Vec<(Vec<u8>, SymbolUse)>,
+    /// In an ARM64EC link, names among these whose fallback is another one:
+    /// the entry point's ARM64EC name.
+    pub aliases: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Objects the linker wrote for an ARM64EC image, by name.
+    pub objects: Vec<(String, std::sync::Arc<[u8]>)>,
+    /// The function each export thunk among them stands for, by the
+    /// thunk's name.
+    pub thunk_targets: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl InternalNames {
@@ -74,7 +84,10 @@ impl InternalNames {
         for name in options.undefined.iter().chain(&options.require_defined) {
             names.push((name.as_bytes().to_vec(), reference));
         }
-        Self { names }
+        Self {
+            names,
+            ..Self::default()
+        }
     }
 
     /// Adds a name the link must keep, such as a `.drectve` `-include:`.
@@ -105,6 +118,10 @@ pub struct CoffInput<'a> {
     pub internal: InternalSymbols<'a>,
     /// Whether this input's symbols are excluded from `--out-implib`.
     pub exclude_from_implib: bool,
+    /// Whether the linker wrote the object itself.
+    pub generated: bool,
+    /// What loading takes in an ARM64EC link; `None` in any other.
+    pub ec: Option<Arc<ec::Context<'a>>>,
 }
 
 impl<'a> CoffInput<'a> {
@@ -165,7 +182,11 @@ impl<'a> ResolveFile<'a> for CoffInput<'a> {
             return Ok(());
         };
         let object = CoffObject::parse(file.data(), source_of(file))?;
-        self.parsed = Some(Box::new(ParsedObject::parse(object)?));
+        let mut parsed = Box::new(ParsedObject::parse(object)?);
+        if let Some(context) = &self.ec {
+            ec::prepare_object(&mut parsed, context)?;
+        }
+        self.parsed = Some(parsed);
         Ok(())
     }
 
@@ -285,6 +306,8 @@ pub fn collect<'a>(
             parsed: None,
             internal: internal_symbols,
             exclude_from_implib: true,
+            generated: false,
+            ec: None,
         }],
         ordinal: 0,
         depth: 0,
@@ -293,6 +316,20 @@ pub fn collect<'a>(
         walker.add_found(id?, entry.attrs.clone(), entry.searched.as_ref())?;
     }
     walker.add_generated_imports()?;
+    if Machine::or_default(machine).is_ec() {
+        walker.add_objects(&internal.objects)?;
+        drop_lazy_twins(&mut walker.files)?;
+        let lazy = walker
+            .files
+            .iter()
+            .filter(|file| !file.live_at_start)
+            .flat_map(|file| file.lazy_names.iter().map(SymbolName::bytes))
+            .collect();
+        let context = Arc::new(ec::Context { table, lazy });
+        for file in &mut walker.files {
+            file.ec = Some(Arc::clone(&context));
+        }
+    }
     Ok(Inputs {
         files: walker.files,
     })
@@ -319,11 +356,9 @@ struct Walker<'a, 's> {
 const MAX_SCRIPT_DEPTH: u32 = 16;
 
 impl<'a> Walker<'a, '_> {
-    /// Whether an input for `machine` can go into the image. Machine 0
-    /// (`IMAGE_FILE_MACHINE_UNKNOWN`) is what machine-independent objects
-    /// carry.
+    /// Whether an input for `machine` can go into the image.
     fn compatible(&self, machine: u16) -> bool {
-        machine == self.machine || machine == super::read::consts::IMAGE_FILE_MACHINE_UNKNOWN
+        Machine::or_default(self.machine).accepts(machine)
     }
 
     fn next_position(&mut self) -> Result<u32> {
@@ -344,6 +379,8 @@ impl<'a> Walker<'a, '_> {
             parsed: None,
             internal: InternalSymbols::default(),
             exclude_from_implib: false,
+            generated: false,
+            ec: None,
         }
     }
 
@@ -359,13 +396,20 @@ impl<'a> Walker<'a, '_> {
             _ => None,
         };
         match file.format() {
-            // As GNU `ld` does, the first member speaks for the archive.
+            // As GNU `ld` does, the first member speaks for the archive. An
+            // ARM64EC library starts with native ARM64 members, so there
+            // any member that fits will do.
             FileFormat::Archive => file.archive().ok().is_some_and(|archive| {
-                archive
+                let mut machines = archive
                     .members()
                     .filter_map(core::result::Result::ok)
-                    .find_map(|member| machine(crate::input::identify(member.bytes()?)))
-                    .is_some_and(|found| !self.compatible(found))
+                    .filter_map(|member| machine(crate::input::identify(member.bytes()?)));
+                if Machine::or_default(self.machine).is_ec() {
+                    let mut machines = machines.peekable();
+                    return machines.peek().is_some()
+                        && !machines.any(|found| self.compatible(found));
+                }
+                machines.next().is_some_and(|found| !self.compatible(found))
             }),
             format => machine(format).is_some_and(|found| !self.compatible(found)),
         }
@@ -437,7 +481,8 @@ impl<'a> Walker<'a, '_> {
                 }
                 let number = self.next_position()?;
                 let import = ShortImport::parse(file.data(), source_of(file))?;
-                self.groups.add_short_import(&import, number);
+                self.groups
+                    .add_short_import(&import, number, Machine::or_default(self.machine));
                 Ok(())
             }
             FileFormat::Pe(ident) => {
@@ -573,7 +618,8 @@ impl<'a> Walker<'a, '_> {
                     continue;
                 }
                 let import = ShortImport::parse(member_file.data(), source_of(member_file))?;
-                self.groups.add_short_import(&import, number);
+                self.groups
+                    .add_short_import(&import, number, Machine::or_default(self.machine));
                 consumed.push(member.header_offset);
                 continue;
             }
@@ -599,6 +645,25 @@ impl<'a> Walker<'a, '_> {
             self.files.push(input);
         }
         if attrs.whole_archive {
+            return Ok(());
+        }
+        // An archive with an ARM64EC index names in it all that an ARM64EC
+        // image may link.
+        let ec_index = if Machine::or_default(self.machine).is_ec() {
+            super::read::ecsymbols::ec_symbols(file.data(), source_of(file))?
+        } else {
+            None
+        };
+        if let Some(index) = ec_index {
+            by_offset.sort_unstable();
+            for (name, offset) in index {
+                if let Ok(at) = by_offset.binary_search_by_key(&offset, |&(offset, _)| offset)
+                    && let Some(&(_, slot)) = by_offset.get(at)
+                    && let Some(input) = self.files.get_mut(slot)
+                {
+                    input.lazy_names.push(SymbolName::new(name));
+                }
+            }
             return Ok(());
         }
         match archive.symbol_index() {
@@ -658,6 +723,7 @@ impl<'a> Walker<'a, '_> {
             );
             input.file = Some(file);
             input.exclude_from_implib = true;
+            input.generated = true;
             input.lazy_names = generated
                 .defines
                 .iter()
@@ -671,6 +737,64 @@ impl<'a> Walker<'a, '_> {
         }
         Ok(())
     }
+}
+
+impl Walker<'_, '_> {
+    /// Adds the objects the linker wrote after resolving once.
+    fn add_objects(&mut self, objects: &[(String, Arc<[u8]>)]) -> Result<()> {
+        for (name, bytes) in objects {
+            let id = self.table.add_bytes(name.as_str(), Arc::clone(bytes))?;
+            let position = self.next_position()?;
+            let mut input = self.input(InputPosition::new(position, 0), InputRole::Object);
+            input.file = self.table.get(id);
+            input.live_at_start = true;
+            input.exclude_from_implib = true;
+            input.generated = true;
+            self.files.push(input);
+        }
+        Ok(())
+    }
+}
+
+/// Keeps one library from adding the ARM64EC version of a function another
+/// one has the x86-64 version of, or the other way around: both would be
+/// extracted, as an x86-64 reference searches for either. An archive
+/// symbol goes when an earlier archive, or an object, has its twin. The
+/// members of one archive are taken to belong together.
+fn drop_lazy_twins(files: &mut [CoffInput<'_>]) -> Result<()> {
+    use hashbrown::HashMap;
+    // The input that has each name first; objects are input 0.
+    let mut first: HashMap<Vec<u8>, u32> = HashMap::default();
+    for file in files.iter().filter(|file| file.live_at_start) {
+        if let Some(object) = file.file
+            && matches!(object.format(), FileFormat::Coff(_))
+        {
+            for name in defined_names(object)? {
+                first.insert(name.bytes().to_vec(), 0);
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by_key(|&at| files.get(at).map(|file| file.position));
+    for at in order {
+        let Some(file) = files.get_mut(at).filter(|file| !file.live_at_start) else {
+            continue;
+        };
+        let input = file.position.input();
+        file.lazy_names.retain(|name| {
+            let name = name.bytes();
+            if name.starts_with(super::read::IMP_PREFIX) {
+                return true;
+            }
+            let twin = ec::mangle::mangle(name).or_else(|| ec::mangle::demangle(name));
+            if twin.is_some_and(|twin| first.get(&twin).is_some_and(|&have| have != input)) {
+                return false;
+            }
+            first.entry(name.to_vec()).or_insert(input);
+            true
+        });
+    }
+    Ok(())
 }
 
 /// The error for an input built for another machine, worded as GNU `ld`

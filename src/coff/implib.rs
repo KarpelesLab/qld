@@ -21,6 +21,8 @@
 //!   table;
 //! - `<id>t.o`: the null terminators of the two thunk tables and the DLL
 //!   name in `.idata$7`, defining `__<id>_iname`.
+//!
+//! The library of an ARM64EC image has another form: [`super::ec::implib`].
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -32,12 +34,14 @@ use crate::output::{FileMode, OutputFile, OutputOptions};
 use super::edata::Exports;
 use super::machine::Machine;
 use super::read::consts::{
-    IMAGE_SCN_ALIGN_4BYTES, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA,
-    IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
-    IMAGE_SCN_MEM_WRITE, IMAGE_SYM_CLASS_EXTERNAL, IMAGE_SYM_CLASS_STATIC,
+    IMAGE_SCN_ALIGN_4BYTES, IMAGE_SCN_ALIGN_8BYTES, IMAGE_SCN_ALIGN_16BYTES, IMAGE_SCN_CNT_CODE,
+    IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE,
+    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, IMAGE_SYM_CLASS_EXTERNAL, IMAGE_SYM_CLASS_STATIC,
     amd64::{IMAGE_REL_AMD64_ADDR32NB, IMAGE_REL_AMD64_REL32},
     arm64::{
-        IMAGE_REL_ARM64_ADDR32NB, IMAGE_REL_ARM64_PAGEBASE_REL21, IMAGE_REL_ARM64_PAGEOFFSET_12L,
+        IMAGE_REL_ARM64_ADDR32NB, IMAGE_REL_ARM64_ADDR64, IMAGE_REL_ARM64_BRANCH26,
+        IMAGE_REL_ARM64_PAGEBASE_REL21, IMAGE_REL_ARM64_PAGEOFFSET_12A,
+        IMAGE_REL_ARM64_PAGEOFFSET_12L,
     },
     i386::{IMAGE_REL_I386_DIR32, IMAGE_REL_I386_DIR32NB},
 };
@@ -47,7 +51,7 @@ fn rva_reloc(machine: u16) -> u16 {
     match Machine::or_default(machine) {
         Machine::Amd64 => IMAGE_REL_AMD64_ADDR32NB,
         Machine::I386 => IMAGE_REL_I386_DIR32NB,
-        Machine::Arm64 => IMAGE_REL_ARM64_ADDR32NB,
+        Machine::Arm64 | Machine::Arm64Ec => IMAGE_REL_ARM64_ADDR32NB,
     }
 }
 
@@ -67,7 +71,7 @@ fn jump_thunk(machine: u16) -> (Vec<u8>, Vec<(u32, u32, u16)>) {
             vec![0xff, 0x25, 0, 0, 0, 0, 0x90, 0x90],
             vec![(2, 2, IMAGE_REL_I386_DIR32)],
         ),
-        Machine::Arm64 => {
+        Machine::Arm64 | Machine::Arm64Ec => {
             let mut code = Vec::with_capacity(12);
             for word in [0x9000_0010u32, 0xf940_0210, 0xd61f_0200] {
                 code.extend_from_slice(&word.to_le_bytes());
@@ -122,6 +126,9 @@ fn write_side_output(path: &Path, bytes: &[u8], output: &OutputOptions) -> Resul
 ///
 /// Returns [`Error::Limit`] if a member does not fit the `ar` format.
 pub fn build(path: &Path, exports: &Exports, machine: u16) -> Result<Vec<u8>> {
+    if Machine::or_default(machine).is_ec() {
+        return super::ec::implib::build(exports);
+    }
     let id = library_id(path);
     let head_symbol = [b"_head_".as_slice(), &id].concat();
     let iname_symbol = [b"__".as_slice(), &id, b"_iname"].concat();
@@ -196,23 +203,23 @@ pub fn library_id(path: &Path) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// A section of an object under construction.
-struct Section {
-    name: &'static [u8],
-    characteristics: u32,
-    data: Vec<u8>,
-    relocs: Vec<(u32, u32, u16)>,
+pub(super) struct Section {
+    pub(super) name: &'static [u8],
+    pub(super) characteristics: u32,
+    pub(super) data: Vec<u8>,
+    pub(super) relocs: Vec<(u32, u32, u16)>,
 }
 
 /// A symbol of an object under construction.
-struct Symbol {
-    name: Vec<u8>,
-    value: u32,
-    section: i32,
-    storage_class: u8,
+pub(super) struct Symbol {
+    pub(super) name: Vec<u8>,
+    pub(super) value: u32,
+    pub(super) section: i32,
+    pub(super) storage_class: u8,
 }
 
 /// Assembles a COFF object from sections and symbols.
-fn object(machine: u16, sections: &[Section], symbols: &[Symbol]) -> Result<Vec<u8>> {
+pub(super) fn object(machine: u16, sections: &[Section], symbols: &[Symbol]) -> Result<Vec<u8>> {
     let count = u16::try_from(sections.len())
         .map_err(|_| Error::Limit("too many sections in an import library member".into()))?;
     let header_size = 20usize.saturating_add(sections.len().saturating_mul(40));
@@ -357,7 +364,7 @@ fn boilerplate() -> Vec<Section> {
 }
 
 /// An `.idata$N` section's characteristics.
-fn idata(name: &'static [u8], data: Vec<u8>, relocs: Vec<(u32, u32, u16)>) -> Section {
+pub(super) fn idata(name: &'static [u8], data: Vec<u8>, relocs: Vec<(u32, u32, u16)>) -> Section {
     Section {
         name,
         characteristics: IMAGE_SCN_ALIGN_4BYTES
@@ -369,7 +376,7 @@ fn idata(name: &'static [u8], data: Vec<u8>, relocs: Vec<(u32, u32, u16)>) -> Se
     }
 }
 
-fn external(name: &[u8], section: i32) -> Symbol {
+pub(super) fn external(name: &[u8], section: i32) -> Symbol {
     Symbol {
         name: name.to_vec(),
         value: 0,
@@ -423,6 +430,18 @@ fn tail_member(machine: u16, iname_symbol: &[u8], dll_name: &[u8]) -> Result<Vec
         name.push(0);
     }
     sections.push(idata(b".idata$7", name, Vec::new()));
+    if Machine::or_default(machine).is_ec() {
+        // The auxiliary import address table ends where the regular one
+        // does.
+        for table in [b".idata$9", b".idata$a"] {
+            sections.push(Section {
+                name: table,
+                characteristics: IDATA_POINTERS,
+                data: vec![0u8; 8],
+                relocs: Vec::new(),
+            });
+        }
+    }
     let symbols = vec![external(iname_symbol, 6)];
     object(machine, &sections, &symbols)
 }
@@ -522,14 +541,7 @@ fn member(machine: u16, import: &Import, head_symbol: &[u8], name_symbol: bool) 
     sections.push(idata(b".idata$5", entry.clone(), entry_relocs.clone()));
     sections.push(idata(b".idata$4", entry, entry_relocs));
     if let ImportName::Name { hint, name } = &import.name {
-        let mut bytes = Vec::with_capacity(name.len().saturating_add(4));
-        bytes.extend_from_slice(&hint.to_le_bytes());
-        bytes.extend_from_slice(name);
-        bytes.push(0);
-        if !bytes.len().is_multiple_of(2) {
-            bytes.push(0);
-        }
-        sections.push(idata(b".idata$6", bytes, Vec::new()));
+        sections.push(idata(b".idata$6", hint_name(*hint, name), Vec::new()));
     }
     if !import.data {
         // A jump through the address table entry.
@@ -576,6 +588,216 @@ pub fn head(machine: u16, head_symbol: &[u8], iname_symbol: &[u8]) -> Result<Vec
 /// Returns [`Error::Limit`] if the object does not fit the COFF format.
 pub fn tail(machine: u16, iname_symbol: &[u8], dll_name: &[u8]) -> Result<Vec<u8>> {
     tail_member(machine, iname_symbol, dll_name)
+}
+
+// ---------------------------------------------------------------------------
+// ARM64EC
+// ---------------------------------------------------------------------------
+
+/// The four objects an import gives an ARM64EC image; see
+/// [`super::imports`].
+#[derive(Debug)]
+pub struct EcImport {
+    /// The entries in the import tables and, for a function, the checker
+    /// the auxiliary import address table points at.
+    pub tables: Vec<u8>,
+    /// For a function, x86-64 code that jumps to the import, defining its
+    /// plain name.
+    pub x64_thunk: Option<Vec<u8>>,
+    /// For a function, ARM64EC code that does, defining its ARM64EC name.
+    pub ec_thunk: Option<Vec<u8>>,
+}
+
+impl EcImport {
+    /// The symbols [`tables`](Self::tables) defines for `import`.
+    #[must_use]
+    pub fn defines(import: &Import) -> Vec<Vec<u8>> {
+        let mut prefixes = vec![&b"__imp_"[..], b"__imp_aux_", b"__auximpcopy_"];
+        if !import.data {
+            prefixes.push(super::ec::CHECK_PREFIX);
+        }
+        prefixes
+            .iter()
+            .map(|prefix| [prefix, import.symbol.as_slice()].concat())
+            .collect()
+    }
+
+    /// Makes the objects for `import`, whose symbol is the plain name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Limit`] if an object does not fit the COFF format.
+    pub fn new(import: &Import, head_symbol: &[u8]) -> Result<Self> {
+        use super::read::consts::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64EC};
+        let symbol = import.symbol.as_slice();
+        let named = |prefix: &[u8]| [prefix, symbol].concat();
+        let rva = IMAGE_REL_ARM64_ADDR32NB;
+        let (entry, entry_relocs, name) = match &import.name {
+            ImportName::Ordinal(ordinal) => {
+                let entry = (1u64 << 63) | u64::from(*ordinal);
+                (entry.to_le_bytes().to_vec(), Vec::new(), Vec::new())
+            }
+            ImportName::Name { hint, name } => (
+                vec![0u8; 8],
+                vec![(0u32, 0u32, rva)],
+                hint_name(*hint, name),
+            ),
+        };
+        // Symbols 0 to 3 are the hint/name, the head, the checker and the
+        // regular table's entry.
+        let auxiliary = if import.data {
+            Vec::new()
+        } else {
+            vec![(0, 2, IMAGE_REL_ARM64_ADDR64)]
+        };
+        let auxiliary = |name| Section {
+            name,
+            characteristics: IDATA_POINTERS,
+            data: vec![0u8; 8],
+            relocs: auxiliary.clone(),
+        };
+        let mut sections = vec![
+            idata(b".idata$7", vec![0u8; 4], vec![(0, 1, rva)]),
+            idata(b".idata$5", entry.clone(), entry_relocs.clone()),
+            idata(b".idata$4", entry, entry_relocs),
+            idata(b".idata$6", name, Vec::new()),
+            auxiliary(b".idata$9"),
+            auxiliary(b".idata$a"),
+        ];
+        let mut symbols = vec![static_symbol(b".idata$6", 4), external(head_symbol, 0)];
+        if import.data {
+            symbols.push(static_symbol(b".idata$5", 2));
+            symbols.push(external(&named(b"__imp_"), 2));
+            symbols.push(external(&named(b"__imp_aux_"), 5));
+        } else {
+            // The dispatcher in the C runtime goes to the address in x11
+            // if that is ARM64EC code, and otherwise calls it through the
+            // exit thunk in x10:
+            //     adrp x11, __imp_aux_f; ldr x11, [x11, :lo12:]
+            //     adrp x10, <exit thunk>; add x10, x10, :lo12:
+            //     b __icall_helper_arm64ec
+            let code = [
+                0x9000_000bu32,
+                0xf940_016b,
+                0x9000_000a,
+                0x9100_014a,
+                0x1400_0000,
+            ];
+            sections.push(Section {
+                name: b".text",
+                characteristics: IMAGE_SCN_ALIGN_4BYTES | CODE,
+                data: code.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                relocs: vec![
+                    (0, 3, IMAGE_REL_ARM64_PAGEBASE_REL21),
+                    (4, 3, IMAGE_REL_ARM64_PAGEOFFSET_12L),
+                    (8, 5, IMAGE_REL_ARM64_PAGEBASE_REL21),
+                    (12, 5, IMAGE_REL_ARM64_PAGEOFFSET_12A),
+                    (16, 6, IMAGE_REL_ARM64_BRANCH26),
+                ],
+            });
+            symbols.push(external(&named(super::ec::CHECK_PREFIX), 7));
+            symbols.push(external(&named(b"__imp_aux_"), 2));
+            symbols.push(external(&named(b"__imp_"), 5));
+            symbols.push(external(&named(super::ec::EXIT_PREFIX), 0));
+            symbols.push(external(b"__icall_helper_arm64ec", 0));
+        }
+        symbols.push(external(&named(b"__auximpcopy_"), 6));
+        let thunk = |machine: u16, name: &[u8], pointer: &[u8]| -> Result<Vec<u8>> {
+            let (data, relocs) = jump_thunk(machine);
+            let symbols = [
+                static_symbol(b".text", 1),
+                external(name, 1),
+                external(pointer, 0),
+            ];
+            let section = Section {
+                name: b".text",
+                characteristics: IMAGE_SCN_ALIGN_4BYTES | CODE,
+                data,
+                relocs,
+            };
+            object(machine, &[section], &symbols)
+        };
+        let mangled = super::ec::mangle::mangle(symbol).filter(|_| !import.data);
+        Ok(Self {
+            tables: object(IMAGE_FILE_MACHINE_ARM64EC, &sections, &symbols)?,
+            x64_thunk: if import.data {
+                None
+            } else {
+                Some(thunk(
+                    IMAGE_FILE_MACHINE_AMD64,
+                    symbol,
+                    &named(b"__imp_aux_"),
+                )?)
+            },
+            ec_thunk: mangled
+                .map(|name| thunk(IMAGE_FILE_MACHINE_ARM64EC, &name, &named(b"__imp_")))
+                .transpose()?,
+        })
+    }
+}
+
+/// `Characteristics` of a code section, without its alignment.
+const CODE: u32 = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+/// `Characteristics` of a section of pointers in the import tables.
+const IDATA_POINTERS: u32 = IMAGE_SCN_ALIGN_8BYTES
+    | IMAGE_SCN_CNT_INITIALIZED_DATA
+    | IMAGE_SCN_MEM_READ
+    | IMAGE_SCN_MEM_WRITE;
+
+/// The export thunk `name` of the ARM64EC function `target`: x86-64 code
+/// that hands over to it after instructions a hook may overwrite, byte for
+/// byte what `link.exe` writes.
+pub(super) fn export_thunk(name: &[u8], target: &[u8]) -> Result<Vec<u8>> {
+    let section = Section {
+        name: b".hexpthk",
+        characteristics: IMAGE_SCN_ALIGN_16BYTES | CODE,
+        data: vec![
+            0x48, 0x8b, 0xc4, // mov rax, rsp
+            0x48, 0x89, 0x58, 0x20, // mov [rax+0x20], rbx
+            0x55, // push rbp
+            0x5d, // pop rbp
+            0xe9, 0, 0, 0, 0, // jmp target
+            0xcc, 0xcc,
+        ],
+        relocs: vec![(10, 1, IMAGE_REL_AMD64_REL32)],
+    };
+    let symbols = [external(name, 1), external(target, 0)];
+    object(
+        super::read::consts::IMAGE_FILE_MACHINE_AMD64,
+        &[section],
+        &symbols,
+    )
+}
+
+/// The pointer `name` (`__imp_f`) to the function or variable `target` of
+/// the image itself.
+pub(super) fn import_pointer(name: &[u8], target: &[u8]) -> Result<Vec<u8>> {
+    let section = Section {
+        name: b".rdata",
+        characteristics: IMAGE_SCN_ALIGN_8BYTES
+            | IMAGE_SCN_CNT_INITIALIZED_DATA
+            | IMAGE_SCN_MEM_READ,
+        data: vec![0; 8],
+        relocs: vec![(0, 1, IMAGE_REL_ARM64_ADDR64)],
+    };
+    let symbols = [external(name, 1), external(target, 0)];
+    object(
+        super::read::consts::IMAGE_FILE_MACHINE_ARM64EC,
+        &[section],
+        &symbols,
+    )
+}
+
+/// An entry of the hint/name table, padded to an even size.
+fn hint_name(hint: u16, name: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(name.len().saturating_add(4));
+    bytes.extend_from_slice(&hint.to_le_bytes());
+    bytes.extend_from_slice(name);
+    bytes.push(0);
+    if !bytes.len().is_multiple_of(2) {
+        bytes.push(0);
+    }
+    bytes
 }
 
 // ---------------------------------------------------------------------------
@@ -659,12 +881,12 @@ fn archive(members: &[Member]) -> Result<Vec<u8>> {
         index.extend_from_slice(name);
         index.push(0);
     }
-    push_member(&mut out, "/", &index);
+    push_member(&mut out, "/", "644", &index);
     if !long_names.is_empty() {
-        push_member(&mut out, "//", &long_names);
+        push_member(&mut out, "//", "644", &long_names);
     }
     for (member, name) in members.iter().zip(&name_field) {
-        push_member(&mut out, name, &member.data);
+        push_member(&mut out, name, "644", &member.data);
     }
     Ok(out)
 }
@@ -674,8 +896,9 @@ fn pad(size: usize) -> usize {
     size.saturating_add(size % 2)
 }
 
-/// Appends one `ar` member with a deterministic header.
-fn push_member(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+/// Appends one `ar` member with a deterministic header; `mode` is the
+/// file mode it gives.
+pub(super) fn push_member(out: &mut Vec<u8>, name: &str, mode: &str, data: &[u8]) {
     let mut header = [b' '; 60];
     let put = |header: &mut [u8; 60], at: usize, text: &str| {
         let end = at.saturating_add(text.len());
@@ -688,7 +911,7 @@ fn push_member(out: &mut Vec<u8>, name: &str, data: &[u8]) {
     put(&mut header, 16, "0");
     put(&mut header, 28, "0");
     put(&mut header, 34, "0");
-    put(&mut header, 40, "644");
+    put(&mut header, 40, mode);
     put(&mut header, 48, &data.len().to_string());
     put(&mut header, 58, "`\n");
     out.extend_from_slice(&header);
@@ -728,8 +951,8 @@ pub fn build_def(exports: &Exports) -> Vec<u8> {
     text
 }
 
-/// Whether qld writes import libraries for `machine`: x86-64, i386 and
-/// ARM64.
+/// Whether qld writes import libraries for `machine`: x86-64, i386, ARM64
+/// and ARM64EC.
 #[must_use]
 pub fn supported_machine(machine: u16) -> bool {
     Machine::from_coff(machine).is_ok()
@@ -749,6 +972,7 @@ mod tests {
         Exports {
             entries: vec![
                 Export {
+                    given: Vec::new(),
                     name: b"exported_function".to_vec(),
                     symbol: Some(b"exported_function".to_vec()),
                     forwarder: None,
@@ -758,6 +982,7 @@ mod tests {
                     private: false,
                 },
                 Export {
+                    given: Vec::new(),
                     name: b"exported_data".to_vec(),
                     symbol: Some(b"exported_data".to_vec()),
                     forwarder: None,
@@ -833,6 +1058,7 @@ mod tests {
     fn hints_are_name_table_indices() {
         let mut exports = sample();
         let entry = |name: &[u8], noname: bool, private: bool| Export {
+            given: Vec::new(),
             name: name.to_vec(),
             symbol: Some(name.to_vec()),
             forwarder: None,

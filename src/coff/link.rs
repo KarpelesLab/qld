@@ -32,6 +32,7 @@ use crate::symbols::{DefinitionKind, SymbolFlags, SymbolName, SymbolTable, resol
 use super::arm64::Thunks;
 use super::defined;
 use super::directives::{Directives, ExportRequest};
+use super::ec;
 use super::edata;
 use super::implib;
 use super::inputs::{self, CoffInput, InternalNames};
@@ -54,6 +55,10 @@ const MAX_COMMON_ALIGN: u32 = 16;
 /// How many times the image is laid out before the driver gives up on the
 /// generated sizes and thunks settling. lld allows ten thunk passes.
 const MAX_LAYOUT_PASSES: u32 = 12;
+
+/// How many times an ARM64EC link resolves its symbols. Archive members it
+/// finds it needs may bring others, but few links take more than three.
+const MAX_EC_ATTEMPTS: u32 = 10;
 
 /// Links a PE/COFF output described by `options`.
 ///
@@ -104,6 +109,11 @@ pub fn link_with(
     let prepared = script::prepare(options, pe.target())?;
     let options = prepared.options();
     check_supported(options, pe)?;
+    if pe.target().is_ec() && prepared.script().is_some() {
+        return Err(Error::Unimplemented(
+            "linker scripts for ARM64EC images for PE/COFF".into(),
+        ));
+    }
 
     let entry_root = entry_symbol(options, pe);
 
@@ -136,6 +146,11 @@ pub fn link_with(
         directives
     };
     let mut internal = InternalNames::new(options, Some(&entry_root));
+    let ec = pe.target().is_ec();
+    if ec && let Some(mangled) = ec::mangle::mangle(&entry_root) {
+        internal.push(&mangled);
+        internal.aliases.push((entry_root.clone(), mangled));
+    }
     for name in &prescan.includes {
         internal.push(name);
     }
@@ -155,28 +170,36 @@ pub fn link_with(
     // MinGW auto-import may need `__imp_` symbols that nothing referred to,
     // so their import library members were never extracted. The first
     // attempt finds them; the second links with them as roots.
-    for attempt in 0..2u32 {
+    // An ARM64EC image also needs thunks that depend on the symbols, which
+    // the next attempt has as inputs.
+    let attempts = if ec { MAX_EC_ATTEMPTS } else { 2 };
+    for attempt in 0..attempts {
         let table = FileTable::for_link(options);
         let extra = link_once(options, pe, diagnostics, &table, &internal, &prepared)?;
         if extra.is_empty() {
             return Ok(());
         }
-        if attempt == 1 {
-            return Err(Error::Internal(
-                "auto-import did not settle after two resolution passes".into(),
-            ));
+        if attempt.saturating_add(1) == attempts {
+            return Err(Error::Internal(format!(
+                "the inputs did not settle after {attempts} resolution passes"
+            )));
         }
-        for name in &extra {
+        for name in &extra.roots {
             internal.push(name);
         }
+        for (name, bytes) in extra.objects {
+            internal.objects.push((name, bytes.into()));
+        }
+        internal.thunk_targets.extend(extra.thunk_targets);
     }
     Ok(())
 }
 
 /// One resolution and link attempt.
 ///
-/// Returns the `__imp_` symbols auto-import needs as extra roots, which is
-/// empty when the image was written.
+/// Returns what another attempt must have besides: the `__imp_` symbols
+/// auto-import needs, as roots, and what [`ec::missing`] finds. It is empty
+/// when the image was written.
 #[allow(clippy::too_many_lines)]
 fn link_once<'a>(
     options: &LinkOptions,
@@ -185,7 +208,7 @@ fn link_once<'a>(
     table: &'a FileTable,
     internal: &'a InternalNames,
     prepared: &Prepared,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<ec::Extras> {
     let mut inputs = inputs::collect(options, table, internal, pe.machine, diagnostics)?;
     let files = &mut inputs.files;
 
@@ -207,7 +230,62 @@ fn link_once<'a>(
     for file in files {
         directives.add_from(file)?;
     }
-    let mut aliases = alias_table(&symbols, files, &resolution, &directives);
+    let is_ec = pe.target().is_ec();
+    let mut requests = directives.exports.clone();
+    if is_ec {
+        requests.extend(command_line_exports(pe, &crate::diag::Collect::new()));
+        if let Some(path) = &pe.def_file {
+            requests.extend(def_exports(path)?);
+        }
+    }
+    let ec_aliases = if is_ec {
+        ec::aliases(
+            &symbols,
+            files,
+            &resolution,
+            &directives,
+            &requests,
+            internal,
+        )
+    } else {
+        ec::Aliases::default()
+    };
+    let view = ec::View {
+        symbols: &symbols,
+        files,
+        resolution: &resolution,
+        aliases: &ec_aliases,
+    };
+    if is_ec {
+        ec::check_import_tables(&view)?;
+        let quiet = crate::diag::Collect::new();
+        let exports = edata::plan(&requests, &symbols, files, &resolution, pe, b"", &quiet);
+        let entry = options
+            .entry
+            .clone()
+            .map_or_else(|| entry_symbol(options, pe), String::into_bytes);
+        let extras = ec::missing(
+            &view,
+            internal,
+            &directives,
+            &requests,
+            &exports,
+            Some(&entry),
+        )?;
+        if !extras.is_empty() {
+            return Ok(extras);
+        }
+        requests.clone_from(&directives.exports);
+    }
+    let mut aliases = if is_ec {
+        // A fallback that leads nowhere is none: auto-import may still
+        // find the symbol.
+        let mut map = ec_aliases.map.clone();
+        map.retain(|&id, _| !ec_aliases.anti.contains(&id) || view.resolve(id).is_some());
+        map
+    } else {
+        alias_table(&symbols, files, &resolution, &directives)
+    };
     // GNU ld's stdcall fixup binds `_foo@8` to `_foo` and back on i386,
     // before auto-import looks at what is left.
     let fixups = stdcall_fixups(&symbols, pe, &mut aliases);
@@ -215,9 +293,12 @@ fn link_once<'a>(
     // is what binds a reference to a DLL's data that was compiled without
     // `__declspec(dllimport)`.
     let auto_imported = if pe.auto_import == AutoImport::Enabled {
-        let pending = pending_auto_imports(&symbols);
+        let pending = pending_auto_imports(&symbols, &aliases);
         if !pending.is_empty() {
-            return Ok(pending);
+            return Ok(ec::Extras {
+                roots: pending,
+                ..ec::Extras::default()
+            });
         }
         auto_import_table(&symbols, &mut aliases)
     } else {
@@ -229,15 +310,33 @@ fn link_once<'a>(
             edata::warn_fixup(from, to, &mut warned, diagnostics);
         }
     }
-    errors = errors.saturating_add(report_undefined(
-        &symbols,
-        &resolution,
-        &aliases,
-        files,
-        options,
-        prepared.script(),
-        diagnostics,
-    ));
+    let (hybrid, hybrid_errors) = if is_ec {
+        let mut defined: Vec<&[u8]> = linker_defined(prepared.script());
+        defined.extend(auto_imported.keys().map(|&id| symbols.name(id).bytes()));
+        errors = errors.saturating_add(ec::report_undefined(
+            &view,
+            internal,
+            &defined,
+            options.demangle,
+            diagnostics,
+        ));
+        if errors > 0 && !options.noinhibit_exec {
+            return Err(Error::Reported { errors });
+        }
+        ec::hybrid_map(&view, diagnostics)
+    } else {
+        errors = errors.saturating_add(report_undefined(
+            &symbols,
+            &resolution,
+            &aliases,
+            files,
+            options,
+            prepared.script(),
+            diagnostics,
+        ));
+        (ec::HybridMap::default(), 0)
+    };
+    errors = errors.saturating_add(hybrid_errors);
     if errors > 0 && !options.noinhibit_exec {
         return Err(Error::Reported { errors });
     }
@@ -249,7 +348,6 @@ fn link_once<'a>(
 
     // Exports: a `.def` file, `-export:` directives and the command line,
     // or everything a DLL defines.
-    let mut requests = directives.exports.clone();
     requests.extend(command_line_exports(pe, diagnostics));
     if let Some(path) = &pe.def_file {
         requests.extend(def_exports(path)?);
@@ -258,7 +356,7 @@ fn link_once<'a>(
         .implib_dll_name
         .clone()
         .unwrap_or_else(|| edata::default_dll_name(&output_path));
-    let exports = edata::plan(
+    let mut exports = edata::plan(
         &requests,
         &symbols,
         files,
@@ -268,6 +366,23 @@ fn link_once<'a>(
         diagnostics,
     );
     let export_size = exports.size();
+    let mut reservation = None;
+    let mut export_thunks = Vec::new();
+    let mut x64_imports = HashMap::default();
+    if is_ec {
+        view.bind_exports(&mut exports);
+        export_thunks = ec::export_thunks(&view, internal);
+        x64_imports = ec::x64_imports(&symbols);
+        reservation = Some(ec::Reservation::new(&hybrid, &export_thunks));
+        if symbols
+            .lookup(&SymbolName::new(b"_load_config_used"))
+            .is_none_or(|id| symbols.definition_kind(id) != DefinitionKind::Regular)
+        {
+            diagnostics.emit(Diagnostic::warning(
+                "EC version of '_load_config_used' is missing".to_string(),
+            ));
+        }
+    }
 
     // Lay out, relocate, then lay out again with the real `.reloc` and
     // pseudo-relocation sizes, and with the ARM64 range-extension thunks the
@@ -285,6 +400,10 @@ fn link_once<'a>(
         if export_size > 0 {
             synthetic.push((b".edata".to_vec(), export_size, 4));
         }
+        if is_ec {
+            let size = ec::redirection_size(export_thunks.len());
+            synthetic.push((ec::REDIRECTION_SECTION.to_vec(), size, 4));
+        }
         if emit_relocs && reloc_size > 0 {
             synthetic.push((b".reloc".to_vec(), reloc_size, 4));
         }
@@ -296,6 +415,7 @@ fn link_once<'a>(
             pseudo_reloc_size: pseudo_size,
             thunks: &thunks,
             safe_seh_size: seh.reserved_size(),
+            ec: reservation.as_ref(),
         };
         let plan = match prepared.script() {
             Some(script) => script::layout(
@@ -324,7 +444,15 @@ fn link_once<'a>(
             commons: common_values(&plan, &commons),
             aliases: aliases.clone(),
             auto_imported: auto_imported.clone(),
+            anti: ec_aliases.anti.clone(),
+            x64_imports: x64_imports.clone(),
         };
+        if is_ec {
+            let values = ec::symbol_values(&plan, files, &symbols, export_thunks.len());
+            addresses.linker.extend(values);
+            let values = ec::exit_values(&addresses, &hybrid);
+            addresses.linker.extend(values);
+        }
         // The SafeSEH table's symbols must be known before relocating the
         // load configuration that refers to them.
         let seh_table = match &seh {
@@ -367,7 +495,15 @@ fn link_once<'a>(
                 exports.render(&addresses, rva, &export_diagnostics),
             ));
         }
-        let (contents, applied) = write::render(&addresses, &generated);
+        let mut code_map_size = 0;
+        if is_ec {
+            let tables = ec::tables(&addresses, &export_thunks);
+            code_map_size = u32::try_from(tables.code_map.len()).unwrap_or(u32::MAX);
+            generated.push((ec::CODE_MAP.to_vec(), tables.code_map));
+            generated.push((ec::CODE_RANGES.to_vec(), tables.code_ranges));
+            generated.push((ec::REDIRECTION_SECTION.to_vec(), tables.redirection));
+        }
+        let (contents, applied) = write::render(&addresses, &generated, &hybrid.entries);
         let encoded = if emit_relocs {
             // The loader never maps the debugging sections, so their
             // addresses are not rebased (GNU ld writes none for them).
@@ -392,7 +528,14 @@ fn link_once<'a>(
         let wanted_pseudo = u32::try_from(pseudo.len()).unwrap_or(u32::MAX);
         attempt = attempt.saturating_add(1);
         let more_thunks = thunks.add(&applied.thunk_requests);
-        if (emit_relocs && wanted != reloc_size) || wanted_pseudo != pseudo_size || more_thunks {
+        let map_grew = reservation
+            .as_ref()
+            .is_some_and(|ec| ec.code_map != code_map_size);
+        if (emit_relocs && wanted != reloc_size)
+            || wanted_pseudo != pseudo_size
+            || more_thunks
+            || map_grew
+        {
             if attempt > MAX_LAYOUT_PASSES {
                 return Err(Error::Internal(
                     "the generated section sizes did not converge".into(),
@@ -400,6 +543,9 @@ fn link_once<'a>(
             }
             reloc_size = wanted;
             pseudo_size = wanted_pseudo;
+            if let Some(ec) = &mut reservation {
+                ec.code_map = code_map_size;
+            }
             continue;
         }
 
@@ -430,7 +576,7 @@ fn link_once<'a>(
         let has_relocs = !encoded.is_empty();
         generated.push((b".reloc".to_vec(), encoded));
         let (mut contents, _) = if has_relocs {
-            write::render(&addresses, &generated)
+            write::render(&addresses, &generated, &hybrid.entries)
         } else {
             (contents, applied)
         };
@@ -466,7 +612,11 @@ fn link_once<'a>(
             super::symtab::build(&addresses, &plan, long_names)
         };
         let subsystem = subsystem(&addresses, pe);
-        let entry = entry_rva(&addresses, options, pe, subsystem, diagnostics);
+        let entry_name = |name: &[u8]| match is_ec {
+            true => view.entry(name),
+            false => name.to_vec(),
+        };
+        let entry = entry_rva(&addresses, options, pe, subsystem, &entry_name, diagnostics);
         let mut directories = write::section_directories(files, &plan);
         write::symbol_directories(&addresses, pe.target(), &mut directories);
         write::load_config_size(&plan, pe, subsystem, &contents, &mut directories);
@@ -500,7 +650,7 @@ fn link_once<'a>(
             },
             &contents,
         )?;
-        return Ok(Vec::new());
+        return Ok(ec::Extras::default());
     }
 }
 
@@ -546,14 +696,18 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
         && !machine.bfd_names().contains(&format.name())
     {
         return Err(Error::Option(format!(
-            "--oformat {} does not match the {} emulation (expected {})",
+            "--oformat {} does not match the {} emulation ({})",
             format.name(),
             match machine {
                 super::machine::Machine::Amd64 => "i386pep",
                 super::machine::Machine::I386 => "i386pe",
                 super::machine::Machine::Arm64 => "arm64pe",
+                super::machine::Machine::Arm64Ec => "arm64ecpe",
             },
-            machine.bfd_names().join(" or ")
+            match machine.bfd_names() {
+                [] => "BFD has no name for its format".to_owned(),
+                names => format!("expected {}", names.join(" or ")),
+            }
         )));
     }
     if options.gc_sections {
@@ -650,12 +804,13 @@ fn subsystem(addresses: &Addresses<'_, '_>, pe: &PeOptions) -> u16 {
     }
 }
 
-/// The entry point's RVA.
+/// The entry point's RVA. `symbol` names the symbol an entry point is at.
 fn entry_rva(
     addresses: &Addresses<'_, '_>,
     options: &LinkOptions,
     pe: &PeOptions,
     subsystem: u16,
+    symbol: &dyn Fn(&[u8]) -> Vec<u8>,
     diagnostics: &dyn DiagnosticSink,
 ) -> u32 {
     let machine = pe.target();
@@ -671,7 +826,7 @@ fn entry_rva(
         candidates.push(machine.default_entry(false, false));
     }
     for name in &candidates {
-        if let Some(Value::Address { rva, .. }) = addresses.by_name(name) {
+        if let Some(Value::Address { rva, .. }) = addresses.by_name(&symbol(name)) {
             return rva;
         }
     }
@@ -788,10 +943,14 @@ fn stdcall_fixups(
 ///
 /// Returning a non-empty list makes the driver resolve again with these
 /// names as roots.
-fn pending_auto_imports(symbols: &SymbolTable<'_>) -> Vec<Vec<u8>> {
+fn pending_auto_imports(
+    symbols: &SymbolTable<'_>,
+    aliases: &HashMap<SymbolId, SymbolId>,
+) -> Vec<Vec<u8>> {
     let mut pending = Vec::new();
     for id in symbols.ids() {
         if symbols.definition_kind(id) != DefinitionKind::Undefined
+            || aliases.contains_key(&id)
             || !symbols
                 .flags(id)
                 .intersects(SymbolFlags::REFERENCED | SymbolFlags::WEAK_REFERENCED)
@@ -953,6 +1112,23 @@ fn report_duplicates(
     errors
 }
 
+/// The names of the symbols the linker, or its script, may define.
+fn linker_defined(script: Option<&crate::elf::script_layout::plan::LayoutScript>) -> Vec<&[u8]> {
+    let mut names: Vec<&[u8]> = script::option_symbols()
+        .map(|name| -> &[u8] { name })
+        .chain([safeseh::TABLE_SYMBOL, safeseh::COUNT_SYMBOL])
+        .collect();
+    // A script replaces the symbols of the built-in layout with its own.
+    match script {
+        Some(script) => {
+            names.extend(script.defined.iter().map(Vec::as_slice));
+            names.extend(script.provided.iter().map(Vec::as_slice));
+        }
+        None => names.extend(defined::names().map(|name| -> &[u8] { name })),
+    }
+    names
+}
+
 /// Reports symbols that stayed undefined after aliases are applied. Returns
 /// the number of errors.
 fn report_undefined(
@@ -964,18 +1140,7 @@ fn report_undefined(
     script: Option<&crate::elf::script_layout::plan::LayoutScript>,
     diagnostics: &dyn DiagnosticSink,
 ) -> usize {
-    let mut linker_defined: Vec<&[u8]> = script::option_symbols()
-        .map(|name| -> &[u8] { name })
-        .chain([safeseh::TABLE_SYMBOL, safeseh::COUNT_SYMBOL])
-        .collect();
-    // A script replaces the symbols of the built-in layout with its own.
-    match script {
-        Some(script) => {
-            linker_defined.extend(script.defined.iter().map(Vec::as_slice));
-            linker_defined.extend(script.provided.iter().map(Vec::as_slice));
-        }
-        None => linker_defined.extend(defined::names().map(|name| -> &[u8] { name })),
-    }
+    let linker_defined = linker_defined(script);
     let mut errors = 0usize;
     for undefined in resolution.undefined() {
         let name = undefined.name.bytes();

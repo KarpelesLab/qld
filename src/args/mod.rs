@@ -82,8 +82,8 @@ pub use options::{
     DebugCompression, DiscardMode, DynamicFlags, ExecStack, Flavor, GotType, HashStyle, IcfMode,
     InputAttrs, InputFormat, InputKind, InputSpec, LinkOptions, MagicMode, OrphanHandling,
     OutputBacking, OutputBuffer, OutputCompleteHook, OutputFormat, OutputKind, PeArgs, PeExplicit,
-    ReportLevel, SeparateCode, SortSection, StripMode, SymbolicMode, TextOutput, UnresolvedSymbols,
-    Visibility, X86Features,
+    PeHybrid, ReportLevel, SeparateCode, SortSection, StripMode, SymbolicMode, TextOutput,
+    UnresolvedSymbols, Visibility, X86Features,
 };
 pub use parse::{
     ParseOutcome, Parsed, parse_darwin, parse_darwin_with, parse_gnu, parse_gnu_with,

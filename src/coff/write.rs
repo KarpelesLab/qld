@@ -4,12 +4,14 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::collections::BTreeMap;
+
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::error::{Error, Result};
 use crate::output::{FileMode, OutputFile, OutputOptions};
 
 use super::inputs::CoffInput;
-use super::layout::{Layout, Piece, align_up64};
+use super::layout::{Layout, Marker, Piece, align_up64};
 use super::machine::Machine;
 use super::options::PeOptions;
 use super::read::consts::{
@@ -111,11 +113,13 @@ pub struct Written {
 /// Renders every output section's bytes, with relocations applied.
 ///
 /// Returns the section contents in layout order, and the collected base
-/// relocations.
+/// relocations. `entry_thunks` is where the entry thunk of each ARM64EC
+/// function is.
 #[must_use]
 pub fn render(
     addresses: &Addresses<'_, '_>,
     generated: &[(Vec<u8>, Vec<u8>)],
+    entry_thunks: &BTreeMap<(u32, u32), super::ec::RecordRef>,
 ) -> (Vec<Vec<u8>>, Applied) {
     let layout = addresses.layout;
     let mut applied = Applied::default();
@@ -127,7 +131,7 @@ pub fn render(
         }
         // GNU ld pads x86 code with `nop` between input sections.
         let fill = if section.characteristics & IMAGE_SCN_CNT_CODE_FLAG != 0
-            && layout.machine != Machine::Arm64
+            && !matches!(layout.machine, Machine::Arm64 | Machine::Arm64Ec)
         {
             0x90
         } else {
@@ -189,6 +193,25 @@ pub fn render(
                         applied.errors.push(Diagnostic::error(problem));
                     }
                 }
+                &Piece::EntryThunk {
+                    file,
+                    section: number,
+                } => {
+                    // The offset from the function, plus one: the low bit
+                    // is always set.
+                    let function = section.rva.wrapping_add(chunk.offset).wrapping_add(4);
+                    let thunk = entry_thunks
+                        .get(&(file, number))
+                        .and_then(|&(file, record)| addresses.record_value(file, record))
+                        .and_then(reloc::Value::rva)
+                        .unwrap_or(0);
+                    let offset = thunk.wrapping_sub(function).wrapping_add(1);
+                    if let Some(slot) = bytes.get_mut(start..end)
+                        && slot.len() == 4
+                    {
+                        slot.copy_from_slice(&offset.to_le_bytes());
+                    }
+                }
                 Piece::Fill(fill) => {
                     let len = fill.len().min(chunk.size as usize);
                     if let Some(slot) = bytes.get_mut(start..start.saturating_add(len)) {
@@ -227,7 +250,14 @@ pub fn render(
             }
         }
         if section.name == b".pdata" {
-            sort_pdata(&mut bytes, layout.machine);
+            // The ARM64 entries of an ARM64EC image come first.
+            let arm = layout
+                .marker(Marker::X64Pdata)
+                .map_or(0, |start| start.wrapping_sub(section.rva) as usize);
+            if let Some((arm, rest)) = bytes.split_at_mut_checked(arm) {
+                sort_pdata(arm, Machine::Arm64);
+                sort_pdata(rest, layout.machine);
+            }
         }
         contents.push(bytes);
     }
@@ -356,7 +386,7 @@ fn write_headers(input: &WriteInput<'_, '_>, bytes: &mut [u8]) -> Result<()> {
     if machine.is_pe32() {
         characteristics |= IMAGE_FILE_32BIT_MACHINE;
     }
-    w.u16(options.machine)?;
+    w.u16(machine.image_coff())?;
     w.u16(count)?;
     w.u32(0)?; // TimeDateStamp; deterministic unless --insert-timestamp.
     if input.symbols.is_empty() {
@@ -587,6 +617,16 @@ pub fn section_directories(
         {
             *slot = Directory { rva, size };
         }
+    }
+    // Only the x86-64 half of an ARM64EC image's `.pdata`.
+    if let Some(start) = layout.marker(Marker::X64Pdata)
+        && let Some(slot) = directories.get_mut(IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+    {
+        let size = slot.size.saturating_sub(start.wrapping_sub(slot.rva));
+        *slot = Directory {
+            rva: if size == 0 { 0 } else { start },
+            size,
+        };
     }
     if let Some(slot) = directories.get_mut(IMAGE_DIRECTORY_ENTRY_IMPORT)
         && slot.rva == 0

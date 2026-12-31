@@ -193,6 +193,11 @@ pub struct ParsedObject<'a> {
     /// The i386 exception handlers the object registers: the symbol table
     /// record indices its `.sxdata` sections list.
     pub sxdata: Vec<u32>,
+    /// In an ARM64EC link, the references the linker adds to an x86-64
+    /// object, last in [`globals`](Self::globals): each undefined global
+    /// and the ARM64EC name it falls back to. See
+    /// [`prepare_object`](super::ec::prepare_object).
+    pub implicit: Vec<(u32, u32)>,
 }
 
 impl<'a> ParsedObject<'a> {
@@ -339,7 +344,14 @@ impl<'a> ParsedObject<'a> {
             directives,
             safe_seh,
             sxdata,
+            implicit: Vec::new(),
         })
+    }
+
+    /// The `Machine` of the object, or 0 for one the linker made up.
+    #[must_use]
+    pub fn machine(&self) -> u16 {
+        self.object.as_ref().map_or(0, CoffObject::machine)
     }
 
     /// Whether the object may take part in a SafeSEH image: it declares

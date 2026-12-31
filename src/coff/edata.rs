@@ -32,6 +32,9 @@ pub const EXPORT_DIRECTORY_SIZE: u32 = 40;
 pub struct Export {
     /// The name the DLL exports it under.
     pub name: Vec<u8>,
+    /// The name the export was asked for under, from which an ARM64EC
+    /// function's export thunk is named.
+    pub given: Vec<u8>,
     /// The symbol it refers to, unless it is a forwarder.
     pub symbol: Option<Vec<u8>>,
     /// `name=dll.function`: the loader resolves it in another DLL.
@@ -232,10 +235,14 @@ pub fn plan(
             let wanted = machine.decorate(request.symbol());
             fixups.resolve(symbols, pe, wanted, diagnostics)
         });
-        let name = maybe_kill_at(&request.name, pe.kill_at);
+        let mut name = maybe_kill_at(&request.name, pe.kill_at);
+        if machine.is_ec() && !request.data {
+            name = super::ec::mangle::plain(&name);
+        }
         let alias = stdcall_alias(&name, pe);
         let export = Export {
             name,
+            given: request.given.clone(),
             symbol,
             forwarder: request.forwarder.clone(),
             ordinal: request.ordinal.unwrap_or(0),
@@ -271,19 +278,32 @@ pub fn plan(
             else {
                 continue;
             };
-            if is_runtime_input(input) {
+            if is_runtime_input(input) || (machine.is_ec() && input.generated) {
                 continue;
             }
             let symbol = symbols.name(id).bytes();
-            // An import thunk is not re-exported.
+            // An import thunk is not re-exported. (The pointers qld makes
+            // for an ARM64EC image are to its own functions.)
             let imp = [super::read::IMP_PREFIX, symbol].concat();
-            if symbols
-                .lookup(&SymbolName::new(&imp))
-                .is_some_and(|slot| symbols.definition_kind(slot) == DefinitionKind::Regular)
-            {
+            let imported = |slot: SymbolId| {
+                let definition = symbols.definition(slot);
+                definition.kind == DefinitionKind::Regular
+                    && !(machine.is_ec()
+                        && files
+                            .get(definition.file.index())
+                            .is_some_and(|file| file.generated))
+            };
+            if symbols.lookup(&SymbolName::new(&imp)).is_some_and(imported) {
                 continue;
             }
-            let name = machine.undecorate(symbol);
+            if machine.is_ec() && super::ec::is_thunk_name(symbol) {
+                continue;
+            }
+            let ec_name = machine.is_ec().then(|| super::ec::mangle::plain(symbol));
+            let name = match &ec_name {
+                Some(name) => name.as_slice(),
+                None => machine.undecorate(symbol),
+            };
             if is_filtered(name) || pe.exclude_symbols.iter().any(|entry| entry == name) {
                 continue;
             }
@@ -292,6 +312,7 @@ pub fn plan(
             }
             let export = Export {
                 name: maybe_kill_at(name, pe.kill_at),
+                given: symbol.to_vec(),
                 symbol: Some(symbol.to_vec()),
                 forwarder: None,
                 ordinal: 0,
@@ -606,6 +627,7 @@ mod tests {
 
     fn export(name: &[u8], ordinal: u16) -> Export {
         Export {
+            given: Vec::new(),
             name: name.to_vec(),
             symbol: Some(name.to_vec()),
             forwarder: None,

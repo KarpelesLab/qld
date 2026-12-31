@@ -117,6 +117,11 @@ pub fn build(addresses: &Addresses<'_, '_>, layout: &Layout, long_names: bool) -
     let mut undefined: Vec<Entry<'_>> = Vec::new();
     for id in addresses.symbols.ids() {
         let name = addresses.symbols.name(id).bytes();
+        // qld's own, for the auxiliary import address table: the thunk has
+        // a better name.
+        if name.starts_with(super::ec::EXIT_PREFIX) {
+            continue;
+        }
         match addresses.value(id) {
             // In an image, `Value` is the offset inside the section: a
             // reader adds the section's `VirtualAddress` and the image base.

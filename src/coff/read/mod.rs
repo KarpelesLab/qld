@@ -46,7 +46,8 @@
 //!
 //! - Legacy COFF line numbers are not decoded.
 //! - ARM64EC and ARM64X short imports expose the header fields, but not the
-//!   extra `__imp_aux_` and mangled thunk symbols they define.
+//!   extra `__imp_aux_` and mangled thunk symbols they define; the link
+//!   driver makes those (see [`super::imports`]).
 //! - Anonymous objects other than `/bigobj` (MSVC `/GL` LTCG IR) are
 //!   rejected.
 //! - [`PeImage`] ignores the loader's rounding of `PointerToRawData` to
@@ -58,6 +59,7 @@ pub mod addrsig;
 pub mod consts;
 pub mod def;
 pub mod directives;
+pub mod ecsymbols;
 pub mod export;
 pub mod file;
 pub mod header;

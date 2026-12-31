@@ -22,6 +22,8 @@ use super::read::{Directive, ExportSpec, Source, parse_directives};
 /// One export a directive or a `.def` file asks for, with owned names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportRequest {
+    /// The name as written before any `=`, which `EXPORTAS` does not change.
+    pub given: Vec<u8>,
     /// The exported name.
     pub name: Vec<u8>,
     /// `name=internal`: the symbol the export refers to.
@@ -44,11 +46,18 @@ impl ExportRequest {
     pub fn from_spec(spec: &ExportSpec<'_>) -> Self {
         let forwarder = spec.forwarder().map(<[u8]>::to_vec);
         Self {
+            given: spec.name.to_vec(),
             name: spec.export_as.as_deref().unwrap_or(&spec.name).to_vec(),
             internal: if forwarder.is_some() {
                 None
             } else {
-                spec.internal_name.as_deref().map(<[u8]>::to_vec)
+                // `sym,EXPORTAS,name` exports the symbol under another
+                // name.
+                let renamed = spec.export_as.is_some().then_some(&*spec.name);
+                spec.internal_name
+                    .as_deref()
+                    .or(renamed)
+                    .map(<[u8]>::to_vec)
             },
             forwarder,
             ordinal: spec.ordinal,

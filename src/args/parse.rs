@@ -517,7 +517,7 @@ pub fn usage() -> String {
     text.push_str(
         "qld: supported emulations: elf_x86_64 elf32_x86_64 elf_i386 \
          aarch64linux armelf_linux_eabi elf64lriscv elf32lriscv elf64lppc elf64ppc \
-         elf64loongarch elf64_s390 m68kelf i386pep i386pe arm64pe\n",
+         elf64loongarch elf64_s390 m68kelf i386pep i386pe arm64pe arm64ecpe\n",
     );
     text
 }
@@ -867,7 +867,10 @@ impl GnuParser {
             Action::Emulation => {
                 let name = text(m)?;
                 match emulation::lookup(&name) {
-                    Some(target) => o.target = Some(target),
+                    Some(target) => {
+                        o.target = Some(target);
+                        o.pe.hybrid = emulation::pe_hybrid(&name);
+                    }
                     None => {
                         let supported: Vec<&str> = emulation::EMULATIONS
                             .iter()

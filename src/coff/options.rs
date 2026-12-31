@@ -10,12 +10,13 @@
 
 use std::path::PathBuf;
 
-use crate::args::{AutoImageBase, LinkOptions, OutputKind, StripMode};
+use crate::args::{AutoImageBase, LinkOptions, OutputKind, PeHybrid, StripMode};
 use crate::error::{Error, Result};
 
 use super::machine::Machine;
 use super::read::consts::{
-    IMAGE_FILE_MACHINE_AMD64, IMAGE_SUBSYSTEM_NATIVE, IMAGE_SUBSYSTEM_WINDOWS_CUI,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_ARM64EC,
+    IMAGE_FILE_MACHINE_ARM64X, IMAGE_SUBSYSTEM_NATIVE, IMAGE_SUBSYSTEM_WINDOWS_CUI,
     IMAGE_SUBSYSTEM_WINDOWS_GUI,
 };
 
@@ -208,7 +209,9 @@ impl PeOptions {
         let (os_version, image_version, subsystem_version) = match target {
             Machine::Amd64 => (Version::new(4, 0), Version::new(0, 0), Version::new(5, 2)),
             Machine::I386 => (Version::new(4, 0), Version::new(1, 0), Version::new(4, 0)),
-            Machine::Arm64 => (Version::new(6, 0), Version::new(0, 0), Version::new(6, 0)),
+            Machine::Arm64 | Machine::Arm64Ec => {
+                (Version::new(6, 0), Version::new(0, 0), Version::new(6, 0))
+            }
         };
         Self {
             machine,
@@ -284,6 +287,15 @@ impl PeOptions {
             .target
             .and_then(|target| super::machine_for(target.arch))
             .unwrap_or(IMAGE_FILE_MACHINE_AMD64);
+        let machine = match pe.hybrid {
+            Some(PeHybrid::Arm64Ec) if machine == IMAGE_FILE_MACHINE_ARM64 => {
+                IMAGE_FILE_MACHINE_ARM64EC
+            }
+            Some(PeHybrid::Arm64X) if machine == IMAGE_FILE_MACHINE_ARM64 => {
+                IMAGE_FILE_MACHINE_ARM64X
+            }
+            _ => machine,
+        };
         // The emulation's default where the command line said nothing.
         let base = Self::for_machine(machine);
         let explicit = pe.explicit;
@@ -430,7 +442,7 @@ impl PeOptions {
         }
         // Windows refuses to load an ARM64 image that cannot be relocated,
         // and lld rejects the combination for the same reason.
-        if machine == Machine::Arm64 && !self.dynamicbase {
+        if matches!(machine, Machine::Arm64 | Machine::Arm64Ec) && !self.dynamicbase {
             return Err(Error::Option(
                 "--disable-dynamicbase is not compatible with ARM64".into(),
             ));

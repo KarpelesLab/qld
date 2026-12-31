@@ -1,5 +1,6 @@
 //! `-m <emulation>` names and the targets they select.
 
+use super::options::PeHybrid;
 use crate::target::{
     Architecture, BinaryFormat, Endianness, OperatingSystem, PointerWidth, Target,
 };
@@ -59,6 +60,8 @@ pub const EMULATIONS: &[(&str, Target)] = &[
     ("i386pep",            target(Pe, A::X86_64, Little, Bits64, Windows)),
     ("i386pe",             target(Pe, A::X86, Little, Bits32, Windows)),
     ("arm64pe",            target(Pe, A::Aarch64, Little, Bits64, Windows)),
+    ("arm64ecpe",          target(Pe, A::Aarch64, Little, Bits64, Windows)),
+    ("arm64xpe",           target(Pe, A::Aarch64, Little, Bits64, Windows)),
     ("thumb2pe",           target(Pe, A::Arm, Little, Bits32, Windows)),
 ];
 
@@ -69,6 +72,17 @@ pub fn lookup(name: &str) -> Option<Target> {
         .iter()
         .find(|(candidate, _)| *candidate == name)
         .map(|(_, target)| *target)
+}
+
+/// The hybrid image a PE emulation name selects, which its [`Target`] does
+/// not tell from plain ARM64.
+#[must_use]
+pub fn pe_hybrid(name: &str) -> Option<PeHybrid> {
+    match name {
+        "arm64ecpe" => Some(PeHybrid::Arm64Ec),
+        "arm64xpe" => Some(PeHybrid::Arm64X),
+        _ => None,
+    }
 }
 
 /// The PE emulation a `--oformat` BFD target name selects when no `-m`
@@ -110,6 +124,9 @@ mod tests {
         assert_eq!(lookup("aarch64linux"), Some(Target::AARCH64_LINUX));
         assert_eq!(lookup("i386pep").map(|t| t.format), Some(BinaryFormat::Pe));
         assert_eq!(lookup("elf_x86_64_fbsd"), None);
+        assert_eq!(lookup("arm64ecpe"), lookup("arm64pe"));
+        assert_eq!(pe_hybrid("arm64ecpe"), Some(PeHybrid::Arm64Ec));
+        assert_eq!(pe_hybrid("arm64pe"), None);
     }
 
     #[test]

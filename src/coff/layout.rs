@@ -37,12 +37,21 @@
 //! alignments. The i386 SafeSEH table goes at the end of `.rdata`, and an
 //! ARM64 input section may be followed by its range-extension thunks.
 //!
+//! An ARM64EC image ([`super::ec`]) has another recipe for three sections.
+//! `.text` and every other section of code holds its ARM64EC code first and
+//! its x86-64 code after it, on pages of its own; `.wowthk$*` and
+//! `.hexpthk`, the thunks, are code. `.rdata` starts with the import
+//! address table, on pages of its own, and ends with the metadata tables
+//! and the auxiliary import address table. `.pdata` holds the ARM64 entries
+//! first.
+//!
 //! A linker script replaces all of this; see [`super::script`], which
 //! produces the same [`Layout`]. [`default_script`] is the recipe as a
 //! script, for the scripts that add to the built-in layout.
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
@@ -52,9 +61,9 @@ use super::inputs::CoffInput;
 use super::machine::Machine;
 use super::options::PeOptions;
 use super::read::consts::{
-    IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA,
-    IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_SHARED,
-    IMAGE_SCN_MEM_WRITE,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA,
+    IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_EXECUTE,
+    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_SHARED, IMAGE_SCN_MEM_WRITE,
 };
 
 /// How the contributions matched by a rule are ordered.
@@ -161,6 +170,18 @@ pub enum Marker {
     /// The i386 SafeSEH handler table, `___safe_se_handler_table`, at the
     /// end of `.rdata`.
     SafeSehTable,
+    /// The ARM64EC code map.
+    CodeMap,
+    /// The ARM64EC table of export thunks.
+    CodeRanges,
+    /// The auxiliary import address table of an ARM64EC image.
+    AuxIat,
+    /// The copy of it.
+    AuxIatCopy,
+    /// The ARM64 entries of an ARM64EC image's `.pdata`.
+    ArmPdata,
+    /// The x86-64 entries after them.
+    X64Pdata,
 }
 
 /// One step of the output section recipe: a rule, a marker or an alignment.
@@ -172,6 +193,21 @@ enum Step {
     /// An alignment only the PE32+ scripts (`i386pep`, `arm64pe`) have;
     /// `i386pe` packs these places to 4 bytes.
     AlignWide(&'static [u8], u32),
+    /// An alignment for the inputs of the next rule, if there are any.
+    AlignNext(&'static [u8], u32),
+}
+
+impl Step {
+    /// The output section the step builds.
+    fn output(&self) -> &'static [u8] {
+        match self {
+            Self::Place(rule) => rule.output,
+            Self::Insert(name, _)
+            | Self::Align(name, _)
+            | Self::AlignWide(name, _)
+            | Self::AlignNext(name, _) => name,
+        }
+    }
 }
 
 /// The recipe, in output order. Output sections appear in the order their
@@ -293,6 +329,64 @@ const RECIPE: &[Step] = &[
     Step::Insert(b".tls", Marker::TlsEnd),
 ];
 
+/// [`RECIPE`], with what differs in an ARM64EC image.
+fn recipe(machine: Machine) -> Cow<'static, [Step]> {
+    if !machine.is_ec() {
+        return Cow::Borrowed(RECIPE);
+    }
+    const RDATA: &[u8] = b".rdata";
+    let iat = |name: &'static [u8]| Step::Place(rule(RDATA, Match::Exact(name), Sort::ByFile));
+    let is_iat = |step: &Step| match step {
+        Step::Place(rule) => matches!(rule.pattern, Match::Exact(b".idata$5")),
+        Step::Insert(_, marker) => matches!(marker, Marker::IatStart | Marker::IatEnd),
+        _ => false,
+    };
+    let mut steps = Vec::with_capacity(RECIPE.len().saturating_add(16));
+    let mut last = None;
+    for step in RECIPE.iter().filter(|step| !is_iat(step)) {
+        let name = step.output();
+        if last != Some(name) {
+            if last == Some(RDATA) {
+                steps.extend([
+                    Step::Align(RDATA, 8),
+                    Step::Insert(RDATA, Marker::CodeMap),
+                    Step::Insert(RDATA, Marker::CodeRanges),
+                    Step::Align(RDATA, 8),
+                    Step::Insert(RDATA, Marker::AuxIatCopy),
+                    iat(b".idata$a"),
+                    Step::AlignNext(RDATA, EC_PAGE),
+                    Step::Insert(RDATA, Marker::AuxIat),
+                    iat(b".idata$9"),
+                ]);
+            }
+            if name == RDATA {
+                steps.extend([
+                    Step::Insert(RDATA, Marker::IatStart),
+                    iat(b".idata$5"),
+                    Step::Align(RDATA, EC_PAGE),
+                    Step::Insert(RDATA, Marker::IatEnd),
+                ]);
+            }
+            last = Some(name);
+        }
+        steps.push(*step);
+        if let Step::Place(rule) = step
+            && matches!(rule.pattern, Match::Prefix(b".text$"))
+        {
+            steps.push(Step::Place(self::rule(
+                b".text",
+                Match::Prefix(b".wowthk"),
+                Sort::ByName,
+            )));
+        }
+    }
+    Cow::Owned(steps)
+}
+
+/// Code of different kinds, and the import address tables, never share a
+/// page of an ARM64EC image: the loader and the emulator treat whole pages.
+const EC_PAGE: u32 = 0x1000;
+
 /// Output sections created after the orphans, in this order.
 const TRAILING: &[&[u8]] = &[b".rsrc", b".reloc"];
 
@@ -321,6 +415,14 @@ pub enum Piece {
         /// Index into the input file list.
         file: u32,
         /// The 1-based COFF section number.
+        section: u32,
+    },
+    /// The four bytes before an ARM64EC function that say where its entry
+    /// thunk is.
+    EntryThunk {
+        /// Index into the input file list.
+        file: u32,
+        /// The 1-based COFF section number of the function.
         section: u32,
     },
 }
@@ -576,6 +678,8 @@ pub struct LayoutInput<'i, 'a> {
     pub thunks: &'i Thunks,
     /// Bytes to reserve for the i386 SafeSEH handler table.
     pub safe_seh_size: u32,
+    /// What an ARM64EC image needs besides; `None` for any other.
+    pub ec: Option<&'i super::ec::Reservation>,
 }
 
 /// Assigns every live input section to an output section and gives each one
@@ -586,17 +690,14 @@ pub struct LayoutInput<'i, 'a> {
 /// Returns [`Error::Limit`] if the image does not fit in 32 bits.
 pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
     let options = input.options;
+    let recipe = recipe(options.target());
     let mut build = Builder::default();
 
     // Reserve the known output sections in recipe order, so the image keeps
     // GNU ld's section order even when a rule matches nothing.
-    let mut step_output: Vec<usize> = Vec::with_capacity(RECIPE.len());
-    for (index, step) in RECIPE.iter().enumerate() {
-        let name = match step {
-            Step::Place(rule) => rule.output,
-            Step::Insert(name, _) | Step::Align(name, _) | Step::AlignWide(name, _) => name,
-        };
-        step_output.push(build.section(name, recipe_rank(index)));
+    let mut step_output: Vec<usize> = Vec::with_capacity(recipe.len());
+    for (index, step) in recipe.iter().enumerate() {
+        step_output.push(build.section(step.output(), recipe_rank(index)));
     }
     for (offset, name) in TRAILING.iter().enumerate() {
         let rank = RANK_TRAILING.saturating_add(u32::try_from(offset).unwrap_or(0));
@@ -617,13 +718,13 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                 continue;
             }
             let name: &[u8] = &section.name;
-            let step = RECIPE.iter().position(|step| match step {
+            let step = recipe.iter().position(|step| match step {
                 Step::Place(rule) => rule.pattern.matches(name),
-                Step::Insert(..) | Step::Align(..) | Step::AlignWide(..) => false,
+                _ => false,
             });
             let (at, sort, step_index) = match step {
                 Some(step) => {
-                    let Some(Step::Place(rule)) = RECIPE.get(step) else {
+                    let Some(Step::Place(rule)) = recipe.get(step) else {
                         continue;
                     };
                     (
@@ -642,7 +743,7 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                         Some(offset) => {
                             RANK_TRAILING.saturating_add(u32::try_from(offset).unwrap_or(0))
                         }
-                        None => orphan_rank(base, flags),
+                        None => orphan_rank(&recipe, base, flags),
                     };
                     let at = build.orphan(base, rank);
                     // An orphan's flags are the union of its inputs', as
@@ -718,7 +819,28 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
         let align = build.sections[at].align;
         let mut offset = 0u32;
         let mut cursor = 0usize;
-        for (step_index, step) in RECIPE.iter().enumerate() {
+        let kinds =
+            input.ec.is_some() && build.sections[at].characteristics & IMAGE_SCN_MEM_EXECUTE != 0;
+        if kinds {
+            // Code of one kind together; the recipe's steps come second.
+            let kind_of = |placed: &Placed| kind_of(input.files, placed);
+            list.sort_by_key(kind_of);
+            let mut last = None;
+            for placed in &list {
+                let kind = kind_of(placed);
+                if kind.is_some() && last.is_some_and(|last| last != kind) {
+                    offset = align_up32(offset, EC_PAGE);
+                }
+                if kind.is_some() {
+                    last = Some(kind);
+                }
+                offset = push_input(&mut chunks, input, *placed, offset);
+            }
+            cursor = list.len();
+        } else if input.ec.is_some() && name == b".pdata" {
+            list.sort_by_key(|placed| kind_of_file(input.files, placed));
+        }
+        for (step_index, step) in recipe.iter().enumerate() {
             let step_index = u32::try_from(step_index).unwrap_or(u32::MAX);
             match step {
                 Step::Align(step_name, step_align) if *step_name == name.as_slice() => {
@@ -746,13 +868,20 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                     let reserved = match marker {
                         Marker::PseudoStart => input.pseudo_reloc_size,
                         Marker::SafeSehTable => input.safe_seh_size,
+                        Marker::CodeMap => input.ec.map_or(0, |ec| ec.code_map),
+                        Marker::CodeRanges => input.ec.map_or(0, |ec| ec.code_ranges),
                         _ => 0,
+                    };
+                    let piece = match marker {
+                        Marker::CodeMap => Piece::Generated(super::ec::CODE_MAP.to_vec()),
+                        Marker::CodeRanges => Piece::Generated(super::ec::CODE_RANGES.to_vec()),
+                        _ => Piece::Zero,
                     };
                     if reserved > 0 {
                         chunks.push(Chunk {
                             offset,
                             size: reserved,
-                            piece: Piece::Zero,
+                            piece,
                         });
                         offset = offset.saturating_add(reserved);
                     }
@@ -763,15 +892,32 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                             break;
                         }
                         cursor = cursor.saturating_add(1);
+                        note_pdata(&mut markers, input, &name, at, placed, offset);
                         offset = push_input(&mut chunks, input, placed, offset);
                     }
                 }
-                Step::Align(..) | Step::AlignWide(..) | Step::Insert(..) => {}
+                Step::AlignNext(step_name, step_align) if *step_name == name.as_slice() => {
+                    // The rule comes after a marker.
+                    let next = list.get(cursor).map(|placed| placed.step);
+                    if next == step_index.checked_add(2) {
+                        offset = align_up32(offset, *step_align);
+                    }
+                }
+                Step::Align(..) | Step::AlignWide(..) | Step::AlignNext(..) | Step::Insert(..) => {}
             }
         }
         while let Some(placed) = list.get(cursor).copied() {
             cursor = cursor.saturating_add(1);
             offset = push_input(&mut chunks, input, placed, offset);
+        }
+        if input.ec.is_some() && name == b".pdata" {
+            let at = u32::try_from(at).unwrap_or(u32::MAX);
+            if !markers.iter().any(|&(kind, _, _)| kind == Marker::X64Pdata) {
+                markers.push((Marker::X64Pdata, at, offset));
+            }
+            if offset > 0 {
+                markers.push((Marker::ArmPdata, at, 0));
+            }
         }
         if name == b".bss" {
             for common in input.commons {
@@ -936,10 +1082,7 @@ pub fn default_script(machine: Machine) -> String {
     const PAGE: &str = "BLOCK (__section_alignment__)";
     let mut open: Option<&[u8]> = None;
     for step in RECIPE {
-        let name = match step {
-            Step::Place(rule) => rule.output,
-            Step::Insert(name, _) | Step::Align(name, _) | Step::AlignWide(name, _) => name,
-        };
+        let name = step.output();
         if open != Some(name) {
             if open == Some(b".bss") {
                 let _ = writeln!(out, "    *(COMMON)\n    __bss_end__ = .;");
@@ -969,7 +1112,7 @@ pub fn default_script(machine: Machine) -> String {
                     Sort::ByFile => writeln!(out, "    KEEP (SORT (*)({pattern}))"),
                 };
             }
-            Step::Align(_, align) => {
+            Step::Align(_, align) | Step::AlignNext(_, align) => {
                 let _ = writeln!(out, "    . = ALIGN ({align});");
             }
             Step::AlignWide(_, align) => {
@@ -1028,15 +1171,10 @@ fn recipe_rank(step: usize) -> u32 {
 
 /// The rank that follows the recipe's output section `name` and precedes
 /// the next one.
-fn rank_after(name: &[u8]) -> u32 {
-    RECIPE
+fn rank_after(recipe: &[Step], name: &[u8]) -> u32 {
+    recipe
         .iter()
-        .position(|step| match step {
-            Step::Place(rule) => rule.output == name,
-            Step::Insert(output, _) | Step::Align(output, _) | Step::AlignWide(output, _) => {
-                *output == name
-            }
-        })
+        .position(|step| step.output() == name)
         .map_or(RANK_ORPHAN, |step| recipe_rank(step).saturating_add(1))
 }
 
@@ -1088,7 +1226,7 @@ pub fn is_debug_section(name: &[u8]) -> bool {
 /// last; uninitialized data goes after `.bss`, anything writable after
 /// `.data`, other data after `.rdata` and code after `.text`. Orphans that
 /// share a place keep the order they were first seen in.
-fn orphan_rank(name: &[u8], characteristics: u32) -> u32 {
+fn orphan_rank(recipe: &[Step], name: &[u8], characteristics: u32) -> u32 {
     let plain = match name.strip_prefix(b".z") {
         Some(rest) if rest.starts_with(b"debug") => [b".".as_slice(), rest].concat(),
         _ => name.to_vec(),
@@ -1105,17 +1243,17 @@ fn orphan_rank(name: &[u8], characteristics: u32) -> u32 {
     let has = |flags: u32| characteristics & flags != 0;
     if !has(IMAGE_SCN_CNT_CODE | IMAGE_SCN_CNT_INITIALIZED_DATA) {
         return if has(IMAGE_SCN_CNT_UNINITIALIZED_DATA) {
-            rank_after(b".bss")
+            rank_after(recipe, b".bss")
         } else {
             RANK_UNALLOCATED
         };
     }
     if has(IMAGE_SCN_MEM_WRITE) {
-        rank_after(b".data")
+        rank_after(recipe, b".data")
     } else if has(IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE) {
-        rank_after(b".text")
+        rank_after(recipe, b".text")
     } else {
-        rank_after(b".rdata")
+        rank_after(recipe, b".rdata")
     }
 }
 
@@ -1199,7 +1337,23 @@ fn push_input(
     else {
         return offset;
     };
-    let offset = align_up32(offset, section.align.max(1));
+    let entry_thunk = input
+        .ec
+        .is_some_and(|ec| ec.entry_thunks.contains(&(placed.file, placed.section)));
+    let offset = if entry_thunk {
+        let offset = align_up32(offset.saturating_add(4), section.align.max(4));
+        chunks.push(Chunk {
+            offset: offset.saturating_sub(4),
+            size: 4,
+            piece: Piece::EntryThunk {
+                file: placed.file,
+                section: placed.section,
+            },
+        });
+        offset
+    } else {
+        align_up32(offset, section.align.max(1))
+    };
     chunks.push(Chunk {
         offset,
         size: section.size,
@@ -1223,6 +1377,48 @@ fn push_input(
         },
     });
     at.saturating_add(thunks)
+}
+
+/// The kind of code an input section adds to an ARM64EC image, `None` for
+/// an empty one.
+fn kind_of(files: &[CoffInput<'_>], placed: &Placed) -> Option<super::ec::CodeType> {
+    let parsed = files.get(placed.file as usize)?.object()?;
+    parsed
+        .section(placed.section)
+        .filter(|section| section.size > 0)?;
+    super::ec::code_type(parsed, placed.section)
+}
+
+/// Whether an input section comes from an x86-64 object.
+fn kind_of_file(files: &[CoffInput<'_>], placed: &Placed) -> bool {
+    files
+        .get(placed.file as usize)
+        .and_then(CoffInput::object)
+        .is_some_and(|parsed| parsed.machine() == IMAGE_FILE_MACHINE_AMD64)
+}
+
+/// Records where the x86-64 entries of an ARM64EC image's `.pdata` start:
+/// at the first contribution of an x86-64 object.
+fn note_pdata(
+    markers: &mut Vec<(Marker, u32, u32)>,
+    input: &LayoutInput<'_, '_>,
+    name: &[u8],
+    at: usize,
+    placed: Placed,
+    offset: u32,
+) {
+    if input.ec.is_some()
+        && name == b".pdata"
+        && kind_of_file(input.files, &placed)
+        && !markers.iter().any(|&(kind, _, _)| kind == Marker::X64Pdata)
+    {
+        let offset = align_up32(offset, 4);
+        markers.push((
+            Marker::X64Pdata,
+            u32::try_from(at).unwrap_or(u32::MAX),
+            offset,
+        ));
+    }
 }
 
 /// Sorts the contributions of one output section: by recipe step, then by
@@ -1288,7 +1484,7 @@ mod tests {
 
     #[test]
     fn debugging_sections_follow_reloc_in_gnu_order() {
-        let rank = |name: &[u8]| orphan_rank(name, characteristics_for(name));
+        let rank = |name: &[u8]| orphan_rank(RECIPE, name, characteristics_for(name));
         assert!(rank(b".debug_aranges") < rank(b".debug_info"));
         assert!(rank(b".debug_line_str") < rank(b".debug_rnglists"));
         assert_eq!(rank(b".zdebug_info"), rank(b".debug_info"));
@@ -1298,7 +1494,7 @@ mod tests {
 
     /// The rank of the recipe's output section `name`.
     fn rank_of(name: &[u8]) -> u32 {
-        rank_after(name).saturating_sub(1)
+        rank_after(RECIPE, name).saturating_sub(1)
     }
 
     #[test]
@@ -1319,16 +1515,16 @@ mod tests {
             (DATA | R, b".rdata", b".eh_frame"),
             (BSS | R | W, b".bss", b".edata"),
         ] {
-            let rank = orphan_rank(b".mysection", flags);
-            assert_eq!(rank, rank_after(after), "{flags:#x}");
+            let rank = orphan_rank(RECIPE, b".mysection", flags);
+            assert_eq!(rank, rank_after(RECIPE, after), "{flags:#x}");
             assert!(
                 rank_of(after) < rank && rank < rank_of(before),
                 "{flags:#x}"
             );
         }
         // No contents flag: not allocated, after everything else.
-        assert_eq!(orphan_rank(b".mysection", R), RANK_UNALLOCATED);
-        assert!(RANK_UNALLOCATED > orphan_rank(b".debug_unknown", DATA | R));
+        assert_eq!(orphan_rank(RECIPE, b".mysection", R), RANK_UNALLOCATED);
+        assert!(RANK_UNALLOCATED > orphan_rank(RECIPE, b".debug_unknown", DATA | R));
     }
 
     #[test]

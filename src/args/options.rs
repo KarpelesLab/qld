@@ -580,6 +580,18 @@ impl InputSpec {
     }
 }
 
+/// The ARM64 images that also hold x86-64 or ARM64EC code
+/// ([`PeArgs::hybrid`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeHybrid {
+    /// `-m arm64ecpe`: ARM64EC and x86-64 code, for x86-64 processes.
+    Arm64Ec,
+    /// `-m arm64xpe`: an ARM64EC image that native ARM64 processes load
+    /// too. qld names the emulation to say that it cannot link one.
+    Arm64X,
+}
+
 /// The PE/COFF options of GNU ld's MinGW emulations (`i386pep`, `i386pe`,
 /// `arm64pe`).
 ///
@@ -592,6 +604,9 @@ impl InputSpec {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeArgs {
+    /// `-m arm64ecpe` and `-m arm64xpe`: an ARM64 hybrid image, whose
+    /// target is otherwise that of `-m arm64pe`.
+    pub hybrid: Option<PeHybrid>,
     /// `--subsystem NAME[,MAJOR[.MINOR]]`, as an `IMAGE_SUBSYSTEM_*` value.
     /// `None` infers it from the entry point.
     pub subsystem: Option<u16>,
@@ -727,6 +742,7 @@ impl Default for PeArgs {
     fn default() -> Self {
         use crate::coff::options as pe;
         Self {
+            hybrid: None,
             subsystem: None,
             section_alignment: pe::DEFAULT_SECTION_ALIGNMENT,
             file_alignment: pe::DEFAULT_FILE_ALIGNMENT,

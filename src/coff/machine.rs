@@ -1,5 +1,5 @@
 //! What differs between the PE machines qld links: x86-64 (PE32+), i386
-//! (PE32) and ARM64 (PE32+).
+//! (PE32), ARM64 (PE32+) and ARM64EC (PE32+).
 //!
 //! | | x86-64 | i386 | ARM64 |
 //! | --- | --- | --- | --- |
@@ -10,7 +10,12 @@
 //! | `RUNTIME_FUNCTION` in `.pdata` | 12 bytes | — | 8 bytes |
 //! | Default image base (EXE / DLL) | `0x140000000` / `0x180000000` | `0x400000` / `0x10000000` | as x86-64 |
 //!
-//! GNU `ld` calls the three emulations `i386pep`, `i386pe` and `arm64pe`.
+//! ARM64EC is ARM64 code with the x86-64 ABI's data layout, mixed with
+//! x86-64 code: its objects are ARM64 or x86-64, and its images say x86-64
+//! in their headers. See [`super::ec`] for what else it needs.
+//!
+//! GNU `ld` calls the first three emulations `i386pep`, `i386pe` and
+//! `arm64pe`; lld calls the last `arm64ecpe`.
 //! i386 is the only *underscoring* target: the C name `foo` is the COFF
 //! symbol `_foo`, a `__stdcall` function taking eight bytes of arguments is
 //! `_foo@8`, and a `__fastcall` one is `@foo@8`. Exports, import libraries,
@@ -23,8 +28,14 @@ use crate::error::{Error, Result};
 
 use super::read::consts::{
     IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_ARM64EC,
-    IMAGE_FILE_MACHINE_ARM64X, IMAGE_FILE_MACHINE_I386,
+    IMAGE_FILE_MACHINE_ARM64X, IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN,
 };
+
+/// Why ARM64X images are refused.
+pub const ARM64X: &str = "ARM64X images for PE/COFF (missing: a native ARM64 symbol namespace \
+                          beside the ARM64EC one, merged import and export tables, and the \
+                          dynamic value relocations that turn the ARM64EC view of the headers \
+                          into the native one; link ARM64EC and ARM64 images separately)";
 
 /// A machine qld writes PE images for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -36,6 +47,9 @@ pub enum Machine {
     I386,
     /// ARM64 (`IMAGE_FILE_MACHINE_ARM64`), PE32+.
     Arm64,
+    /// ARM64EC (`IMAGE_FILE_MACHINE_ARM64EC`), PE32+: ARM64 and x86-64 code
+    /// in one x86-64 process.
+    Arm64Ec,
 }
 
 impl Machine {
@@ -44,17 +58,16 @@ impl Machine {
     /// # Errors
     ///
     /// Returns [`Error::Unimplemented`] for machines qld does not link:
-    /// ARM64EC and ARM64X hybrids, 32-bit ARM and the rest.
+    /// ARM64X images, 32-bit ARM and the rest.
     pub fn from_coff(machine: u16) -> Result<Self> {
         match machine {
             IMAGE_FILE_MACHINE_AMD64 => Ok(Self::Amd64),
             IMAGE_FILE_MACHINE_I386 => Ok(Self::I386),
             IMAGE_FILE_MACHINE_ARM64 => Ok(Self::Arm64),
-            IMAGE_FILE_MACHINE_ARM64EC | IMAGE_FILE_MACHINE_ARM64X => Err(Error::Unimplemented(
-                "ARM64EC and ARM64X images for PE/COFF (only plain ARM64 is supported)".into(),
-            )),
+            IMAGE_FILE_MACHINE_ARM64EC => Ok(Self::Arm64Ec),
+            IMAGE_FILE_MACHINE_ARM64X => Err(Error::Unimplemented(ARM64X.into())),
             other => Err(Error::Unimplemented(format!(
-                "PE output for machine {other:#06x} (x86-64, i386 and ARM64 are supported)"
+                "PE output for machine {other:#06x} (x86-64, i386, ARM64 and ARM64EC are supported)"
             ))),
         }
     }
@@ -73,7 +86,40 @@ impl Machine {
             Self::Amd64 => IMAGE_FILE_MACHINE_AMD64,
             Self::I386 => IMAGE_FILE_MACHINE_I386,
             Self::Arm64 => IMAGE_FILE_MACHINE_ARM64,
+            Self::Arm64Ec => IMAGE_FILE_MACHINE_ARM64EC,
         }
+    }
+
+    /// The `Machine` value of an image's file header: the loader sees an
+    /// ARM64EC image as an x86-64 one.
+    #[must_use]
+    pub const fn image_coff(self) -> u16 {
+        match self {
+            Self::Arm64Ec => IMAGE_FILE_MACHINE_AMD64,
+            other => other.coff(),
+        }
+    }
+
+    /// Whether this is ARM64EC.
+    #[must_use]
+    pub const fn is_ec(self) -> bool {
+        matches!(self, Self::Arm64Ec)
+    }
+
+    /// Whether an input for `machine` can go into an image for this
+    /// machine. Machine 0 (`IMAGE_FILE_MACHINE_UNKNOWN`) is what
+    /// machine-independent objects carry. An ARM64EC image takes x86-64
+    /// inputs besides its own, and ARM64X objects, which are ARM64EC code
+    /// that also runs in native ARM64 images.
+    #[must_use]
+    pub fn accepts(self, machine: u16) -> bool {
+        machine == self.coff()
+            || machine == IMAGE_FILE_MACHINE_UNKNOWN
+            || (self.is_ec()
+                && matches!(
+                    machine,
+                    IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64X
+                ))
     }
 
     /// Whether the image is PE32 rather than PE32+.
@@ -166,7 +212,9 @@ impl Machine {
     #[must_use]
     pub const fn pdata_entry_size(self) -> usize {
         match self {
-            Self::Amd64 => 12,
+            // The exception directory of an ARM64EC image describes its
+            // x86-64 code; see `super::ec` for the rest.
+            Self::Amd64 | Self::Arm64Ec => 12,
             Self::Arm64 => 8,
             Self::I386 => 0,
         }
@@ -199,6 +247,7 @@ impl Machine {
             Self::Amd64 => &["pei-x86-64", "pe-x86-64"],
             Self::I386 => &["pei-i386", "pe-i386"],
             Self::Arm64 => &["pei-aarch64-little", "pe-aarch64-little"],
+            Self::Arm64Ec => &[],
         }
     }
 }
@@ -275,7 +324,13 @@ mod tests {
             Machine::from_coff(IMAGE_FILE_MACHINE_I386).unwrap(),
             Machine::I386
         );
-        assert!(Machine::from_coff(IMAGE_FILE_MACHINE_ARM64EC).is_err());
+        let ec = Machine::from_coff(IMAGE_FILE_MACHINE_ARM64EC).unwrap();
+        assert_eq!(ec, Machine::Arm64Ec);
+        assert_eq!(ec.image_coff(), IMAGE_FILE_MACHINE_AMD64);
+        assert!(ec.accepts(IMAGE_FILE_MACHINE_AMD64) && ec.accepts(IMAGE_FILE_MACHINE_ARM64X));
+        assert!(!ec.accepts(IMAGE_FILE_MACHINE_ARM64));
+        assert!(!Machine::Amd64.accepts(IMAGE_FILE_MACHINE_ARM64EC));
+        assert!(Machine::from_coff(IMAGE_FILE_MACHINE_ARM64X).is_err());
         assert!(Machine::from_coff(0x1c4).is_err());
         assert_eq!(Machine::I386.default_image_base(false), 0x40_0000);
         assert_eq!(

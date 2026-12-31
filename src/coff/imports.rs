@@ -13,7 +13,13 @@
 //! borrowed for the symbol table. Each import group produces `<id>h.o`
 //! (the import directory entry), one `<id>s<NNNNN>.o` per import, and
 //! `<id>t.o` (the terminators and the DLL name), named so that they sort in
-//! that order. They are lazy: nothing is linked in unless the image refers
+//! that order. For ARM64EC the per-import object also holds the import's
+//! entry in the auxiliary import address table (`.idata$9`), in the copy of
+//! it (`.idata$a`), and the checker those point at, and
+//! `<id>x<NNNNN>.o` and `<id>y<NNNNN>.o` hold the x86-64 and the ARM64EC
+//! jump thunk. ([`EcImport`]; for x86-64 code `__imp_f` is the regular
+//! table's entry, and for ARM64EC code the auxiliary one's, with
+//! `__imp_aux_f` naming the regular one.) They are lazy: nothing is linked in unless the image refers
 //! to one of the symbols.
 
 #![deny(clippy::arithmetic_side_effects)]
@@ -23,7 +29,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::input::FileTable;
 
-use super::implib::{self, Import, ImportName};
+use super::implib::{self, EcImport, Import, ImportName};
 use super::machine::Machine;
 use super::read::{ExportTarget, PeImage, ShortImport};
 
@@ -116,20 +122,29 @@ impl Groups {
         }
     }
 
-    /// Records the import a short import object describes.
-    pub fn add_short_import(&mut self, import: &ShortImport<'_>, position: u32) {
+    /// Records the import a short import object describes, for an image of
+    /// `machine`. ARM64EC import libraries name a function `#f`; the group
+    /// keeps the plain name.
+    pub fn add_short_import(&mut self, import: &ShortImport<'_>, position: u32, machine: Machine) {
+        let plain = |name: &[u8]| {
+            if machine.is_ec() && import.defines_symbol_name() {
+                super::ec::mangle::plain(name)
+            } else {
+                name.to_vec()
+            }
+        };
         let name = match import.import_name() {
             super::read::ImportName::Ordinal(ordinal) => ImportName::Ordinal(ordinal),
             super::read::ImportName::Name { hint, name } => ImportName::Name {
                 hint,
-                name: name.to_vec(),
+                name: plain(name),
             },
         };
         self.add(
             import.dll_name,
             position,
             Import {
-                symbol: import.symbol_name.to_vec(),
+                symbol: plain(import.symbol_name),
                 name,
                 data: !import.defines_symbol_name(),
             },
@@ -251,6 +266,25 @@ pub fn generate(table: &FileTable, groups: &Groups, machine: u16) -> Result<Vec<
             &mut out,
         )?;
         for (index, import) in group.imports.iter().enumerate() {
+            if Machine::or_default(machine).is_ec() {
+                let made = EcImport::new(import, &head_symbol)?;
+                push(
+                    format!("{text}s{index:05}.o"),
+                    made.tables,
+                    EcImport::defines(import),
+                    &mut out,
+                )?;
+                if let Some(bytes) = made.x64_thunk {
+                    let defines = vec![import.symbol.clone()];
+                    push(format!("{text}x{index:05}.o"), bytes, defines, &mut out)?;
+                }
+                if let Some(bytes) = made.ec_thunk {
+                    let defines = super::ec::mangle::mangle(&import.symbol);
+                    let defines = defines.into_iter().collect();
+                    push(format!("{text}y{index:05}.o"), bytes, defines, &mut out)?;
+                }
+                continue;
+            }
             push(
                 format!("{text}s{index:05}.o"),
                 implib::import_member(machine, import, &head_symbol)?,
@@ -272,8 +306,8 @@ pub fn generate(table: &FileTable, groups: &Groups, machine: u16) -> Result<Vec<
 ///
 /// # Errors
 ///
-/// Returns [`Error::Unimplemented`] for anything but x86-64, i386 and
-/// ARM64.
+/// Returns [`Error::Unimplemented`] for anything but x86-64, i386, ARM64
+/// and ARM64EC.
 pub fn check_machine(machine: u16) -> Result<()> {
     if super::implib::supported_machine(machine) {
         return Ok(());
