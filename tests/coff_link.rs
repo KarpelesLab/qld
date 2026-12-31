@@ -3112,7 +3112,22 @@ SECTIONS {
             })
             .collect()
     };
-    assert_eq!(shape(&table), shape(&gnu_table));
+    if gnu_script_is_ours() {
+        assert_eq!(shape(&table), shape(&gnu_table));
+    } else {
+        // binutils 2.47 puts the orphan `.reloc` last, after `.late`.
+        let by_name = |table: &[SectionHeader]| {
+            let mut sections = shape(table);
+            sections.sort();
+            for section in &mut sections {
+                if matches!(section.0.as_str(), ".reloc" | ".late") {
+                    section.1 = 0;
+                }
+            }
+            sections
+        };
+        assert_eq!(by_name(&table), by_name(&gnu_table));
+    }
     for name in &names {
         assert_eq!(
             section_bytes(&ours, name),
