@@ -1125,7 +1125,11 @@ the image base, as in GNU ld. Differences:
 `--gc-sections` starts from the entry point, the exports, `-u` and
 `--require-defined` names, `.drectve` `-include:` symbols, the TLS directory
 and the load configuration, and from every section that something finds by
-its place and not by a reference. Differences from GNU ld:
+its place and not by a reference. An unresolved `-u` alone requests archive
+extraction. With GC, an undefined reference from discarded code does not
+make that request mandatory. Use `--require-defined` to require a definition.
+
+Differences from GNU ld:
 
 - **Unwind data follows its code**, whatever the layout says. GNU ld's
   scripts have `KEEP` around `.pdata`, which refers to every function, so on

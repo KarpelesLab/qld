@@ -460,7 +460,12 @@ fn link_once<'a>(
                     "--gc-sections requires a defined symbol root specified by -e or -u".into(),
                 ));
             }
-            let outcome = gc::mark_with_reasons(&request, &options.why_live, &glob_roots);
+            let outcome = gc::mark_with_reasons(
+                &request,
+                &options.why_live,
+                &glob_roots,
+                internal.optional.clone(),
+            );
             gc::sweep(
                 &mut inputs.files,
                 &outcome,
@@ -788,8 +793,14 @@ fn link_once<'a>(
         };
         // An executable without its entry point starts at the first code
         // there is, whichever that may be: then all of it stays.
-        let outcome = (pe.dll || gc::is_any_defined(&request, &entries))
-            .then(|| gc::mark_with_reasons(&request, &options.why_live, &glob_roots));
+        let outcome = (pe.dll || gc::is_any_defined(&request, &entries)).then(|| {
+            gc::mark_with_reasons(
+                &request,
+                &options.why_live,
+                &glob_roots,
+                internal.optional.clone(),
+            )
+        });
         errors = errors.saturating_add(unresolved(outcome.as_ref()));
         if errors > 0 && !options.noinhibit_exec {
             return Err(Error::Reported { errors });
@@ -1986,7 +1997,12 @@ fn report_undefined(
         }
         let shown = crate::hints::display_symbol(name, options.demangle);
         let mut diagnostic = Diagnostic::error(format!("undefined symbol: {shown}"));
-        for reference in undefined.references.iter().take(3) {
+        for reference in undefined
+            .references
+            .iter()
+            .filter(|r| !internal.optional(r))
+            .take(3)
+        {
             let file = files
                 .get(reference.file.index())
                 .map_or_else(|| "<unknown>".to_string(), CoffInput::display);

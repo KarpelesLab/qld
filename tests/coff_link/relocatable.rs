@@ -349,6 +349,9 @@ included: ret
             "--print-gc-sections",
             "--why-live=*",
             "--why-live=leaf",
+            // Only discarded code refers to this extraction request.
+            "-u",
+            "absent",
         ];
         if let Some(option) = option {
             args.extend(["-r", option]);
@@ -441,6 +444,8 @@ included: ret
         let args = [
             "-e",
             "unused",
+            "-u",
+            "absent",
             "--gc-sections",
             dir.join(input).to_str().unwrap(),
         ]

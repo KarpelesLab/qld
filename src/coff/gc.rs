@@ -336,26 +336,40 @@ pub(super) fn relocations<'s>(
 /// Finds the sections the image does not need.
 #[must_use]
 pub fn mark(request: &Request<'_, '_>) -> Outcome {
-    mark_with_reasons(request, &[], &[])
+    mark_with_reasons(request, &[], &[], 0..0)
 }
 
 pub(super) fn mark_with_reasons(
     request: &Request<'_, '_>,
     patterns: &[String],
     glob_roots: &[SymbolId],
+    optional: std::ops::Range<usize>,
 ) -> Outcome {
     let mut marker = Marker::new(request, !patterns.is_empty());
     let mut out = Outcome::default();
-    for file in request.files {
-        for index in 0..file.internal.names.len() {
+    for (file_index, file) in request.files.iter().enumerate() {
+        if file.internal.names.is_empty() {
+            continue;
+        }
+        let ids = request.resolution.symbol_ids(FileId::new(file_index));
+        for (index, &id) in ids.iter().enumerate() {
             if file.internal.uses.get(index) == Some(&crate::symbols::SymbolUse::Ignore) {
                 continue;
             }
-            if let Some(name) = file.internal.names.get(index)
-                && let Some(id) = request.symbols.lookup(name)
+            // An unfulfilled -u requests archive extraction only. Let a
+            // relocation in live code mark it if it really is required.
+            if file_index == 0
+                && optional.contains(&index)
+                && matches!(
+                    request.symbols.definition_kind(id),
+                    DefinitionKind::Undefined | DefinitionKind::Lazy
+                )
+                && !request.aliases.contains_key(&id)
+                && !request.x64_imports.contains_key(&id)
             {
-                marker.symbol(id);
+                continue;
             }
+            marker.symbol(id);
         }
     }
     for (name, native) in request.roots {

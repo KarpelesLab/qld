@@ -66,7 +66,7 @@ pub struct InternalNames {
     /// Name and use of each linker-created symbol.
     pub names: Vec<(Vec<u8>, SymbolUse)>,
     /// References from `-u` force archive extraction but may remain unresolved.
-    optional: std::ops::Range<usize>,
+    pub(super) optional: std::ops::Range<usize>,
     /// In an ARM64X link, names of the native namespace the link must have.
     pub native: Vec<Vec<u8>>,
     /// In an ARM64X link, the imports each half uses, once known.
