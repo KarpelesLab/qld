@@ -13,7 +13,10 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::args::emulation;
-use crate::args::options::{ArmOptions, ArmTarget2, CallGraphSort, Flavor, Stm32l4xxFix, Vfp11Fix};
+use crate::args::options::{
+    ArmOptions, ArmTarget2, CallGraphSort, Flavor, SectionGroup, SectionOrder, Stm32l4xxFix,
+    Vfp11Fix,
+};
 use crate::args::options::{
     AutoImageBase, BuildId, ColorChoice, CompressSections, DebugCompression, FeatureMark, GotType,
     HashStyle, IcfMode, InputAttrs, InputFormat, InputKind, LandingPads, LinkOptions,
@@ -754,6 +757,20 @@ impl GnuParser {
         {
             self.options.target = Some(target);
         }
+        let format = self.options.target.map(|t| t.format);
+        if let Some(format) = format.filter(|f| *f != crate::target::BinaryFormat::Elf) {
+            let given = if !self.options.section_order.is_empty() {
+                Some("--section-order")
+            } else {
+                let physical = self.options.physical_image_base;
+                physical.map(|_| "--physical-image-base")
+            };
+            if let Some(option) = given {
+                return Err(Error::Option(format!(
+                    "{option} is for ELF output only, not {format:?}"
+                )));
+            }
+        }
         let parsed = Parsed {
             options: self.options,
             warnings: self.warnings,
@@ -1082,6 +1099,12 @@ impl GnuParser {
                 let address = parse_hex(address).ok_or_else(|| bad_value(m, &spec))?;
                 o.section_starts.push((section.to_owned(), address));
             }
+            Action::SectionOrder => {
+                let spec = text(m)?;
+                o.section_order = parse_section_order(&spec)
+                    .map_err(|why| Error::Option(format!("{}: {why}", m.spelling)))?;
+            }
+            Action::PhysicalImageBase => o.physical_image_base = Some(integer(m)?),
             Action::SectionStartNamed(section) => {
                 let address = hex(m)?;
                 o.section_starts.push((section.to_owned(), address));
@@ -1753,6 +1776,50 @@ fn one_of(m: &Matched, allowed: &[&str]) -> Result<String> {
 
 /// Parses an integer the way `strtoul(s, 0)` does: `0x` hex, leading-`0`
 /// octal, otherwise decimal.
+fn parse_section_order(list: &str) -> std::result::Result<Vec<SectionOrder>, String> {
+    let mut order: Vec<SectionOrder> = Vec::new();
+    for token in list.split_ascii_whitespace() {
+        let number = |digits: &str| {
+            parse_int(digits).ok_or_else(|| format!("parse error: '{token}' has no valid number"))
+        };
+        let entry = if let Some(address) = token.strip_prefix('=') {
+            SectionOrder::Address(number(address)?)
+        } else if let Some(align) = token.strip_prefix('%') {
+            let align = number(align)?;
+            if !align.is_power_of_two() {
+                return Err(format!("parse error: '{token}' is not a power of two"));
+            }
+            SectionOrder::Align(align)
+        } else if let Some(name) = token.strip_prefix('!') {
+            if name.is_empty() {
+                return Err("parse error: '!' has no symbol name".into());
+            }
+            SectionOrder::Symbol(name.to_owned())
+        } else {
+            match token.to_ascii_uppercase().as_str() {
+                "TEXT" => SectionOrder::Group(SectionGroup::Text),
+                "DATA" => SectionOrder::Group(SectionGroup::Data),
+                "RODATA" => SectionOrder::Group(SectionGroup::Rodata),
+                "BSS" => SectionOrder::Group(SectionGroup::Bss),
+                _ if token.starts_with(|c: char| c.is_ascii_alphanumeric() || "_.".contains(c)) => {
+                    SectionOrder::Section(token.to_owned())
+                }
+                _ => return Err(format!("parse error: {token}")),
+            }
+        };
+        let sections =
+            |e: &SectionOrder| matches!(e, SectionOrder::Section(_) | SectionOrder::Group(_));
+        if entry == SectionOrder::Section("EHDR".into()) && order.iter().any(sections) {
+            return Err("EHDR must be the first section".into());
+        }
+        order.push(entry);
+    }
+    if order.is_empty() {
+        return Err("the list is empty".into());
+    }
+    Ok(order)
+}
+
 fn parse_int(value: &str) -> Option<u64> {
     let value = value.trim();
     if let Some(hex) = value

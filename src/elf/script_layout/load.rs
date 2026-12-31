@@ -614,11 +614,39 @@ pub(crate) fn prepare_with(
                 )
             })
     });
+    let relocatable = options.kind == OutputKind::Relocatable;
+    let ordered = !options.section_order.is_empty() && !relocatable;
+    if ordered {
+        let other = if !options.section_starts.is_empty() {
+            Some("--section-start, -Ttext, -Tdata or -Tbss")
+        } else if options.text_segment.is_some()
+            || options.rodata_segment.is_some()
+            || options.ldata_segment.is_some()
+        {
+            Some("-Ttext-segment, -Trodata-segment or -Tldata-segment")
+        } else if !loader.scripts.is_empty() {
+            Some("a linker script")
+        } else if ordering.is_some() {
+            Some("--section-ordering-file")
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            return Err(Error::Option(format!(
+                "--section-order may not be used with {other}"
+            )));
+        }
+        loader.out.relro = false;
+        loader
+            .out
+            .separate_code
+            .get_or_insert(crate::args::SeparateCode::Loadable);
+    }
     let layout_options = !options.section_starts.is_empty()
+        || ordered
         || options.magic != MagicMode::Normal
         || options.rodata_segment.is_some()
         || options.ldata_segment.is_some();
-    let relocatable = options.kind == OutputKind::Relocatable;
     // `--defsym` assignments come first in GNU ld's statement list (they
     // are read with the command line, before the default script). The
     // script engine evaluates them when there is a script; without one,
@@ -663,8 +691,14 @@ pub(crate) fn prepare_with(
         if let Some(ordering) = &ordering {
             builder.add_ordering(ordering, false)?;
         }
+        if ordered {
+            builder.add(&order_symbols(&options.section_order))?;
+        }
         let mut plan = builder.finish()?;
         plan.addresses_first = !explicit_override;
+        if ordered {
+            plan.order.clone_from(&options.section_order);
+        }
         Some(plan)
     };
     let relocatable_builtin = relocatable && loader.scripts.is_empty();
@@ -675,6 +709,29 @@ pub(crate) fn prepare_with(
         ordering,
         warnings,
     })
+}
+
+/// The symbols of `--section-order` as a script, for what has to know them
+/// before [`super::order::arrange`] puts them where they belong.
+fn order_symbols(order: &[crate::args::SectionOrder]) -> Script {
+    let mut script = Script {
+        commands: Vec::new(),
+        files: vec![PathBuf::from("--section-order")],
+    };
+    for entry in order {
+        if let crate::args::SectionOrder::Symbol(name) = entry {
+            script.commands.push(crate::script::Command {
+                span: crate::script::Span::default(),
+                kind: CommandKind::Assignment(crate::script::Assignment {
+                    target: name.clone().into_bytes(),
+                    op: crate::script::AssignOp::Assign,
+                    expr: crate::script::Expr::Dot,
+                    kind: crate::script::AssignKind::Normal,
+                }),
+            });
+        }
+    }
+    script
 }
 
 /// Reads the `--section-ordering-file` at `path`, looked up as a `-T` script

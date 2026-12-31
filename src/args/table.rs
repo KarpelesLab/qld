@@ -213,6 +213,8 @@ pub(crate) enum Action {
     Got,
     ImageBase,
     SectionStart,
+    SectionOrder,
+    PhysicalImageBase,
     HunkAttribute,
     HunkShortRelocs(bool),
     SectionStartNamed(&'static str),
@@ -476,7 +478,6 @@ const fn uns(name: &'static str, arg: ArgKind, why: &'static str) -> OptionDef {
     }
 }
 
-const NOT_YET: &str = "not implemented yet";
 const LTO: &str = "qld does LTO through a -plugin only";
 const PE_V1: &str = "qld emits version 2 runtime pseudo-relocations only";
 const PE_BASE_FILE: &str = "writing a base file for dlltool is not supported";
@@ -1577,8 +1578,20 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     uns("shuffle-sections", OV, NOT_PLANNED),
     uns("reverse-sections", F, NOT_PLANNED),
     uns("randomize-section-padding", EV, NOT_PLANNED),
-    uns("section-order", V, NOT_YET),
-    uns("physical-image-base", V, NOT_YET),
+    imp(
+        "section-order",
+        V,
+        A::SectionOrder,
+        "LIST",
+        "Lay out output sections in this order (mold): names, TEXT, DATA, RODATA, BSS, =ADDR, %ALIGN, !SYMBOL",
+    ),
+    imp(
+        "physical-image-base",
+        V,
+        A::PhysicalImageBase,
+        "ADDRESS",
+        "Set the physical address of the first load segment (mold)",
+    ),
     uns("spare-program-headers", V, NOT_PLANNED),
     uns("relocatable-merge-sections", F, NOT_PLANNED),
     imp(

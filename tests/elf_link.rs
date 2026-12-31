@@ -3109,3 +3109,212 @@ fn readelf_section(data: &[u8], name: &str) -> Vec<u8> {
     let (_, header) = elf.section_by_name(name.as_bytes()).unwrap();
     elf.section_data(&header).unwrap().to_vec()
 }
+
+/// The program headers of `file`: type, offset, address, physical address.
+fn segments(dir: &Path, file: &str) -> Vec<(String, u64, u64, u64)> {
+    let hex = |field: &str| u64::from_str_radix(field.trim_start_matches("0x"), 16).ok();
+    readelf(dir, &["-lW", file])
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.next()?.to_owned();
+            let mut next = || hex(fields.next()?);
+            Some((name, next()?, next()?, next()?))
+        })
+        .collect()
+}
+
+/// The address of symbol `name` of `file`.
+fn symbol_address(dir: &Path, file: &str, name: &str) -> Option<u64> {
+    readelf(dir, &["-sW", file]).lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        (fields.last() == Some(&name)).then(|| u64::from_str_radix(fields[1], 16).unwrap())
+    })
+}
+
+/// The address of output section `name` of `file`.
+fn section_address(dir: &Path, file: &str, name: &str) -> u64 {
+    let sections = readelf(dir, &["-SW", file]);
+    let row = sections
+        .lines()
+        .find_map(|l| l.split_once(&format!("] {name} ")))
+        .unwrap_or_else(|| panic!("no {name} in {sections}"));
+    u64::from_str_radix(row.1.split_whitespace().nth(1).unwrap(), 16).unwrap()
+}
+
+const ORDERED: &str = r#"
+#include <stdio.h>
+__attribute__((section(".fn1"))) void fn1(void) { printf(" fn1"); }
+__attribute__((section(".fn2"))) void fn2(void) { printf(" fn2"); }
+__thread int t1 = 5;
+__thread int t2;
+int zero[1000], data = 3;
+extern const char __ehdr_start[], etext[], edata[], end[], __bss_start[];
+int main(void) {
+    fn1();
+    fn2();
+    int marks = (const char *)main < etext && (const char *)&data < edata &&
+                __bss_start <= (const char *)zero && (const char *)(zero + 1000) <= end;
+    printf(" %d %d %d %.3s\n", t1, t2, marks, __ehdr_start + 1);
+    return zero[999];
+}
+"#;
+
+/// `--section-order` puts sections where mold's own tests for it want them,
+/// and the programs run, with the headers in front, apart or at the end.
+#[test]
+fn section_order_places_sections_and_headers() {
+    require!("cc", "readelf");
+    let dir = scratch("section-order");
+    let shim = shim(&dir);
+    compile_with(&dir, "a", ORDERED, &["-fno-pic"]);
+    compile_with(&dir, "pic", ORDERED, &["-fPIC"]);
+    let link = |mode: &str, object: &str, order: &str, output: &str| {
+        let order = format!("-Wl,--section-order={order}");
+        cc_link_ok(&dir, &[&shim, mode, object, &order, "-o", output]);
+        assert_eq!(stdout_of(&dir, output), " fn1 fn2 5 0 1 ELF\n", "{order}");
+    };
+
+    let order = "=0x100000 EHDR PHDR =0x200000 .fn2 TEXT =0x300000 .fn1 DATA BSS RODATA";
+    link("-no-pie", "a.o", order, "exe1");
+    assert_eq!(section_address(&dir, "exe1", ".fn2"), 0x20_0000);
+    assert_eq!(section_address(&dir, "exe1", ".fn1"), 0x30_0000);
+
+    let order = "=0x200000 EHDR RODATA =0x300000 PHDR =0x400000 .fn2 TEXT DATA BSS";
+    link("-no-pie", "a.o", order, "exe2");
+    assert_eq!(section_address(&dir, "exe2", ".fn2"), 0x40_0000);
+    assert_eq!(
+        symbol_address(&dir, "exe2", "__ehdr_start"),
+        Some(0x20_0000)
+    );
+    let table = segments(&dir, "exe2");
+    assert!(
+        table.iter().any(|s| s.0 == "PHDR" && s.2 == 0x30_0000),
+        "{table:?}"
+    );
+
+    let order = "=0x200000 !ehdr_start EHDR %0x20 !rodata_start RODATA =0x300000 !phdr_start \
+                 PHDR %4096 !phdr_end =0x400000 !text_start TEXT DATA BSS";
+    link("-no-pie", "a.o", order, "exe3");
+    for (name, address) in [
+        ("ehdr_start", 0x20_0000),
+        ("rodata_start", 0x20_0040),
+        ("phdr_start", 0x30_0000),
+        ("phdr_end", 0x30_1000),
+        ("text_start", 0x40_0000),
+    ] {
+        assert_eq!(symbol_address(&dir, "exe3", name), Some(address), "{name}");
+    }
+
+    let order = "=0x200000 EHDR text data BSS RODATA PHDR";
+    link("-no-pie", "a.o", order, "last");
+    link("-pie", "pic.o", "EHDR PHDR RODATA TEXT DATA BSS", "pie");
+    let threads = "-Wl,--threads=1,--section-order=EHDR PHDR RODATA TEXT DATA BSS";
+    cc_link_ok(&dir, &[&shim, "-pie", "pic.o", threads, "-o", "one"]);
+    assert_eq!(
+        fs::read(dir.join("pie")).unwrap(),
+        fs::read(dir.join("one")).unwrap(),
+        "the output depends on the thread count"
+    );
+}
+
+/// What a `--section-order` list can get wrong.
+#[test]
+fn section_order_errors() {
+    require!("as");
+    let dir = scratch("section-order-errors");
+    assemble(
+        &dir,
+        "a",
+        ".globl _start\n_start: ret\n.section .rodata\n.long 1\n",
+    );
+    for (args, expected) in [
+        (
+            &["--section-order==0x200000 TEXT =0x100000 RODATA"][..],
+            "address goes backward: requested 0x100000 < current 0x200001",
+        ),
+        (
+            &["--section-order=TEXT"],
+            "missing section specification for .rodata",
+        ),
+        (
+            &["--section-order=TEXT EHDR"],
+            "EHDR must be the first section",
+        ),
+        (&["--section-order=@x"], "parse error: @x"),
+        (&["--section-order=%3 TEXT"], "not a power of two"),
+        (&["--section-order=TEXT =zz"], "has no valid number"),
+        (&["--section-order="], "the list is empty"),
+        (
+            &["--section-order=TEXT RODATA", "-Ttext=0x1000"],
+            "may not be used with --section-start",
+        ),
+        (
+            &["--section-order=EHDR TEXT RODATA", "--image-base=0x1010"],
+            "EHDR is at 0x1010",
+        ),
+        (
+            &["--section-order=TEXT", "-m", "i386pep"],
+            "for ELF output only",
+        ),
+    ] {
+        let mut full = vec!["a.o", "-o", "out"];
+        full.extend(args);
+        let output = qld(&dir, &full);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+/// `--physical-image-base` sets `p_paddr`, with and without a section
+/// order, as mold's own test has it.
+#[test]
+fn physical_image_base_sets_load_addresses() {
+    require!("cc", "readelf");
+    let dir = scratch("physical-image-base");
+    let shim = shim(&dir);
+    let source = "#include <stdio.h>\n__attribute__((section(\"foo\"))) int bar;\n\
+                  extern char __phys_start_foo[], __phys_stop_foo[], __start_foo[];\n\
+                  int main(void) { printf(\"%d %lx\\n\", (int)(__phys_stop_foo - \
+                  __phys_start_foo), (long)__phys_start_foo); return 0; }\n";
+    compile_with(&dir, "a", source, &["-fno-pic"]);
+    let base = "-Wl,--physical-image-base=0x800000";
+    cc_link_ok(
+        &dir,
+        &[
+            &shim,
+            "-no-pie",
+            "a.o",
+            "-Wl,--image-base=0x200000",
+            base,
+            "-o",
+            "exe1",
+        ],
+    );
+    let loads = |file: &str| -> Vec<(String, u64, u64, u64)> {
+        let mut table = segments(&dir, file);
+        table.retain(|s| s.0 == "LOAD");
+        table
+    };
+    let table = loads("exe1");
+    assert_eq!(table[0], ("LOAD".into(), 0, 0x20_0000, 0x80_0000));
+    let foo = section_address(&dir, "exe1", "foo");
+    let data = table.iter().rfind(|s| s.2 <= foo).unwrap();
+    assert_eq!(
+        stdout_of(&dir, "exe1"),
+        format!("4 {:x}\n", foo - data.2 + data.3)
+    );
+
+    let order = "-Wl,--section-order==0x800000 TEXT RODATA =0x900000 DATA BSS";
+    cc_link_ok(&dir, &[&shim, "-no-pie", "a.o", base, order, "-o", "exe2"]);
+    let table = loads("exe2");
+    assert_eq!(table[0].2, 0x80_0000);
+    assert_eq!(table[0].3, table[0].2, "{table:?}");
+    assert_eq!(table[1].3, table[1].2, "{table:?}");
+    // Read-only data ends long before the writable segment: packed.
+    assert_eq!(table[2].2, 0x90_0000);
+    assert!(table[2].3 < 0x80_3000, "{table:?}");
+}

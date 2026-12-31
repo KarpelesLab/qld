@@ -34,6 +34,7 @@ pub mod defaults;
 pub mod engine;
 pub mod load;
 pub mod matching;
+pub mod order;
 pub mod plan;
 pub mod refit;
 pub mod relocatable;

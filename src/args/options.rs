@@ -297,6 +297,38 @@ pub enum ArmTarget2 {
     GotRel,
 }
 
+/// An entry of `--section-order`, mold's list of output sections.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SectionOrder {
+    /// `=ADDRESS`: what follows starts at this address.
+    Address(u64),
+    /// `%ALIGN`: what follows starts at a multiple of this power of two.
+    Align(u64),
+    /// `!NAME`: a symbol for the address at this point.
+    Symbol(String),
+    /// The output section of this name. `EHDR` and `PHDR` are the ELF
+    /// header and the program headers.
+    Section(String),
+    /// `TEXT`, `DATA`, `RODATA` or `BSS`: the output sections of a kind that
+    /// have no entry of their own.
+    Group(SectionGroup),
+}
+
+/// The kinds of allocated output sections in `--section-order`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionGroup {
+    /// Code.
+    Text,
+    /// Writable data, and thread-local data.
+    Data,
+    /// Read-only data.
+    Rodata,
+    /// Sections without contents in the file.
+    Bss,
+}
+
 /// What becomes of the `bx rN` instructions `R_ARM_V4BX` marks, which
 /// ARMv4 does not have.
 #[non_exhaustive]
@@ -1679,6 +1711,14 @@ pub struct LinkOptions {
     /// `--section-start`, `-Ttext`, `-Tdata`, `-Tbss`: section addresses, in
     /// order.
     pub section_starts: Vec<(String, u64)>,
+    /// `--section-order=`: the order and the addresses of the output
+    /// sections of an ELF output (empty: the usual ones). It implies
+    /// separate segments for each kind of section unless
+    /// [`LinkOptions::separate_code`] says otherwise, and no RELRO.
+    pub section_order: Vec<SectionOrder>,
+    /// `--physical-image-base=`: the physical address of the first load
+    /// segment of an ELF output, after which the others go.
+    pub physical_image_base: Option<u64>,
     /// `-Ttext-segment`.
     pub text_segment: Option<u64>,
     /// `-Trodata-segment`.
@@ -2016,6 +2056,8 @@ impl LinkOptions {
             relax_gp: Default::default(),
             image_base: Default::default(),
             section_starts: Default::default(),
+            section_order: Default::default(),
+            physical_image_base: Default::default(),
             text_segment: Default::default(),
             rodata_segment: Default::default(),
             ldata_segment: Default::default(),

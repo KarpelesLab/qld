@@ -93,6 +93,8 @@ fn sample(name: &str) -> &'static str {
         }
         "stub-group-size" => "4096",
         "target2" => "got-rel",
+        "section-order" => "EHDR PHDR RODATA TEXT DATA BSS",
+        "physical-image-base" => "0x800000",
         "vfp11-denorm-fix" => "scalar",
         "fix-stm32l4xx-629360" => "all",
         "section-start" => ".foo=0x1000",

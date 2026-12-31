@@ -58,6 +58,11 @@ pub enum Value {
     OutputStart(u32),
     /// End of output section (by placement index): `__stop_SEC`.
     OutputEnd(u32),
+    /// Physical address of an output section: `__phys_start_SEC`, defined
+    /// with `--physical-image-base`.
+    PhysicalStart(u32),
+    /// Physical address of its end: `__phys_stop_SEC`.
+    PhysicalEnd(u32),
     /// `_GLOBAL_OFFSET_TABLE_`.
     GotBase,
     /// `__rela_iplt_start`.
@@ -350,8 +355,16 @@ pub fn register<F: crate::elf::read::ElfFormat>(
         }
     }
 
-    // __start_SEC / __stop_SEC.
-    let mut start_stop: Vec<(SymbolId, bool, &[u8])> = symbols
+    // __start_SEC / __stop_SEC, and mold's physical ones.
+    type Bound = fn(u32) -> Value;
+    let physical = options.physical_image_base.is_some();
+    let bounds: [(&[u8], Bound, bool); 4] = [
+        (b"__start_", Value::OutputStart, true),
+        (b"__stop_", Value::OutputEnd, true),
+        (b"__phys_start_", Value::PhysicalStart, physical),
+        (b"__phys_stop_", Value::PhysicalEnd, physical),
+    ];
+    let mut start_stop: Vec<(SymbolId, Bound, &[u8])> = symbols
         .names()
         .par_iter()
         .enumerate()
@@ -360,28 +373,23 @@ pub fn register<F: crate::elf::read::ElfFormat>(
                 return None;
             }
             let bytes = name.bytes();
-            let (start, section) = match bytes.strip_prefix(b"__start_") {
-                Some(rest) => (true, rest),
-                None => (false, bytes.strip_prefix(b"__stop_")?),
-            };
+            let (bound, section) = bounds
+                .iter()
+                .filter(|&&(_, _, defined)| defined)
+                .find_map(|&(prefix, bound, _)| Some((bound, bytes.strip_prefix(prefix)?)))?;
             let id = SymbolId::new(index);
-            (is_c_identifier(section) && wanted(symbols, id)).then_some((id, start, section))
+            (is_c_identifier(section) && wanted(symbols, id)).then_some((id, bound, section))
         })
         .collect();
     start_stop.sort_unstable_by_key(|(id, _, _)| *id);
-    for (id, start, section) in start_stop {
+    for (id, bound, section) in start_stop {
         let output = placement
             .outputs
             .iter()
             .position(|o| o.name == section)
             .and_then(|o| u32::try_from(o).ok());
         if let Some(output) = output {
-            let value = if start {
-                Value::OutputStart(output)
-            } else {
-                Value::OutputEnd(output)
-            };
-            define(id, value, &mut result);
+            define(id, bound(output), &mut result);
             result.start_stop_outputs.push(output);
         }
     }
@@ -540,7 +548,10 @@ pub fn linker_shndx<F: crate::elf::read::ElfFormat>(
     let (_, value) = linker.entries.iter().find(|(i, _)| *i == id)?;
     let position = match *value {
         Value::Script { slot, .. } => layout.script_symbols.get(slot as usize)?.section?,
-        Value::OutputStart(output) | Value::OutputEnd(output) => {
+        Value::OutputStart(output)
+        | Value::OutputEnd(output)
+        | Value::PhysicalStart(output)
+        | Value::PhysicalEnd(output) => {
             let position = layout.output_places.get(output as usize)?.2;
             (position != super::sections::NONE).then_some(position)?
         }

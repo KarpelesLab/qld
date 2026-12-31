@@ -542,6 +542,26 @@ differences:
   function counts as taken when anything but a direct branch refers to it,
   when it is exported from a dynamic output, and when it is an entry point.
   Other architectures ignore it, as in mold.
+- **`--section-order=LIST`** and **`--physical-image-base=ADDRESS`** are
+  mold's, for ELF output only (an error for the other formats, and without
+  effect on `-r`). The list holds output section names, the groups `TEXT`,
+  `DATA`, `RODATA` and `BSS` for the sections it does not name, `EHDR` and
+  `PHDR`, and between them `=ADDRESS`, `%ALIGN` and `!SYMBOL`. The option
+  implies `-z separate-loadable-segments` and `-z norelro`. As in mold, a
+  list without `PHDR` gives an image whose program headers are not loaded,
+  which a hosted C library does not start from, and `-z noseparate-code`
+  packs sections of different permissions into one page. Physical addresses
+  equal virtual ones while the segments start at `ADDRESS` and follow each
+  other closely, and are packed from there on; `__phys_start_SEC` and
+  `__phys_stop_SEC` are defined for sections named like C identifiers.
+  Differences from mold:
+  - `.tbss` goes with `.tdata`, in the `DATA` group: `PT_TLS` has to cover
+    both, wherever `BSS` is.
+  - Within a group, sections keep the order of qld's usual layout.
+  - `-z relro` is a separate request in mold; with `--section-order` qld
+    writes no `PT_GNU_RELRO` even when it is given.
+  - It is an error with a linker script, `--section-ordering-file` and the
+    `-T*-segment` options too, not only with `--section-start`.
 - **`--optimize-bb-jumps`** is an error: it deletes jumps between the
   sections of `-fbasic-block-sections`, which qld has no other support for.
 - **`extern "C++"` patterns** in version scripts and dynamic lists match

@@ -521,6 +521,29 @@ fn synthetic_goes_last(kind: Synthetic) -> bool {
 pub fn layout<'a, F: crate::elf::read::ElfFormat>(
     input: &LayoutInput<'_, 'a, F>,
 ) -> Result<Layout<'a>> {
+    let mut layout = layout_virtual(input)?;
+    if let Some(base) = input.options.physical_image_base {
+        let page = input
+            .options
+            .max_page_size
+            .filter(|p| p.is_power_of_two())
+            .unwrap_or_else(|| input.synth.arch.default_max_page());
+        crate::elf::script_layout::order::physical_addresses(&mut layout.segments, base, page);
+        // The raw output formats go by the sections' load addresses.
+        for section in &mut layout.sections {
+            if section.flags & SHF_ALLOC != 0 {
+                section.lma =
+                    crate::elf::script_layout::order::physical(&layout.segments, section.addr);
+            }
+        }
+    }
+    Ok(layout)
+}
+
+/// [`layout`] without `--physical-image-base`.
+fn layout_virtual<'a, F: crate::elf::read::ElfFormat>(
+    input: &LayoutInput<'_, 'a, F>,
+) -> Result<Layout<'a>> {
     input.synth.arch.check_options(input.options)?;
     if input.relax.is_none() && input.synth.arch.relaxes() {
         return super::arch::shrink::layout(input, &|input| layout(input));

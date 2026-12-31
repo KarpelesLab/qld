@@ -158,6 +158,11 @@ pub struct ScriptPlacement {
     pub synthetic: Vec<SyntheticPlace>,
     /// Whether each output statement is used (not dropped by a constraint).
     pub enabled: Vec<bool>,
+    /// What `--section-order` does besides, each step before the statement
+    /// at an index.
+    pub order_steps: Vec<(usize, super::order::OrderStep)>,
+    /// The allocated outputs `--section-order` has no place for.
+    pub unordered: Vec<u32>,
     /// `--orphan-handling` reports: message, and whether it is an error.
     pub reports: Vec<(String, bool)>,
     /// GNU flags seen per output from its input sections.
@@ -1684,6 +1689,8 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         orphans: placer.orphans,
         synthetic,
         enabled: placer.enabled,
+        order_steps: Vec::new(),
+        unordered: Vec::new(),
         reports,
         input_flags,
     };
@@ -1697,7 +1704,28 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         small_data: None,
     };
     placement.compute_flags(files, sections);
+    if !script.order.is_empty() {
+        super::order::apply(script, &mut placement);
+        rename_symbols(script, &mut placement);
+    }
     placement
+}
+
+/// Lists the symbols of `placement` again, after its statements changed.
+fn rename_symbols(script: &LayoutScript, placement: &mut Placement<'_>) {
+    let Some(placed) = placement.script.as_deref_mut() else {
+        return;
+    };
+    placed.symbol_names = assigned_names(script, &placed.statements);
+    placed.symbol_kinds = symbol_kinds(script, &placed.statements, &placed.symbol_names);
+    placed.type_sources = type_sources(script, &placed.statements, &placed.symbol_names);
+    for (position, statement) in placed.statements.iter().enumerate() {
+        if let Statement::Output(i) = statement
+            && let Some(output) = placement.outputs.get_mut(*i as usize)
+        {
+            output.rank = (0, u32::try_from(position).unwrap_or(NONE));
+        }
+    }
 }
 
 fn push_synthetic_orphans<'a>(

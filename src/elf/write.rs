@@ -49,7 +49,8 @@ use super::values::Addresses;
 /// What one output chunk holds.
 #[derive(Clone, Copy, Debug)]
 enum Chunk {
-    Headers,
+    FileHeader,
+    ProgramHeaders,
     Input(SectionId),
     /// An input section followed by this many bytes of no-op padding, the
     /// gap before the next member of a code section.
@@ -219,13 +220,19 @@ pub fn write<F: crate::elf::read::ElfFormat>(input: &WriteInput<'_, '_, '_, F>) 
     // formats are: the image is built in memory and cut into hunks.
     let hunk = crate::hunk::wanted(input.options);
     let mut chunks: Vec<(ChunkRange, Chunk)> = Vec::new();
-    let headers = layout.phoff.max(layout.kind.ehdr_size()).saturating_add(
-        layout
-            .kind
-            .phdr_size()
-            .saturating_mul(u64::try_from(layout.segments.len()).unwrap_or(0)),
-    );
-    chunks.push((ChunkRange::new(0, headers), Chunk::Headers));
+    let ehdr_size = layout.kind.ehdr_size();
+    chunks.push((ChunkRange::new(0, ehdr_size), Chunk::FileHeader));
+    let table_size = layout
+        .kind
+        .phdr_size()
+        .saturating_mul(u64::try_from(layout.segments.len()).unwrap_or(0));
+    if table_size != 0 {
+        // Behind the ELF header, unless `--section-order` moved it.
+        chunks.push((
+            ChunkRange::new(layout.phoff.max(ehdr_size), table_size),
+            Chunk::ProgramHeaders,
+        ));
+    }
     for (position, section) in layout.sections.iter().enumerate() {
         if !section.has_file_bytes() || section.size == 0 {
             continue;
@@ -543,7 +550,8 @@ fn write_chunk<F: crate::elf::read::ElfFormat>(
     let addresses = input.addresses;
     let layout = addresses.layout;
     match chunk {
-        Chunk::Headers => write_headers(input, out),
+        Chunk::FileHeader => write_file_header(input, out),
+        Chunk::ProgramHeaders => write_program_headers::<F>(layout, out),
         Chunk::SectionHeaders => write_section_headers_as::<F>(layout, out),
         Chunk::Shstrtab => {
             if let Some(dest) = out.get_mut(..layout.shstrtab.len()) {
@@ -621,14 +629,10 @@ fn write_chunk<F: crate::elf::read::ElfFormat>(
     }
 }
 
-fn write_headers<F: crate::elf::read::ElfFormat>(
+fn write_file_header<F: ElfFormat>(
     input: &WriteInput<'_, '_, '_, F>,
     out: &mut [u8],
 ) -> Result<()> {
-    write_headers_as::<F>(input, out)
-}
-
-fn write_headers_as<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]) -> Result<()> {
     let layout = input.addresses.layout;
     let too_small = || Error::Internal("header chunk too small".into());
     let ehdr_size = usize::try_from(layout.kind.ehdr_size()).unwrap_or(64);
@@ -676,14 +680,15 @@ fn write_headers_as<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [
         e_shstrndx: shstrndx,
     };
     header.copy_from_slice(F::encode_ehdr(&file_header).as_bytes());
+    Ok(())
+}
 
-    let table_start = usize::try_from(phoff.max(layout.kind.ehdr_size())).unwrap_or(ehdr_size);
-    let phdrs = out.get_mut(table_start..).ok_or_else(too_small)?;
+fn write_program_headers<F: ElfFormat>(layout: &Layout<'_>, out: &mut [u8]) -> Result<()> {
     let size = <F::Phdr as RawRecord>::SIZE;
     for (segment, entry) in layout
         .segments
         .iter()
-        .zip(phdrs.chunks_exact_mut(size.max(1)))
+        .zip(out.chunks_exact_mut(size.max(1)))
     {
         let header = ProgramHeader {
             p_type: segment.p_type,

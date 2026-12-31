@@ -42,7 +42,9 @@ use crate::elf::layout::{
     set_links, synthetic_flags,
 };
 use crate::elf::object::SectionKind;
-use crate::elf::read::consts::{SHF_ALLOC, SHF_TLS, SHF_WRITE, SHT_NOBITS, SHT_NOTE, SHT_PROGBITS};
+use crate::elf::read::consts::{
+    PF_X, SHF_ALLOC, SHF_TLS, SHF_WRITE, SHT_NOBITS, SHT_NOTE, SHT_PROGBITS,
+};
 use crate::elf::rules::Synthetic;
 use crate::elf::sections::NONE;
 use crate::error::{Error, Result};
@@ -54,6 +56,7 @@ use crate::script::{
 };
 
 use super::matching::{ScriptPlacement, SymbolDef, gnu_flags, sec};
+use super::order::OrderStep;
 use super::plan::{Item, LayoutScript, OutputStmt, OverlayRole, Statement};
 
 /// Most address assignment passes before giving up.
@@ -252,6 +255,11 @@ struct Engine<'e, 'l, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::Elf
     thunks: &'e Thunks,
     /// Whether output sections get thunk pools.
     pooled: bool,
+    /// `--section-order`: the permissions of what was placed last.
+    segment_flags: Option<u32>,
+    /// `--section-order`: where the ELF header and the program headers are
+    /// loaded.
+    headers: [Option<u64>; 2],
 }
 
 fn hasher() -> foldhash::fast::FixedState {
@@ -1209,10 +1217,100 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
             }
             Statement::Output(index) => {
                 self.current = None;
+                if !self.script.order.is_empty() {
+                    self.enter_output(*index);
+                }
                 self.output(*index);
                 self.current = None;
             }
         }
+    }
+
+    // ---- `--section-order` ([`super::order`]) ----
+
+    /// Moves `.` outside output sections, as an assignment to it does.
+    fn move_dot(&mut self, address: u64) {
+        self.dot = address;
+        self.prefer_next = true;
+        if let Some(region) = self.regions.get_mut(self.default_region) {
+            region.current = address;
+        }
+    }
+
+    /// Starts a new page if something with other permissions than `flags`
+    /// came before, as `-z separate-code` has it.
+    fn enter_segment(&mut self, flags: u32) {
+        use crate::args::SeparateCode;
+        let changed = self.segment_flags.map_or(0, |before| before ^ flags);
+        self.segment_flags = Some(flags);
+        let separate = match self.input.options.separate_code {
+            Some(SeparateCode::None) => false,
+            Some(SeparateCode::Code) => changed & PF_X != 0,
+            _ => changed != 0,
+        };
+        if separate {
+            self.move_dot(align_up(self.dot, self.max_page));
+        }
+    }
+
+    /// What goes before output section `index`.
+    fn enter_output(&mut self, index: u32) {
+        let emit_relocs = self.emit_relocs();
+        let there = |o: &OutState| o.exists && !o.ignored(emit_relocs);
+        if !self.outs.get(index as usize).is_some_and(there) || !self.alloc_of(index) {
+            return;
+        }
+        if self.placed.unordered.contains(&index) {
+            let name = self.stmt(index).map_or(&b""[..], |s| &s.name);
+            let name = String::from_utf8_lossy(name).into_owned();
+            self.record_error(
+                Span::default(),
+                format!("--section-order: missing section specification for {name}"),
+            );
+        }
+        let mut flags = self
+            .input
+            .placement
+            .outputs
+            .get(index as usize)
+            .map_or(0, |o| o.flags);
+        for entry in self.entries.get(index as usize).into_iter().flatten() {
+            if let Member::Synthetic(kind) = entry.member {
+                flags |= synthetic_flags(kind).0;
+            }
+        }
+        self.enter_segment(super::order::segment_flags(self.input.options, flags));
+    }
+
+    fn order_step(&mut self, step: OrderStep) {
+        let ehdr = self.input.kind().ehdr_size().min(self.headers_size);
+        let (slot, size) = match step {
+            OrderStep::Address(address) => {
+                // The first address may well be below the image base.
+                if self.segment_flags.is_some() && address < self.dot {
+                    let message = format!(
+                        "--section-order: address goes backward: requested {address:#x} < \
+                         current {:#x}",
+                        self.dot
+                    );
+                    self.record_error(Span::default(), message);
+                }
+                self.move_dot(address);
+                return;
+            }
+            OrderStep::ElfHeader => (0, ehdr),
+            OrderStep::ProgramHeaders => (1, self.headers_size.saturating_sub(ehdr)),
+        };
+        // Raw output formats have no headers.
+        if size == 0 {
+            return;
+        }
+        self.enter_segment(super::order::segment_flags(self.input.options, 0));
+        let address = align_up(self.dot, self.input.kind().word_size());
+        if let Some(slot) = self.headers.get_mut(slot) {
+            *slot = Some(address);
+        }
+        self.move_dot(address.wrapping_add(size));
     }
 
     fn reset_pass(&mut self) -> Result<()> {
@@ -1222,6 +1320,7 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
         self.statement = None;
         self.prefer_next = false;
         self.found_end = false;
+        self.segment_flags = None;
         self.pass = self.pass.wrapping_add(1);
         for out in &mut self.outs {
             out.processed = false;
@@ -1238,11 +1337,20 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
         self.reset_pass()?;
         self.final_pass = final_pass;
         let statements = &self.placed.statements;
+        let mut steps = self.placed.order_steps.iter().peekable();
         for (position, statement) in statements.iter().enumerate() {
+            while let Some((_, step)) = steps.next_if(|&&(at, _)| at <= position) {
+                self.current = None;
+                self.order_step(*step);
+            }
             if matches!(statement, Statement::Output(_)) {
                 self.statement = Some(position);
             }
             self.statement(statement);
+        }
+        for (_, step) in steps {
+            self.current = None;
+            self.order_step(*step);
         }
         Ok(())
     }
@@ -2238,7 +2346,13 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
     let max_page = options
         .max_page_size
         .filter(|p| p.is_power_of_two())
-        .unwrap_or(crate::elf::layout::DEFAULT_PAGE);
+        .unwrap_or_else(|| {
+            if script.order.is_empty() {
+                crate::elf::layout::DEFAULT_PAGE
+            } else {
+                input.synth.arch.default_max_page()
+            }
+        });
     let common_page = options
         .common_page_size
         .filter(|p| p.is_power_of_two())
@@ -2400,6 +2514,8 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         first_sizing: headers_override.is_none(),
         thunks,
         pooled: input.synth.arch.needs_thunks(),
+        segment_flags: None,
+        headers: [None; 2],
     };
     engine.lma_regions = propagate_lma_regions(script, placed, count);
     // Region origins and lengths.
@@ -3010,6 +3126,7 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
             && phdr_specs.is_none()
             && engine_used_sizeof_headers(script, placed),
         relro,
+        order: (!script.order.is_empty()).then_some((engine.headers, engine.max_page)),
         exec_stack: input.exec_stack,
         stack_note: input
             .files
@@ -3234,7 +3351,8 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
 
 /// Whether any expression uses `SIZEOF_HEADERS`.
 fn engine_used_sizeof_headers(script: &LayoutScript, placed: &ScriptPlacement) -> bool {
-    let mut used = false;
+    // `--section-order` places the table itself.
+    let mut used = !script.order.is_empty();
     for_each_expr(script, placed, &mut |expr| {
         used |= matches!(expr, Expr::SizeOfHeaders);
     });

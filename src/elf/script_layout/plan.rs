@@ -244,6 +244,8 @@ pub struct LayoutScript {
     pub value_reads: Vec<Vec<u8>>,
     /// `OVERWRITE_SECTIONS` descriptions, used for orphans of their name.
     pub overwrite: Vec<u32>,
+    /// `--section-order` ([`super::order`]); empty without it.
+    pub order: Vec<crate::args::SectionOrder>,
 }
 
 impl LayoutScript {

@@ -182,6 +182,16 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
             Value::OutputEnd(output) => {
                 layout.output_places.get(output as usize).map_or(0, |p| p.1)
             }
+            Value::PhysicalStart(output) | Value::PhysicalEnd(output) => {
+                let place = layout.output_places.get(output as usize);
+                let (start, end) = place.map_or((0, 0), |p| (p.0, p.1));
+                let physical = crate::elf::script_layout::order::physical(&layout.segments, start);
+                if matches!(value, Value::PhysicalEnd(_)) {
+                    physical.wrapping_add(end.wrapping_sub(start))
+                } else {
+                    physical
+                }
+            }
             Value::GotBase => self.got_base(),
             Value::RelaIpltStart => layout
                 .synthetic(Synthetic::RelaPlt)

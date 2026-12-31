@@ -128,7 +128,9 @@ pub fn stripped_sections(sections: &Sections, placement: &Placement<'_>) -> Sect
 /// cover only the bytes left in the file, as `objcopy --only-keep-debug`
 /// makes them.
 pub fn to_debug_file(layout: &mut Layout<'_>) -> Result<()> {
-    let headers = layout.phoff.max(layout.kind.ehdr_size()).saturating_add(
+    // `--section-order` may have put the program headers elsewhere.
+    layout.phoff = layout.kind.ehdr_size();
+    let headers = layout.phoff.saturating_add(
         layout
             .kind
             .phdr_size()
@@ -208,6 +210,7 @@ pub fn to_debug_file(layout: &mut Layout<'_>) -> Result<()> {
     }
     for segment in &mut layout.segments {
         if segment.p_type == PT_PHDR {
+            segment.offset = layout.phoff;
             continue;
         }
         let end = segment.vaddr.saturating_add(segment.memsz);

@@ -72,6 +72,10 @@ pub struct SegmentInput<'s> {
     pub defer_room_error: bool,
     /// The RELRO range from `DATA_SEGMENT_RELRO_END`.
     pub relro: Option<(u64, u64)>,
+    /// With `--section-order`, the addresses of the ELF header and the
+    /// program headers, if they are loaded, and the page size
+    /// ([`super::order`]).
+    pub order: Option<([Option<u64>; 2], u64)>,
     /// Whether an input asked for an executable stack.
     pub exec_stack: bool,
     /// Whether some input has a `.note.GNU-stack` section (GNU ld emits
@@ -96,19 +100,19 @@ pub struct SegmentResult {
 
 /// A segment being built.
 #[derive(Clone, Debug, Default)]
-struct Map {
-    p_type: u32,
-    flags: Option<u32>,
+pub(super) struct Map {
+    pub(super) p_type: u32,
+    pub(super) flags: Option<u32>,
     paddr: Option<u64>,
     vaddr_offset: u64,
     filehdr: bool,
     phdrs: bool,
-    sections: Vec<usize>,
-    align: Option<u64>,
-    size: Option<u64>,
+    pub(super) sections: Vec<usize>,
+    pub(super) align: Option<u64>,
+    pub(super) size: Option<u64>,
 }
 
-fn is_tbss(s: &OutSection<'_>) -> bool {
+pub(super) fn is_tbss(s: &OutSection<'_>) -> bool {
     s.flags & SHF_TLS != 0 && s.sh_type == SHT_NOBITS
 }
 
@@ -133,7 +137,7 @@ fn sort_sections(sections: &[OutSection<'_>], list: &mut [usize]) {
     });
 }
 
-fn too_large() -> Error {
+pub(super) fn too_large() -> Error {
     Error::Limit("output larger than the address space".into())
 }
 
@@ -180,7 +184,11 @@ fn needs_new_segment(
 
 /// Builds the segment map without `PHDRS`.
 #[allow(clippy::too_many_lines)]
-fn default_maps(input: &SegmentInput<'_>, sections: &[OutSection<'_>], phdr_size: u64) -> Vec<Map> {
+pub(super) fn default_maps(
+    input: &SegmentInput<'_>,
+    sections: &[OutSection<'_>],
+    phdr_size: u64,
+) -> Vec<Map> {
     let options = input.options;
     let paged = options.magic == MagicMode::Normal;
     let separate = paged
@@ -512,6 +520,9 @@ fn user_maps(
 /// not fit in front of the first segment.
 #[allow(clippy::too_many_lines)]
 pub fn assign(input: &SegmentInput<'_>, sections: &mut [OutSection<'_>]) -> Result<SegmentResult> {
+    if let Some((headers, page)) = input.order {
+        return super::order::assign(input, sections, headers, page);
+    }
     let options = input.options;
     let paged = options.magic == MagicMode::Normal;
     let estimate = input
