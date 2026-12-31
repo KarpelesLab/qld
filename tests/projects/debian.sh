@@ -104,7 +104,7 @@ else
   $D/qld "$@"
 fi
 status=$?
-case "$used $* " in "qld "*" --version "*) cat $L/version-note 2>/dev/null ;; esac
+case "$used  $* " in "qld "*" --version "*) cat $L/version-note 2>/dev/null ;; esac
 if [ -d $L ]; then
   out=a.out prev=
   for a in "$@"; do

@@ -34,6 +34,11 @@ def dynsym(path):
     out = collections.Counter()
     in_dynsym = False
     for line in readelf(["--dyn-syms"], path).splitlines():
+        # "[<localentry>: 8]", "[VARIANT_PCS]": st_other, between the
+        # visibility and the section.
+        other = re.search(r" +\[[^\]]*[A-Z<][^\]]*\](?= )", line)
+        if other:
+            line = line.replace(other.group(0), "", 1)
         if line.startswith("Symbol table '.dynsym'"):
             in_dynsym = True
             continue
@@ -49,7 +54,8 @@ def dynsym(path):
         name = re.sub(r" \(\d+\)$", "", " ".join(f[7:]))
         ndx = f[6]
         where = ndx if ndx in ("UND", "ABS", "COM") else "DEF"
-        out[f"dynsym: {name} {f[3]} {f[4]} {f[5]} {where}"] += 1
+        note = other.group(0) if other and where != "UND" else ""
+        out[f"dynsym: {name} {f[3]} {f[4]} {f[5]}{note} {where}"] += 1
     return out
 
 
