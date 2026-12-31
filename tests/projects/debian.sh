@@ -250,10 +250,10 @@ build)
     esac
     start=$(date +%s)
     status=0
-    # A script run with `&` has SIGINT ignored, which some suites test.
+    # `nohup` and `&` leave signals ignored that some suites test.
     as_builder "$build" "$out/logs" \
       env DEB_BUILD_OPTIONS="$options" ${profiles:+DEB_BUILD_PROFILES="$profiles"} \
-        setsid -w env --default-signal=INT,QUIT sh -c "
+        setsid -w env --default-signal=HUP,INT,QUIT sh -c "
         set -e
         dpkg-source -x archive/src/*.dsc source
         cd source

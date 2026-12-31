@@ -107,6 +107,111 @@ after the link map and anything else written to standard output.
 - **binutils `ld-*` testsuite** (GPL): used only as an **external** test
   runner. Its files are not copied into this repository.
 
+### A distribution's packages
+
+`tests/projects/debian.sh` makes qld the system linker of an Ubuntu 24.04
+root and builds the distribution's own source packages in it, with
+`dpkg-buildpackage` and nothing changed in them. It needs no privileges:
+
+```sh
+tests/projects/debian.sh setup target/release/qld /scratch/noble
+tests/projects/debian.sh deps  /scratch/noble bzip2 coreutils
+HIDE=/usr/bin/valgrind tests/projects/debian.sh build /scratch/noble bzip2 coreutils
+LINKER=gnu tests/projects/debian.sh build /scratch/noble bzip2       # control
+tests/projects/debian.sh cross /scratch/noble arm64
+ARCH=arm64 tests/projects/debian.sh deps  /scratch/noble bzip2
+ARCH=arm64 tests/projects/debian.sh build /scratch/noble bzip2
+tests/projects/debian.sh smoke /scratch/noble arm64                  # qemu-user
+```
+
+Every linker name a compiler driver can ask for (`ld`, `ld.bfd`, `ld.gold`,
+native and cross) is one wrapper that logs each link, so `links.log` shows
+whether another linker was used. `debian-compare.py` then compares each
+package with the one in the archive, which GNU ld 2.42 linked: file lists,
+dependencies, `symbols` and `shlibs` files, `.dynsym` with versions, `st_other`
+and types, `DT_*` entries, hardening properties, and the detached debug files
+that `dh_strip` and `dwz` make, whose `.comment` must name qld.
+
+The run of 2026-12-31, `parallel=2`, all links by qld. It turned up the bugs
+that were fixed along the way; packages that had passed were not all built
+again after the last fix. In the packages without a remark the comparison
+finds no difference. Only systemd fails to build when its tests may stop it,
+with GNU ld as well. "None run" means that the package's build runs no test
+suite.
+
+| Package | Version | Test suite (amd64) | Remarks |
+|---|---|---|---|
+| zlib | 1:1.3.dfsg-3.1ubuntu2.3 | pass, also for i386 and x32 | |
+| bzip2 | 1.0.8-5.1ubuntu0.1 | pass | |
+| xz-utils | 5.6.1+really5.4.5-1ubuntu0.4 | pass | |
+| libzstd | 1.5.5+dfsg2-2ubuntu0.1 | pass | |
+| hello | 2.10-3build1 | pass | |
+| sed | 4.9-2ubuntu0.24.04.1 | pass | |
+| grep | 3.11-4build1 | pass | |
+| gzip | 1.12-1ubuntu3.2 | pass | |
+| tar | 1.35+dfsg-3ubuntu0.5 | pass (228, 23 skipped) | |
+| findutils | 4.9.0-5build1 | pass | `find` needs `libm.so.6` (as-needed libraries under LTO) |
+| diffutils | 1:3.10-1ubuntu0.1 | pass | |
+| coreutils | 9.4-3ubuntu6.3 | pass | with valgrind hidden, see below; `expr` and `factor` contain `obstack.o` (archive order) |
+| dash | 0.5.12-6ubuntu5 | none run | |
+| bash | 5.2.21-2ubuntu4 | 83 scripts; the package does not check the result, and the only differences come from having no terminal, few locales and an ignored `SIGHUP` | |
+| less | 590-2ubuntu2.1 | none run | |
+| file | 1:5.45-3build1 | pass | uses libzstd when its header is installed, with either linker |
+| make-dfsg | 4.3-4.1build2 | pass (694 and 686) | |
+| ncurses | 6.4+20240113-1ubuntu2.2 | none run | `demo_termcap` differs, the same way with GNU ld |
+| readline | 8.2-4build1 | none run | |
+| expat | 2.6.1-2ubuntu0.10 | none run | |
+| libffi | 3.4.6-1build1 | pass | needs a `--version` note, see below |
+| pcre2 | 10.42-4ubuntu2.2 | pass | |
+| gmp | 2:6.3.0+dfsg-2ubuntu6.1 | pass | |
+| sqlite3 | 3.45.1-1ubuntu2.15 | none run | |
+| openssl | 3.0.13-0ubuntu3.18 | pass (3375 and 2943) | |
+| curl | 8.5.0-2ubuntu10.18 | pass (1491 and 1489) | |
+| e2fsprogs | 1.47.0-2.4~exp1ubuntu4.1 | pass (371) | |
+| procps | 2:4.0.4-4ubuntu3.3 | pass | |
+| util-linux | 2.39.3-9ubuntu6.7 | pass (261) | |
+| glib2.0 | 2.80.0-6ubuntu3.10 | pass (378, 6 skipped) | |
+| perl | 5.38.2-3.2ubuntu0.9 | pass (2624 scripts) | two more generated headers (`stubs-32.ph`), from the multilib headers in the root |
+| python3.12 | 3.12.3-1ubuntu0.19 | 10 test files fail, the same with GNU ld | `_decimal.so` records `libm.so.6`, which GNU ld leaves out (archive order) |
+| systemd | 255.4-1ubuntu8.19 | 1224 pass, 3 fail, the same with GNU ld | built with `nocheck` for the packages; `libcap.so.2` is no longer needed where LTO removed its users, and some programs use `libsystemd-shared` instead of static copies |
+
+Cross builds from amd64, with `nocheck`, as Debian does them:
+
+| Architecture | Packages | Under qemu |
+|---|---|---|
+| arm64 | 19: bash, bzip2, coreutils, expat, file, findutils, gmp, grep, hello, less, libffi, libzstd, make-dfsg, ncurses, openssl, pcre2, sed, tar, xz-utils | 20 pass |
+| armhf | 15: bash, bzip2, dash, expat, file, gmp, grep, hello, libffi, libzstd, make-dfsg, openssl, pcre2, sed, xz-utils | 14 pass |
+| ppc64el | 15: bash, bzip2, dash, expat, file, gmp, grep, hello, libffi, libzstd, make-dfsg, openssl, pcre2, sed, xz-utils | 14 pass |
+| riscv64 | 15: bash, bzip2, dash, expat, file, gmp, grep, hello, libffi, libzstd, make-dfsg, openssl, pcre2, sed, xz-utils | 14 pass |
+| s390x | 14: bash, bzip2, expat, file, gmp, grep, hello, libffi, libzstd, make-dfsg, openssl, pcre2, sed, xz-utils | 13 pass |
+
+The last column counts the rebuilt programs `debian-smoke.sh` ran with their
+rebuilt libraries. The differences from the archive in the cross builds are
+the ones GNU ld makes in the same root, wherever that was checked (arm64:
+hello, sed, grep, findutils, tar, coreutils, ncurses, openssl, bash; hello and
+grep on armhf, riscv64 and s390x): configure scripts guess instead of running
+programs, and gnulib then uses its replacements. The exceptions are the archive order and
+as-needed differences above, and that GNU ld exports the program's own `main`
+and similar symbols from executables on riscv64 and s390x. zlib (minizip runs
+a native compiler with the target's flags) and dash on arm64 and s390x (it
+builds host tools with the target's flags) stop at a compiler error.
+
+What to know when reading a failure:
+
+- Build it with `LINKER=gnu` first. Most failures were the root's: no `/sys`,
+  no `/etc/hosts`, `SIGINT` ignored, a package's tests finding a tool that
+  another package's build dependencies installed (coreutils fails one test
+  when valgrind is there: `HIDE`).
+- libffi's `configure` turns symbol versions off unless `ld --version` shows
+  a GNU ld version or the string `LLD `. `debian.sh` makes the wrapper print
+  one; see "Version probing" in [compatibility.md](compatibility.md).
+- Some build dependencies cannot be installed for a foreign architecture next
+  to the native ones (`less`, `locales`); `NODEPS=1` skips the check.
+
+Not covered: big-endian PowerPC64, LoongArch64 and the other architectures
+that Ubuntu does not have, and test suites on any architecture but amd64.
+binutils was not built, because it conflicts with libelf-dev.
+
 ### Differential testing normalization
 
 Addresses, section order and padding legitimately differ between linkers, so

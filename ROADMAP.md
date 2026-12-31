@@ -16,7 +16,10 @@ parts of M4, M5 and M9.
 
 **Exit criteria:** For each architecture, the fixture suite passes under
 `qemu-user`, and a Debian or Alpine userland package set builds with qld as
-its linker.
+its linker. The package set builds on x86-64, AArch64, Arm, PowerPC64 LE,
+RISC-V 64 and s390x ([testing.md](docs/testing.md#a-distributions-packages)).
+Big-endian PowerPC64, LoongArch64, 32-bit PowerPC and m68k are missing; they
+need Debian ports or Alpine, which `tests/projects/debian.sh` cannot set up.
 
 ## M5: Performance
 
