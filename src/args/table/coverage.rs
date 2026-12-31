@@ -142,6 +142,8 @@ fn prefix(name: &str) -> &'static [&'static str] {
 
 /// Implemented options whose sample use leaves `LinkOptions` at its default.
 const SETS_DEFAULT: &[&str] = &[
+    "no-error-execstack",
+    "no-error-rwx-segments",
     "no-hunk-short-relocs",
     "rsp-quoting",
     "no-whole-archive",
@@ -325,7 +327,8 @@ fn z_sample(name: &str) -> &'static str {
         "max-page-size" | "common-page-size" => "0x1000",
         "stack-size" => "0x100000",
         "start-stop-visibility" => "hidden",
-        "cet-report" => "error",
+        "isa-level-report" => "all",
+        _ if name.ends_with("-report") => "error",
         "dead-reloc-in-nonalloc" => ".debug_*=0xffffffff",
         "gcs" | "zicfiss" => "always",
         "zicfilp" => "unlabeled",

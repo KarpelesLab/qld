@@ -534,6 +534,47 @@ pub enum ReportLevel {
     Error,
 }
 
+/// What a `-z *-report=` keyword looks for in every input.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyReport {
+    /// `-z lam-u48-report=`, `-z lam-report=` (x86-64): `LAM_U48`.
+    LamU48,
+    /// `-z lam-u57-report=`, `-z lam-report=` (x86-64): `LAM_U57`.
+    LamU57,
+    /// `-z bti-report=` (AArch64): branch target identification.
+    Bti,
+    /// `-z gcs-report=` (AArch64): the guarded control stack.
+    Gcs,
+    /// `-z zicfilp-unlabeled-report=` (RISC-V): unlabeled landing pads.
+    ZicfilpUnlabeled,
+    /// `-z zicfilp-func-sig-report=` (RISC-V): landing pads labeled with
+    /// the function's signature.
+    ZicfilpFuncSig,
+    /// `-z zicfiss-report=` (RISC-V): the shadow stack.
+    Zicfiss,
+    /// `-z execute-only-report=` (AArch64): `SHF_AARCH64_PURECODE` on
+    /// every section with code.
+    ExecuteOnly,
+}
+
+/// `--warn-execstack` and its relatives: which causes of an executable
+/// stack are reported.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WarnExecStack {
+    /// No option was given: none, unless `--error-execstack` asks for
+    /// errors.
+    #[default]
+    Default,
+    /// `--no-warn-execstack`: none, not even as errors.
+    None,
+    /// `--warn-execstack-objects`: an input that asks for one.
+    Objects,
+    /// `--warn-execstack`: also `-z execstack`.
+    All,
+}
+
 /// `--icf=`: which identical sections are folded together.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1627,6 +1668,23 @@ pub struct LinkOptions {
     pub warn_backrefs_exclude: Vec<String>,
     /// `--warn-textrel`: warn when the output needs `DT_TEXTREL`.
     pub warn_textrel: bool,
+    /// `--warn-execstack`, `--no-warn-execstack` and
+    /// `--warn-execstack-objects`.
+    pub warn_execstack: WarnExecStack,
+    /// `--error-execstack`: what `warn_execstack` reports is an error.
+    pub error_execstack: bool,
+    /// `--[no-]warn-rwx-segments`: report a loadable segment that is
+    /// readable, writable and executable. `None` without an option: only
+    /// with [`error_rwx_segments`](Self::error_rwx_segments).
+    pub warn_rwx_segments: Option<bool>,
+    /// `--error-rwx-segments`: such a segment is an error.
+    pub error_rwx_segments: bool,
+    /// The `-z *-report=` keywords given, except `cet-report`, each with
+    /// its last level.
+    pub property_reports: Vec<(PropertyReport, ReportLevel)>,
+    /// `-z isa-level-report=`: print the x86 ISA levels each input needs
+    /// and uses.
+    pub isa_level_report: [bool; 2],
     /// `-z text`: make `DT_TEXTREL` an error.
     pub error_textrel: bool,
     /// Resolve all dynamic symbols at load time (`-z now`).
@@ -2075,6 +2133,12 @@ impl LinkOptions {
             warn_backrefs: Default::default(),
             warn_backrefs_exclude: Default::default(),
             warn_textrel: Default::default(),
+            warn_execstack: Default::default(),
+            error_execstack: Default::default(),
+            warn_rwx_segments: Default::default(),
+            error_rwx_segments: Default::default(),
+            property_reports: Default::default(),
+            isa_level_report: Default::default(),
             error_textrel: Default::default(),
             bind_now: Default::default(),
             relro: Default::default(),

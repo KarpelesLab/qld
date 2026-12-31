@@ -136,8 +136,11 @@ above `--warn-*` are in `qld --help` too.
 
 | Option | What qld does instead |
 | --- | --- |
-| `--warn-*` and `--error-*` options GNU ld has for sections, segments, `once`, constructors, executable stacks and IFUNC text relocations | No diagnostic, whether the option asks for it or GNU ld gives it by default |
-| `-z isa-level-report=`, `-z lam-report=`, `-z bti-report=`, `-z gcs-report=`, `-z pauth-report=`, `-z execute-only-report=`, `-z zicf…-report=`, `-z report-relative-reloc` | No report (`-z cet-report=` works) |
+| `--warn-section-align` | No warning |
+| `--warn-constructors`, `--warn-multiple-gp`, `--warn-alternate-em` | Nothing: they are about targets and formats qld does not have |
+| `--warn-once` | Nothing: an undefined symbol is always reported once, with its references |
+| `--warn-ifunc-textrel` | Nothing, as in current lld |
+| `-z pauth-report=`, `-z report-relative-reloc` | No report |
 | `--stats`, `--time-trace`, `--print-map-discarded`, `--print-map-locals` | Nothing is printed or written |
 | `-O0` | Mergeable sections are still merged, where GNU ld 2.47 and lld leave them alone |
 | `--sort-common` | Common symbols keep their usual order |
@@ -360,6 +363,12 @@ succeed. The error message names the missing search path.
   `DT_X86_64_PLTENT`, and the address of each PLT entry's jump into its
   `JUMP_SLOT` relocation, as GNU ld does: glibc's
   `glibc.cpu.plt_rewrite` tunable reads them.
+- **Executable stacks and writable code** are reported only when an option
+  asks: `--warn-execstack`, `--warn-execstack-objects`, `--error-execstack`,
+  `--warn-rwx-segments` or `--error-rwx-segments`. GNU ld warns about both
+  by default, unless it was configured otherwise; lld and mold do not.
+- **`-z …-report=` keywords** of all linkers are accepted for every target,
+  and report nothing where the property does not exist (lld: an error).
 - **COMDAT selection** takes the earliest resolution round, then the lowest
   input position. GNU ld keeps the first copy it loads; the two differ only
   when an archive member extracted for a later file's reference carries the

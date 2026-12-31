@@ -59,6 +59,7 @@ use super::place;
 use super::refs::{Def, Refs};
 use super::reloc;
 use super::relocatable;
+use super::reports;
 use super::resolve::{self, ElfRules};
 use super::rules::RuleSet;
 use super::scan::{self, UndefinedRef};
@@ -691,6 +692,13 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     if relocatable {
         let arch = super::arch::Arch::of(options, files);
         errors = errors.saturating_add(check_flags(arch, false, files, diagnostics));
+        errors = errors.saturating_add(reports::inputs(
+            files,
+            &resolution,
+            options,
+            arch,
+            diagnostics,
+        ));
         if errors > 0 && !options.noinhibit_exec {
             return Err(Error::Reported { errors });
         }
@@ -894,7 +902,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             errors = errors.saturating_add(1);
         }
     }
-    errors = errors.saturating_add(synth::report_cet(
+    errors = errors.saturating_add(reports::inputs(
         files,
         resolution,
         options,
@@ -1255,6 +1263,11 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             relax: None,
         })
     })?;
+    let reported = reports::execute_only(&refs, options, context.arch, diagnostics)
+        .saturating_add(reports::segments(&layout, options, diagnostics));
+    if reported > 0 && !options.noinhibit_exec {
+        return Err(Error::Reported { errors: reported });
+    }
     if options.execute_only {
         let errors = report_unreadable_data(&refs, &layout, diagnostics);
         if errors > 0 && !options.noinhibit_exec {

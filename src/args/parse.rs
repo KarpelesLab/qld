@@ -601,6 +601,16 @@ struct Matched {
     separate: bool,
 }
 
+/// The value of a `-z *-report=` keyword.
+fn report_level(value: &str) -> Option<ReportLevel> {
+    Some(match value {
+        "none" => ReportLevel::None,
+        "warning" => ReportLevel::Warning,
+        "error" => ReportLevel::Error,
+        _ => return None,
+    })
+}
+
 struct GnuParser {
     options: LinkOptions,
     /// [`Parsed::warnings`].
@@ -1297,6 +1307,10 @@ impl GnuParser {
             Action::WarnBackrefs(on) => o.warn_backrefs = on,
             Action::WarnBackrefsExclude => o.warn_backrefs_exclude.push(text(m)?),
             Action::WarnTextrel => o.warn_textrel = true,
+            Action::WarnExecStack(which) => o.warn_execstack = which,
+            Action::ErrorExecStack(on) => o.error_execstack = on,
+            Action::WarnRwxSegments(on) => o.warn_rwx_segments = Some(on),
+            Action::ErrorRwxSegments(on) => o.error_rwx_segments = on,
             Action::NoinhibitExec => o.noinhibit_exec = true,
             Action::DependencyFile => o.dependency_file = Some(path(m)?),
             Action::PrintMemoryUsage => o.print_memory_usage = true,
@@ -1537,11 +1551,21 @@ impl GnuParser {
                 };
             }
             ZAction::RewriteEndbr(on) => o.rewrite_endbr = on,
-            ZAction::CetReport => {
-                o.x86.cet_report = match value {
-                    "none" => ReportLevel::None,
-                    "warning" => ReportLevel::Warning,
-                    "error" => ReportLevel::Error,
+            ZAction::CetReport => o.x86.cet_report = report_level(value).ok_or_else(bad)?,
+            ZAction::PropertyReport(properties) => {
+                let level = report_level(value).ok_or_else(bad)?;
+                o.property_reports.retain(|(p, _)| !properties.contains(p));
+                if level != ReportLevel::None {
+                    let reports = properties.iter().map(|&property| (property, level));
+                    o.property_reports.extend(reports);
+                }
+            }
+            ZAction::IsaLevelReport => {
+                o.isa_level_report = match value {
+                    "none" => [false, false],
+                    "all" => [true, true],
+                    "needed" => [true, false],
+                    "used" => [false, true],
                     _ => return Err(bad()),
                 };
             }

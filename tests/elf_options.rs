@@ -797,3 +797,230 @@ fn backward_references() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Reports: executable stacks, writable code, properties of the inputs
+// ---------------------------------------------------------------------------
+
+/// The lines `linker` prints, without its name, and whether it succeeds.
+fn messages(dir: &Path, linker: &str, args: &[&str]) -> (bool, Vec<String>) {
+    let output = run(dir, linker, args);
+    let text = [output.stdout, output.stderr].concat();
+    let lines = String::from_utf8_lossy(&text)
+        .lines()
+        .map(|line| {
+            let name = line.split(": ").next().unwrap_or_default();
+            let named = name.ends_with("ld.bfd") || name.ends_with("ld.lld") || name == "qld";
+            let line = if named { &line[name.len() + 2..] } else { line };
+            line.to_owned()
+        })
+        .collect();
+    (output.status.success(), lines)
+}
+
+#[test]
+fn executable_stacks_and_segments() {
+    require!("as");
+    let dir = scratch("execstack");
+    let start = function("_start", &[]);
+    assemble(&dir, "plain", &start);
+    // `assemble` adds a note of its own, which does not ask for anything.
+    let asks = ".section .note.GNU-stack,\"x\",@progbits\n";
+    fs::write(dir.join("asks.s"), format!("{start}{asks}")).unwrap();
+    run_ok(&dir, "as", &["asks.s", "-oasks.o"]);
+    let option = "enabling an executable stack because of -z execstack command line option";
+    let object = "asks.o: requires executable stack \
+                  (because the .note.GNU-stack section is executable)";
+    let rwx = "out has a LOAD segment with RWX permissions";
+    // GNU ld 2.39 has the first of these warnings, 2.42 the errors.
+    let gnu = common::tools::find_program("ld.bfd")
+        .and_then(|ld| common::fixture::binutils_version(&ld))
+        .is_some_and(|version| version >= (2, 42));
+    let linkers = if gnu { linkers("ld.bfd") } else { vec![QLD] };
+    // What GNU ld says without `--warn-…` depends on its configuration.
+    for (args, warnings) in [
+        (&["asks.o", "--warn-execstack"][..], &[object][..]),
+        (&["asks.o", "--warn-execstack-objects"], &[object]),
+        (&["plain.o", "--warn-execstack"], &[]),
+        (&["asks.o", "--no-warn-execstack"], &[]),
+        (&["asks.o", "--error-execstack", "--no-warn-execstack"], &[]),
+        (&["asks.o", "--warn-execstack", "-znoexecstack"], &[]),
+        (&["plain.o", "--warn-execstack", "-zexecstack"], &[option]),
+        (&["plain.o", "--warn-execstack-objects", "-zexecstack"], &[]),
+        (&["asks.o", "--warn-execstack", "-r"], &[object]),
+        (&["plain.o", "-N", "--warn-rwx-segments"], &[rwx]),
+        (&["plain.o", "--warn-rwx-segments"], &[]),
+        (&["plain.o", "-N", "--no-warn-rwx-segments"], &[]),
+        (
+            &[
+                "plain.o",
+                "-N",
+                "--error-rwx-segments",
+                "--no-warn-rwx-segments",
+            ],
+            &[],
+        ),
+    ] {
+        for linker in &linkers {
+            let args = [&["-oout"], args].concat();
+            let expected: Vec<String> = warnings.iter().map(|w| format!("warning: {w}")).collect();
+            assert_eq!(
+                messages(&dir, linker, &args),
+                (true, expected),
+                "{linker} {args:?}"
+            );
+        }
+    }
+    for args in [
+        ["asks.o", "--error-execstack", "--warn-execstack"],
+        ["plain.o", "-N", "--error-rwx-segments"],
+    ] {
+        for linker in &linkers {
+            let args = [&["-oout"], &args[..]].concat();
+            let (success, lines) = messages(&dir, linker, &args);
+            assert!(!success, "{linker} {args:?}");
+            assert!(lines[0].starts_with("error: "), "{linker}: {lines:?}");
+        }
+    }
+    assert_eq!(
+        messages(&dir, QLD, &["-oout", "asks.o", "-N"]),
+        (true, vec![])
+    );
+}
+
+/// x86 properties, in GNU ld's words.
+#[test]
+fn x86_property_reports() {
+    require!("as");
+    let dir = scratch("x86-reports");
+    let property = |number: u32, value: u32| format!(".long {number:#x}, 4, {value}, 0\n");
+    let note = |properties: &str| {
+        format!(
+            ".section .note.gnu.property,\"a\"\n.p2align 3\n.long 4, 2f-1f, 5\n\
+             .asciz \"GNU\"\n1: {properties}2:\n"
+        )
+    };
+    let code = function("_start", &[]);
+    let some = [
+        property(0xc000_0002, 0b0111),
+        property(0xc000_8002, 0b0011),
+        property(0xc001_0002, 0b1000),
+    ];
+    for (name, source) in [
+        ("some", format!("{code}{}", note(&some.concat()))),
+        ("none", ".globl other\nother: ret\n".to_owned()),
+    ] {
+        fs::write(dir.join(format!("{name}.s")), source).unwrap();
+        let object = format!("-o{name}.o");
+        let source = format!("{name}.s");
+        run_ok(&dir, "as", &["-mx86-used-note=no", &source, &object]);
+    }
+    let needed = "some.o: x86 ISA needed: x86-64-baseline, x86-64-v2";
+    let used = "some.o: x86 ISA used: x86-64-v4";
+    let u48 = "none.o: missing LAM_U48 property";
+    let u57 = [
+        "some.o: missing LAM_U57 property",
+        "none.o: missing LAM_U57 property",
+    ];
+    for linker in linkers("ld.bfd") {
+        for (option, expected) in [
+            ("isa-level-report=all", &[needed, used][..]),
+            ("isa-level-report=needed", &[needed]),
+            ("isa-level-report=used", &[used]),
+            ("isa-level-report=none", &[]),
+            ("lam-u48-report=warning", &[u48]),
+            ("lam-u57-report=error", &u57),
+            ("lam-report=warning", &[u57[0], u48, u57[1]]),
+            ("lam-report=none", &[]),
+        ] {
+            let args = ["-oout", "some.o", "none.o", "-z", option];
+            let (success, lines) = messages(&dir, linker, &args);
+            assert_eq!(success, !option.ends_with("error"), "{linker} {option}");
+            // GNU ld puts the severity after the file's name.
+            let lines: Vec<String> = lines
+                .iter()
+                .filter(|line| line.contains(".o: "))
+                .map(|line| {
+                    ["warning: ", "error: ", "note: "]
+                        .iter()
+                        .fold(line.clone(), |line, word| line.replace(word, ""))
+                })
+                .collect();
+            assert_eq!(lines, expected, "{linker} {option}");
+        }
+        let args = ["-oout", "some.o", "-z", "isa-level-report=sometimes"];
+        assert!(!run(&dir, linker, &args).status.success(), "{linker}");
+    }
+}
+
+/// AArch64 and RISC-V properties, in lld's words. lld 20 has the first two.
+#[test]
+fn other_property_reports() {
+    require!("llvm-mc");
+    let dir = scratch("other-reports");
+    fs::write(dir.join("a.s"), ".globl _start\n_start: ret\n").unwrap();
+    for (triple, reports) in [
+        (
+            "aarch64",
+            &[
+                (
+                    "bti-report",
+                    "file does not have GNU_PROPERTY_AARCH64_FEATURE_1_BTI property",
+                ),
+                (
+                    "gcs-report",
+                    "file does not have GNU_PROPERTY_AARCH64_FEATURE_1_GCS property",
+                ),
+                (
+                    "execute-only-report",
+                    "a.o:(.text) does not have SHF_AARCH64_PURECODE flag set",
+                ),
+            ][..],
+        ),
+        (
+            "riscv64",
+            &[
+                (
+                    "zicfilp-unlabeled-report",
+                    "file does not have GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_UNLABELED property",
+                ),
+                (
+                    "zicfilp-func-sig-report",
+                    "file does not have GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_FUNC_SIG property",
+                ),
+                (
+                    "zicfiss-report",
+                    "file does not have GNU_PROPERTY_RISCV_FEATURE_1_CFI_SS property",
+                ),
+            ],
+        ),
+    ] {
+        let triple = format!("-triple={triple}");
+        run_ok(
+            &dir,
+            "llvm-mc",
+            &["-filetype=obj", &triple, "a.s", "-o", "a.o"],
+        );
+        for (index, &(option, message)) in reports.iter().enumerate() {
+            let known_by_lld = triple.ends_with("aarch64") && index < 2;
+            for linker in if known_by_lld {
+                linkers("ld.lld")
+            } else {
+                vec![QLD]
+            } {
+                for (level, success) in [("warning", true), ("error", false)] {
+                    let option_value = format!("{option}={level}");
+                    let found = messages(&dir, linker, &["-oout", "a.o", "-z", &option_value]);
+                    let file = if option.starts_with("execute") {
+                        ""
+                    } else {
+                        "a.o: "
+                    };
+                    let line = format!("{level}: {file}-z {option}: {message}");
+                    assert_eq!(found.0, success, "{linker} {option_value}");
+                    assert_eq!(found.1[0], line, "{linker} {option_value}");
+                }
+            }
+        }
+    }
+}

@@ -100,6 +100,7 @@ pub mod read;
 pub mod refs;
 pub mod reloc;
 pub mod relocatable;
+mod reports;
 pub mod resolve;
 pub mod rules;
 pub mod scan;

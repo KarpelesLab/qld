@@ -1101,7 +1101,7 @@ pub fn plan_build_id(options: &LinkOptions) -> Option<u64> {
 
 /// Whether `file` is the note qld made for `--package-metadata`, which says
 /// nothing about the program's properties.
-fn is_package_note<F: crate::elf::read::ElfFormat>(file: &ElfInput<'_, F>) -> bool {
+pub(super) fn is_package_note<F: crate::elf::read::ElfFormat>(file: &ElfInput<'_, F>) -> bool {
     let name = super::binary_input::PACKAGE_NOTE;
     // Asked for every file: no copy, and no path comparison by component.
     file.file.is_some_and(|f| f.path().as_os_str() == name)
