@@ -11,7 +11,7 @@ A flavor is a command-line dialect together with its default target family.
 | Flavor | Emulates | Selected by |
 | --- | --- | --- |
 | `gnu` | GNU ld (BFD), gold, lld (ELF), mold | `argv[0]` = `qld`, `ld`, `ld.qld`, `ld.*`; default |
-| `gnu` + PE emulation | GNU ld for MinGW (`i386pep`, `i386pe`, `arm64pe`), and lld's `arm64ecpe` | `gnu` flavor with `-m i386pep`/`i386pe`/`arm64pe`/`arm64ecpe`, or a COFF first input |
+| `gnu` + PE emulation | GNU ld for MinGW (`i386pep`, `i386pe`, `arm64pe`), and lld's `arm64ecpe` and `arm64xpe` | `gnu` flavor with `-m i386pep`/`i386pe`/`arm64pe`/`arm64ecpe`/`arm64xpe`, or a COFF first input |
 | `darwin` | Apple ld64 / ld-prime | `argv[0]` = `ld64`, `ld64.qld`; `-flavor darwin` |
 | `msvc` *(future)* | `link.exe` / `lld-link` | `argv[0]` = `lld-link`, `link.exe`; `-flavor link` |
 
@@ -24,7 +24,7 @@ then the basename of `argv[0]`, then `gnu`.
    `aarch64linux`, `aarch64elf`, `elf64lriscv`, `elf32lriscv`,
    `armelf_linux_eabi`, `armelfb_linux_eabi`, `elf64lppc`, `elf64ppc`, `elf64loongarch`, `elf64_s390`,
    `m68kelf`,
-   `i386pep`, `i386pe`, `arm64pe`, `arm64ecpe`, …)
+   `i386pep`, `i386pe`, `arm64pe`, `arm64ecpe`, `arm64xpe`, …)
 2. Otherwise, the machine type of the first object file input (as lld does)
 3. Otherwise, `OUTPUT_FORMAT`/`OUTPUT_ARCH` from a linker script
 4. Otherwise, the host target
@@ -593,8 +593,15 @@ Diagnostics, map files and `--print-*` output demangle names unless
   `__NULL_IMPORT_DESCRIPTOR`, `*_NULL_THUNK_DATA`) are dropped and the import
   directory is synthesized instead.
 - `.pdata` is always sorted by address.
-- `.drectve` `-defaultlib:`/`-include:` are honoured from command-line objects
-  but not from archive members extracted later.
+- `.drectve` `-defaultlib:`/`-include:`/`-entry:` are honoured from
+  command-line objects but not from archive members extracted later.
+- `-entry:NAME` in `.drectve` names the entry point, as for lld; GNU ld
+  ignores it. `-e` and a script's `ENTRY` go first, and the last object's
+  directive wins. `NAME` is a C name, so i386 looks for `_NAME`.
+- The default entry point of a DLL is the MinGW runtime's
+  `DllMainCRTStartup` (`_DllMainCRTStartup@12` on i386), as with GNU ld and
+  lld's MinGW driver, and not `link.exe`'s `_DllMainCRTStartup`. This is
+  intentional: qld has no `link.exe` flavor. Name the other one with `-e`.
 - `--out-implib` writes the long `dlltool` form of an import library. Its
   members and helper symbols are named after the library file
   (`_head_libfoo_dll_a`), where GNU ld names them after the DLL; hints and
@@ -797,10 +804,47 @@ the command line.
   exports `_load_config_used`.
 - **`--out-implib`** writes a library of short import objects, as
   `llvm-lib -machine:arm64ec` does, not GNU's long form. The long form
-  cannot describe an import of an ARM64EC image, so linking one that
-  `dlltool` made is refused.
-- **Not supported:** linker scripts for ARM64EC images. ARM64X images
-  (`-m arm64xpe`) are refused.
+  cannot describe an import of an ARM64EC image: it has no auxiliary import
+  address table and no checker. An object with import tables of its own is
+  therefore refused, intentionally. No such library is known for ARM64EC:
+  GNU `dlltool` does not have the machine, and the `dlltool` of llvm-mingw's
+  `arm64ec` toolchain is `llvm-dlltool`, which writes short import objects.
+- **Linker scripts** (`-T`, or as an input) are refused for ARM64EC and
+  ARM64X images, intentionally. The loader needs a map of the image in which
+  each kind of code has whole pages, the entries of the two import address
+  tables side by side, and `.pdata` in two halves; a script orders input
+  sections by name and file, and can say none of it. lld takes no scripts
+  for PE either.
+
+## PE/COFF: ARM64X
+
+`-m arm64xpe` links a native ARM64 image and an ARM64EC one into the same
+file, as `lld-link /machine:arm64x` and lld's `-m arm64xpe` do. A native
+process loads the file as it is; for an x86-64 process the loader first
+applies the dynamic relocations at the end of `.reloc`, which change the
+headers, the hybrid metadata and the import tables.
+
+- ARM64 objects are the native half, all others the ARM64EC half. The halves
+  do not see each other's symbols. A message about an undefined symbol ends
+  in `(native symbol)` or `(EC symbol)`.
+- `-e` and `-entry:` directives name the entry point of both halves.
+  `-u`, `--export`, `--exclude-symbols` and `.def` files are about the
+  ARM64EC half, and `--native-def FILE` gives the exports of the native one.
+  The directives of an object apply to its own half. Without `--native-def`,
+  `--export` or anything else that names an export, each half of a DLL
+  exports what it defines.
+- `--out-implib` writes short import objects for both halves: the ordinary
+  indexes of the archive name the native ones, `/<ECSYMBOLS>/` the others.
+- An ARM64X DLL can be linked directly. A native link reads the exports of
+  the file, and an ARM64EC one those of the image it becomes.
+- Both halves need a `_load_config_used` from their C runtime; there is a
+  warning if one is missing, as from lld, since the loader will not find the
+  other half.
+- **Differences from lld:** the thread-local directory and the extra
+  exception table have dynamic relocations, which lld 20 lacks; the import
+  tables get their new addresses as values and not as differences from the
+  old ones; and the native members of the import library come before the
+  ARM64EC ones.
 
 ## RISC-V 64
 

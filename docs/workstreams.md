@@ -769,7 +769,8 @@ still compared byte for byte.
   `--enable-auto-image-base`/`--disable-auto-image-base`, and
   `OUTPUT_FORMAT(pei-…)` in a `-T` script selecting PE (the parser reads
   the scripts, `args::print::script_format`). Linker scripts are in
-  `src/coff/script/`, ARM64EC images in `src/coff/ec/`.
+  `src/coff/script/`, ARM64EC and ARM64X images in
+  `src/coff/ec/`.
 
 - **W25/W27 (Mach-O):** done: dispatch, the `macho-macos` job, SHA-256 in
   `output::hash`, `-r`, literal merging, `-init`, `-alias`,

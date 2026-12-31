@@ -51,14 +51,6 @@ for every benchmark.
   32-bit Arm have theirs, compared with `ld.bfd` and `arm-none-eabi-ld`);
   inputs that mix `SHT_REL` and `SHT_RELA`.
 
-## PE/COFF leftovers
-
-- ARM64X (`-m arm64xpe`) is refused. Missing beside what ARM64EC images
-  have: a symbol namespace for the native ARM64 objects of the same link,
-  import and export tables merged for both views, two load configurations,
-  and the dynamic value relocations (`IMAGE_DYNAMIC_RELOCATION_ARM64X`) that
-  turn one view of the headers into the other.
-
 ## M9: Library API stabilization and 1.0
 
 - **Exit criteria:** every milestone's exit criteria still pass, and the API
