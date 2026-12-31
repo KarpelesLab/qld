@@ -2632,7 +2632,7 @@ fn function_addresses_do_not_need_our_toc_pointer() {
             machine
                 .cpu
                 .memory
-                .retain(|&at, _| at < 0x7000_0000 - 0x1000 || at > 0x7000_1000);
+                .retain(|&at, _| !(0x7000_0000 - 0x1000..=0x7000_1000).contains(&at));
             let result = machine.enter(address, 0x1234_5678_0000, 1);
             let saved = machine.cpu.memory.get(&(0x7000_0000 + 24));
             assert_eq!(saved, None, "{out}: {address:#x} saves r2");
