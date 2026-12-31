@@ -11,7 +11,7 @@ use super::group::Group;
 use super::note::GnuProperties;
 use super::reloc::{RelaSlice, RelocationSection, Relocations};
 use super::section::{CompressionHeader, HeaderSource, SectionHeader};
-use super::source::{Source, to_u64};
+use super::source::Source;
 use super::symbol::{SectionIndex, SymbolTable};
 use crate::error::Result;
 use crate::target::Architecture;
