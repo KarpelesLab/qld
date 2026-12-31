@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/KarpelesLab/qld/compare/v0.2.0...v0.2.1) - 2026-12-31
+
+### Added
+
+- *(arm)* ARMv8-M secure gateway veneers and import libraries; CI runs the Arm programs
+- *(arm)* thunks, PLT entries and calls follow the processor and GNU ld's options
+- *(elf)* GNU ld's -r layout on every architecture but m68k, and mixed SHT_REL/SHT_RELA inputs
+- *(coff)* link ARM64X images; honour -entry: directives
+- *(coff)* link ARM64EC images
+- *(macho)* export lists and N_INDR symbols with -r
+- *(elf)* several TOC pointers for PowerPC64 ELFv1, --no-multi-toc, --non-overlapping-opd
+- *(hunk)* link small data: base-relative relocations, one a4 hunk, _LinkerDB
+- *(debug)* --debug-names indexes units without an index from their DIEs
+- *(macho)* stubs of weak definitions load __la_symbol_ptr
+- *(macho)* link arm64_32 (watchOS, 32-bit pointers)
+- *(hunk)* Hunk objects and libraries as input, Hunk objects from -r
+- *(hunk)* one hunk per section name, memory attributes, short relocations
+- *(m68k)* PLT forms for CPU32 and ColdFire, --got= models, R_68K_PLT*O
+- *(elf)* several TOC pointers for PowerPC64 LE small-model code
+- *(elf)* remove dead ELFv1 function descriptors from .opd
+- *(elf)* PowerPC64 inline PLT calls (-fno-plt, -mlongcall)
+- *(api)* LinkOptions::notice_output and args::usage_for; tests and docs for the new options
+- *(diag)* value and range of relocation overflows, source columns, why a duplicate's archive member was extracted
+- *(elf)* --unique, --execute-only, --no-define-common, --[no-]fortran-common and --no-warn-search-mismatch
+
+### Fixed
+
+- *(coff)* import libraries stay together in the import tables; -s and -S drop debugging sections
+- *(script)* the built-in script defines __rel_iplt_* and __exidx_* on Arm
+- *(elf)* LoongArch64 -mno-relax thread-local access, PowerPC64 P9NOTOC calls; run every fixture with qld in CI
+- *(debug)* debug indexes read every .debug_info section of an object
+- *(debug)* --gdb-index does not list Clang's nameless holders of statics
+- *(debug)* --debug-names has no entries for enumerators
+- *(elf)* .toc is part of .got with --section-start and -Ttext too
+- *(elf)* plan thunks for calls to functions --icf folded
+- *(elf)* PowerPC64 LE function addresses do not depend on the caller's r2
+- *(hunk)* the hunk order ignores PowerPC64 TOC groups
+- *(elf)* the overflow message uses the file's own TOC pointer
+
+### Other
+
+- *(coff)* run the default script comparison on Windows too
+- *(arm)* fix links in the module documentation
+- *(coff)* binutils 2.47 places the orphan .reloc last
+- *(elf)* -r comparisons hold with GNU ld 2.42, clang 18 and the s390x GCC
+- *(s390x)* compare the addresses after -r again, and the .data.rel shift with the reference
+- *(coff)* run the ARM64X runtime list test instead of skipping it
+- *(coff)* describe ARM64X images; drop the PE leftovers from the roadmap
+- *(coff)* link ARM64X programs and DLLs, compare with lld, run them in CI
+- *(coff)* describe ARM64EC images; leave ARM64X on the roadmap
+- *(coff)* link an ARM64EC program and DLL, compare with lld, run them in CI
+- *(coff)* compare linker script layouts with GNU ld; document PE scripts
+- link with linker scripts
+- *(macho)* LTO of arm64_32, and an oracle that reads the bitcode
+- *(roadmap)* the 0.2.0 Linux binaries are fullrust builds linked by qld
+- *(elf)* compare expanded ELFv1 descriptors with a GNU ld output without .got
+- *(elf)* make the PowerPC64 LE function address fixture independent of the compiler
+- *(hunk)* list the -r hook
+- *(hunk)* no links to a private item
+- *(hunk)* small data
+- *(hunk)* small data programs, symbols, errors and a corruption fixture
+- --debug-names covers units without an index
+- *(debug)* .debug_names built from DIEs
+- *(debug)* share the DIE reader of --gdb-index between index builders
+- *(macho)* arm64_32 links, fixtures and corruption corpus
+- *(hunk)* placement, memory attributes, objects; overlays are a non-goal
+- *(elf)* satisfy clippy in the overflow and placement code
+
 ## [0.2.0](https://github.com/KarpelesLab/qld/compare/v0.1.1...v0.2.0) - 2026-12-30
 
 ### Added
