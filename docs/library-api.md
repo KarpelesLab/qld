@@ -212,6 +212,14 @@ The `arch` field distinguishes slices and is absent for ELF and COFF.
 Darwin's `-t`, `-why_load` and `-why_live` use the same `map_output` sink as ELF
 and COFF traces.
 
+`report.symbol_counts` contains the rows of `--print-symbol-counts`
+without requiring a side file. Match on `qld::args::SymbolCount::File`
+for the number of global definitions offered and selected in each input,
+or `SymbolCount::Archive` for the member total and number loaded. This
+includes forced loads. Counts reflect the final symbol resolution pass
+before garbage collection. A definition can therefore appear here even
+if its section was removed from the output.
+
 Dependencies follow the backend's dependency writer even when no
 dependency file was requested. They are paths without make escaping.
 In-memory inputs are excluded. Darwin also records missing library

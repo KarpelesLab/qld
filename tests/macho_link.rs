@@ -3289,7 +3289,18 @@ fn darwin_archive_load_reports() {
     assert_eq!(reason.reference, main);
     assert_eq!(reason.extracted, member);
     assert_eq!(reason.symbol, b"_far_function");
-    let (tables, _) = invoke(&["--why-extract=-", "--print-archive-stats=-", main, path]);
+    let (tables, _) = invoke(&[
+        "--why-extract=-",
+        "--print-archive-stats=-",
+        "--print-symbol-counts=-",
+        main,
+        path,
+    ]);
+    assert!(
+        tables.contains(&format!("archive {path} 1 1\n")),
+        "{tables}"
+    );
+    assert!(tables.contains(&format!("symbols {member} ")), "{tables}");
     assert!(tables.contains(&format!("1\t1\t{path}\n")), "{tables}");
     assert!(
         tables.contains(&format!("{main}\t{member}\t_far_function\n")),
@@ -3361,6 +3372,10 @@ fn darwin_archive_reports_follow_requested_slice_order() {
             let reason = &report.extractions[i];
             let member = format!("{}(far-{}.o)", archive.display(), arch.name().unwrap());
             assert_eq!(stats.arch, Some(arch));
+            assert!(report.symbol_counts.iter().any(|row| {
+                matches!(row, qld::args::SymbolCount::Archive { arch: Some(slice), path, members: 1, loaded: 1 }
+                    if *slice == arch && path == &archive)
+            }));
             assert_eq!((stats.members, stats.extracted), (1, 1));
             assert_eq!(reason.arch, stats.arch);
             assert_eq!(reason.extracted, member);

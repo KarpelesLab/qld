@@ -1,4 +1,4 @@
-//! lld-style archive reports.
+//! lld archive reports and GNU gold symbol counts.
 //!
 //! Resolver file IDs last for one pass. Record each pass before LTO
 //! replaces IR or a dependent library triggers another resolution. Count
@@ -11,7 +11,7 @@ use std::path::Path;
 
 use hashbrown::HashMap;
 
-use crate::args::{Arch, ArchiveExtraction, ArchiveStats, LinkOptions};
+use crate::args::{Arch, ArchiveExtraction, ArchiveStats, LinkOptions, SymbolCount};
 use crate::error::{Error, Result};
 use crate::ids::{FileId, SymbolId};
 use crate::input::{FileTable, InputFile};
@@ -59,6 +59,70 @@ fn display(file: Option<&InputFile>) -> String {
     }
 }
 
+/// Count definitions offered to the resolver, including coalesced
+/// commons, and the records it selected. A common is allocated by the
+/// linker and does not count as a selected input definition in gold.
+fn symbol_counts<'a, F: ResolveFile<'a>>(
+    table: &FileTable,
+    archives: &[crate::input::table::ArchiveMembers],
+    files: &[F],
+    symbols: &SymbolTable<'a>,
+    resolution: &Resolution<'a>,
+    source: &impl Fn(&F) -> Option<&'a InputFile>,
+) -> Vec<SymbolCount> {
+    let mut rows = Vec::new();
+    let mut grouped: HashMap<FileId, Vec<SymbolCount>> = HashMap::default();
+    for file in resolution.live_files() {
+        let Some(input) = files.get(file.index()) else {
+            continue;
+        };
+        let Some(origin) = source(input) else {
+            continue;
+        };
+        let mut defined = 0usize;
+        let mut selected = 0usize;
+        for (index, &id) in resolution.symbol_ids(file).iter().enumerate() {
+            let SymbolUse::Definition { kind, .. } = input.symbol_use(index) else {
+                continue;
+            };
+            defined = defined.saturating_add(1);
+            let winner = symbols.definition(id);
+            if kind != DefinitionKind::Common
+                && winner.file == file
+                && winner.index as usize == index
+            {
+                selected = selected.saturating_add(1);
+            }
+        }
+        let row = SymbolCount::File {
+            arch: None,
+            name: display(Some(origin)),
+            defined,
+            selected,
+        };
+        if let Some(parent) = origin.parent() {
+            grouped.entry(parent).or_default().push(row);
+        } else {
+            rows.push(row);
+        }
+    }
+    // A group includes an archive header even for zero extractions.
+    for archive in archives {
+        let Some(file) = table.get(archive.file) else {
+            continue;
+        };
+        let members = grouped.remove(&archive.file).unwrap_or_default();
+        rows.push(SymbolCount::Archive {
+            arch: None,
+            path: file.path().to_owned(),
+            members: archive.total,
+            loaded: members.len(),
+        });
+        rows.extend(members);
+    }
+    rows
+}
+
 /// Visit each reference at most once. An input activated in one round
 /// can only be responsible for a later round's extractions.
 pub(crate) fn record<'a, F: ResolveFile<'a>>(
@@ -72,10 +136,16 @@ pub(crate) fn record<'a, F: ResolveFile<'a>>(
     let Some(records) = &table.archives else {
         return;
     };
+    let mut records = records.lock().unwrap_or_else(|e| e.into_inner());
+    if options.print_symbol_counts.is_some() || options.report.is_some() {
+        // Each pass supersedes its predecessor's winners. Archive
+        // extractions, by contrast, accumulate over all passes.
+        records.symbol_counts =
+            symbol_counts(table, &records.members, files, symbols, resolution, &source);
+    }
     if resolution.extracted().is_empty() {
         return;
     }
-    let mut records = records.lock().unwrap_or_else(|e| e.into_inner());
     let why = options.why_extract.is_some() || options.report.is_some();
     let mut causes = HashMap::default();
     if why {
@@ -151,6 +221,7 @@ fn emit(options: &LinkOptions, path: &Path, text: &str) -> Result<()> {
 pub(crate) struct Summary {
     archives: Vec<ArchiveStats>,
     reasons: Vec<ArchiveExtraction>,
+    symbol_counts: Vec<SymbolCount>,
 }
 
 impl Summary {
@@ -160,13 +231,25 @@ impl Summary {
         };
         let records = std::mem::take(&mut *records.lock().unwrap_or_else(|e| e.into_inner()));
         self.archives
-            .extend(records.members.into_iter().filter_map(|(id, members)| {
+            .extend(records.members.into_iter().filter_map(|archive| {
                 Some(ArchiveStats {
                     arch,
-                    path: table.get(id)?.path().to_owned(),
-                    members,
-                    extracted: records.counts.get(&id).copied().unwrap_or_default(),
+                    path: table.get(archive.file)?.path().to_owned(),
+                    members: archive.lazy?,
+                    extracted: records
+                        .counts
+                        .get(&archive.file)
+                        .copied()
+                        .unwrap_or_default(),
                 })
+            }));
+        self.symbol_counts
+            .extend(records.symbol_counts.into_iter().map(|mut row| {
+                match &mut row {
+                    SymbolCount::File { arch: slice, .. }
+                    | SymbolCount::Archive { arch: slice, .. } => *slice = arch,
+                }
+                row
             }));
         self.reasons
             .extend(records.reasons.into_iter().map(|mut reason| {
@@ -178,6 +261,7 @@ impl Summary {
     pub(crate) fn append(&mut self, other: Self) {
         self.archives.extend(other.archives);
         self.reasons.extend(other.reasons);
+        self.symbol_counts.extend(other.symbol_counts);
     }
 
     pub(crate) fn write(self, options: &LinkOptions) -> Result<()> {
@@ -207,8 +291,32 @@ impl Summary {
             }
             emit(options, path, &text)?;
         }
+        if let Some(path) = &options.print_symbol_counts {
+            let mut text = String::new();
+            for row in &self.symbol_counts {
+                match row {
+                    SymbolCount::File {
+                        name,
+                        defined,
+                        selected,
+                        ..
+                    } => {
+                        let _ = writeln!(text, "symbols {name} {defined} {selected}");
+                    }
+                    SymbolCount::Archive {
+                        path,
+                        members,
+                        loaded,
+                        ..
+                    } => {
+                        let _ = writeln!(text, "archive {} {members} {loaded}", path.display());
+                    }
+                }
+            }
+            emit(options, path, &text)?;
+        }
         if let Some(report) = &options.report {
-            report.archives(self.archives, self.reasons);
+            report.archives(self.archives, self.reasons, self.symbol_counts);
         }
         Ok(())
     }

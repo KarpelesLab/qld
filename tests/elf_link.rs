@@ -3811,6 +3811,8 @@ fn archive_report_files_and_lazy_members() {
         let mut cmd = vec![
             "--why-extract=why",
             "--print-archive-stats=stats",
+            "--print-symbol-counts",
+            "counts",
             "-o",
             "image",
             "user.o",
@@ -3831,13 +3833,29 @@ fn archive_report_files_and_lazy_members() {
         stats,
         "members\textracted\tarchive\n3\t2\tthin.a\n0\t0\tempty.a\n"
     );
+    let counts = || fs::read_to_string(dir.join("counts")).unwrap();
+    assert_eq!(
+        counts(),
+        concat!(
+            "symbols user.o 1 1\narchive thin.a 3 2\n",
+            "symbols thin.a(second.o) 1 1\nsymbols thin.a(first.o) 1 1\n",
+            "archive empty.a 0 0\n"
+        )
+    );
     let (why, stats) = invoke(&["--start-lib", "second.o", "first.o", "--end-lib"]);
     assert!(why.contains("first.o\tsecond.o\tsecond\n"), "{why}");
     assert_eq!(stats, "members\textracted\tarchive\n");
+    assert_eq!(
+        counts(),
+        "symbols user.o 1 1\nsymbols second.o 1 1\nsymbols first.o 1 1\n"
+    );
     let (why, stats) = invoke(&["--whole-archive", "thin.a"]);
     assert_eq!(why, "reference\textracted\tsymbol\n");
     assert_eq!(stats, "members\textracted\tarchive\n");
+    assert!(counts().contains("archive thin.a 3 3\n"));
+    assert!(counts().ends_with("symbols thin.a(unused.o) 1 1\n"));
     for path in [
+        "--print-symbol-counts=absent/symbols",
         "--why-extract=absent/why",
         "--print-archive-stats=absent/stats",
     ] {
@@ -3849,5 +3867,27 @@ fn archive_report_files_and_lazy_members() {
             .unwrap();
         assert!(!output.status.success());
         assert_eq!(fs::read(dir.join("image")).unwrap(), b"previous");
+    }
+}
+
+#[test]
+fn symbol_counts_distinguish_overridden_weak_and_common_definitions() {
+    require!("as");
+    let dir = scratch("symbol-counts");
+    assemble(
+        &dir,
+        "a",
+        ".weak foo\nfoo: ret\n.weak bar\nbar: ret\n.comm common,8,8\n",
+    );
+    assemble(&dir, "b", ".globl foo\nfoo: ret\n");
+    for args in [&["-r"][..], &["-e", "foo", "--gc-sections"]] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_qld"))
+            .current_dir(&dir)
+            .args(args)
+            .args(["a.o", "b.o", "--print-symbol-counts=-", "-o", "out"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"symbols a.o 3 1\nsymbols b.o 1 1\n");
     }
 }

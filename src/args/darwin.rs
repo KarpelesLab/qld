@@ -430,6 +430,7 @@ enum Act {
     WhyLoad,
     WhyExtract,
     ArchiveStats,
+    SymbolCounts,
 }
 
 const fn opt(name: &'static str, arg: DarwinArg, action: Act, help: &'static str) -> DarwinOption {
@@ -994,6 +995,12 @@ pub(crate) const DARWIN_OPTIONS: &[DarwinOption] = &[
         Joined,
         Act::ArchiveStats,
         "Write archive member counts",
+    ),
+    opt(
+        "-print-symbol-counts=",
+        Joined,
+        Act::SymbolCounts,
+        "Write definition counts per input file and member counts per archive",
     ),
     ignored("print_statistics", Flag),
     opt(
@@ -1631,6 +1638,7 @@ impl Parser<'_> {
             Act::WhyLoad => darwin.why_load = true,
             Act::WhyExtract => self.options.why_extract = Some(PathBuf::from(first)),
             Act::ArchiveStats => self.options.print_archive_stats = Some(PathBuf::from(first)),
+            Act::SymbolCounts => self.options.print_symbol_counts = Some(PathBuf::from(first)),
         }
         Ok(())
     }

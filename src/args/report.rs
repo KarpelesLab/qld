@@ -32,6 +32,37 @@ pub struct LinkReport {
     pub archives: Vec<ArchiveStats>,
     /// Why lazy inputs became live, including `--start-lib`.
     pub extractions: Vec<ArchiveExtraction>,
+    /// Per-input definition counts in the order of `--print-symbol-counts`.
+    pub symbol_counts: Vec<SymbolCount>,
+}
+
+/// How many global definitions or archive members took part in the last
+/// resolution pass. These counts precede section GC and output stripping.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SymbolCount {
+    /// A live input, including an extracted member.
+    File {
+        /// Mach-O slice, absent for other formats.
+        arch: Option<Arch>,
+        /// Display name, including the archive name for members.
+        name: String,
+        /// Global definitions offered, including common symbols.
+        defined: usize,
+        /// Definitions selected from this file, excluding common symbols.
+        selected: usize,
+    },
+    /// An archive occurrence, followed by its loaded members.
+    Archive {
+        /// Mach-O slice, absent for other formats.
+        arch: Option<Arch>,
+        /// Archive name.
+        path: PathBuf,
+        /// Number of members eligible for the target.
+        members: usize,
+        /// Live members, including those loaded eagerly.
+        loaded: usize,
+    },
 }
 
 /// Member counts for one occurrence of a lazy archive on the link line.
@@ -119,6 +150,7 @@ struct Progress {
     sections: Vec<LinkSection>,
     archives: Vec<ArchiveStats>,
     extractions: Vec<ArchiveExtraction>,
+    symbol_counts: Vec<SymbolCount>,
 }
 
 impl Recorder {
@@ -132,6 +164,7 @@ impl Recorder {
             sections: Vec::new(),
             archives: Vec::new(),
             extractions: Vec::new(),
+            symbol_counts: Vec::new(),
         })))
     }
 
@@ -153,10 +186,12 @@ impl Recorder {
         &self,
         archives: Vec<ArchiveStats>,
         extractions: Vec<ArchiveExtraction>,
+        symbol_counts: Vec<SymbolCount>,
     ) {
         let mut state = self.lock();
         state.archives = archives;
         state.extractions = extractions;
+        state.symbol_counts = symbol_counts;
     }
 
     fn finish(&self, options: &LinkOptions, start: Instant) -> Result<LinkReport> {
@@ -182,6 +217,7 @@ impl Recorder {
             sections: std::mem::take(&mut state.sections),
             archives: std::mem::take(&mut state.archives),
             extractions: std::mem::take(&mut state.extractions),
+            symbol_counts: std::mem::take(&mut state.symbol_counts),
             dependencies: std::mem::take(&mut state.dependencies),
             missing: std::mem::take(&mut state.missing),
         })

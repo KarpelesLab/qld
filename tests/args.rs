@@ -890,7 +890,7 @@ fn powerpc64_options() {
 #[test]
 fn messages_name_no_milestone() {
     for args in [
-        &["--print-symbol-counts=x", "a.o"][..],
+        &["--reproduce=x", "a.o"][..],
         &["--incremental", "a.o"],
         &["-z", "retpolineplt", "a.o"],
     ] {

@@ -330,6 +330,16 @@ succeed. The error message names the missing search path.
   With several references, qld reports the first strong reference from an
   earlier round, falling back to a common definition. A linker root such as
   `-u` appears as `<internal>`. LTO and dependent libraries can add passes.
+- **`--print-symbol-counts=FILE`** writes GNU gold's input statistics,
+  or sends them to the text output with `-`. A `symbols NAME DEFINED SELECTED`
+  line reports global definitions offered by a live input and the number
+  selected from that input. Commons count toward the first number only.
+  These counts describe the last resolution pass, before section GC and
+  stripping. Each `archive NAME MEMBERS LOADED` line precedes its live
+  members and includes forced loads. qld reports each archive occurrence
+  separately, even for repeated paths. The selected counts reflect qld's
+  symbol resolution. An earlier lazy definition can take precedence over
+  a later shared-library definition even when the member stays unloaded.
 - **`--retain-symbols-file`** has no effect together with `--emit-relocs`,
   whose relocations need their symbols, and in relocatable output.
 - **`--package-metadata`** does not check that the text is JSON; GNU ld built
@@ -815,7 +825,8 @@ Diagnostics, map files and `--print-*` output demangle names unless
   writing stages. Auto-import and ARM64EC retries can repeat stages.
 - `--dependency-file` writes a make rule for objects, archives, scripts,
   included scripts and module definitions read during the link.
-- `--why-extract` and `--print-archive-stats` use the same tables as ELF.
+- `--why-extract`, `--print-archive-stats` and `--print-symbol-counts`
+  use the same formats as ELF.
 - Thin COFF archives work with and without a symbol index. qld reads
   member headers up front to recognize import libraries, including
   delay-load helpers. All referenced files must therefore be available,
@@ -1898,6 +1909,9 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   tables as ELF. Only lazy native members of the selected architecture
   count. A universal link appends rows in requested slice order with
   one header. The library report also tags each row with its architecture.
+- `--print-symbol-counts=FILE` reports global definitions and loaded
+  members from the last native resolution pass in each slice. This
+  report includes eager loads, including `-ObjC` and `-all_load`.
 - `--time-trace[=FILE]` writes a JSON trace in the same format as ELF.
   The default name appends `.time-trace` to the output path.
   `--time-trace-granularity=US` sets a minimum stage length. The

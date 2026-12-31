@@ -695,6 +695,7 @@ fn lazy_coff_archive_reports() {
                 "i386pep",
                 "--why-extract=why",
                 "--print-archive-stats=stats",
+                "--print-symbol-counts=-",
                 "-o",
                 "out",
             ])
@@ -703,6 +704,10 @@ fn lazy_coff_archive_reports() {
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
+        assert_eq!(
+            result.stdout,
+            b"archive library.a 1 1\nsymbols library.a(simple.o) 1 1\n"
+        );
         let why = std::fs::read_to_string(dir.join("why")).unwrap();
         assert!(
             why.contains("<internal>\tlibrary.a(simple.o)\tstart\n"),

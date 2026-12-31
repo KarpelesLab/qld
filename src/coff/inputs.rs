@@ -813,10 +813,12 @@ impl<'a> Walker<'a, '_> {
             member.slot = Some(self.files.len());
             self.files.push(input);
         }
+        let total = members.len();
+        self.table
+            .record_archive(id, total, (!attrs.whole_archive).then_some(total));
         if attrs.whole_archive {
             return Ok(());
         }
-        self.table.record_archive(id, members.len());
         let lookup = |offset| {
             members
                 .binary_search_by_key(&offset, |member| member.offset)

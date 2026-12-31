@@ -1038,6 +1038,7 @@ impl<'t> Walker<'_, 't> {
         let archive = file.archive()?;
         let position = self.next_position()?;
         let mut lazy = 0usize;
+        let mut total = 0usize;
         let hidden = input.mode == LoadMode::Hidden;
         let mut members = Vec::new();
         for member in archive.members() {
@@ -1065,6 +1066,7 @@ impl<'t> Walker<'_, 't> {
             {
                 continue;
             }
+            total = total.saturating_add(1);
             let load = if input.force_load {
                 Load::Force
             } else if self.options.darwin.all_load {
@@ -1094,9 +1096,9 @@ impl<'t> Walker<'_, 't> {
                 mtime: if self.options.zero_ar_date { 0 } else { date },
             }));
         }
-        if !input.force_load && !self.options.darwin.all_load {
-            self.table.record_archive(id, lazy);
-        }
+        let forced = input.force_load || self.options.darwin.all_load;
+        self.table
+            .record_archive(id, total, (!forced).then_some(lazy));
         Ok(())
     }
 

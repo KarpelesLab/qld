@@ -149,9 +149,19 @@ impl InputFile {
 /// across LTO, where the resolver's own file IDs can change.
 #[derive(Debug, Default)]
 pub(crate) struct ArchiveRecords {
-    pub(crate) members: Vec<(FileId, usize)>,
+    pub(crate) members: Vec<ArchiveMembers>,
+    pub(crate) symbol_counts: Vec<crate::args::SymbolCount>,
     pub(crate) counts: hashbrown::HashMap<FileId, usize>,
     pub(crate) reasons: Vec<crate::args::ArchiveExtraction>,
+}
+
+/// Totals for gold include eager members. The lld table only counts
+/// members eligible for lazy extraction and excludes forced archives.
+#[derive(Debug)]
+pub(crate) struct ArchiveMembers {
+    pub(crate) file: FileId,
+    pub(crate) total: usize,
+    pub(crate) lazy: Option<usize>,
 }
 
 /// All inputs of a link, identified by [`FileId`].
@@ -197,6 +207,7 @@ impl FileTable {
         Self {
             archives: (options.report.is_some()
                 || options.print_archive_stats.is_some()
+                || options.print_symbol_counts.is_some()
                 || options.why_extract.is_some())
             .then(Box::default),
             provider: options.input_provider.clone(),
@@ -205,14 +216,18 @@ impl FileTable {
         }
     }
 
-    /// An archive searched lazily, even if none of its members are loaded.
-    pub(crate) fn record_archive(&self, id: FileId, members: usize) {
+    /// An archive occurrence, even if none of its members are loaded.
+    pub(crate) fn record_archive(&self, id: FileId, total: usize, lazy: Option<usize>) {
         if let Some(records) = &self.archives {
             records
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .members
-                .push((id, members));
+                .push(ArchiveMembers {
+                    file: id,
+                    total,
+                    lazy,
+                });
         }
     }
 

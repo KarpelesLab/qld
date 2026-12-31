@@ -1453,10 +1453,12 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
                 }
             }
         }
+        let total = by_offset.len();
+        self.table
+            .record_archive(id, total, (!attrs.whole_archive).then_some(total));
         if attrs.whole_archive {
             return Ok(());
         }
-        self.table.record_archive(id, by_offset.len());
         match archive.symbol_index() {
             Some(_) => {
                 by_offset.sort_unstable();
