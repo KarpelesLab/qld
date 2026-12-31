@@ -428,6 +428,50 @@ impl FileTable {
             .collect()
     }
 
+    /// Inspect a container member without registering a second input.
+    /// The caller will open it again only if it selects this archive.
+    pub(crate) fn member_format(&self, member: &Member<'_>) -> Result<FileFormat> {
+        let backing;
+        let data = match member.data {
+            MemberData::Inline { bytes, .. } => bytes,
+            MemberData::External { .. } => {
+                let path = member.external_path().unwrap_or_default();
+                backing = self.open(&path)?;
+                backing.bytes()
+            }
+        };
+        Ok(identify_with(data, self.gcc_lto_probe))
+    }
+
+    /// Select a range of an existing mapping, as for a Mach-O
+    /// universal object or archive. The original file is already a
+    /// dependency. The slice has no separate external identity.
+    pub(crate) fn add_slice(&self, file: &InputFile, offset: u64, size: u64) -> Result<FileId> {
+        self.check_cancelled()?;
+        let bad = || file.malformed(offset, "universal file slice range");
+        let start = file
+            .start
+            .checked_add(read::to_usize(offset).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
+        let end = start
+            .checked_add(read::to_usize(size).ok_or_else(bad)?)
+            .filter(|&end| end <= file.end)
+            .ok_or_else(bad)?;
+        let data = file.backing.bytes().get(start..end).ok_or_else(bad)?;
+        self.push(InputFile {
+            path: Arc::clone(&file.path),
+            thin_archive: None,
+            member: None,
+            parent: None,
+            backing: Arc::clone(&file.backing),
+            start,
+            end,
+            format: identify_with(data, self.gcc_lto_probe),
+            converted: file.converted,
+            disk_input: false,
+        })
+    }
+
     /// Registers a member of the archive `archive` as an entry of its own.
     ///
     /// For a regular archive, the entry shares the archive's storage: no bytes
@@ -575,6 +619,24 @@ mod tests {
         assert_eq!(b.path(), manifest);
         assert!(std::ptr::eq(a.data(), b.data()), "one mapping");
         assert!(ids[1].is_err() && ids[3].is_err());
+    }
+
+    #[test]
+    fn slices_borrow_the_original_range_and_cannot_escape_it() {
+        let table = FileTable::new();
+        let data: Arc<[u8]> = Arc::from(&b"abc!<arch>\nxyz"[..]);
+        let id = table.add_bytes("fat", Arc::clone(&data)).unwrap();
+        let file = table.get(id).unwrap();
+        let part = table.add_slice(file, 3, 8).unwrap();
+        let slice = table.get(part).unwrap();
+        assert!(std::ptr::eq(slice.data(), &data[3..11]));
+        assert_eq!(slice.format(), FileFormat::Archive);
+        assert_eq!(slice.path(), file.path());
+        assert!(slice.parent().is_none());
+        assert!(!slice.is_dependency());
+        assert!(table.add_slice(slice, 1, 8).is_err());
+        assert!(table.add_slice(slice, u64::MAX, 1).is_err());
+        assert!(table.add_slice(slice, 1, u64::MAX).is_err());
     }
 
     #[test]

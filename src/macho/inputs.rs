@@ -980,9 +980,7 @@ impl<'t> Walker<'_, 't> {
             FileFormat::Fat(_) => {
                 let fat = FatFile::parse(file.data(), source_of(file))?;
                 let slice = fat.select(self.config.arch)?;
-                let name = file.path().to_path_buf();
-                let data: Arc<[u8]> = Arc::from(slice.data);
-                let slice_id = self.table.add_bytes(name, data)?;
+                let slice_id = self.table.add_slice(file, slice.offset, slice.size)?;
                 if matches!(self.file(slice_id)?.format(), FileFormat::Fat(_)) {
                     return Err(file.malformed(0, "universal file (nested universal slice)"));
                 }

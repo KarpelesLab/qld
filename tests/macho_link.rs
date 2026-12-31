@@ -1342,6 +1342,8 @@ fn universal_binary() {
             fat_object.to_str().unwrap()
         ]
     ));
+    let ambiguous = link_bytes(&os(&["-r", fat_object.to_str().unwrap()])).unwrap_err();
+    assert!(ambiguous.contains("specify -arch"), "{ambiguous}");
     let root = syslibroot();
     let deps = dir.join("fat.d");
     let args = os(&[
@@ -3241,6 +3243,9 @@ fn darwin_archive_load_reports() {
         return;
     }
     let path = archive.to_str().unwrap();
+    let (inferred, _) = link_bytes(&os(&["-r", "-u", "_far_function", path])).unwrap();
+    let header = MachOFile::parse(&inferred, Source::new(&archive)).unwrap();
+    assert_eq!(header.header().arch(), qld::args::Arch::X86_64);
     let member = format!("{path}(far-x86_64.o)");
     let invoke = |args: &[&str]| {
         let mut argv = os(&[
@@ -3411,6 +3416,8 @@ fn darwin_thin_archive_uses_container_names_and_external_dependencies() {
     let mut options = parsed.into_options();
     let link = |options: &qld::LinkOptions| options.link_to_memory_with_report(&Collect::new());
     let (image, report) = link(&options).unwrap();
+    options.darwin.archs.clear();
+    assert_eq!(link(&options).unwrap().0, image);
     for file in [&archive, &member] {
         assert!(report.dependencies.contains(file));
     }

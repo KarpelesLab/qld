@@ -249,4 +249,8 @@ path carries no run-time checks.
   `FAT_MAGIC_64` is used only when an offset exceeds 4 GiB.
 - **Input:** fat objects, archives and dylibs are accepted. qld picks the slice
   that matches the architecture being linked, and reports an error that lists
-  the available architectures when none matches.
+  the available architectures when none matches. Selected slices borrow
+  the file mapping or the caller's bytes, including archive members
+  inside a universal file. Without `-arch`, qld uses the first ordinary
+  Mach-O file. If only archives or universal files are named, they must
+  identify one architecture unambiguously.

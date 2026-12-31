@@ -30,14 +30,11 @@
 
 use rayon::prelude::*;
 
-use crate::args::LinkOptions;
-use std::path::PathBuf;
-
-use crate::args::InputKind;
 use crate::args::darwin::PlatformVersion;
+use crate::args::{InputKind, LinkOptions};
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::error::{Error, Result};
-use crate::input::FileTable;
+use crate::input::{FileTable, InputFile};
 use crate::macho::read::consts::{
     EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION, MH_BINDS_TO_WEAK, MH_WEAK_DEFINES,
 };
@@ -197,59 +194,87 @@ fn link_to_bytes(
     fat::assemble(slices)
 }
 
-/// The bytes and display path of an input that names a file, for the
-/// header sniffing `infer_arch` and `infer_platform` do. `-l` libraries and
-/// frameworks are not searched here, as in ld64; in-memory inputs are read
-/// without touching the file system.
-fn named_file(options: &LinkOptions, kind: &InputKind) -> Option<(Vec<u8>, PathBuf)> {
-    match kind {
-        InputKind::File(path) => {
-            let data = inputs::read_input(options.input_provider.as_deref(), path).ok()?;
-            Some((data, path.clone()))
-        }
-        InputKind::Bytes { name, data } => Some((data.to_vec(), name.clone())),
-        _ => None,
-    }
+/// Borrow headers from the file mapping or caller-owned data. A
+/// universal input can be much larger than the selected slice.
+fn named_file<'a>(table: &'a FileTable, kind: &InputKind) -> Option<&'a InputFile> {
+    let id = match kind {
+        InputKind::File(path) => table.load_path(path),
+        InputKind::Bytes { name, data } => table.add_bytes(name, std::sync::Arc::clone(data)),
+        _ => return None,
+    };
+    table.get(id.ok()?)
 }
 
-/// The architecture of the first object on the command line, for links
-/// without `-arch`.
+/// Prefer the first ordinary object on the command line. An archive
+/// or universal file alone also works when its CPU is unambiguous.
 fn infer_arch(options: &LinkOptions) -> Result<Arch> {
+    let table = FileTable::for_link(options);
+    let mut containers = Vec::new();
     for spec in &options.inputs {
-        let Some((data, path)) = named_file(options, &spec.kind) else {
+        let Some(file) = named_file(&table, &spec.kind) else {
             continue;
         };
-        if let Ok(file) = MachOFile::parse(&data, Source::new(&path)) {
-            return Ok(file.header().arch());
+        if let Ok(object) = MachOFile::parse(file.data(), inputs::source_of(file)) {
+            return Ok(object.header().arch());
+        }
+        containers.push(file);
+    }
+    let mut found = None;
+    let mut note = |arch| -> Result<()> {
+        if found.is_some_and(|prior| prior != arch) {
+            return Err(Error::Option(
+                "more than one Mach-O architecture found, specify -arch".into(),
+            ));
+        }
+        found = Some(arch);
+        Ok(())
+    };
+    for file in containers {
+        if FatFile::is_fat(file.data()) {
+            for slice in FatFile::parse(file.data(), inputs::source_of(file))?.slices() {
+                note(slice.arch)?;
+            }
+        } else if matches!(
+            file.format(),
+            crate::input::FileFormat::Archive | crate::input::FileFormat::ThinArchive
+        ) {
+            for member in file.archive()?.members() {
+                if let crate::input::FileFormat::MachO(ident) = table.member_format(&member?)?
+                    && ident.file_type == crate::macho::read::consts::MH_OBJECT
+                {
+                    note(Arch::new(ident.cpu_type, ident.cpu_subtype))?;
+                }
+            }
         }
     }
-    Err(Error::Option(
-        "no -arch given and no Mach-O object to infer it from".into(),
-    ))
+    found
+        .ok_or_else(|| Error::Option("no -arch given and no Mach-O object to infer it from".into()))
 }
 
-/// The build version of the first object that has one.
+/// The build version of the first matching object that has one.
 fn infer_platform(options: &LinkOptions, arch: Arch) -> Option<PlatformVersion> {
     if options.darwin.platform.is_some() {
         return None;
     }
+    let table = FileTable::for_link(options);
     for spec in &options.inputs {
-        let Some((data, path)) = named_file(options, &spec.kind) else {
+        let Some(file) = named_file(&table, &spec.kind) else {
             continue;
         };
-        let source = Source::new(&path);
-        let slice = if FatFile::is_fat(&data) {
-            match FatFile::parse(&data, source)
-                .ok()
-                .and_then(|f| f.select(arch).ok().map(|s| s.data.to_vec()))
-            {
-                Some(slice) => slice,
-                None => continue,
-            }
+        let source = inputs::source_of(file);
+        let slice = if FatFile::is_fat(file.data()) {
+            let Ok(fat) = FatFile::parse(file.data(), source) else {
+                continue;
+            };
+            let Ok(slice) = fat.select(arch) else {
+                continue;
+            };
+            slice.data
         } else {
-            data
+            file.data()
         };
-        if let Ok(object) = ObjectFile::parse(&slice, source)
+        if let Ok(object) = ObjectFile::parse(slice, source)
+            && object.header().arch().cpu_type == arch.cpu_type
             && let Some(version) = object.build_version()
         {
             return Some(PlatformVersion {
@@ -280,6 +305,8 @@ fn link_arch(
     // command line.
     let lto = super::lto::prepare(options, arch, diagnostics, search)?;
     let mut options = lto.options;
+    // Later attempts only add inferred libraries and generated objects.
+    let config = Config::new(&options, arch, infer_platform(&options, arch))?;
     let mut selectors: Vec<Vec<u8>> = Vec::new();
     let mut selrefs: Vec<Vec<u8>> = Vec::new();
     for _ in 0..8 {
@@ -297,7 +324,7 @@ fn link_arch(
         }
         match link_arch_once(
             &options,
-            arch,
+            &config,
             diagnostics,
             &generated,
             &selrefs,
@@ -358,21 +385,21 @@ enum Attempt {
     },
 }
 
-/// One link attempt for `arch`.
+/// One link attempt with the fixed slice configuration.
 #[allow(clippy::too_many_lines)]
 fn link_arch_once(
     options: &LinkOptions,
-    arch: Arch,
+    config: &Config,
     diagnostics: &dyn DiagnosticSink,
     generated: &[(std::path::PathBuf, std::sync::Arc<[u8]>)],
     requested_selrefs: &[Vec<u8>],
     search: &inputs::SearchPaths,
     reports: &mut Reports,
 ) -> Result<Attempt> {
-    let config = Config::new(options, arch, infer_platform(options, arch))?;
+    let arch = config.arch;
     let table = FileTable::for_link(options);
-    let collected = inputs::collect(options, &config, &table, diagnostics, generated, search)?;
-    let internal = InternalNames::new(options, &config)?;
+    let collected = inputs::collect(options, config, &table, diagnostics, generated, search)?;
+    let internal = InternalNames::new(options, config)?;
     let mut files = collected.files(&internal)?;
 
     options.check_cancelled()?;
@@ -401,7 +428,7 @@ fn link_arch_once(
                 load_relocations(&mut files, &resolution)
                     .and_then(|()| {
                         Link::new(
-                            &config,
+                            config,
                             options,
                             files,
                             symbols,
@@ -434,7 +461,7 @@ fn link_arch_once(
     load_relocations(&mut files, &resolution)?;
 
     let mut link = Link::new(
-        &config,
+        config,
         options,
         files,
         symbols,
@@ -571,11 +598,11 @@ fn link_arch_once(
     commands.no_undefs = !config.flat_namespace;
     // `-init`: LC_ROUTINES_64, its address filled in once known.
     commands.init_address = options.init.as_ref().map(|_| 0);
-    let (_, commands_size) = write::commands_size(&config, &layout, &commands);
+    let (_, commands_size) = write::commands_size(config, &layout, &commands);
     let header_size = config
         .mach_header_size()
         .saturating_add(commands_size)
-        .saturating_add(write::headerpad(&config, &commands));
+        .saturating_add(write::headerpad(config, &commands));
     layout.assign_addresses(&link, header_size)?;
     fill_section_indices(&mut layout, &synthetic);
     let thunks = super::thunks::plan(&link, &mut layout, &synthetic, header_size)?;
@@ -729,7 +756,7 @@ fn link_arch_once(
         commands.extra_flags |= MH_BINDS_TO_WEAK;
     }
 
-    let offsets = linkedit.offsets(linkedit_start, &config);
+    let offsets = linkedit.offsets(linkedit_start, config);
     let signature_size = if config.sign {
         codesign::signature_size(&config.identifier, offsets.signature)
     } else {
@@ -748,7 +775,7 @@ fn link_arch_once(
     linkedit.copy_into(&mut image, &offsets)?;
     let uuid_at = write::write_header(
         &HeaderInput {
-            config: &config,
+            config,
             layout: &layout,
             commands: &commands,
             linkedit: &linkedit,
