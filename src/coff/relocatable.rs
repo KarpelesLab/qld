@@ -166,6 +166,13 @@ fn checked_u32(value: usize, what: &str) -> Result<u32> {
 /// Returns [`Error::Limit`] if the object does not fit the COFF format, and
 /// the errors of reading the inputs' symbols and writing the output.
 pub fn write(request: &Request<'_, '_>) -> Result<OutputFile> {
+    write_after_gc(request, None)
+}
+
+pub(super) fn write_after_gc(
+    request: &Request<'_, '_>,
+    gc: Option<&gc::Outcome>,
+) -> Result<OutputFile> {
     let mut object = Object {
         request,
         outs: Vec::new(),
@@ -185,7 +192,7 @@ pub fn write(request: &Request<'_, '_>) -> Result<OutputFile> {
     if object.section_count() > u32::from(MAX_NUMBER_OF_SECTIONS_16) {
         object.record_size = 20;
     }
-    object.add_symbols(&commons)?;
+    object.add_symbols(&commons, gc)?;
     object.add_relocations();
     let bytes = object.render(addrsig)?;
     let options = OutputOptions {
@@ -474,7 +481,11 @@ impl<'a> Object<'_, 'a> {
         }
     }
 
-    fn add_symbols(&mut self, commons: &HashMap<SymbolId, (usize, u32)>) -> Result<()> {
+    fn add_symbols(
+        &mut self,
+        commons: &HashMap<SymbolId, (usize, u32)>,
+        gc: Option<&gc::Outcome>,
+    ) -> Result<()> {
         let request = self.request;
         // The section symbols: a COMDAT section's has to be its first.
         let mut section_symbols = Vec::with_capacity(self.outs.len());
@@ -542,6 +553,11 @@ impl<'a> Object<'_, 'a> {
                         let global = parsed.globals.get(slot as usize);
                         let id = ids.get(slot as usize);
                         if let (Some(global), Some(&id)) = (global, id) {
+                            if matches!(global.kind, GlobalKind::Weak { .. })
+                                && gc.is_some_and(|outcome| !outcome.referenced(id))
+                            {
+                                continue;
+                            }
                             self.add_global(file, slot, global, id, &symbol, commons);
                         }
                         continue;
@@ -587,6 +603,12 @@ impl<'a> Object<'_, 'a> {
                 let index = match self.globals.get(id) {
                     Some(&index) => index,
                     None => {
+                        // A discarded definition must not reappear as an
+                        // undefined external. Only surviving references can
+                        // require an unresolved symbol in the output.
+                        if gc.is_some_and(|outcome| !outcome.referenced(*id)) {
+                            continue;
+                        }
                         let name = request.symbols.name(*id).bytes();
                         let symbol_type = parsed
                             .object

@@ -180,8 +180,8 @@ pub fn link_with(
     };
     let entry_root = entry_symbol(options, pe);
     // An entry point that is a number needs no symbol.
-    let entry_reference =
-        (!relocatable && entry_address(options).is_none()).then_some(&*entry_root);
+    let need_entry = !relocatable || (options.gc_sections && options.entry.is_some());
+    let entry_reference = (need_entry && entry_address(options).is_none()).then_some(&*entry_root);
     let mut internal = InternalNames::new(options, entry_reference);
     internal.wrap = wrap_names(&options.wrap, pe.names());
     let ec = pe.target().is_ec();
@@ -393,6 +393,62 @@ fn link_once<'a>(
             return Err(Error::Reported { errors });
         }
         trace_symbols(files, &resolution, options, diagnostics);
+        let gc = if options.gc_sections {
+            let aliases = alias_table(&symbols, files, &resolution, &directives.ec);
+            // Directives are copied for the final link. Keep their targets
+            // even if no code in this partial link refers to them yet.
+            let mut roots: Vec<_> = directives
+                .ec
+                .includes
+                .iter()
+                .map(|name| (name.clone(), false))
+                .collect();
+            if !directives.ec.exports.is_empty() {
+                let exports = edata::plan(
+                    &directives.ec.exports,
+                    &symbols,
+                    files,
+                    &resolution,
+                    pe,
+                    b"",
+                    (false, false),
+                    diagnostics,
+                );
+                roots.extend(
+                    exports
+                        .entries
+                        .into_iter()
+                        .filter_map(|e| e.symbol.map(|name| (name, false))),
+                );
+            }
+            let request = gc::Request {
+                symbols: &symbols,
+                files,
+                resolution: &resolution,
+                aliases: &aliases,
+                x64_imports: &HashMap::default(),
+                hybrid: &ec::HybridMap::default(),
+                roots: &roots,
+                verdicts: &HashMap::default(),
+            };
+            if !request.has_root(options) {
+                return Err(Error::Option(
+                    "--gc-sections requires a defined symbol root specified by -e or -u".into(),
+                ));
+            }
+            let outcome = gc::mark_with_reasons(&request, &options.why_live);
+            gc::sweep(
+                &mut inputs.files,
+                &outcome,
+                options.print_gc_sections,
+                diagnostics,
+            );
+            timer.stage("garbage collection");
+            Some(outcome)
+        } else {
+            None
+        };
+        let files = &inputs.files;
         let commons = if options.define_common {
             let directives = [&directives.ec, &directives.native];
             allocate_commons(&symbols, files, &resolution, directives)
@@ -400,14 +456,17 @@ fn link_once<'a>(
             Vec::new()
         };
         dependencies()?;
-        let output = super::relocatable::write(&super::relocatable::Request {
-            files,
-            symbols: &symbols,
-            resolution: &resolution,
-            commons: &commons,
-            options,
-            machine: pe.target(),
-        })?;
+        let output = super::relocatable::write_after_gc(
+            &super::relocatable::Request {
+                files,
+                symbols: &symbols,
+                resolution: &resolution,
+                commons: &commons,
+                options,
+                machine: pe.target(),
+            },
+            gc.as_ref(),
+        )?;
         complete(output)?;
         return Ok(ec::Extras::default());
     }
@@ -543,35 +602,50 @@ fn link_once<'a>(
             edata::warn_fixup(from, to, &mut warned, diagnostics);
         }
     }
-    let (hybrid, hybrid_errors) = if is_ec {
-        let names = linker_defined(prepared.script());
-        let imported: Vec<SymbolName<'_>> =
-            auto_imported.keys().map(|&id| symbols.name(id)).collect();
-        let defined =
-            |name: &SymbolName<'_>| names.contains(&name.bytes()) || imported.contains(name);
-        errors = errors.saturating_add(ec::report_undefined(
-            &view,
-            internal,
-            &defined,
-            is_hybrid,
-            options.demangle,
-            diagnostics,
-        ));
+    // A relocation in a discarded function cannot require a definition.
+    // Check immediately on links without GC, otherwise use the set of
+    // symbols reached by the marker before dropping any sections.
+    let unresolved = |gc: Option<&gc::Outcome>| {
+        if is_ec {
+            let names = linker_defined(prepared.script());
+            let defined = |name: &SymbolName<'_>| {
+                names.contains(&name.bytes())
+                    || symbols.lookup(name).is_some_and(|id| {
+                        auto_imported.contains_key(&id)
+                            || gc.is_some_and(|outcome| !outcome.referenced(id))
+                    })
+            };
+            ec::report_undefined(
+                &view,
+                internal,
+                &defined,
+                is_hybrid,
+                options.demangle,
+                diagnostics,
+            )
+        } else {
+            report_undefined(
+                internal,
+                &symbols,
+                &resolution,
+                &aliases,
+                files,
+                options,
+                prepared.script(),
+                gc,
+                diagnostics,
+            )
+        }
+    };
+    if !options.gc_sections {
+        errors = errors.saturating_add(unresolved(None));
         if errors > 0 && !options.noinhibit_exec {
             return Err(Error::Reported { errors });
         }
+    }
+    let (hybrid, hybrid_errors) = if is_ec {
         ec::hybrid_map(&view, diagnostics)
     } else {
-        errors = errors.saturating_add(report_undefined(
-            internal,
-            &symbols,
-            &resolution,
-            &aliases,
-            files,
-            options,
-            prepared.script(),
-            diagnostics,
-        ));
         (ec::HybridMap::default(), 0)
     };
     errors = errors.saturating_add(hybrid_errors);
@@ -687,8 +761,13 @@ fn link_once<'a>(
         };
         // An executable without its entry point starts at the first code
         // there is, whichever that may be: then all of it stays.
-        if pe.dll || gc::is_any_defined(&request, &entries) {
-            let outcome = gc::mark(&request);
+        let outcome = (pe.dll || gc::is_any_defined(&request, &entries))
+            .then(|| gc::mark_with_reasons(&request, &options.why_live));
+        errors = errors.saturating_add(unresolved(outcome.as_ref()));
+        if errors > 0 && !options.noinhibit_exec {
+            return Err(Error::Reported { errors });
+        }
+        if let Some(outcome) = outcome {
             gc::sweep(
                 &mut inputs.files,
                 &outcome,
@@ -696,6 +775,7 @@ fn link_once<'a>(
                 diagnostics,
             );
         }
+        timer.stage("garbage collection");
     }
     let icf_mode = match options.icf {
         crate::args::IcfMode::Safe => Some(crate::passes::IcfMode::Safe),
@@ -1324,7 +1404,6 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
             }
         }
         for (given, name) in [
-            (options.gc_sections, "-r with --gc-sections"),
             (!options.defsym.is_empty(), "-r with --defsym"),
             (
                 options.unique_orphans || !options.unique_sections.is_empty(),
@@ -1850,12 +1929,15 @@ fn report_undefined(
     files: &[CoffInput<'_>],
     options: &LinkOptions,
     script: Option<&crate::elf::script_layout::plan::LayoutScript>,
+    gc: Option<&gc::Outcome>,
     diagnostics: &dyn DiagnosticSink,
 ) -> usize {
     let linker_defined = linker_defined(script);
     let mut errors = 0usize;
     for undefined in resolution.undefined() {
-        if undefined.references.iter().all(|r| internal.optional(r)) {
+        if gc.is_some_and(|outcome| !outcome.referenced(undefined.symbol))
+            || undefined.references.iter().all(|r| internal.optional(r))
+        {
             continue;
         }
         let name = undefined.name.bytes();

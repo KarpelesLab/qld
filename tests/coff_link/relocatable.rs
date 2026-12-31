@@ -238,9 +238,11 @@ fn relocatable_with_many_sections() {
         return;
     }
     let dir = scratch("relocatable-many");
-    for part in ["a", "b"] {
+    // Some MinGW assemblers cap ordinary objects at 32,767 sections.
+    // Cross the bigobj threshold in the linker, not in the assembler.
+    for part in ["a", "b", "c"] {
         let mut source = String::new();
-        for number in 0..33_000 {
+        for number in 0..22_000 {
             source += &format!(".section .data${part}{number}\n.long {number}\n");
         }
         source += &format!(".globl last_{part}\nlast_{part}: .long last_{part}\n");
@@ -250,15 +252,30 @@ fn relocatable_with_many_sections() {
             return;
         }
     }
-    combine(&dir, "i386pep", pe_target(), &["a.o", "b.o"], "all.o");
+    combine(
+        &dir,
+        "i386pep",
+        pe_target(),
+        &["a.o", "b.o", "c.o"],
+        "all.o",
+    );
+    let path = dir.join("all.o");
+    let bytes = std::fs::read(&path).unwrap();
+    let object =
+        qld::coff::read::CoffObject::parse(&bytes, qld::coff::read::Source::new(&path)).unwrap();
+    assert!(object.is_bigobj());
+    assert!(object.section_count() >= 66_000);
     let Some(headers) = readobj(&dir, "all.o", &["--file-headers"]) else {
         return;
     };
-    assert!(headers.contains("SectionCount: 6600"), "{headers}");
-    let symbols = readobj(&dir, "all.o", &["--symbols"]).unwrap();
-    let (_, last) = symbols.split_once("Name: last_b\n").unwrap();
     assert!(
-        last.lines().nth(1).unwrap().contains(".data$b32999 ("),
+        headers.contains(&format!("SectionCount: {}", object.section_count())),
+        "{headers}"
+    );
+    let symbols = readobj(&dir, "all.o", &["--symbols"]).unwrap();
+    let (_, last) = symbols.split_once("Name: last_c\n").unwrap();
+    assert!(
+        last.lines().nth(1).unwrap().contains(".data$c21999 ("),
         "{}",
         last.lines().nth(1).unwrap()
     );
@@ -271,12 +288,250 @@ fn relocatable_refuses_options() {
     for (option, message) in [
         ("--icf=all", "--icf may not be used with -r"),
         ("--out-implib=x.a", "--out-implib may not be used with -r"),
-        ("--gc-sections", "-r with --gc-sections"),
     ] {
         let argv = ["-r", "-m", "i386pep", "none.o", option].map(str::to_owned);
         let options = options_for(&argv, &dir.join("out.o"), pe_target());
         let pe = PeOptions::from_link_options(&options);
         let error = qld_link(&options, &pe).unwrap_err();
         assert!(error.contains(message), "{error}");
+    }
+}
+
+/// The same archive is the only input of a partial and a final link.
+/// Directives remain effective after the partial link. A definition
+/// reached through two relocations has the same explanation in both.
+#[test]
+fn gc_roots_extract_archive_members_and_explain_references() {
+    let dir = scratch("gc-archive");
+    let asm = r#"
+.section .text$root,"x"
+.globl root
+root: call helper
+ret
+.section .text$helper,"x"
+.globl helper
+helper: call leaf
+ret
+.section .text$leaf,"x"
+.globl leaf
+leaf: ret
+.section .text$unused,"x"
+.globl unused
+unused: call absent
+ret
+.section .text$exported,"x"
+.globl exported
+exported: ret
+.section .text$included,"x"
+.globl included
+included: ret
+.section .drectve,"yn"
+.ascii " -export:exported -include:included"
+"#;
+    std::fs::write(dir.join("start.s"), asm).unwrap();
+    if run(&mingw("gcc"), &["-c", "start.s", "-o", "start.o"], &dir).is_none()
+        || run(&mingw("ar"), &["rcs", "cases.a", "start.o"], &dir).is_none()
+    {
+        return;
+    }
+    let archive = dir.join("cases.a");
+    let archive = archive.to_str().unwrap();
+    for (option, output) in [
+        (Some("-e"), "entry.o"),
+        (Some("-u"), "undefined.o"),
+        (Some("--require-defined"), "required.o"),
+        (None, "direct.exe"),
+    ] {
+        let mut args = vec![
+            "-m",
+            "i386pep",
+            "--gc-sections",
+            "--print-gc-sections",
+            "--why-live=*",
+            "--why-live=leaf",
+        ];
+        if let Some(option) = option {
+            args.extend(["-r", option]);
+        } else {
+            args.push("-e");
+        }
+        args.extend(["root", archive]);
+        let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+        let options = options_from(&args, &dir.join(output));
+        let sink = Collect::new();
+        let result = qld::coff::link_with(&options, &PeOptions::from_link_options(&options), &sink);
+        let messages = sink.take_sorted();
+        assert!(result.is_ok(), "{result:?} {messages:?}");
+        let notes = |name: &str| {
+            let matching: Vec<_> = messages
+                .iter()
+                .filter(|d| d.message == format!("live symbol: {name}"))
+                .collect();
+            assert_eq!(matching.len(), 1, "{name}: {messages:?}");
+            &matching[0].notes
+        };
+        for name in ["root", "included", "exported"] {
+            assert_eq!(notes(name), &["is a GC root"]);
+        }
+        let chain = notes("leaf");
+        assert_eq!(chain.len(), 2);
+        assert!(
+            chain[0].ends_with("cases.a(start.o):(.text$helper)"),
+            "{chain:?}"
+        );
+        assert!(
+            chain[1].ends_with("cases.a(start.o):(.text$root)"),
+            "{chain:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|d| d.message == "symbol unused is removed by --gc-sections")
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|d| d.message.contains("removing unused section '.text$unused'"))
+        );
+        if option.is_some() {
+            let Some(symbols) = names(&dir, output, false) else {
+                return;
+            };
+            assert_eq!(
+                symbols,
+                ["T exported", "T helper", "T included", "T leaf", "T root"]
+            );
+            let args = [
+                "-m",
+                "i386pep",
+                "-e",
+                "root",
+                dir.join(output).to_str().unwrap(),
+            ]
+            .map(str::to_owned);
+            let options = options_from(&args, &dir.join("again.exe"));
+            qld_link(&options, &PeOptions::from_link_options(&options)).unwrap();
+        }
+    }
+    let object = dir.join("start.o");
+    for root in [
+        &[][..],
+        &["-e", "missing"],
+        &["-u", "missing"],
+        &["-e", "0x1000"],
+    ] {
+        let mut args = vec!["-r", "--gc-sections", object.to_str().unwrap()];
+        args.extend_from_slice(root);
+        let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+        let options = options_from(&args, &dir.join("bad.o"));
+        let error = qld_link(&options, &PeOptions::from_link_options(&options)).unwrap_err();
+        assert!(error.contains("requires a defined symbol root"), "{error}");
+        assert!(!dir.join("bad.o").exists());
+    }
+    // A partial link can retain undefined references. The final link
+    // must diagnose them if the referring code is itself live.
+    combine(
+        &dir,
+        "i386pep",
+        pe_target(),
+        &["-e", "unused", "--gc-sections", "cases.a"],
+        "unresolved.o",
+    );
+    for input in ["unresolved.o", "start.o"] {
+        let args = [
+            "-e",
+            "unused",
+            "--gc-sections",
+            dir.join(input).to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        let options = options_from(&args, &dir.join("bad.exe"));
+        let error = qld_link(&options, &PeOptions::from_link_options(&options)).unwrap_err();
+        assert!(error.contains("undefined symbol: absent"), "{error}");
+    }
+}
+
+#[test]
+fn partial_gc_preserves_live_relocations_across_machines() {
+    let dir = scratch("gc-partial");
+    std::fs::write(
+        dir.join("roots.c"),
+        r#"
+extern int missing(void);
+extern int later(void);
+int common;
+int unused(void) { return missing(); }
+int callee(void) { return common + later(); }
+int start(void) { return callee(); }
+"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("later.c"), "int later(void) { return 42; }").unwrap();
+    let arm64 = Target::new(
+        BinaryFormat::Pe,
+        Architecture::Aarch64,
+        Endianness::Little,
+        PointerWidth::Bits64,
+        OperatingSystem::Windows,
+    );
+    for (triple, emulation, target, start) in [
+        ("x86_64", "i386pep", pe_target(), "start"),
+        ("i686", "i386pe", i386_target(), "_start"),
+        ("aarch64", "arm64pe", arm64, "start"),
+    ] {
+        let triple = format!("--target={triple}-w64-windows-gnu");
+        if run(
+            "clang",
+            &[
+                &triple,
+                "-g",
+                "-ffreestanding",
+                "-ffunction-sections",
+                "-fcommon",
+                "-funwind-tables",
+                "-c",
+                "roots.c",
+                "later.c",
+            ],
+            &dir,
+        )
+        .is_none()
+        {
+            continue;
+        }
+        combine(
+            &dir,
+            emulation,
+            target,
+            &["--gc-sections", "-e", start, "roots.o"],
+            "gc.o",
+        );
+        let Some(symbols) = readobj(&dir, "gc.o", &["--symbols"]) else {
+            continue;
+        };
+        let prefix = if emulation == "i386pe" { "_" } else { "" };
+        for name in ["common", "callee", "later", "start"] {
+            assert!(
+                symbols.contains(&format!("Name: {prefix}{name}\n")),
+                "{triple}: {name}"
+            );
+        }
+        for name in ["missing", "unused"] {
+            assert!(
+                !symbols.contains(&format!("Name: {prefix}{name}\n")),
+                "{triple}: {name}"
+            );
+        }
+        let args = [
+            "-m",
+            emulation,
+            "-e",
+            start,
+            dir.join("gc.o").to_str().unwrap(),
+            dir.join("later.o").to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        let options = options_for(&args, &dir.join("again.exe"), target);
+        qld_link(&options, &PeOptions::from_link_options(&options)).unwrap();
     }
 }

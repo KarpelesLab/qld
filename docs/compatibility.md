@@ -336,6 +336,11 @@ succeed. The error message names the missing search path.
   with jansson drops invalid text with a warning.
 - **`--print-gc-sections` and `--print-icf-sections`** write their lines as
   `qld: note: …` diagnostics.
+- **`--why-live=PATTERN`** with `--gc-sections` reports each matching
+  defined global symbol's section as a root, shows the referring sections
+  on a path back to a root, or reports that GC removed it. Repeat the
+  option or use shell-style wildcards to inspect more than one symbol.
+  The library sends these notes to the diagnostic sink.
 - **Debug tombstones.** A relocation in `.debug_loc` whose target was
   discarded gets `1` (lld's value), so the location list is not cut short.
   GNU ld 2.46 writes `0` there, which ends the list early. `.debug_ranges`
@@ -902,7 +907,13 @@ Diagnostics, map files and `--print-*` output demangle names unless
     bits that all objects have.
   - An output with more than 65279 sections is a `/bigobj` file, which GNU ld
     writes only for `--oformat pe-bigobj-x86-64`.
-  - `-T`, `--gc-sections`, `--defsym` and `--unique` are refused with `-r`,
+  - `-r --gc-sections` needs a defined section root named by `-e`, `-u`
+    or `--require-defined`. Each can pull a member from an archive.
+    qld preserves targets of `.drectve` exports and includes for the
+    final link, and omits undefined references used only by discarded
+    code. A live relocation to an undefined symbol can still be resolved
+    in a later link.
+  - `-T`, `--defsym` and `--unique` are refused with `-r`,
     and so is `-r` for ARM64EC and ARM64X. `--icf`, `--delayload`,
     `--out-implib`, `--output-def` and `--base-file` are an error.
 - The import library and the `.def` file are written only once the link
@@ -1101,7 +1112,10 @@ its place and not by a reference. Differences from GNU ld:
   alive.
 - For ARM64EC, a function keeps its entry thunk, and an import its exit
   thunk. For ARM64X, each half has roots of its own.
-- `--print-gc-sections` has the wording it has for ELF.
+- A reference solely from removed code no longer requires a definition.
+  `--print-gc-sections` and `--why-live=PATTERN` use the ELF diagnostic
+  format. For example, `--why-live='init*'` explains all matching global
+  definitions in one traversal.
 
 ## PE/COFF: i386 and ARM64
 

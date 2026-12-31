@@ -1,4 +1,4 @@
-//! `--gc-sections` for PE images: which input sections the image needs.
+//! `--gc-sections` for PE images and relocatable COFF objects.
 //!
 //! GNU `ld` marks from the sections its scripts `KEEP`, among them `.pdata`,
 //! and through them every function of an x86-64 program, so it removes very
@@ -71,6 +71,48 @@ pub struct Request<'r, 'a> {
     /// What a linker script says of a section; `None` where the built-in
     /// layout decides.
     pub verdicts: &'r HashMap<(u32, u32), Verdict>,
+}
+
+impl Request<'_, '_> {
+    /// The input section that defines a symbol.
+    fn definition(&self, id: SymbolId) -> Option<Section> {
+        let definition = self.symbols.definition(id);
+        if definition.kind != DefinitionKind::Regular || !self.resolution.is_live(definition.file) {
+            return None;
+        }
+        let file = definition.file.index();
+        let globals = &self.files.get(file)?.object()?.globals;
+        match globals.get(definition.index as usize)?.kind {
+            GlobalKind::Defined { section, .. } => Some((file, section)),
+            _ => None,
+        }
+    }
+
+    /// A partial link has no implicit entry. An absolute symbol, an
+    /// unresolved reference or an unused archive definition cannot root it.
+    pub(super) fn has_root(&self, options: &crate::args::LinkOptions) -> bool {
+        options
+            .entry
+            .iter()
+            .chain(&options.undefined)
+            .chain(&options.require_defined)
+            .any(|name| {
+                let mut next = self.symbols.lookup(&hybrid::symbol(name.as_bytes(), false));
+                for _ in 0..16 {
+                    let Some(id) = next else { break };
+                    if let Some((file, number)) = self.definition(id) {
+                        return self
+                            .files
+                            .get(file)
+                            .and_then(CoffInput::object)
+                            .and_then(|parsed| parsed.section(number))
+                            .is_some_and(InputSection::is_live);
+                    }
+                    next = self.aliases.get(&id).copied();
+                }
+                false
+            })
+    }
 }
 
 /// What a linker script says of an input section.
@@ -216,6 +258,31 @@ pub struct Outcome {
     /// The sections to drop.
     dead: Vec<Section>,
     edits: Vec<Edit>,
+    referenced: HashSet<SymbolId, foldhash::fast::FixedState>,
+    reasons: Vec<Diagnostic>,
+}
+
+impl Outcome {
+    /// A reference from a live section, an alias, or a linker root.
+    pub(super) fn referenced(&self, id: SymbolId) -> bool {
+        self.referenced.contains(&id)
+    }
+}
+
+/// First reference to each section in breadth-first order. Roots need
+/// no parent. Only requested explanations allocate this table.
+#[derive(Default)]
+struct Paths {
+    parent: HashMap<Section, Section>,
+    current: Option<Section>,
+}
+
+impl Paths {
+    fn record(&mut self, section: Section) {
+        if let Some(from) = self.current {
+            self.parent.insert(section, from);
+        }
+    }
 }
 
 struct Marker<'r, 'a> {
@@ -230,6 +297,7 @@ struct Marker<'r, 'a> {
     frame_live: Vec<bool>,
     seen: HashSet<SymbolId, foldhash::fast::FixedState>,
     pending: Vec<Section>,
+    paths: Option<Paths>,
 }
 
 /// The relocations of a section: offset, type and symbol record.
@@ -262,7 +330,11 @@ pub(super) fn relocations<'s>(
 /// Finds the sections the image does not need.
 #[must_use]
 pub fn mark(request: &Request<'_, '_>) -> Outcome {
-    let mut marker = Marker::new(request);
+    mark_with_reasons(request, &[])
+}
+
+pub(super) fn mark_with_reasons(request: &Request<'_, '_>, patterns: &[String]) -> Outcome {
+    let mut marker = Marker::new(request, !patterns.is_empty());
     let mut out = Outcome::default();
     for file in request.files {
         for index in 0..file.internal.names.len() {
@@ -283,6 +355,9 @@ pub fn mark(request: &Request<'_, '_>) -> Outcome {
     }
     marker.run();
     marker.debug();
+    if let Some(paths) = &marker.paths {
+        out.reasons = marker.explain(paths, patterns);
+    }
     for (file, list) in marker.live.iter().enumerate() {
         for (index, live) in list.iter().enumerate() {
             let known = marker.classes.get(file).and_then(|list| list.get(index));
@@ -306,11 +381,12 @@ pub fn mark(request: &Request<'_, '_>) -> Outcome {
             }),
         }
     }
+    out.referenced = marker.seen;
     out
 }
 
 impl<'r, 'a> Marker<'r, 'a> {
-    fn new(request: &'r Request<'r, 'a>) -> Self {
+    fn new(request: &'r Request<'r, 'a>, explain: bool) -> Self {
         let mut marker = Self {
             request,
             live: Vec::with_capacity(request.files.len()),
@@ -320,6 +396,7 @@ impl<'r, 'a> Marker<'r, 'a> {
             frame_live: Vec::new(),
             seen: HashSet::with_hasher(foldhash::fast::FixedState::with_seed(0x7065_6763)),
             pending: Vec::new(),
+            paths: explain.then(Paths::default),
         };
         for (index, file) in request.files.iter().enumerate() {
             let sections = file
@@ -468,6 +545,9 @@ impl<'r, 'a> Marker<'r, 'a> {
         if let Some(live) = self.live_mut(section)
             && !std::mem::replace(live, true)
         {
+            if let Some(paths) = &mut self.paths {
+                paths.record(section);
+            }
             self.pending.push(section);
         }
     }
@@ -485,8 +565,11 @@ impl<'r, 'a> Marker<'r, 'a> {
         };
         let section = frame.section;
         let records = frame.records.clone();
-        if let Some(live) = self.live_mut(section) {
-            *live = true;
+        if let Some(live) = self.live_mut(section)
+            && !std::mem::replace(live, true)
+            && let Some(paths) = &mut self.paths
+        {
+            paths.record(section);
         }
         for record in records {
             self.record(section.0, record);
@@ -520,7 +603,7 @@ impl<'r, 'a> Marker<'r, 'a> {
                 let mut id = *ids.get(slot as usize)?;
                 let mut hops = 0u32;
                 loop {
-                    if let Some(section) = self.definition(id) {
+                    if let Some(section) = self.request.definition(id) {
                         break section;
                     }
                     hops = hops.saturating_add(1);
@@ -532,22 +615,6 @@ impl<'r, 'a> Marker<'r, 'a> {
         self.class(section).map(|_| section)
     }
 
-    /// The input section that defines a symbol.
-    fn definition(&self, id: SymbolId) -> Option<Section> {
-        let definition = self.request.symbols.definition(id);
-        if definition.kind != DefinitionKind::Regular
-            || !self.request.resolution.is_live(definition.file)
-        {
-            return None;
-        }
-        let file = definition.file.index();
-        let globals = &self.request.files.get(file)?.object()?.globals;
-        match globals.get(definition.index as usize)?.kind {
-            GlobalKind::Defined { section, .. } => Some((file, section)),
-            _ => None,
-        }
-    }
-
     /// Keeps what a symbol stands for.
     fn symbol(&mut self, id: SymbolId) {
         let request = self.request;
@@ -556,7 +623,7 @@ impl<'r, 'a> Marker<'r, 'a> {
             if !self.seen.insert(id) {
                 return;
             }
-            if let Some(section) = self.definition(id) {
+            if let Some(section) = self.request.definition(id) {
                 self.section(section);
             }
             if let Some(&regular) = request.x64_imports.get(&id) {
@@ -574,9 +641,69 @@ impl<'r, 'a> Marker<'r, 'a> {
     }
 
     fn run(&mut self) {
-        while let Some(section) = self.pending.pop() {
-            self.visit(section);
+        if self.paths.is_none() {
+            while let Some(section) = self.pending.pop() {
+                self.visit(section);
+            }
+            return;
         }
+        // Append newly marked sections to the queue. Visit roots before
+        // their children so a short reference chain wins over a longer one.
+        let mut head = 0usize;
+        while let Some(&section) = self.pending.get(head) {
+            if let Some(paths) = &mut self.paths {
+                paths.current = Some(section);
+            }
+            self.visit(section);
+            head = head.saturating_add(1);
+        }
+    }
+
+    fn explain(&self, paths: &Paths, patterns: &[String]) -> Vec<Diagnostic> {
+        let selectors = crate::output::liveness::Selectors::new(patterns);
+        let symbols = self.request.symbols;
+        let mut reasons = Vec::new();
+        for id in symbols.ids() {
+            let name = symbols.name(id);
+            if !selectors.matches(name.bytes()) {
+                continue;
+            }
+            let Some(mut section) = self.request.definition(id) else {
+                continue;
+            };
+            let message = if self.is_live(section.0, section.1)
+                && self.class(section) != Some(Class::Discard)
+            {
+                let mut message =
+                    Diagnostic::new(Severity::Note, format!("live symbol: {}", name.display()));
+                if !paths.parent.contains_key(&section) {
+                    message = message.note("is a GC root".to_owned());
+                }
+                while let Some(&parent) = paths.parent.get(&section) {
+                    let Some(input) = self.request.files.get(parent.0) else {
+                        break;
+                    };
+                    let Some(source) = input.object().and_then(|object| object.section(parent.1))
+                    else {
+                        break;
+                    };
+                    message = message.note(format!(
+                        "kept alive by {}:({})",
+                        input.display(),
+                        String::from_utf8_lossy(&source.name)
+                    ));
+                    section = parent;
+                }
+                message
+            } else {
+                Diagnostic::new(
+                    Severity::Note,
+                    format!("symbol {} is removed by --gc-sections", name.display()),
+                )
+            };
+            reasons.push(message.order(u64::from(id.as_u32())));
+        }
+        reasons
     }
 
     /// Keeps what a kept section needs.
@@ -723,6 +850,9 @@ pub fn sweep(
     print: bool,
     diagnostics: &dyn DiagnosticSink,
 ) {
+    for reason in &outcome.reasons {
+        diagnostics.emit(reason.clone());
+    }
     for &(file, number) in &outcome.dead {
         let Some(input) = files.get_mut(file) else {
             continue;
