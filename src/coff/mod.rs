@@ -16,6 +16,7 @@
 //! | [`edata`] | The export directory |
 //! | [`implib`] | `--out-implib` and `--output-def` |
 //! | [`imports`] | Short import libraries and directly linked DLLs |
+//! | [`gc`] | `--gc-sections` |
 //! | [`layout`] | Output sections, grouped-section ordering, RVAs |
 //! | [`script`] | Linker scripts: placement and addresses as a script says |
 //! | [`defined`] | The symbols MinGW's C runtime expects the linker to define |
@@ -31,7 +32,7 @@
 //! ARM64EC and ARM64X (lld's `arm64ecpe` and `arm64xpe`) are in [`ec`].
 //! 32-bit ARM is refused.
 //!
-//! Not implemented yet: `-r`, `--gc-sections`, and local symbols in the
+//! Not implemented yet: `-r` and local symbols in the
 //! output symbol table.
 
 pub mod arm64;
@@ -39,6 +40,7 @@ pub mod defined;
 pub mod directives;
 pub mod ec;
 pub mod edata;
+pub mod gc;
 pub mod implib;
 pub mod imports;
 pub mod inputs;

@@ -122,6 +122,9 @@ pub fn build(addresses: &Addresses<'_, '_>, layout: &Layout, long_names: bool) -
         if name.starts_with(super::ec::EXIT_PREFIX) {
             continue;
         }
+        if addresses.is_dropped(id) {
+            continue;
+        }
         match addresses.value(id) {
             // In an image, `Value` is the offset inside the section: a
             // reader adds the section's `VirtualAddress` and the image base.

@@ -610,7 +610,7 @@ pub struct Layout {
 }
 
 /// The value in [`Layout::outputs`] of an input section a script's
-/// `/DISCARD/` took. `u32::MAX` is one that was never part of the link.
+/// `/DISCARD/` or `--gc-sections` took. `u32::MAX` is one that was never part of the link.
 pub const DISCARDED: u32 = u32::MAX - 1;
 
 impl Layout {
@@ -813,6 +813,11 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
         let mut per_section = vec![u32::MAX; parsed.sections.len()];
         for section in &parsed.sections {
             if !section.is_live() {
+                if !section.live
+                    && let Some(slot) = per_section.get_mut(section.number.wrapping_sub(1) as usize)
+                {
+                    *slot = DISCARDED;
+                }
                 continue;
             }
             let name: &[u8] = &section.name;
@@ -1231,10 +1236,16 @@ pub fn default_script(machine: Machine) -> String {
                     Match::Exact(name) => text(name),
                     Match::Prefix(name) => format!("{}*", text(name)),
                 };
-                let _ = match rule.sort {
-                    Sort::None => writeln!(out, "    KEEP (*({pattern}))"),
-                    Sort::ByName => writeln!(out, "    KEEP (*(SORT ({pattern})))"),
-                    Sort::ByFile => writeln!(out, "    KEEP (SORT (*)({pattern}))"),
+                let input = match rule.sort {
+                    Sort::None => format!("*({pattern})"),
+                    Sort::ByName => format!("*(SORT ({pattern}))"),
+                    Sort::ByFile => format!("SORT (*)({pattern})"),
+                };
+                let (Match::Exact(section) | Match::Prefix(section)) = rule.pattern;
+                let _ = if super::gc::is_found_by_place(section) {
+                    writeln!(out, "    KEEP ({input})")
+                } else {
+                    writeln!(out, "    {input}")
                 };
             }
             Step::Align(_, align) | Step::AlignNext(_, align) => {

@@ -223,7 +223,7 @@ impl<'a> Addresses<'_, 'a> {
             RecordTarget::Absolute(value) => Some(Value::Absolute(u64::from(value))),
             RecordTarget::Local { section, value } => {
                 let input = parsed.section(section)?;
-                if input.discarded || !input.live || self.is_discarded(file, section) {
+                if input.discarded || self.is_discarded(file, section) {
                     // A reference into a discarded COMDAT copy: the kept
                     // copy's symbol is what relocations should have used.
                     return Some(Value::Absolute(0));
@@ -252,7 +252,35 @@ impl<'a> Addresses<'_, 'a> {
         }
     }
 
-    /// Whether a linker script's `/DISCARD/` took input section `section`
+    /// Whether `--gc-sections` dropped what `id` stands for.
+    #[must_use]
+    pub fn is_dropped(&self, id: SymbolId) -> bool {
+        let mut id = id;
+        for _ in 0..16u32 {
+            if self.linker.contains_key(&id) || self.commons.contains_key(&id) {
+                return false;
+            }
+            let definition = self.symbols.definition(id);
+            if definition.is_defined() {
+                let parsed = self
+                    .files
+                    .get(definition.file.index())
+                    .and_then(CoffInput::object);
+                return parsed.is_some_and(|parsed| {
+                    matches!(parsed.globals.get(definition.index as usize).map(|g| g.kind),
+                        Some(GlobalKind::Defined { section, .. })
+                            if parsed.section(section).is_some_and(|input| !input.live))
+                });
+            }
+            match self.aliases.get(&id) {
+                Some(&next) if next != id => id = next,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether `--gc-sections` or a linker script's `/DISCARD/` took input section `section`
     /// (1-based) of `file`.
     #[must_use]
     pub fn is_discarded(&self, file: usize, section: u32) -> bool {
@@ -263,7 +291,7 @@ impl<'a> Addresses<'_, 'a> {
     }
 
     /// The input section a relocation's record refers to, if a linker
-    /// script discarded it.
+    /// script discarded it or `--gc-sections` dropped it.
     #[must_use]
     pub fn record_discarded(&self, file: usize, record: u32) -> Option<(usize, u32)> {
         let parsed = self.files.get(file)?.object()?;

@@ -710,7 +710,15 @@ impl<'e> Engine<'e, '_, '_> {
             outputs.push(file_outputs);
             rvas.push(file_rvas);
         }
-        for &(file, section) in &self.placed.discarded {
+        let collected = self.input.files.iter().enumerate().flat_map(|(at, file)| {
+            let sections = file.object().map_or(&[][..], |parsed| &parsed.sections);
+            let at = u32::try_from(at).unwrap_or(u32::MAX);
+            sections
+                .iter()
+                .filter(|section| !section.live)
+                .map(move |section| (at, section.number))
+        });
+        for (file, section) in self.placed.discarded.iter().copied().chain(collected) {
             if let Some(slot) = outputs
                 .get_mut(file as usize)
                 .and_then(|list| list.get_mut(section.wrapping_sub(1) as usize))

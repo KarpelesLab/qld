@@ -9,6 +9,8 @@
 //! 3. [`resolve_symbols_with`] with [`CoffRules`] and [`ComdatHook`], which
 //!    claims COMDAT groups before each round's symbols are inserted;
 //! 4. `--alternatename` and weak-external aliases, then common symbols;
+//!    With `--gc-sections`, [`super::gc`] then drops the sections nothing
+//!    needs;
 //! 5. [`super::layout`]: output sections, grouped-section ordering,
 //!    RVAs and file offsets;
 //! 6. [`super::defined`]: the symbols MinGW's C runtime expects;
@@ -34,6 +36,7 @@ use super::defined;
 use super::directives::{Directives, ExportRequest};
 use super::ec;
 use super::edata;
+use super::gc;
 use super::implib;
 use super::inputs::{self, CoffInput, InternalNames};
 use super::layout::{self, CommonSymbol, LayoutInput};
@@ -502,8 +505,8 @@ fn link_once<'a>(
         (false, !native_requests.is_empty()),
         diagnostics,
     );
-    let native_exports = is_hybrid.then(|| {
-        let mut exports = edata::plan(
+    let mut native_exports = is_hybrid.then(|| {
+        edata::plan(
             &native_requests,
             &symbols,
             files,
@@ -512,10 +515,94 @@ fn link_once<'a>(
             &dll_name,
             (true, !requests.is_empty()),
             diagnostics,
-        );
-        native_view.bind_exports(&mut exports);
-        exports
+        )
     });
+    let mut x64_imports = HashMap::default();
+    if is_ec {
+        view.bind_exports(&mut exports);
+        if let Some(exports) = &mut native_exports {
+            native_view.bind_exports(exports);
+        }
+        x64_imports = ec::x64_imports(&symbols);
+    }
+    if options.gc_sections {
+        let mut entries: Vec<(Vec<u8>, bool)> = Vec::new();
+        for name in entry_names(options, pe, pe.subsystem) {
+            if is_ec {
+                entries.push((view.entry(&name), false));
+            }
+            if is_hybrid {
+                entries.push((name.clone(), true));
+            }
+            entries.push((name, false));
+        }
+        let exported = |exports: &edata::Exports, native: bool| {
+            let names = exports.entries.iter().filter_map(|e| e.symbol.clone());
+            names.map(|name| (name, native)).collect::<Vec<_>>()
+        };
+        let mut roots = entries.clone();
+        roots.extend(exported(&exports, false));
+        if let Some(exports) = &native_exports {
+            roots.extend(exported(exports, true));
+        }
+        for (directives, native) in [(&directives, false), (&native_directives, true)] {
+            roots.extend(
+                directives
+                    .includes
+                    .iter()
+                    .map(|name| (name.clone(), native)),
+            );
+        }
+        for name in gc::structures(pe.target()) {
+            roots.push((name.clone(), false));
+            roots.push((name, true));
+        }
+        if is_ec {
+            // The native code's metadata, and the function a native process
+            // starts at in the other half.
+            roots.push((b"__chpe_metadata".to_vec(), false));
+            if let Some(id) = view.find_function(&entry_symbol(options, pe)) {
+                roots.push((symbols.name(id).bytes().to_vec(), false));
+            }
+        }
+        let verdicts = match prepared.script() {
+            Some(script) => script::place::verdicts(files, script, options.orphan_handling),
+            None => HashMap::default(),
+        };
+        let request = gc::Request {
+            symbols: &symbols,
+            files,
+            resolution: &resolution,
+            aliases: &aliases,
+            x64_imports: &x64_imports,
+            hybrid: &hybrid,
+            roots: &roots,
+            verdicts: &verdicts,
+        };
+        // An executable without its entry point starts at the first code
+        // there is, whichever that may be: then all of it stays.
+        if pe.dll || gc::is_any_defined(&request, &entries) {
+            let outcome = gc::mark(&request);
+            gc::sweep(
+                &mut inputs.files,
+                &outcome,
+                options.print_gc_sections,
+                diagnostics,
+            );
+        }
+    }
+    let files = &inputs.files;
+    let view = ec::View {
+        symbols: &symbols,
+        files,
+        resolution: &resolution,
+        aliases: &ec_aliases,
+        native: false,
+    };
+    let native_view = ec::View {
+        native: true,
+        ..view
+    };
     let export_sizes = match &native_exports {
         Some(native) => ec::hybrid::export_tables(&exports, native),
         None => (exports.size(), 0),
@@ -523,11 +610,8 @@ fn link_once<'a>(
     let export_size = export_sizes.0.saturating_add(export_sizes.1);
     let mut reservation = None;
     let mut export_thunks = Vec::new();
-    let mut x64_imports = HashMap::default();
     if is_ec {
-        view.bind_exports(&mut exports);
         export_thunks = ec::export_thunks(&view, internal);
-        x64_imports = ec::x64_imports(&symbols);
         reservation = Some(ec::Reservation::new(&hybrid, &export_thunks));
         let warn = |text: &str| diagnostics.emit(Diagnostic::warning(text.to_owned()));
         if is_hybrid && native_view.find(b"_load_config_used").is_none() {
@@ -949,9 +1033,6 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
             }
         )));
     }
-    if options.gc_sections {
-        return unimplemented("--gc-sections");
-    }
     if options.icf != crate::args::IcfMode::None {
         return unimplemented("--icf");
     }
@@ -1043,6 +1124,25 @@ fn subsystem(addresses: &Addresses<'_, '_>, pe: &PeOptions) -> u16 {
     }
 }
 
+/// The names the entry point may have, the first defined one being it, in an
+/// image for `subsystem`, or for either one when that is not known.
+fn entry_names(options: &LinkOptions, pe: &PeOptions, subsystem: Option<u16>) -> Vec<Vec<u8>> {
+    let machine = pe.target();
+    if let Some(entry) = &options.entry {
+        return vec![entry.as_bytes().to_vec()];
+    }
+    if pe.dll {
+        return vec![machine.default_entry(true, false)];
+    }
+    match subsystem {
+        None | Some(IMAGE_SUBSYSTEM_WINDOWS_GUI) => vec![
+            machine.default_entry(false, true),
+            machine.default_entry(false, false),
+        ],
+        Some(_) => vec![machine.default_entry(false, false)],
+    }
+}
+
 /// The entry point's RVA. `symbol` names the symbol an entry point is at,
 /// and says whether that is of the native half of an ARM64X image.
 fn entry_rva(
@@ -1054,18 +1154,7 @@ fn entry_rva(
     native: bool,
     diagnostics: &dyn DiagnosticSink,
 ) -> u32 {
-    let machine = pe.target();
-    let mut candidates: Vec<Vec<u8>> = Vec::new();
-    if let Some(entry) = &options.entry {
-        candidates.push(entry.as_bytes().to_vec());
-    } else if pe.dll {
-        candidates.push(machine.default_entry(true, false));
-    } else if subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI {
-        candidates.push(machine.default_entry(false, true));
-        candidates.push(machine.default_entry(false, false));
-    } else {
-        candidates.push(machine.default_entry(false, false));
-    }
+    let candidates = entry_names(options, pe, Some(subsystem));
     for name in &candidates {
         if let Some(Value::Address { rva, .. }) = addresses.by_name_in(&symbol(name), native) {
             return rva;

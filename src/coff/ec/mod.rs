@@ -795,6 +795,18 @@ pub struct HybridMap {
     pub exits: HashMap<Vec<u8>, RecordRef>,
 }
 
+impl HybridMap {
+    /// The exit thunk through which ARM64EC code calls the imported
+    /// `function`.
+    #[must_use]
+    pub fn exit_thunk(&self, function: &[u8]) -> Option<RecordRef> {
+        self.exits
+            .get(function)
+            .or_else(|| self.exits.get([IMP_PREFIX, function].concat().as_slice()))
+            .copied()
+    }
+}
+
 /// Reads the `.hybmp$x` sections of the live objects. Problems go to
 /// `diagnostics`; the number of errors is returned with the map.
 pub fn hybrid_map(view: &View<'_, '_>, diagnostics: &dyn DiagnosticSink) -> (HybridMap, usize) {
@@ -957,7 +969,8 @@ pub fn export_thunks(view: &View<'_, '_>, internal: &InternalNames) -> Vec<Expor
         let target = known
             .or_else(|| view.find(&[function, PATCH_TARGET].concat()))
             .or_else(|| view.find(function));
-        if let (Some((_, file, section, _)), Some(target)) = (view.place(id), target)
+        if let (Some((parsed, file, section, _)), Some(target)) = (view.place(id), target)
+            && parsed.section(section).is_some_and(|input| input.live)
             && view.code_type(target) == Some(CodeType::Arm64Ec)
         {
             out.push(ExportThunk {
@@ -1259,10 +1272,8 @@ pub fn exit_values(addresses: &Addresses<'_, '_>, map: &HybridMap) -> Vec<(Symbo
             continue;
         };
         let value = map
-            .exits
-            .get(function)
-            .or_else(|| map.exits.get([IMP_PREFIX, function].concat().as_slice()))
-            .and_then(|&(file, record)| addresses.record_value(file, record))
+            .exit_thunk(function)
+            .and_then(|(file, record)| addresses.record_value(file, record))
             .unwrap_or(Value::Address {
                 rva: 0,
                 section: u32::MAX,

@@ -17,10 +17,11 @@ use crate::elf::script_layout::engine::{
     SortInfo, SortRule, compare_sections, sort_rule, sort_section_mode,
 };
 use crate::elf::script_layout::matching::{Desc, DescIndex};
-use crate::elf::script_layout::plan::{Item, OutputStmt, OverlayRole, Statement};
+use crate::elf::script_layout::plan::{Item, LayoutScript, OutputStmt, OverlayRole, Statement};
 use crate::script::{Expr, OutputSectionType, SectionConstraint, Span};
 
 use super::ScriptInput;
+use crate::coff::gc::Verdict;
 use crate::coff::inputs::CoffInput;
 use crate::coff::layout::{self, LayoutInput, Marker};
 use crate::coff::read::consts::{
@@ -191,7 +192,7 @@ struct Keyed<'n> {
 struct Placer<'p, 'n> {
     out: Placement,
     lists: Vec<Vec<Keyed<'n>>>,
-    by_name: HashMap<Vec<u8>, u32, foldhash::fast::FixedState>,
+    by_name: ByName,
     /// The last statement created for each [`Kind`].
     last: [Option<u32>; 5],
     handling: OrphanHandling,
@@ -202,29 +203,7 @@ struct Placer<'p, 'n> {
 #[must_use]
 pub fn place(input: &LayoutInput<'_, '_>, context: &ScriptInput<'_, '_>) -> Placement {
     let script = context.script;
-    let mut descs = Vec::new();
-    let mut by_name = HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x7065_6e61));
-    for statement in &script.statements {
-        let Statement::Output(index) = statement else {
-            continue;
-        };
-        let Some(output) = script.output(*index) else {
-            continue;
-        };
-        if !output.is_discard() {
-            by_name.entry(output.name.clone()).or_insert(*index);
-        }
-        for item in &output.items {
-            if let Item::Input { description, index } = item {
-                descs.push(Desc {
-                    output: statement_output(statement),
-                    sub: *index,
-                    keep: description.keep,
-                    description,
-                });
-            }
-        }
-    }
+    let (descs, by_name) = descriptions(script);
     let index = DescIndex::new(&descs);
 
     let mut generated: Vec<Generated> = input
@@ -278,11 +257,13 @@ pub fn place(input: &LayoutInput<'_, '_>, context: &ScriptInput<'_, '_>) -> Plac
     let candidates = candidates(input, context, &generated);
     let mut orphans = Vec::new();
     for candidate in candidates {
-        let found = index.find(&descs, candidate.name, |desc| {
-            desc.description
-                .matches(candidate.file, candidate.archive, candidate.name)
-                .is_some()
-        });
+        let found = find(
+            &index,
+            &descs,
+            candidate.file,
+            candidate.archive,
+            candidate.name,
+        );
         match found {
             Some(desc) => placer.assign(desc.output, desc.sub, candidate),
             None => orphans.push(candidate),
@@ -292,6 +273,88 @@ pub fn place(input: &LayoutInput<'_, '_>, context: &ScriptInput<'_, '_>) -> Plac
         placer.orphan(orphan);
     }
     placer.finish(context, generated.clone())
+}
+
+/// Output statements by name.
+type ByName = HashMap<Vec<u8>, u32, foldhash::fast::FixedState>;
+
+/// The input section descriptions of a script in statement order, and its
+/// output sections.
+fn descriptions(script: &LayoutScript) -> (Vec<Desc<'_>>, ByName) {
+    let mut descs = Vec::new();
+    let mut by_name = HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x7065_6e61));
+    for statement in &script.statements {
+        let Statement::Output(index) = statement else {
+            continue;
+        };
+        let Some(output) = script.output(*index) else {
+            continue;
+        };
+        if !output.is_discard() {
+            by_name.entry(output.name.clone()).or_insert(*index);
+        }
+        for item in &output.items {
+            if let Item::Input { description, index } = item {
+                descs.push(Desc {
+                    output: statement_output(statement),
+                    sub: *index,
+                    keep: description.keep,
+                    description,
+                });
+            }
+        }
+    }
+    (descs, by_name)
+}
+
+/// The first description that matches the section `name` of a file.
+fn find<'d, 's>(
+    index: &DescIndex<'s>,
+    descs: &'d [Desc<'s>],
+    file: &[u8],
+    archive: Option<&[u8]>,
+    name: &[u8],
+) -> Option<&'d Desc<'s>> {
+    index.find(descs, name, |desc| {
+        desc.description.matches(file, archive, name).is_some()
+    })
+}
+
+/// What the script says of each input section it matches, for
+/// `--gc-sections`; an orphan it leaves to its name.
+#[must_use]
+pub fn verdicts(
+    files: &[CoffInput<'_>],
+    script: &LayoutScript,
+    handling: OrphanHandling,
+) -> HashMap<(u32, u32), Verdict> {
+    let (descs, _) = descriptions(script);
+    let index = DescIndex::new(&descs);
+    let mut out = HashMap::default();
+    for (at, input) in files.iter().enumerate() {
+        let Some(parsed) = input.object() else {
+            continue;
+        };
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
+        let (file, archive) = file_names(input);
+        for section in parsed.sections.iter().filter(|section| section.is_live()) {
+            let verdict = match find(&index, &descs, file, archive, &section.name) {
+                Some(desc)
+                    if script
+                        .output(desc.output)
+                        .is_some_and(OutputStmt::is_discard) =>
+                {
+                    Verdict::Discard
+                }
+                Some(desc) if desc.keep => Verdict::Keep,
+                Some(_) => Verdict::Place,
+                None if handling == OrphanHandling::Discard => Verdict::Discard,
+                None => continue,
+            };
+            out.insert((at, section.number), verdict);
+        }
+    }
+    out
 }
 
 fn statement_output(statement: &Statement) -> u32 {

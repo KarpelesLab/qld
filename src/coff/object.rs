@@ -55,14 +55,14 @@ pub struct Comdat<'a> {
     pub length: u32,
 }
 
-/// A relocation of a synthetic section, which has no COFF relocation table.
+/// A relocation of a section that does not use the COFF relocation table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SynthReloc {
     /// Offset of the relocated field in the section.
     pub offset: u32,
     /// The machine relocation type.
     pub r_type: u16,
-    /// Index into [`ParsedObject::globals`] of the target symbol.
+    /// Index of the target's symbol table record.
     pub target: u32,
 }
 
@@ -77,8 +77,8 @@ pub struct InputSection<'a> {
     pub header: SectionHeader,
     /// The raw contents (empty for `.bss`-style sections).
     pub data: std::borrow::Cow<'a, [u8]>,
-    /// Relocations of a synthetic section; real sections use the COFF
-    /// relocation table instead.
+    /// The relocations, if [`synthetic`](Self::synthetic); other sections
+    /// use the COFF relocation table.
     pub relocs: Vec<SynthReloc>,
     /// Whether [`relocs`](Self::relocs) replaces the COFF relocation table.
     pub synthetic: bool,
@@ -92,7 +92,7 @@ pub struct InputSection<'a> {
     pub comdat: Option<Comdat<'a>>,
     /// Set when another copy of the COMDAT group was kept.
     pub discarded: bool,
-    /// Set by `--gc-sections`; always true without it.
+    /// Unset by `--gc-sections` for a section it drops ([`super::gc`]).
     pub live: bool,
     /// Index of the output section, once placed.
     pub output: u32,
