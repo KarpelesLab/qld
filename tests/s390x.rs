@@ -1354,21 +1354,20 @@ impl Cross {
         strip_notes(&self.disassembly(dir, file))
     }
 
-    /// [`code`](Self::code) with the address operand of `larl`/`lgrl`
-    /// masked: the instructions and their order, not where the data they
-    /// name was placed.
-    fn code_shape(&self, dir: &Path, file: &str) -> String {
-        self.code(dir, file)
-            .lines()
-            .map(|line| {
-                let is_address_load = line.contains("\tlarl\t") || line.contains("\tlgrl\t");
-                match line.rsplit_once(',') {
-                    Some((head, _)) if is_address_load => format!("{head},ADDR"),
-                    _ => line.to_owned(),
-                }
+    /// The addresses of the named symbols of `file`.
+    fn addresses(&self, dir: &Path, file: &str, names: &[&str]) -> Vec<u64> {
+        let table = run_ok(dir, &self.readelf, &["-sW", file]);
+        names
+            .iter()
+            .map(|name| {
+                table
+                    .lines()
+                    .map(|line| line.split_whitespace().collect::<Vec<_>>())
+                    .find(|fields| fields.len() == 8 && fields[7] == *name)
+                    .and_then(|fields| hex(fields[1]))
+                    .unwrap_or_else(|| panic!("no {name} in {file}:\n{table}"))
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect()
     }
 
     /// The dynamic relocations of `file` as sorted `TYPE(symbol)`.
@@ -1410,6 +1409,10 @@ macro_rules! require_cross {
 /// object has to carry over: calls through the PLT, GOT loads, the three
 /// dynamic TLS models, a weak reference, a common symbol, static data and
 /// a function pointer in data.
+///
+/// The pointer is in `.data` by name: GCC would give it a `.data.rel`
+/// section, which moves data in a link through `-r`
+/// (`relocatable_output_moves_data_as_the_reference_does`).
 const OBJECT_A: &str = r#"
 __thread int tls_a = 5;
 static __thread int tls_s;
@@ -1427,7 +1430,7 @@ int a_fn(int x) {
     return ext_fn(x) + hid(x) + helper(x) + tls_a + tls_ext + ext_data
         + (weak_fn ? weak_fn(1) : 0) + tls_s;
 }
-int (*fp)(int) = a_fn;
+__attribute__((section(".data"))) int (*fp)(int) = a_fn;
 "#;
 
 const OBJECT_B: &str = r#"
@@ -1460,7 +1463,8 @@ fn code_or_data(section: &str) -> bool {
 /// `-r` combines s390x objects as the reference linker does: the same
 /// symbols, and the same relocations at the same places of the code and
 /// the data. A shared library linked from the combined object — qld's or
-/// the reference's — is the one linked from the objects themselves.
+/// the reference's — is the one linked from the objects themselves, down to
+/// the addresses the code loads.
 #[test]
 fn relocatable_output_matches() {
     let cross = require_cross!();
@@ -1504,19 +1508,60 @@ fn relocatable_output_matches() {
     cross.qld(&dir, &["-shared", "-o", "direct.so", "a.o", "b.o"]);
     cross.qld(&dir, &["-shared", "-o", "qld/r.so", "qld/r.o"]);
     cross.qld(&dir, &["-shared", "-o", "gnu/r.so", "gnu/r.o"]);
-    // Data may land a few bytes away after a trip through `-r` (the
-    // combined object fixes the order and padding of each section's
-    // pieces), so the code is compared without the addresses it loads.
-    let direct = cross.code_shape(&dir, "direct.so");
+    let direct = cross.code(&dir, "direct.so");
     let relocs = cross.dynamic(&dir, "direct.so");
     assert!(!relocs.is_empty());
     for combined in ["qld/r.so", "gnu/r.so"] {
         assert_eq!(
             direct,
-            cross.code_shape(&dir, combined),
+            cross.code(&dir, combined),
             "{combined}: code differs from the direct link (left)"
         );
         assert_eq!(relocs, cross.dynamic(&dir, combined), "{combined}");
+    }
+}
+
+/// A `.data.rel` section, which GCC gives position-independent data that
+/// needs a relocation, stays apart in `-r` output. A direct link takes
+/// `.data*` file by file (a's `.data`, a's `.data.rel`, b's `.data`); after
+/// `-r` it finds one `.data` and one `.data.rel`, so b's data comes before
+/// the pointer and not after it, and fills what was alignment padding. That
+/// is what `-r` means, not a difference of qld: the reference linker moves
+/// the same symbols by the same distances.
+#[test]
+fn relocatable_output_moves_data_as_the_reference_does() {
+    let cross = require_cross!();
+    let dir = scratch("relocatable-data-rel");
+    let source = OBJECT_A.replace("section(\".data\")", "section(\".data.rel\")");
+    assert_ne!(source, OBJECT_A);
+    cross.compile(&dir, "a.c", &source, OBJECT_FLAGS);
+    cross.compile(&dir, "b.c", OBJECT_B, OBJECT_FLAGS);
+    cross.link_both(&dir, "r.o", &["-r", "a.o", "b.o"]);
+    cross.link_both(&dir, "direct.so", &["-shared", "a.o", "b.o"]);
+    // Each linker links its own combined object.
+    for (linker, program) in [
+        ("gnu", cross.ld.as_path()),
+        ("qld", Path::new(env!("CARGO_BIN_EXE_qld"))),
+    ] {
+        let (combined, output) = (format!("{linker}/r.o"), format!("{linker}/r.so"));
+        run_ok(
+            &dir,
+            program,
+            &["-m", "elf64_s390", "-shared", "-o", &output, &combined],
+        );
+    }
+    // Where `fp` and `ext_data` are, from `g`.
+    let places = |file: &str| -> Vec<u64> {
+        let all = cross.addresses(&dir, file, &["g", "fp", "ext_data"]);
+        all.iter().map(|a| a.wrapping_sub(all[0])).collect()
+    };
+    for linker in ["gnu", "qld"] {
+        assert_eq!(
+            places(&format!("{linker}/direct.so")),
+            [0, 8, 16],
+            "{linker}"
+        );
+        assert_eq!(places(&format!("{linker}/r.so")), [0, 8, 4], "{linker}");
     }
 }
 
