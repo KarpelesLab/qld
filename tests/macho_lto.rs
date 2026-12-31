@@ -2,13 +2,16 @@
 //! workstream W35).
 //!
 //! The fixtures in `tests/data/macho_lto/` are compiled to bitcode with
-//! `clang --target=<arch>-apple-macos13 -flto` (or `-flto=thin`), mixed
+//! `clang --target=<arch>-apple-macos13 -flto` (or `-flto=thin`; watchOS 8
+//! for arm64_32), mixed
 //! with native objects and archives, and linked by qld against the stub SDK
 //! of `tests/data/macho_link/sdk` (the real SDK on macOS). The outputs are
 //! checked with qld's Mach-O reader: which symbols LTO kept, removed or
 //! exported. When `ld64.lld` is available and its LLVM has the target, the
 //! same inputs are linked with its built-in LTO and the global symbols
-//! compared. On macOS the executables are run.
+//! compared. LLVM reads bitcode of its own version and older ones only, so
+//! an `ld64.lld` older than the clang needs a `clang-<version>` as old for
+//! that ([`oracle`]). On macOS the executables are run.
 //!
 //! Each architecture needs a clang and the libLTO of the same LLVM, so that
 //! libLTO can read the bitcode:
@@ -43,7 +46,16 @@ use qld::macho::read::{MachOFile, Source};
 // Helpers
 // ---------------------------------------------------------------------------
 
-const ARCHS: [&str; 2] = ["arm64", "x86_64"];
+const ARCHS: [&str; 3] = ["arm64", "x86_64", "arm64_32"];
+
+/// The clang target triple of `arch`. arm64_32 exists for watchOS only.
+fn triple(arch: &str) -> String {
+    if arch == "arm64_32" {
+        "arm64_32-apple-watchos8.0".to_owned()
+    } else {
+        format!("{arch}-apple-macos13")
+    }
+}
 
 fn data_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/macho_lto")
@@ -98,7 +110,7 @@ fn clang_targets(clang: &Path, arch: &str) -> bool {
     tool_works(
         clang,
         &[
-            &format!("--target={arch}-apple-macos13"),
+            &format!("--target={}", triple(arch)),
             "-c",
             source.to_str().unwrap(),
             "-o",
@@ -169,6 +181,76 @@ fn syslibroot() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/macho_link/sdk")
 }
 
+/// [`syslibroot`] for `arch`: arm64_32 always links against the stubs, as
+/// watchOS ones.
+fn sdk_for(arch: &str) -> PathBuf {
+    static WATCHOS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if arch != "arm64_32" {
+        return syslibroot();
+    }
+    WATCHOS
+        .get_or_init(|| {
+            let root = scratch("sdk-watchos");
+            let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/macho_link/sdk/usr/lib/libSystem.tbd");
+            let to = root.join("usr/lib");
+            std::fs::create_dir_all(&to).unwrap();
+            let text = std::fs::read_to_string(from).unwrap().replace(
+                "[ x86_64-macos, arm64-macos, arm64e-macos ]",
+                "[ arm64_32-watchos, arm64-watchos ]",
+            );
+            assert!(!text.contains("macos"), "{text}");
+            std::fs::write(to.join("libSystem.tbd"), text).unwrap();
+            root
+        })
+        .clone()
+}
+
+/// The LLVM version `tool --version` names after `name`, for example 20
+/// for `LLD 20.1.8`.
+fn llvm_major(tool: &Path, name: &str) -> Option<u32> {
+    let output = Command::new(tool).arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    // Apple numbers its clang by Xcode version, not by LLVM version.
+    if text.contains("Apple clang") {
+        return None;
+    }
+    let version = text.split_once(name)?.1.trim_start();
+    version.split('.').next()?.parse().ok()
+}
+
+/// The compiler whose bitcode `ld64.lld` reads: `tools` when its LLVM is
+/// not newer than `lld`'s, else a `clang-<version>` of `lld`'s version.
+/// (LLVM promises to read older bitcode, not newer: LLVM 20 rejects the
+/// `frame-pointer` attribute value `non-leaf-no-reserve` clang 22 writes.)
+fn oracle(test: &str, tools: &Toolchain, arch: &str) -> Option<Toolchain> {
+    let Some(lld) = ld64_lld() else {
+        eprintln!("{test}: no ld64.lld, not compared");
+        return None;
+    };
+    let lld_major = llvm_major(&lld, "LLD ");
+    if let (Some(clang), Some(lld)) = (llvm_major(&tools.clang, "clang version "), lld_major)
+        && clang <= lld
+    {
+        return Some(tools.clone());
+    }
+    let clang = PathBuf::from(format!("clang-{}", lld_major?));
+    if clang_targets(&clang, arch) {
+        return Some(Toolchain {
+            clang,
+            // Any newer libLTO reads this bitcode.
+            lto_library: tools.lto_library.clone(),
+        });
+    }
+    eprintln!(
+        "{test}: {} is older than the bitcode of {} and there is no {}, not compared",
+        lld.display(),
+        tools.clang.display(),
+        clang.display()
+    );
+    None
+}
+
 /// Compiles fixture `source` for `arch` into `dir`, with `flags` (for
 /// example `-flto`).
 fn compile(tools: &Toolchain, dir: &Path, source: &str, arch: &str, flags: &[&str]) -> PathBuf {
@@ -180,7 +262,7 @@ fn compile(tools: &Toolchain, dir: &Path, source: &str, arch: &str, flags: &[&st
         .join("-");
     let output = dir.join(format!("{stem}-{arch}-{suffix}.o"));
     let status = Command::new(&tools.clang)
-        .arg(format!("--target={arch}-apple-macos13"))
+        .arg(format!("--target={}", triple(arch)))
         .args(["-O2", "-c"])
         .args(flags)
         .arg(data_dir().join(source))
@@ -226,6 +308,7 @@ fn universal(path: &Path, object: &Path, arch: &str) {
     let data = std::fs::read(object).unwrap();
     let (cpu_type, cpu_subtype) = match arch {
         "arm64" => (0x0100_000c_u32, 0u32),
+        "arm64_32" => (0x0200_000c, 1),
         _ => (0x0100_0007, 3),
     };
     let mut out = Vec::new();
@@ -245,14 +328,19 @@ fn os(args: &[&str]) -> Vec<OsString> {
 
 /// The arguments every link of `arch` starts with.
 fn base_args(arch: &str) -> Vec<OsString> {
-    let root = syslibroot();
+    let root = sdk_for(arch);
+    let (platform, version) = if arch == "arm64_32" {
+        ("watchos", "8.0")
+    } else {
+        ("macos", "13.0")
+    };
     let mut args = os(&[
         "-arch",
         arch,
         "-platform_version",
-        "macos",
-        "13.0",
-        "13.0",
+        platform,
+        version,
+        version,
         "-syslibroot",
     ]);
     args.push(root.into());
@@ -317,8 +405,9 @@ fn globals(data: &[u8]) -> (BTreeSet<String>, BTreeSet<String>) {
     };
     let symtab = command.symtab().unwrap();
     let strtab = &data[symtab.stroff as usize..][..symtab.strsize as usize];
+    let size = if file.is64() { 16 } else { 12 };
     for index in 0..symtab.nsyms as usize {
-        let at = symtab.symoff as usize + index * 16;
+        let at = symtab.symoff as usize + index * size;
         let strx = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
         let name = strtab[strx..].split(|&b| b == 0).next().unwrap();
         let name = String::from_utf8_lossy(name).into_owned();
@@ -343,18 +432,31 @@ fn file_type(data: &[u8]) -> u32 {
         .file_type
 }
 
-/// Links `args` with `ld64.lld` into `output` and compares the global
-/// symbols with qld's `bytes`. Skips when there is no `ld64.lld` or its
-/// LLVM lacks the target.
-fn compare_with_lld(test: &str, args: &[OsString], output: &Path, bytes: &[u8]) {
-    let Some(lld) = ld64_lld() else {
-        eprintln!("{test}: no ld64.lld, not compared");
+/// Links what `arguments` makes of the inputs compiled with a given
+/// toolchain with qld and with `ld64.lld`, into `output` and
+/// `output`-lld, and compares the global symbols. Skips when there is no
+/// `ld64.lld`, its LLVM lacks the target, or no clang writes bitcode it
+/// reads (see [`oracle`]).
+fn compare_with_lld(
+    test: &str,
+    tools: &Toolchain,
+    arch: &str,
+    output: &Path,
+    arguments: impl Fn(&Toolchain, &Path) -> Vec<OsString>,
+) {
+    let (Some(lld), Some(tools)) = (ld64_lld(), oracle(test, tools, arch)) else {
         return;
     };
+    let name = output.file_name().unwrap().to_str().unwrap();
+    let dir = output.with_file_name(format!("{name}-oracle"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let args = arguments(&tools, &dir);
+    let bytes = link(&tools, &args, output);
+    let output = output.with_file_name(format!("{name}-lld"));
     let result = Command::new(&lld)
-        .args(args)
+        .args(&args)
         .arg("-o")
-        .arg(output)
+        .arg(&output)
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
@@ -363,8 +465,8 @@ fn compare_with_lld(test: &str, args: &[OsString], output: &Path, bytes: &[u8]) 
         return;
     }
     assert!(result.status.success(), "{test}: ld64.lld failed: {stderr}");
-    let reference = std::fs::read(output).unwrap();
-    let (mut ours, ours_undefined) = globals(bytes);
+    let reference = std::fs::read(&output).unwrap();
+    let (mut ours, ours_undefined) = globals(&bytes);
     let (mut theirs, mut theirs_undefined) = globals(&reference);
     // Linker-defined and lazy-binding symbols differ between linkers.
     for set in [&mut ours, &mut theirs] {
@@ -428,6 +530,30 @@ fn program(tools: &Toolchain, dir: &Path, arch: &str, lto: &str) -> Program {
     }
 }
 
+impl Program {
+    /// Gives the archive the symbol table qld does without and `ld64.lld`
+    /// asks for ("archive has no index").
+    fn index_archive(&self) {
+        let archive = self.library_dir.join("libmixed.a");
+        let result = Command::new("llvm-ranlib").arg(&archive).output();
+        assert!(
+            result.as_ref().is_ok_and(|o| o.status.success()),
+            "llvm-ranlib {}: {result:?}",
+            archive.display()
+        );
+    }
+
+    /// The arguments that link the program for `arch`.
+    fn args(&self, arch: &str) -> Vec<OsString> {
+        let mut args = base_args(arch);
+        args.extend(self.objects.iter().map(OsString::from));
+        args.push("-L".into());
+        args.push(self.library_dir.clone().into());
+        args.extend(os(&["-lmixed", "-lSystem"]));
+        args
+    }
+}
+
 /// Checks what LTO kept in the program.
 fn check_program(test: &str, bytes: &[u8]) {
     assert_eq!(file_type(bytes), MH_EXECUTE);
@@ -467,11 +593,7 @@ fn full_lto_executables() {
         };
         let dir = scratch(&format!("full-{arch}"));
         let program = program(&tools, &dir, arch, "-flto");
-        let mut args = base_args(arch);
-        args.extend(program.objects.iter().map(OsString::from));
-        args.push("-L".into());
-        args.push(program.library_dir.clone().into());
-        args.extend(os(&["-lmixed", "-lSystem"]));
+        let args = program.args(arch);
         let object_path = dir.join("lto.o");
         let mut qld_args = args.clone();
         qld_args.push("-object_path_lto".into());
@@ -485,9 +607,14 @@ fn full_lto_executables() {
         run_and_check(&output, arch, "lto 34\n");
         compare_with_lld(
             "full_lto_executables",
-            &args,
-            &dir.join("program-lld"),
-            &bytes,
+            &tools,
+            arch,
+            &dir.join("program-compared"),
+            |tools, dir| {
+                let program = self::program(tools, dir, arch, "-flto");
+                program.index_archive();
+                program.args(arch)
+            },
         );
     }
 }
@@ -504,11 +631,7 @@ fn thin_lto_executables() {
         };
         let dir = scratch(&format!("thin-{arch}"));
         let program = program(&tools, &dir, arch, "-flto=thin");
-        let mut args = base_args(arch);
-        args.extend(program.objects.iter().map(OsString::from));
-        args.push("-L".into());
-        args.push(program.library_dir.clone().into());
-        args.extend(os(&["-lmixed", "-lSystem"]));
+        let args = program.args(arch);
         let objects = dir.join("objects");
         let cache = dir.join("cache");
         let mut qld_args = args.clone();
@@ -531,9 +654,14 @@ fn thin_lto_executables() {
 
         compare_with_lld(
             "thin_lto_executables",
-            &args,
-            &dir.join("program-lld"),
-            &bytes,
+            &tools,
+            arch,
+            &dir.join("program-compared"),
+            |tools, dir| {
+                let program = self::program(tools, dir, arch, "-flto=thin");
+                program.index_archive();
+                program.args(arch)
+            },
         );
     }
 }
@@ -549,11 +677,15 @@ fn dylib_exports() {
             continue;
         };
         let dir = scratch(&format!("dylib-{arch}"));
-        let api = compile(&tools, &dir, "api.c", arch, &["-flto"]);
-        let mut args = base_args(arch);
-        args.extend(os(&["-dylib", "-install_name", "@rpath/libapi.dylib"]));
-        args.push(api.clone().into());
-        args.push("-lSystem".into());
+        let arguments = |tools: &Toolchain, dir: &Path| {
+            let api = compile(tools, dir, "api.c", arch, &["-flto"]);
+            let mut args = base_args(arch);
+            args.extend(os(&["-dylib", "-install_name", "@rpath/libapi.dylib"]));
+            args.push(api.into());
+            args.push("-lSystem".into());
+            args
+        };
+        let args = arguments(&tools, &dir);
 
         // A dylib exports every default-visibility global: LTO keeps them.
         let output = dir.join("libapi.dylib");
@@ -566,9 +698,10 @@ fn dylib_exports() {
         assert!(!defined.contains("_api_hidden"), "{defined:?}");
         compare_with_lld(
             "dylib_exports",
-            &args,
-            &dir.join("libapi-lld.dylib"),
-            &bytes,
+            &tools,
+            arch,
+            &dir.join("libapi-compared.dylib"),
+            arguments,
         );
 
         // With an export list, the others are internalized.
@@ -576,7 +709,7 @@ fn dylib_exports() {
         std::fs::write(&list, "_api_exported\n").unwrap();
         let mut listed = args.clone();
         listed.push("-exported_symbols_list".into());
-        listed.push(list.into());
+        listed.push(list.clone().into());
         let output = dir.join("libapi-listed.dylib");
         let bytes = link(&tools, &listed, &output);
         let (defined, _) = globals(&bytes);
@@ -587,9 +720,15 @@ fn dylib_exports() {
         );
         compare_with_lld(
             "dylib_exports (list)",
-            &listed,
-            &dir.join("libapi-listed-lld.dylib"),
-            &bytes,
+            &tools,
+            arch,
+            &dir.join("libapi-listed-compared.dylib"),
+            |tools, dir| {
+                let mut args = arguments(tools, dir);
+                args.push("-exported_symbols_list".into());
+                args.push(list.clone().into());
+                args
+            },
         );
 
         // An executable keeps its globals with -export_dynamic.
