@@ -196,6 +196,42 @@ and similar symbols from executables on riscv64 and s390x. zlib (minizip runs
 a native compiler with the target's flags) and dash on arm64 and s390x (it
 builds host tools with the target's flags) stop at a compiler error.
 
+Ubuntu does not have LoongArch64, m68k or big-endian PowerPC64. For those,
+`DIST=debian` makes the root from Debian sid, which has LoongArch64 as an
+official architecture and the other two in Debian ports, and cross-builds the
+same way. Every index is checked against the archives' keys. Each architecture
+gets its own root, because ports are behind sid by different amounts:
+
+```sh
+DIST=debian tests/projects/debian.sh setup target/release/qld /scratch/m68k
+tests/projects/debian.sh cross /scratch/m68k m68k                    # or loong64, ppc64
+ARCH=m68k tests/projects/debian.sh deps  /scratch/m68k lzip
+ARCH=m68k LINKER=gnu tests/projects/debian.sh build /scratch/m68k lzip
+ARCH=m68k tests/projects/debian.sh build /scratch/m68k lzip
+tests/projects/debian.sh smoke /scratch/m68k m68k
+```
+
+sid's packages were built over years by different compilers, so the archive's
+are a poor reference. When the package was built with `LINKER=gnu` before, the
+qld build is also compared with that one (`compare-gnu.txt`): the same source,
+compiler and root with GNU ld 2.47.50. The run of 2026-12-31, all links by qld:
+
+| Architecture | Packages | Differences from GNU ld's build | Under qemu |
+|---|---|---|---|
+| loong64 | 16: bash, bzip2, coreutils, expat, file, gmp, grep, hello, libzstd, lzip, make-dfsg, openssl, pcre2, sed, xz-utils, zlib | `DT_PLTGOT` in bash's `truefalse`, which has no PLT | 17 pass |
+| m68k | the same 16 | `.dynsym` of executables: GNU ld also has the program's `main` (and similar symbols) and unused `_ITM_*` entries, qld also has `_environ` next to its aliases | 17 pass |
+| ppc64 | the same 16, with the `nobiarch` profile: zlib's `lib32z1` is 32-bit PowerPC, which is not a qld target | `PT_GNU_STACK`, which GNU ld leaves out ([compatibility.md](compatibility.md)) | 17 pass |
+
+lzip, `pzstd` and `libgmpxx` are C++. The packages are bash 5.3-4, bzip2 1.0.8-7,
+coreutils 9.12-0.3, expat 2.11.0-2, file 1:5.47-4, gmp 2:6.3.0+dfsg-6,
+grep 3.12-1, hello 2.12.3-1, libzstd 1.6.0+dfsg-1, lzip 1.26-2,
+make-dfsg 4.4.1-3, openssl 4.0.4-2, pcre2 10.49-1, sed 4.9-3, xz-utils 5.8.5-2
+and zlib 1:1.3.dfsg+really1.3.2-4. `libmagic` uses libzstd in the qld builds
+only because another package's build dependencies had installed its header by
+then. The run found two bugs, both fixed: calls to
+local functions in C++ objects reached the wrong function on ppc64 (lzip
+crashed), and every m68k executable had `DT_TEXTREL`.
+
 What to know when reading a failure:
 
 - Build it with `LINKER=gnu` first. Most failures were the root's: no `/sys`,
@@ -208,8 +244,7 @@ What to know when reading a failure:
 - Some build dependencies cannot be installed for a foreign architecture next
   to the native ones (`less`, `locales`); `NODEPS=1` skips the check.
 
-Not covered: big-endian PowerPC64, LoongArch64 and the other architectures
-that Ubuntu does not have, and test suites on any architecture but amd64.
+Not covered: test suites on any architecture but amd64.
 binutils was not built, because it conflicts with libelf-dev.
 
 ### Differential testing normalization

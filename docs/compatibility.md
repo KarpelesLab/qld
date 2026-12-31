@@ -1454,7 +1454,8 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   emits dynamic `R_68K_PC32`/`R_68K_16`/… relocations in the text.
 - **Undefined weak symbols** are 0 in a position-dependent executable, with
   no dynamic relocation (`_ITM_*` in crtbegin.o, whose text would need
-  `DT_TEXTREL`), as in GNU ld. GOT entries for them keep theirs.
+  `DT_TEXTREL`), as in GNU ld, which may still list them, unused, in
+  `.dynsym`. GOT entries for them keep their relocation.
 - **Canonical PLT entries:** in an executable GNU ld gives every PLT
   symbol the address of its entry in `.dynsym`; qld does so only when
   the function's address is taken or it is referenced other than through

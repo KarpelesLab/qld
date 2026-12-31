@@ -6,20 +6,11 @@ What is still to do. An item is **deleted from this file when it is done**
 is deleted too.
 
 Done and no longer listed: M0 (foundations), M1 (static ELF on x86-64), M2
-(dynamic ELF on x86-64), M3 (linker scripts, raw binary, embedded), M6 (LTO),
-M7 (PE/COFF, MinGW flavor) and M8 (Mach-O, ld64 flavor), and the finished
-parts of M4, M5 and M9.
+(dynamic ELF on x86-64), M3 (linker scripts, raw binary, embedded), M4 (more
+ELF architectures), M6 (LTO), M7 (PE/COFF, MinGW flavor) and M8 (Mach-O, ld64
+flavor), and the finished parts of M5 and M9.
 
 ---
-
-## M4: More ELF architectures
-
-**Exit criteria:** For each architecture, the fixture suite passes under
-`qemu-user`, and a Debian or Alpine userland package set builds with qld as
-its linker. The package set builds on x86-64, AArch64, Arm, PowerPC64 LE,
-RISC-V 64 and s390x ([testing.md](docs/testing.md#a-distributions-packages)).
-Big-endian PowerPC64, LoongArch64, 32-bit PowerPC and m68k are missing; they
-need Debian ports or Alpine, which `tests/projects/debian.sh` cannot set up.
 
 ## M5: Performance
 
