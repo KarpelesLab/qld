@@ -12,7 +12,7 @@ use crate::arch::arm::ThunkForm;
 use crate::args::ArmOptions;
 
 /// `Tag_CPU_arch` values, as far as they are told apart here.
-mod arch {
+pub(super) mod arch {
     /// ARMv4T.
     pub const V4T: u64 = 2;
     /// ARMv6T2.

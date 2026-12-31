@@ -18,7 +18,9 @@
 //! one-character name takes one dash; a longer name takes one or two dashes,
 //! except names starting with `o`, which need two.
 
-use crate::args::options::{DiscardMode, MagicMode, SeparateCode, StripMode, SymbolicMode};
+use crate::args::options::{
+    DiscardMode, MagicMode, SeparateCode, StripMode, SymbolicMode, V4bxFix,
+};
 use crate::target::Endianness;
 
 /// How an option takes its value.
@@ -296,6 +298,12 @@ pub enum ArmAction {
     FixArm1176(bool),
     /// `--fix-cortex-a8` / `--no-fix-cortex-a8`.
     FixCortexA8(bool),
+    /// `--fix-v4bx` / `--fix-v4bx-interworking`.
+    FixV4bx(V4bxFix),
+    /// `--vfp11-denorm-fix=`.
+    Vfp11Fix,
+    /// `--fix-stm32l4xx-629360`.
+    Stm32l4xxFix,
     /// `--thumb-entry=`.
     ThumbEntry,
     /// `--cmse-implib`.
@@ -1614,6 +1622,34 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         A::Arm(ArmAction::FixCortexA8(false)),
         "",
         "Arm: do not work around the Cortex-A8 branch erratum",
+    ),
+    imp(
+        "fix-v4bx",
+        F,
+        A::Arm(ArmAction::FixV4bx(V4bxFix::Mov)),
+        "",
+        "Arm: write bx rN as mov pc, rN, for ARMv4",
+    ),
+    imp(
+        "fix-v4bx-interworking",
+        F,
+        A::Arm(ArmAction::FixV4bx(V4bxFix::Veneer)),
+        "",
+        "Arm: send bx rN through a veneer that ARMv4 can run",
+    ),
+    imp(
+        "vfp11-denorm-fix",
+        V,
+        A::Arm(ArmAction::Vfp11Fix),
+        "TYPE",
+        "Arm: VFP11 denormal erratum workaround: none (default), scalar or vector",
+    ),
+    imp(
+        "fix-stm32l4xx-629360",
+        OV,
+        A::Arm(ArmAction::Stm32l4xxFix),
+        "TYPE",
+        "Arm: STM32L4xx multiple load erratum workaround: none, default or all",
     ),
     imp(
         "fix-arm1176",

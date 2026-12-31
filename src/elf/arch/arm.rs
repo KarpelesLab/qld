@@ -77,6 +77,7 @@ pub mod attributes;
 pub mod be8;
 pub mod cmse;
 pub mod cortex_a8;
+pub mod errata;
 pub mod exidx;
 pub mod isa;
 pub mod mapping;
@@ -981,6 +982,14 @@ pub enum ThunkUse {
     /// condition, where `after` is what follows the `b<cond>.w` at the end
     /// of the destination's page.
     Conditional(u8),
+    /// `--fix-v4bx-interworking` ([`errata::bx_veneer`]): `bx` to what the
+    /// register holds, which every `bx` of that register near a pool
+    /// shares.
+    Bx(u8),
+    /// An erratum workaround ([`errata`]): the instruction of a kind with
+    /// these operands ([`errata::Moved::pack`]) and a branch back to the
+    /// destination, which is what follows the instruction.
+    Moved(errata::Moved, u32),
 }
 
 /// The thunk key of a branch to `destination` (bit 0 set for Thumb) from
@@ -997,7 +1006,7 @@ pub enum ThunkUse {
 /// | 34 | big-endian code |
 /// | 35 | big-endian literal |
 /// | 36–39 | the [`ThunkUse`] and form |
-/// | 40–43 | the condition |
+/// | 40–63 | the condition, register or operands |
 #[must_use]
 pub fn thunk_key(destination: u64, kind: insn::ThunkKind, code: Order, data: Order) -> u64 {
     let form = match kind.form {
@@ -1019,8 +1028,11 @@ const THUNK_BIG_CODE: u32 = 34;
 const THUNK_BIG_DATA: u32 = 35;
 /// The first bit of the [`ThunkUse`] in a thunk key.
 const THUNK_USE: u32 = 36;
-/// The first bit of the condition in a thunk key.
+/// The first bit of what a [`ThunkUse`] holds in a thunk key.
 const THUNK_CONDITION: u32 = 40;
+/// The bit of the key of a TLS descriptor trampoline that says it goes on
+/// with `mov pc, r1`, for an ARMv4 without `bx` (`--fix-v4bx`).
+const TRAMPOLINE_MOV: u64 = 1 << THUNK_CONDITION;
 
 /// The key of a thunk that does not come in several forms; `kind` is not
 /// [`ThunkUse::Branch`].
@@ -1033,6 +1045,10 @@ pub fn special_key(destination: u64, kind: ThunkUse, code: Order) -> u64 {
         ThunkUse::Jump => (5, 0),
         ThunkUse::ArmJump => (6, 0),
         ThunkUse::Conditional(condition) => (7, u64::from(condition & 0xf)),
+        ThunkUse::Bx(register) => (8, u64::from(register & 0xf)),
+        ThunkUse::Moved(errata::Moved::Vfp, operands) => (9, u64::from(operands)),
+        ThunkUse::Moved(errata::Moved::Load, operands) => (10, u64::from(operands)),
+        ThunkUse::Moved(errata::Moved::VfpLoad, operands) => (11, u64::from(operands)),
     };
     (destination & 0xffff_ffff)
         | (u64::from(code == Order::Big) << THUNK_BIG_CODE)
@@ -1050,6 +1066,7 @@ pub fn thunk_use(key: u64) -> ThunkUse {
             form,
         })
     };
+    let held = ((key >> THUNK_CONDITION) & 0xff_ffff) as u32;
     match (key >> THUNK_USE) & 0xf {
         1 => kind(insn::ThunkForm::Literal),
         2 => kind(insn::ThunkForm::ThumbLiteral),
@@ -1057,21 +1074,26 @@ pub fn thunk_use(key: u64) -> ThunkUse {
         4 => ThunkUse::ThumbTlsTrampoline,
         5 => ThunkUse::Jump,
         6 => ThunkUse::ArmJump,
-        7 => ThunkUse::Conditional(((key >> THUNK_CONDITION) & 0xf) as u8),
+        7 => ThunkUse::Conditional((held & 0xf) as u8),
+        8 => ThunkUse::Bx((held & 0xf) as u8),
+        9 => ThunkUse::Moved(errata::Moved::Vfp, held),
+        10 => ThunkUse::Moved(errata::Moved::Load, held),
+        11 => ThunkUse::Moved(errata::Moved::VfpLoad, held),
         _ => kind(insn::ThunkForm::MovwMovt),
     }
 }
 
 /// The thunk key of the TLS descriptor trampoline for callers that enter
-/// it in Thumb state when `thumb_entry`.
+/// it in Thumb state when `thumb_entry`. `mov` is whether it does without
+/// `bx`.
 #[must_use]
-pub fn tls_trampoline_key(thumb_entry: bool, code: Order) -> u64 {
+pub fn tls_trampoline_key(thumb_entry: bool, mov: bool, code: Order) -> u64 {
     let kind = if thumb_entry {
         ThunkUse::ThumbTlsTrampoline
     } else {
         ThunkUse::TlsTrampoline
     };
-    special_key(0, kind, code)
+    special_key(0, kind, code) | if mov { TRAMPOLINE_MOV } else { 0 }
 }
 
 /// The bytes the thunk of key `key` occupies, a multiple of 4.
@@ -1081,7 +1103,8 @@ pub fn thunk_size(key: u64) -> u64 {
         ThunkUse::Branch(kind) => kind.size(),
         ThunkUse::TlsTrampoline | ThunkUse::ThumbTlsTrampoline => insn::THUNK_SIZE,
         ThunkUse::Jump | ThunkUse::ArmJump => 4,
-        ThunkUse::Conditional(_) => 12,
+        ThunkUse::Conditional(_) | ThunkUse::Bx(_) => 12,
+        ThunkUse::Moved(kind, _) => kind.veneer_size(),
     }
 }
 
@@ -1101,6 +1124,13 @@ pub fn write_thunk(out: &mut [u8], at: u64, address: u64, key: u64) -> Result<()
         .ok_or(ApplyError::OutOfBounds)?;
     slot.fill(0);
     let destination = key & 0xffff_ffff;
+    let arm_jump = |at: u64| {
+        let pc = address.wrapping_add(at).wrapping_add(insn::ARM_PC_BIAS);
+        let offset = destination.wrapping_sub(pc) as u32 as i32;
+        Field::Branch24
+            .encode(insn::ARM_B, i64::from(offset))
+            .map_err(|_| ApplyError::Overflow)
+    };
     let thumb_jump = |slot: &mut [u8], at: usize, to: u64| {
         let pc = address
             .wrapping_add(at as u64)
@@ -1111,6 +1141,15 @@ pub fn write_thunk(out: &mut [u8], at: u64, address: u64, key: u64) -> Result<()
             .map_err(|_| ApplyError::Overflow)?;
         insn::write_thumb32(slot, at, word).ok_or(ApplyError::OutOfBounds)
     };
+    let trampoline = || {
+        insn::TLS_TRAMPOLINE.map(|word| {
+            if key & TRAMPOLINE_MOV != 0 {
+                errata::bx_to_mov(word)
+            } else {
+                word
+            }
+        })
+    };
     let mut literal = None;
     match thunk_use(key) {
         ThunkUse::Branch(kind) => {
@@ -1118,22 +1157,44 @@ pub fn write_thunk(out: &mut [u8], at: u64, address: u64, key: u64) -> Result<()
             insn::write_thunk(slot, address, destination, kind)
                 .map_err(|_| ApplyError::Overflow)?;
         }
-        ThunkUse::TlsTrampoline => put_words(slot, &insn::TLS_TRAMPOLINE)?,
+        ThunkUse::TlsTrampoline => put_words(slot, &trampoline())?,
         ThunkUse::ThumbTlsTrampoline => {
             let words = slot
                 .split_first_chunk_mut::<4>()
                 .ok_or(ApplyError::OutOfBounds)?;
             insn::write16(words.0, 0, insn::THUMB_BX_PC).ok_or(ApplyError::OutOfBounds)?;
             insn::write16(words.0, 2, insn::THUMB_B_BACK).ok_or(ApplyError::OutOfBounds)?;
-            put_words(words.1, &insn::TLS_TRAMPOLINE)?;
+            put_words(words.1, &trampoline())?;
         }
         ThunkUse::Jump => thumb_jump(slot, 0, destination)?,
-        ThunkUse::ArmJump => {
-            let offset = destination.wrapping_sub(address.wrapping_add(insn::ARM_PC_BIAS));
-            let word = Field::Branch24
-                .encode(insn::ARM_B, i64::from(offset as u32 as i32))
-                .map_err(|_| ApplyError::Overflow)?;
-            put_words(slot, &[word])?;
+        ThunkUse::ArmJump => put_words(slot, &[arm_jump(0)?])?,
+        ThunkUse::Bx(register) => put_words(slot, &errata::bx_veneer(register))?,
+        ThunkUse::Moved(kind @ errata::Moved::Vfp, operands) => {
+            put_words(slot, &[kind.unpack(operands), arm_jump(4)?])?;
+        }
+        ThunkUse::Moved(kind, operands) => {
+            let split = errata::split_load(kind, kind.unpack(operands))
+                .ok_or(ApplyError::BadInstruction)?;
+            let put = |slot: &mut [u8], at: usize, word: u32| {
+                match u16::try_from(word) {
+                    Ok(half) => insn::write16(slot, at, half).map(|()| at.saturating_add(2)),
+                    Err(_) => insn::write_thumb32(slot, at, word).map(|()| at.saturating_add(4)),
+                }
+                .ok_or(ApplyError::OutOfBounds)
+            };
+            let mut at = 0;
+            for word in split.code {
+                at = put(slot, at, word)?;
+            }
+            if !split.returns {
+                thumb_jump(slot, at, destination)?;
+                at = at.saturating_add(4);
+            }
+            // The rest is never reached.
+            while at < slot.len() {
+                let trap = if at & 3 == 0 { 0xf7f0_a000 } else { 0xde00 };
+                at = put(slot, at, trap)?;
+            }
         }
         ThunkUse::Conditional(condition) => {
             // `b<cond>.n` over the first `b.w`: 6 bytes on, 2 past its PC.
@@ -1231,8 +1292,8 @@ pub struct Prepared {
     /// The exception index.
     pub exidx: Option<exidx::Table>,
     /// Where the inputs' code is, for what needs to know: a BE8 output,
-    /// whose code the writer turns little-endian, and the Cortex-A8
-    /// workaround ([`Prepared::cortex_a8`]).
+    /// whose code the writer turns little-endian, and the workarounds for
+    /// processor errata ([`Prepared::cortex_a8`], [`errata`]).
     pub code: Option<be8::CodeMap>,
     /// The output is BE8.
     pub be8: bool,
@@ -1258,7 +1319,14 @@ pub fn prepare<F: crate::elf::read::ElfFormat>(
     merge_exidx: bool,
     options: &crate::args::LinkOptions,
 ) -> Prepared {
-    let attributes = attributes::collect(refs);
+    let mut attributes = attributes::collect(refs);
+    let fixes = errata::Fixes::new(&options.arm);
+    if let Some(attributes) = &mut attributes
+        && let Some(cpu_arch) = attributes.cpu_arch
+    {
+        let needless = fixes.needless(cpu_arch, attributes.profile);
+        attributes.problems.extend(needless);
+    }
     let isa = Isa::new(
         attributes.as_ref().and_then(|a| a.cpu_arch),
         attributes.as_ref().map_or(0, |a| a.profile),
@@ -1269,7 +1337,7 @@ pub fn prepare<F: crate::elf::read::ElfFormat>(
     Prepared {
         attributes,
         exidx: exidx::plan(refs, placement, merge_exidx),
-        code: (be8 || isa.fix_cortex_a8).then(|| be8::CodeMap::collect(refs)),
+        code: (be8 || isa.fix_cortex_a8 || fixes.scans()).then(|| be8::CodeMap::collect(refs)),
         be8,
         isa,
     }
@@ -1504,14 +1572,25 @@ mod tests {
         assert_eq!(insn::read32(&out, 12), Some(insn::BX_IP));
         // The TLS descriptor trampoline is a thunk of its own key.
         let mut tramp = [0xffu8; 16];
-        let key = tls_trampoline_key(false, Order::Little);
+        let key = tls_trampoline_key(false, false, Order::Little);
         assert_eq!(thunk_use(key), ThunkUse::TlsTrampoline);
         write_thunk(&mut tramp, 0, 0x1000, key).unwrap();
         assert_eq!(insn::read32(&tramp, 0), Some(0xe08e_0000));
         assert_eq!(insn::read32(&tramp, 8), Some(0xe12f_ff11));
         assert_eq!(tramp[12..], [0; 4]);
-        write_thunk(&mut tramp, 0, 0x1000, tls_trampoline_key(false, Order::Big)).unwrap();
+        write_thunk(
+            &mut tramp,
+            0,
+            0x1000,
+            tls_trampoline_key(false, false, Order::Big),
+        )
+        .unwrap();
         assert_eq!(Order::Big.read32(&tramp, 4), Some(0xe590_1004));
+        // An ARMv4 has no `bx`.
+        let key = tls_trampoline_key(false, true, Order::Little);
+        assert_eq!(thunk_use(key), ThunkUse::TlsTrampoline);
+        write_thunk(&mut tramp, 0, 0x1000, key).unwrap();
+        assert_eq!(insn::read32(&tramp, 8), Some(0xe1a0_f001));
         // Big-endian code: the same instructions, most significant byte
         // first, and the padding untouched.
         let mut big = [0u8; 16];

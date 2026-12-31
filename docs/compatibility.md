@@ -1068,6 +1068,18 @@ headers, the hybrid metadata and the import tables.
   patched too. lld patches nothing unless the option is given. Code is
   recognized by its `$t` mapping symbols. A stub that a branch does not
   reach is an error.
+- **`--fix-v4bx`, `--fix-v4bx-interworking`, `--vfp11-denorm-fix=` and
+  `--fix-stm32l4xx-629360`** change the instructions GNU ld changes, with
+  its replacements. Differences:
+  - The veneers are in the thunk pools, after the code, and have no symbols.
+  - `vldmdb rN!` of more than eight words loads the last registers first.
+    GNU ld 2.47 starts with the first ones, which get the wrong words.
+  - A multiple load in an `it` block that goes on after it is an error; GNU
+    ld prints the error and still exits with status 0. An unknown value of
+    either option is an error too.
+  - Multiple loads the architecture calls unpredictable stay as they are.
+  - An `fsqrt` is not taken to have the operands of the instruction before
+    it, so there can be fewer VFP11 veneers.
 - **`--stub-group-size=N`** makes thunk pools at most `N` bytes of content
   apart, on every architecture with thunks. Values above the default
   spacing, 1 and -1 give the default spacing. A negative value also puts

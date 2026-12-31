@@ -20,6 +20,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::arch::arm::{self as insn, Field};
+use crate::args::V4bxFix;
 use crate::debug::tombstone::DeadTarget;
 use crate::diag::Diagnostic;
 use crate::elf::export::PREEMPTIBLE;
@@ -80,12 +81,112 @@ pub fn write_section<F: crate::elf::read::ElfFormat>(
             fix_cortex_a8(input, id, base, &site, out);
         }
     }
+    let fixes = super::errata::Fixes::new(&input.options.arm);
+    if code
+        && !replaced
+        && fixes.scans()
+        && let Some(map) = arm.and_then(|arm| arm.code.as_ref())
+    {
+        let found = super::errata::scan(&fixes, map, file, index, data, super::order_of::<F>());
+        for site in &found.sites {
+            move_to_veneer(input, id, base, site, out);
+        }
+        for &offset in &found.inside_it {
+            report_at(
+                input,
+                id,
+                offset,
+                "multiple load detected in non-last IT block instruction: STM32L4XX veneer \
+                 cannot be generated; use gcc option -mrestrict-it to generate only one \
+                 instruction per IT block",
+            );
+        }
+    }
     // BE8: the section was linked big-endian, as its object has it; its
     // code becomes little-endian now that every field is patched.
     if !replaced && let Some(code) = arm.filter(|arm| arm.be8).and_then(|arm| arm.code.as_ref()) {
         code.swap_section(file, index, out);
     }
     Ok(())
+}
+
+/// Reports `message` at `offset` of section `id`.
+fn report_at<F: crate::elf::read::ElfFormat>(
+    input: &WriteInput<'_, '_, '_, F>,
+    id: SectionId,
+    offset: u64,
+    message: &str,
+) {
+    let refs = &input.addresses.refs;
+    if let Some((file, index)) = refs.sections.locate(id) {
+        input.diagnostics.emit(
+            Diagnostic::error(message.to_owned())
+                .at(location(refs, file, index, offset))
+                .order(refs.files.get(file).map_or(0, |f| f.position.raw())),
+        );
+    }
+}
+
+/// Replaces the instruction at `site` of section `id`, which starts at
+/// `base`, with a branch to its veneer ([`super::errata`]). A branch keeps
+/// the condition of an A32 instruction; that of a T32 one comes from the
+/// `it` block it is in, if any.
+fn move_to_veneer<F: crate::elf::read::ElfFormat>(
+    input: &WriteInput<'_, '_, '_, F>,
+    id: SectionId,
+    base: u64,
+    site: &super::errata::Site,
+    out: &mut [u8],
+) {
+    let style =
+        super::thunks::Style::of::<F>(input.addresses.synth, input.options, input.context.mode.pic);
+    let place = base.wrapping_add(site.offset);
+    let (field, insn, bias) = match site.kind {
+        super::errata::Moved::Vfp => (
+            Field::Branch24,
+            (site.insn & 0xf000_0000) | 0x0a00_0000,
+            insn::ARM_PC_BIAS,
+        ),
+        _ => (Field::ThumbBranch24, insn::THUMB_B_W, insn::THUMB_PC_BIAS),
+    };
+    let written = thunk_of(input, &style, id, site.key(base, style.code), place)
+        .and_then(|veneer| {
+            let offset = veneer.wrapping_sub(place.wrapping_add(bias)) as u32 as i32;
+            field.encode(insn, i64::from(offset)).ok()
+        })
+        .and_then(|word| {
+            let at = usize::try_from(site.offset).ok()?;
+            field.write_as(out, at, word, super::order_of::<F>())
+        });
+    if written.is_none() {
+        report_at(
+            input,
+            id,
+            site.offset,
+            "no veneer within reach of an instruction that an erratum workaround moves",
+        );
+    }
+}
+
+/// The address of the thunk of key `key` that the code at `place` of
+/// section `id` uses, in the output section of that section.
+fn thunk_of<F: crate::elf::read::ElfFormat>(
+    input: &WriteInput<'_, '_, '_, F>,
+    style: &super::thunks::Style,
+    id: SectionId,
+    key: u64,
+    place: u64,
+) -> Option<u64> {
+    let layout = input.addresses.layout;
+    let output = layout
+        .section_shndx
+        .get(id.index())
+        .and_then(|&shndx| layout.output_of_shndx(shndx))?;
+    if style.uses_next(place) {
+        layout.thunk_after(output, key, place)
+    } else {
+        layout.thunk_for(output, key, place)
+    }
 }
 
 /// Sends the relocated branch at `site` of section `id`, which starts at
@@ -439,6 +540,10 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             if self.alloc && decision.problem.is_none() {
                 self.tls_descriptor(rel, out, &target, flags);
             }
+            return;
+        }
+        if rel.r_type == super::R_ARM_V4BX {
+            self.fix_v4bx(rel, out);
             return;
         }
         if class.kind == Kind::None || (self.alloc && decision.problem.is_some()) {
@@ -1033,21 +1138,46 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
         )
     }
 
+    /// Replaces the `bx` an `R_ARM_V4BX` marks as `--fix-v4bx` or
+    /// `--fix-v4bx-interworking` asks. The PC has no Thumb bit, so `bx pc`
+    /// is a `mov` either way, as in GNU ld.
+    fn fix_v4bx(&self, rel: &Relocation, out: &mut [u8]) {
+        let style = self.style();
+        let order = super::order_of::<F>();
+        let at = usize::try_from(rel.offset).unwrap_or(usize::MAX);
+        if style.fixes.v4bx == V4bxFix::Keep || !self.alloc {
+            return;
+        }
+        let Some(insn) = order.read32(out, at) else {
+            self.report_apply(rel, ApplyError::OutOfBounds);
+            return;
+        };
+        let word = match style.bx_key(out, rel.offset, order) {
+            None => super::errata::bx_to_mov(insn),
+            Some(key) => {
+                let place = self.section.base.wrapping_add(rel.offset);
+                let source = place.wrapping_add(insn::ARM_PC_BIAS);
+                let word = self.thunk_at(key, place).and_then(|veneer| {
+                    let offset = veneer.wrapping_sub(source) as u32 as i32;
+                    let branch = (insn & 0xf000_0000) | 0x0a00_0000;
+                    Field::Branch24.encode(branch, i64::from(offset)).ok()
+                });
+                let Some(word) = word else {
+                    self.report_apply(rel, ApplyError::Overflow);
+                    return;
+                };
+                word
+            }
+        };
+        if Field::Branch24.write_as(out, at, word, order).is_none() {
+            self.report_apply(rel, ApplyError::OutOfBounds);
+        }
+    }
+
     /// The address of the thunk of key `key` the branch at `place` uses,
     /// in the output section of the section being written.
     fn thunk_at(&self, key: u64, place: u64) -> Option<u64> {
-        let layout = self.addresses().layout;
-        let shndx = layout
-            .section_shndx
-            .get(self.section.id.index())
-            .copied()
-            .unwrap_or(0);
-        let output = layout.output_of_shndx(shndx)?;
-        if self.style().uses_next(place) {
-            layout.thunk_after(output, key, place)
-        } else {
-            layout.thunk_for(output, key, place)
-        }
+        thunk_of(self.input, &self.style(), self.section.id, key, place)
     }
 }
 

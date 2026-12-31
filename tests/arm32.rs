@@ -1657,6 +1657,281 @@ fn group_relocations_match_gnu_ld() {
     );
 }
 
+/// Links with `linker`, GNU ld or qld, which needs to be told what for: GNU
+/// ld's bare-metal build has another emulation.
+fn link_arm(dir: &Path, linker: &Path, args: &[&str]) -> Output {
+    let mut args = args.to_vec();
+    if linker == Path::new(env!("CARGO_BIN_EXE_qld")) {
+        args.extend(["-m", "armelf_linux_eabi"]);
+    }
+    let output = run(dir, linker, &args);
+    assert!(output.status.success(), "{output:?}");
+    output
+}
+
+/// Links `object` with GNU ld and qld, whose `.text` must start with
+/// `size` bytes of input. The result is, for each linker, what every
+/// instruction a veneer replaced has become: its offset, the branch's
+/// condition and the words of the veneer except the branches in it.
+fn moved_instructions(
+    tools: &Tools,
+    dir: &Path,
+    linker: &Path,
+    (object, size): (&str, usize),
+    input: &[u8],
+    option: &str,
+) -> [Vec<(usize, Vec<u32>)>; 2] {
+    let qld = Path::new(env!("CARGO_BIN_EXE_qld"));
+    [(linker, "gnu"), (qld, "qld")].map(|(program, out)| {
+        link_arm(
+            dir,
+            program,
+            &["-e", "0", "-Ttext=0x10000", option, object, "-o", out],
+        );
+        let text = section_bytes(tools, dir, out, ".text");
+        let word = |at: usize| u32::from_le_bytes(text[at..at + 4].try_into().unwrap());
+        (0..size)
+            .step_by(4)
+            .filter(|&at| text[at..at + 4] != input[at..at + 4])
+            .map(|at| {
+                let branch = word(at);
+                let offset = ((branch << 8) as i32 >> 6) + 8;
+                let veneer = at.checked_add_signed(offset as isize).unwrap();
+                let back = ((word(veneer + 4) << 8) as i32 >> 6) + 8;
+                assert_eq!((veneer + 4).checked_add_signed(back as isize), Some(at + 4));
+                (at, vec![branch >> 24, word(veneer)])
+            })
+            .collect()
+    })
+}
+
+/// `--vfp11-denorm-fix=` moves the instructions GNU ld moves, in code made
+/// of random VFP instructions.
+#[test]
+fn vfp11_veneers_match_gnu_ld() {
+    let tools = require!();
+    let Some((assembler, linker)) = require_gnu_arm() else {
+        return;
+    };
+    let dir = scratch("vfp11");
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) as u32
+    };
+    const WORDS: usize = 20000;
+    let mut source = String::from(".syntax unified\n.arch armv6\n.arm\n");
+    let mut input = Vec::new();
+    for _ in 0..WORDS {
+        let bits = random();
+        // Data processing twice as often as each kind of transfer; the
+        // condition is any, and one or two instructions in ten are not VFP.
+        let operands = bits & 0xf0ff_f1ff;
+        let word = match random() % 10 {
+            0..=3 => (operands & !0x10) | 0x0e00_0a00,
+            4 => 0x0e00_0a10 | operands,
+            // The transfers name no more registers than there are.
+            5 => 0x0c40_0a10 | (operands & 0xf01f_f10f),
+            6..=7 => 0x0c10_0a00 | (operands & 0xf0ef_710f) | ((bits & 0x200) << 15),
+            8 => 0x0c00_0a00 | (operands & 0xf0ef_710f),
+            _ => 0xe1a0_0000,
+        };
+        // GNU ld aborts on this undefined encoding.
+        let undefined = word & 0x0fb0_0e00 == 0x0c10_0a00 && word & 0x0fe0_0ed0 != 0x0c40_0a10;
+        let word = if undefined { word | 0x0080_0000 } else { word };
+        // It takes the operands of an `fsqrt` to be those of the
+        // instruction it looked at before.
+        let square_root = word & 0x0fbf_0ed0 == 0x0eb1_0ac0;
+        let word = if square_root { 0xe1a0_0000 } else { word };
+        source.push_str(&format!(".inst {word:#x}\n"));
+        input.extend(word.to_le_bytes());
+    }
+    fs::write(dir.join("random.s"), source).unwrap();
+    run_ok(&dir, &assembler, &["-o", "random.o", "random.s"]);
+    for option in ["--vfp11-denorm-fix=scalar", "--vfp11-denorm-fix=vector"] {
+        let object = ("random.o", input.len());
+        let [gnu, ours] = moved_instructions(tools, &dir, &linker, object, &input, option);
+        assert!(gnu.len() > 100, "{}", gnu.len());
+        let different = gnu.iter().zip(&ours).find(|(a, b)| a != b);
+        assert_eq!(different, None, "{option}");
+        assert_eq!(gnu.len(), ours.len(), "{option}");
+    }
+}
+
+/// The multiple loads `--fix-stm32l4xx-629360` moves; the last ones are
+/// too short for `default`.
+const LOADS: [&str; 18] = [
+    "ldmia.w r0, {r1-r9}",
+    "ldmia.w r0!, {r1-r9}",
+    "ldmia.w r3, {r0-r12,lr}",
+    "ldmia.w r9, {r0-r12}",
+    "pop {r0-r10,pc}",
+    "ldmdb r0, {r1-r9}",
+    "ldmdb r0!, {r1-r9}",
+    "ldmdb r0, {r1-r9,pc}",
+    "ldmdb r3, {r0-r12,pc}",
+    "ldmdb r9, {r0-r12,pc}",
+    "ldmdb r9, {r0-r12,lr}",
+    "vldmia r0, {s0-s31}",
+    "vldmia r0!, {s3-s18}",
+    "vpop {s1-s11}",
+    "vldmia r0, {d0-d15}",
+    "ldmia.w r0, {r1,r2}",
+    "vldmia r0, {s0-s3}",
+    "vldmdb r0!, {s0-s3}",
+];
+
+/// The code of [`LOADS`] in `file`: for each, whether it is still there, or
+/// the code of the veneer it branches to.
+fn load_veneers(tools: &Tools, dir: &Path, file: &str, input: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let text = section_bytes(tools, dir, file, ".text");
+    let half = |at: usize| {
+        let bytes = text.get(at..at + 2)?.try_into().ok()?;
+        Some(u32::from(u16::from_le_bytes(bytes)))
+    };
+    // The offset of what the `b.w` at `at` goes to.
+    let target = |at: usize| {
+        let (high, low) = (half(at)?, half(at + 2)?);
+        if high & 0xf800 != 0xf000 || low & 0xd000 != 0x9000 {
+            return None;
+        }
+        let sign = high >> 10 & 1;
+        let i1 = 1 ^ (low >> 13 & 1) ^ sign;
+        let i2 = 1 ^ (low >> 11 & 1) ^ sign;
+        let imm = sign << 24 | i1 << 23 | i2 << 22 | (high & 0x3ff) << 12 | (low & 0x7ff) << 1;
+        (at + 4).checked_add_signed(((imm << 7) as i32 >> 7) as isize)
+    };
+    // GNU ld puts veneers before the code that uses them.
+    let start = (0..text.len())
+        .step_by(4)
+        .find(|&at| text[at..].starts_with(&[0xaf, 0xf3, 0x00, 0x80, 0xaf, 0xf3, 0x00, 0x80]))
+        .expect("the marker")
+        + 8;
+    let mut at = start;
+    (0..LOADS.len())
+        .map(|index| {
+            let place = at;
+            at += 4;
+            if text[place..place + 4] == input[8 + 4 * index..12 + 4 * index] {
+                return None;
+            }
+            let veneer = target(place)?;
+            let mut code = Vec::new();
+            let size = if LOADS[index].starts_with('v') {
+                24
+            } else {
+                16
+            };
+            let mut end = veneer;
+            while end < veneer + size {
+                if target(end).is_some() {
+                    code.extend(*b"back");
+                    end += 4;
+                } else {
+                    code.extend_from_slice(&text[end..end + 2]);
+                    end += 2;
+                }
+            }
+            Some(code)
+        })
+        .collect()
+}
+
+/// `--fix-stm32l4xx-629360` writes GNU ld's veneers.
+#[test]
+fn stm32l4xx_veneers_match_gnu_ld() {
+    let tools = require!();
+    let Some((assembler, linker)) = require_gnu_arm() else {
+        return;
+    };
+    let dir = scratch("stm32l4xx");
+    let mut source = String::from(
+        ".syntax unified\n.arch armv7e-m\n.fpu fpv5-d16\n.eabi_attribute 7, 'M'\n.thumb\n\
+         nop.w\nnop.w\n",
+    );
+    for load in LOADS {
+        source.push_str(load);
+        source.push('\n');
+    }
+    fs::write(dir.join("loads.s"), source).unwrap();
+    run_ok(&dir, &assembler, &["-o", "loads.o", "loads.s"]);
+    let input = section_bytes(tools, &dir, "loads.o", ".text");
+    for (option, moved) in [
+        ("--fix-stm32l4xx-629360", LOADS.len() - 3),
+        ("--fix-stm32l4xx-629360=default", LOADS.len() - 3),
+        ("--fix-stm32l4xx-629360=all", LOADS.len()),
+        ("--fix-stm32l4xx-629360=none", 0),
+    ] {
+        let qld = Path::new(env!("CARGO_BIN_EXE_qld"));
+        let [gnu, ours] = [(linker.as_path(), "gnu"), (qld, "qld")].map(|(program, out)| {
+            let args = ["-e", "0", option, "loads.o", "-o", out];
+            let output = link_arm(&dir, program, &args);
+            assert!(output.stderr.is_empty(), "{output:?}");
+            load_veneers(tools, &dir, out, &input)
+        });
+        assert_eq!(ours.iter().flatten().count(), moved, "{option}");
+        for ((load, gnu), ours) in LOADS.iter().zip(&gnu).zip(&ours) {
+            assert_eq!(ours, gnu, "{option} {load}");
+        }
+    }
+}
+
+/// A load in an `it` block that goes on after it cannot have a veneer. GNU
+/// ld says so too, but exits with status 0.
+#[test]
+fn stm32l4xx_loads_inside_it_blocks_are_an_error() {
+    let _ = require!();
+    let Some((assembler, _)) = require_gnu_arm() else {
+        return;
+    };
+    let dir = scratch("stm32l4xx-it");
+    let source = ".syntax unified\n.arch armv7e-m\n.thumb\nite ne\nldmiane r0, {r1-r9}\n\
+                  moveq r1, r2\n";
+    fs::write(dir.join("it.s"), source).unwrap();
+    run_ok(&dir, &assembler, &["-o", "it.o", "it.s"]);
+    let args = ["-m", "armelf", "-e", "0", "it.o", "-o", "out"];
+    let qld = Path::new(env!("CARGO_BIN_EXE_qld"));
+    run_ok(&dir, qld, &args);
+    let mut fixed = args.to_vec();
+    fixed.push("--fix-stm32l4xx-629360");
+    let output = run(&dir, qld, &fixed);
+    assert!(!output.status.success());
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        errors.contains("multiple load detected in non-last IT block instruction"),
+        "{errors}"
+    );
+}
+
+/// `--fix-v4bx` and `--fix-v4bx-interworking` rewrite the `bx` that
+/// `R_ARM_V4BX` marks.
+#[test]
+fn v4bx_is_rewritten_as_by_gnu_ld() {
+    let tools = require!();
+    let Some((assembler, linker)) = require_gnu_arm() else {
+        return;
+    };
+    let dir = scratch("v4bx");
+    let source = ".syntax unified\n.arch armv4t\n.arm\nbx r3\nbxeq lr\nmov r0, r0\nbx r3\n";
+    fs::write(dir.join("bx.s"), source).unwrap();
+    run_ok(&dir, &assembler, &["--fix-v4bx", "-o", "bx.o", "bx.s"]);
+    let qld = Path::new(env!("CARGO_BIN_EXE_qld"));
+    for (option, words) in [
+        ("--no-undefined", 4),
+        ("--fix-v4bx", 4),
+        ("--fix-v4bx-interworking", 10),
+    ] {
+        let [gnu, ours] = [(linker.as_path(), "gnu"), (qld, "qld")].map(|(program, out)| {
+            link_arm(&dir, program, &["-e", "0", option, "bx.o", "-o", out]);
+            section_bytes(tools, &dir, out, ".text")
+        });
+        assert_eq!(ours, gnu, "{option}");
+        assert_eq!(ours.len(), 4 * words, "{option}");
+    }
+}
+
 /// The static-base group relocations (`#:sb_g0_nc:` and friends), which
 /// build a symbol's offset from the start of its output section — in
 /// `.data`, in `.bss`, in a section of its own, and an absolute symbol,

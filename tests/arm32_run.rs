@@ -540,6 +540,58 @@ fn cortex_a8_branches_leave_their_page() {
     }
 }
 
+/// The veneers of `--fix-stm32l4xx-629360`, `--vfp11-denorm-fix=` and
+/// `--fix-v4bx` do what the instructions they replace did.
+#[test]
+fn erratum_veneers_change_nothing() {
+    let tools = require!();
+    let dir = scratch("errata");
+    for order in BYTE_ORDERS {
+        compile(&dir, order, "errata.S", "errata.o", &["-Wa,--fix-v4bx"]);
+        let registers = |options: &[&str]| -> Vec<u8> {
+            let mut args = vec!["-static", "--section-start=.buffer=0x200000", "errata.o"];
+            args.extend_from_slice(options);
+            args.extend(["-o", "out", "-z", "noexecstack"]);
+            args.extend_from_slice(order.link());
+            // Both linkers warn that an ARMv7-A needs no workaround.
+            let linked = output(&dir, QLD, &args);
+            assert!(linked.status.success(), "{linked:?}");
+            let emulator = match order {
+                ByteOrder::Little => &tools.little,
+                _ => &tools.big,
+            };
+            let run = Command::new(emulator).arg(dir.join("out")).output();
+            let run = run.unwrap();
+            assert!(
+                run.status.success(),
+                "{order:?} {options:?}: {}",
+                run.status
+            );
+            run.stdout
+        };
+        let plain = registers(&[]);
+        assert_eq!(plain.len(), 21 * 180);
+        let code = |file: &str| listing(&dir, file, ".text").len();
+        let before = code("out");
+        for options in [
+            &["--fix-stm32l4xx-629360"][..],
+            &["--fix-stm32l4xx-629360=all"],
+            &["--vfp11-denorm-fix=scalar"],
+            &["--vfp11-denorm-fix=vector"],
+            &["--fix-v4bx-interworking"],
+            &[
+                "--fix-stm32l4xx-629360",
+                "--vfp11-denorm-fix=vector",
+                "--fix-v4bx",
+            ],
+        ] {
+            assert!(registers(options) == plain, "{order:?} {options:?}");
+            assert!(code("out") > before, "{order:?} {options:?}");
+        }
+        assert!(registers(&["--fix-v4bx"]) == plain, "{order:?}");
+    }
+}
+
 /// `--stub-group-size` bounds how far a call is from its thunk, and a
 /// negative one puts the thunk after the call.
 #[test]

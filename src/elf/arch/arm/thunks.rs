@@ -10,6 +10,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use crate::args::V4bxFix;
 use crate::elf::arch::thunk::Thunks;
 use crate::elf::layout::{Layout, LayoutInput};
 use crate::elf::object::SectionKind;
@@ -23,6 +24,7 @@ use crate::elf::arch::thunk::Pool;
 use crate::elf::synth::Synth;
 
 use super::cortex_a8::{self, Site};
+use super::errata::{self, Fixes};
 use super::{Branch, Isa, Order, is_thunk_branch, pc_bias, thunk_key};
 
 /// What thunk planning and the writer have to agree on.
@@ -37,6 +39,8 @@ pub struct Style {
     pub data: Order,
     /// What its processor can execute.
     pub isa: Isa,
+    /// The workarounds that move instructions to veneers.
+    pub fixes: Fixes,
     /// Thunks go after their callers (a negative `--stub-group-size`).
     pub after: bool,
 }
@@ -58,6 +62,7 @@ impl Style {
                 .arm
                 .as_deref()
                 .map_or_else(Isa::default, |arm| arm.isa),
+            fixes: Fixes::new(&options.arm),
             after: options.stub_group_size.is_some_and(|size| size < 0),
         }
     }
@@ -78,11 +83,31 @@ impl Style {
         .unwrap_or(0)
     }
 
+    /// The key of the veneer for the `bx` at `offset` of `data`, when
+    /// `--fix-v4bx-interworking` gives it one.
+    #[must_use]
+    pub fn bx_key(&self, data: &[u8], offset: u64, order: Order) -> Option<u64> {
+        if self.fixes.v4bx != V4bxFix::Veneer {
+            return None;
+        }
+        let insn = order.read32(data, usize::try_from(offset).ok()?)?;
+        let register = errata::bx_register(insn)?;
+        Some(super::special_key(
+            0,
+            super::ThunkUse::Bx(register),
+            self.code,
+        ))
+    }
+
     /// The key of the TLS descriptor trampoline for callers in Thumb state
     /// when `thumb`.
     #[must_use]
     pub fn tls_trampoline(&self, thumb: bool) -> u64 {
-        super::tls_trampoline_key(thumb && !self.isa.blx, self.code)
+        super::tls_trampoline_key(
+            thumb && !self.isa.blx,
+            self.fixes.v4bx == V4bxFix::Mov,
+            self.code,
+        )
     }
 }
 
@@ -240,6 +265,12 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
         .arm
         .as_deref()
         .and_then(super::Prepared::cortex_a8);
+    let moved = input
+        .synth
+        .arm
+        .as_deref()
+        .and_then(|arm| arm.code.as_ref())
+        .filter(|_| style.fixes.scans());
     // Descriptors are kept in a shared object only; an executable's
     // accesses are relaxed.
     let tls_trampolines = input.mode.dynamic && input.mode.shared;
@@ -251,7 +282,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
         for (section_index, section) in object.sections.iter().enumerate() {
             let section_index = u32::try_from(section_index).unwrap_or(u32::MAX);
             let flags = section.header.sh_flags;
-            if (section.relocs == 0 && erratum.is_none())
+            if (section.relocs == 0 && erratum.is_none() && moved.is_none())
                 || flags & (SHF_ALLOC | SHF_EXECINSTR) != (SHF_ALLOC | SHF_EXECINSTR)
                 || section.kind == SectionKind::Ignored
                 || !refs.sections.is_live_in(file_index, section_index)
@@ -276,6 +307,14 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
             let sites = erratum.map_or_else(Vec::new, |map| {
                 cortex_a8::sites(map, file_index, section_index, data, order, base)
             });
+            if let Some(map) = moved {
+                let found = errata::scan(&style.fixes, map, file_index, section_index, data, order);
+                for site in found.sites {
+                    let place = base.wrapping_add(site.offset);
+                    let pool = style.pool(&layout.pools, output, place);
+                    needed.push((output, pool, site.key(base, style.code)));
+                }
+            }
             // What relocations say of each site: its branch, or that it is
             // none, and that the branch before it is none.
             let mut relocated: Vec<(Option<Option<Branch>>, bool)> =
@@ -322,6 +361,12 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                                 needed.push((output, pool, style.tls_trampoline(thumb)));
                             }
                             continue;
+                        }
+                        if rel.r_type == super::R_ARM_V4BX
+                            && let Some(key) = style.bx_key(data, rel.offset, order)
+                        {
+                            let place = base.wrapping_add(rel.offset);
+                            needed.push((output, style.pool(&layout.pools, output, place), key));
                         }
                         if !is_thunk_branch(rel.r_type) {
                             continue;

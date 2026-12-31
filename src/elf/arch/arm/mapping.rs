@@ -19,6 +19,7 @@
 use crate::arch::arm::{THUNK_SIZE, ThunkForm};
 use crate::elf::arch::thunk::Thunks;
 
+use super::errata::Moved;
 use super::{PLT_HEADER_SIZE, ThunkUse, thunk_use};
 
 /// The names every mapping symbol qld writes points into, in one block.
@@ -115,7 +116,8 @@ pub fn thunk(key: u64) -> impl Iterator<Item = (u64, u32)> {
         ThunkUse::TlsTrampoline => two(A, 12, D),
         ThunkUse::ThumbTlsTrampoline => two(T, 4, A),
         ThunkUse::Jump => one(T),
-        ThunkUse::ArmJump => one(A),
+        ThunkUse::ArmJump | ThunkUse::Bx(_) | ThunkUse::Moved(Moved::Vfp, _) => one(A),
+        ThunkUse::Moved(Moved::Load | Moved::VfpLoad, _) => one(T),
         ThunkUse::Conditional(_) => two(T, 10, D),
     };
     marks.into_iter().flatten()
@@ -192,7 +194,7 @@ mod tests {
         assert_eq!(marks, [(0, T), (10, D)]);
         let marks: Vec<_> = thunk(key(0x2_0001, true, true)).collect();
         assert_eq!(marks, [(0, T), (12, D)]);
-        let trampoline = crate::elf::arch::arm::tls_trampoline_key(false, Order::Big);
+        let trampoline = crate::elf::arch::arm::tls_trampoline_key(false, false, Order::Big);
         assert_eq!(thunk(trampoline).collect::<Vec<_>>(), [(0, A), (12, D)]);
     }
 

@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::args::emulation;
-use crate::args::options::{ArmOptions, ArmTarget2, CallGraphSort, Flavor};
+use crate::args::options::{ArmOptions, ArmTarget2, CallGraphSort, Flavor, Stm32l4xxFix, Vfp11Fix};
 use crate::args::options::{
     AutoImageBase, BuildId, ColorChoice, CompressSections, DebugCompression, FeatureMark, GotType,
     HashStyle, IcfMode, InputAttrs, InputFormat, InputKind, LandingPads, LinkOptions,
@@ -1681,6 +1681,23 @@ fn apply_arm(arm: &mut ArmOptions, action: ArmAction, m: &Matched) -> Result<()>
         ArmAction::UseBlx => arm.use_blx = true,
         ArmAction::FixArm1176(on) => arm.fix_arm1176 = on,
         ArmAction::FixCortexA8(on) => arm.fix_cortex_a8 = Some(on),
+        ArmAction::FixV4bx(fix) => arm.fix_v4bx = fix,
+        ArmAction::Vfp11Fix => {
+            arm.vfp11_denorm_fix = match text(m)?.as_str() {
+                "none" => Vfp11Fix::None,
+                "scalar" => Vfp11Fix::Scalar,
+                "vector" => Vfp11Fix::Vector,
+                other => return Err(bad_value(m, other)),
+            };
+        }
+        ArmAction::Stm32l4xxFix => {
+            arm.fix_stm32l4xx = match m.value.is_some().then(|| text(m)).transpose()?.as_deref() {
+                None | Some("default") => Stm32l4xxFix::Default,
+                Some("none") => Stm32l4xxFix::None,
+                Some("all") => Stm32l4xxFix::All,
+                Some(other) => return Err(bad_value(m, other)),
+            };
+        }
         ArmAction::ThumbEntry => arm.thumb_entry = Some(text(m)?),
         ArmAction::CmseImplib => arm.cmse_implib = true,
         ArmAction::InImplib => arm.in_implib = Some(path(m)?),

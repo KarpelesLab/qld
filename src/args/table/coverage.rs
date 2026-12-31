@@ -93,6 +93,8 @@ fn sample(name: &str) -> &'static str {
         }
         "stub-group-size" => "4096",
         "target2" => "got-rel",
+        "vfp11-denorm-fix" => "scalar",
+        "fix-stm32l4xx-629360" => "all",
         "section-start" => ".foo=0x1000",
         "defsym" => "sym=0x10",
         "unresolved-symbols" => "ignore-all",
@@ -498,6 +500,27 @@ fn arm_options() {
     assert_eq!(arm(&["--fix-cortex-a8"]).fix_cortex_a8, Some(true));
     assert_eq!(arm(&["--no-fix-cortex-a8"]).fix_cortex_a8, Some(false));
     assert!(!arm(&["--no-fix-arm1176"]).fix_arm1176);
+    use crate::args::{Stm32l4xxFix, V4bxFix, Vfp11Fix};
+    assert_eq!(arm(&["--fix-v4bx"]).fix_v4bx, V4bxFix::Mov);
+    let interworking = arm(&["--fix-v4bx-interworking"]);
+    assert_eq!(interworking.fix_v4bx, V4bxFix::Veneer);
+    for (value, fix) in [
+        ("none", Vfp11Fix::None),
+        ("scalar", Vfp11Fix::Scalar),
+        ("vector", Vfp11Fix::Vector),
+    ] {
+        assert_eq!(arm(&["--vfp11-denorm-fix", value]).vfp11_denorm_fix, fix);
+    }
+    assert!(error(&["--vfp11-denorm-fix=x", "in.o"]).contains("vfp11-denorm-fix"));
+    for (value, fix) in [
+        ("--fix-stm32l4xx-629360", Stm32l4xxFix::Default),
+        ("--fix-stm32l4xx-629360=default", Stm32l4xxFix::Default),
+        ("--fix-stm32l4xx-629360=all", Stm32l4xxFix::All),
+        ("--fix-stm32l4xx-629360=none", Stm32l4xxFix::None),
+    ] {
+        assert_eq!(arm(&[value]).fix_stm32l4xx, fix);
+    }
+    assert!(error(&["--fix-stm32l4xx-629360=x", "in.o"]).contains("629360"));
     // The Thumb entry point replaces `-e`, with GNU ld's warning.
     let entry = link(&["-e", "start", "--thumb-entry=begin", "in.o"]);
     assert_eq!(entry.entry.as_deref(), Some("begin"));

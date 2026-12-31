@@ -297,6 +297,49 @@ pub enum ArmTarget2 {
     GotRel,
 }
 
+/// What becomes of the `bx rN` instructions `R_ARM_V4BX` marks, which
+/// ARMv4 does not have.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum V4bxFix {
+    /// They stay (default).
+    #[default]
+    Keep,
+    /// `--fix-v4bx`: they become `mov pc, rN`.
+    Mov,
+    /// `--fix-v4bx-interworking`: they go through a veneer that uses `bx`
+    /// only to change to Thumb state.
+    Veneer,
+}
+
+/// `--vfp11-denorm-fix=`: which instruction sequences are kept from the
+/// VFP11's denormal erratum.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vfp11Fix {
+    /// `none` (default).
+    #[default]
+    None,
+    /// `scalar`: those that matter to code without short vectors.
+    Scalar,
+    /// `vector`: those of code that uses short vectors too.
+    Vector,
+}
+
+/// `--fix-stm32l4xx-629360`: which multiple loads are split for the
+/// STM32L4xx erratum.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stm32l4xxFix {
+    /// `none`: none (default without the option).
+    #[default]
+    None,
+    /// `default`: those of more than eight words.
+    Default,
+    /// `all`: all of them go to a veneer, which is for testing.
+    All,
+}
+
 /// Options of 32-bit Arm links.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,6 +366,12 @@ pub struct ArmOptions {
     /// branches that span two pages around the Cortex-A8 erratum. `None`
     /// does so for an ARMv7-A output.
     pub fix_cortex_a8: Option<bool>,
+    /// `--fix-v4bx` and `--fix-v4bx-interworking`.
+    pub fix_v4bx: V4bxFix,
+    /// `--vfp11-denorm-fix=`.
+    pub vfp11_denorm_fix: Vfp11Fix,
+    /// `--fix-stm32l4xx-629360`.
+    pub fix_stm32l4xx: Stm32l4xxFix,
     /// `--thumb-entry=SYMBOL`: the entry point, entered in Thumb state. It
     /// is also in [`LinkOptions::entry`].
     pub thumb_entry: Option<String>,
@@ -344,6 +393,9 @@ impl Default for ArmOptions {
             use_blx: false,
             fix_arm1176: true,
             fix_cortex_a8: None,
+            fix_v4bx: V4bxFix::Keep,
+            vfp11_denorm_fix: Vfp11Fix::None,
+            fix_stm32l4xx: Stm32l4xxFix::None,
             thumb_entry: None,
             cmse_implib: false,
             in_implib: None,
