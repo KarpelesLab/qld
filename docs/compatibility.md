@@ -1584,6 +1584,9 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 
 ## LoongArch64
 
+- The maximum page size is 64 KiB and the common one 16 KiB, as in GNU ld
+  2.44 and later; older releases have 16 KiB for both. lld has 64 KiB and
+  4 KiB.
 - **Relaxation shrinks sections**, as lld does: the `nop`s that relaxed
   sequences leave are deleted, and `R_LARCH_ALIGN` padding is trimmed to
   `(2^n − 4) − needed`, or dropped entirely past its max-bytes limit.

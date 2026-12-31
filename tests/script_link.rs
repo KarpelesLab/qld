@@ -2721,8 +2721,8 @@ fn non_contiguous_regions_like_gnu_ld() {
 
 /// Links through the script engine use the page sizes of the target, both
 /// for `CONSTANT(...)` and for the alignment of segments. The expected
-/// values are GNU ld 2.42's; where its cross linker is installed it is
-/// asked too.
+/// values are GNU ld's; where its cross linker is installed it is asked
+/// too.
 #[test]
 fn page_sizes_follow_the_target() {
     let (Some(clang), Some(readelf)) = (tool("clang"), tool("readelf")) else {
@@ -2776,7 +2776,7 @@ fn page_sizes_follow_the_target() {
         ("powerpc64-linux-gnu", "elf64ppc", 0x1_0000, 0x1000),
         ("riscv64-linux-gnu", "elf64lriscv", 0x1000, 0x1000),
         ("s390x-linux-gnu", "elf64_s390", 0x1000, 0x1000),
-        ("loongarch64-linux-gnu", "elf64loongarch", 0x4000, 0x4000),
+        ("loongarch64-linux-gnu", "elf64loongarch", 0x1_0000, 0x4000),
         ("m68k-linux-gnu", "m68kelf", 0x2000, 0x2000),
     ] {
         let compile = [&format!("--target={target}"), "-c", "p.s", "-o", "p.o"];
@@ -2785,8 +2785,19 @@ fn page_sizes_follow_the_target() {
             continue;
         }
         linked += 1;
-        // Later releases of GNU ld assume 64 KiB for LoongArch.
-        let gnu = tool(&format!("{target}-ld")).filter(|_| emulation != "elf64loongarch");
+        let gnu = tool(&format!("{target}-ld"));
+        // GNU ld assumed 16 KiB pages for LoongArch before 2.44: an older
+        // one is told the size, and has to agree on everything else.
+        let old_loongarch = emulation == "elf64loongarch"
+            && gnu
+                .as_deref()
+                .and_then(common::fixture::binutils_version)
+                .is_none_or(|version| version < (2, 44));
+        let gnu_pages: &[&str] = if old_loongarch {
+            &["-z", "max-page-size=0x10000"]
+        } else {
+            &[]
+        };
         for args in [["-T", "p.ld"], ["-Ttext", "0x500000"]] {
             let scripted = args[0] == "-T";
             let check = |file: &str, linker: &str| {
@@ -2803,7 +2814,7 @@ fn page_sizes_follow_the_target() {
             assert!(output.is_some(), "qld failed: {target} {args:?}");
             check("qld.out", "qld");
             if let Some(gnu) = &gnu
-                && run_ok(gnu, &[&full[..], &["gnu.out"]].concat()).is_some()
+                && run_ok(gnu, &[&full[..], &["gnu.out"], gnu_pages].concat()).is_some()
             {
                 check("gnu.out", "GNU ld");
             }

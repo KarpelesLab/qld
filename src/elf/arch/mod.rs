@@ -936,9 +936,9 @@ impl Arch {
             | Self::ArmBe => 0x1000,
             // GNU ld's `m68kelf` (binutils `MAXPAGESIZE`).
             Self::M68k => 0x2000,
-            Self::AArch64 | Self::Ppc64 | Self::Ppc64Be => 0x1_0000,
-            // GNU ld's; lld assumes 64 KiB.
-            Self::LoongArch64 => 0x4000,
+            // LoongArch: as GNU ld 2.44 and lld have it; earlier releases of
+            // GNU ld assumed 16 KiB.
+            Self::AArch64 | Self::Ppc64 | Self::Ppc64Be | Self::LoongArch64 => 0x1_0000,
         }
     }
 
@@ -946,7 +946,8 @@ impl Arch {
     #[must_use]
     pub fn default_common_page(self) -> u64 {
         match self {
-            Self::M68k | Self::LoongArch64 => self.default_max_page(),
+            Self::M68k => self.default_max_page(),
+            Self::LoongArch64 => 0x4000,
             _ => crate::elf::layout::DEFAULT_PAGE,
         }
     }
