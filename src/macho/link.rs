@@ -78,15 +78,19 @@ use super::write::{self, Commands, DylibLoad, HeaderInput, Linkedit};
 /// [`Error::Cancelled`] once the link is cancelled, and any I/O or parse
 /// error.
 pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
+    let timer = crate::output::timing::Timer::new(options);
     let search = inputs::SearchPaths::new(options);
+    timer.stage("search paths");
     let mut map = String::new();
     let bytes = link_to_bytes(options, diagnostics, &search, &mut map)?;
-    options.report_stage("link slices");
+    timer.stage("link slices");
     options.report_output(to_u64(bytes.len()));
     crate::diag::check_errors(options, diagnostics)?;
     options.check_cancelled()?;
     search.dependencies.write(options)?;
     crate::output::map::write(options, None, || map)?;
+    timer.stage("reports");
+    timer.write()?;
     options.check_cancelled()?;
     if let Some(buffer) = &options.output_buffer {
         buffer.store(bytes);

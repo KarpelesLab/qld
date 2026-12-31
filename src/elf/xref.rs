@@ -17,8 +17,6 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::fmt::Write as _;
-
 use hashbrown::HashMap;
 use rayon::prelude::*;
 
@@ -211,9 +209,6 @@ pub fn warn_common<F: crate::elf::read::ElfFormat>(
     }
 }
 
-/// Width of the symbol column of the cross-reference table.
-const CREF_COLUMN: usize = 50;
-
 /// Renders the `--cref` table, or `None` without `--cref`.
 #[must_use]
 pub fn cross_reference<F: crate::elf::read::ElfFormat>(
@@ -222,79 +217,12 @@ pub fn cross_reference<F: crate::elf::read::ElfFormat>(
     resolution: &Resolution<'_>,
     options: &LinkOptions,
 ) -> Option<String> {
-    if !options.cref {
-        return None;
-    }
-    // (symbol, file) for every mention.
-    let mut mentions: Vec<(SymbolId, usize, bool)> = live_inputs(files, resolution)
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .flat_map_iter(|(index, file)| {
-            let ids = resolution.symbol_ids(FileId::new(index));
-            let regular = file.object.is_some();
-            (0..ids.len())
-                .filter(|&local| {
-                    matches!(
-                        file.symbol_use(local),
-                        SymbolUse::Reference { .. } | SymbolUse::Definition { .. }
-                    )
-                })
-                .filter_map(|local| ids.get(local).map(|&id| (id, index, regular)))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    mentions.par_sort_unstable();
-    mentions.dedup_by_key(|(id, file, _)| (*id, *file));
-
-    let mut rows: Vec<(&[u8], SymbolId, Vec<usize>)> = mentions
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter(|group| group.iter().any(|&(_, _, regular)| regular))
-        .filter_map(|group| {
-            let id = group.first()?.0;
-            let name = symbols.name(id);
-            if name.version().is_some() {
-                return None;
-            }
-            let definer = symbols.definition(id);
-            let defined = !matches!(
-                definer.kind,
-                DefinitionKind::Undefined | DefinitionKind::Lazy
-            );
-            let mut list: Vec<usize> = Vec::with_capacity(group.len());
-            if defined && group.iter().any(|&(_, f, _)| f == definer.file.index()) {
-                list.push(definer.file.index());
-            }
-            list.extend(
-                group
-                    .iter()
-                    .map(|&(_, f, _)| f)
-                    .filter(|&f| !(defined && f == definer.file.index())),
-            );
-            Some((name.bytes(), id, list))
-        })
-        .collect();
-    rows.par_sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
-
-    let mut text = String::from("\nCross Reference Table\n\nSymbol");
-    text.push_str(&" ".repeat(CREF_COLUMN.saturating_sub(6)));
-    text.push_str("File\n");
-    for (name, _, list) in rows {
-        let name = String::from_utf8_lossy(name);
-        for (position, file) in list.iter().enumerate() {
-            let display = files.get(*file).map_or_else(String::new, ElfInput::display);
-            if position == 0 {
-                text.push_str(&name);
-                if name.len() >= CREF_COLUMN {
-                    text.push('\n');
-                    text.push_str(&" ".repeat(CREF_COLUMN));
-                } else {
-                    text.push_str(&" ".repeat(CREF_COLUMN.saturating_sub(name.len())));
-                }
-            } else {
-                text.push_str(&" ".repeat(CREF_COLUMN));
-            }
-            let _ = writeln!(text, "{display}");
-        }
-    }
-    Some(text)
+    crate::output::cref::render(
+        files,
+        symbols,
+        resolution,
+        options,
+        |file| (file.role != InputRole::Internal).then_some(file.object.is_some()),
+        ElfInput::display,
+    )
 }

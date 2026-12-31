@@ -3174,3 +3174,51 @@ fn dead_strip_honors_export_filters_and_extracts_exact_names() {
         assert!(symbol_address(&bytes, "_main").is_none());
     }
 }
+
+#[test]
+fn darwin_time_trace_and_granularity() {
+    if !clang_for("x86_64") {
+        skip("time-trace", "no x86_64 Apple target");
+        return;
+    }
+    let dir = scratch("time-trace");
+    let object = compile("time-trace", "hello.c", "x86_64", &[]);
+    let out = dir.join("out");
+    let invoke = |extra: &[&str]| {
+        let mut args = os(&[
+            "ld64.qld",
+            "-arch",
+            "x86_64",
+            "-r",
+            "-o",
+            out.to_str().unwrap(),
+            object.to_str().unwrap(),
+        ]);
+        args.extend(os(extra));
+        let ParseOutcome::Link(parsed) = parse_darwin(&args)? else {
+            panic!("expected link")
+        };
+        qld::link(parsed.options(), &Collect::new())
+    };
+    let default = dir.join("out.time-trace");
+    invoke(&["--time-trace-granularity=0"]).unwrap();
+    assert!(!default.exists());
+    invoke(&["--time-trace-granularity=0", "--time-trace"]).unwrap();
+    let trace = std::fs::read_to_string(default).unwrap();
+    for name in ["link", "link slices", "search paths", "reports"] {
+        assert!(trace.contains(&format!("\"name\":\"{name}\"")), "{trace}");
+    }
+    let custom = dir.join("custom.json");
+    invoke(&[
+        &format!("--time-trace={}", custom.display()),
+        "--time-trace-granularity=999999999",
+    ])
+    .unwrap();
+    let trace = std::fs::read_to_string(custom).unwrap();
+    assert!(trace.contains("\"name\":\"link\""));
+    assert!(!trace.contains("link slices"));
+    std::fs::write(&out, b"previous").unwrap();
+    let error = invoke(&[&format!("--time-trace={}/missing/trace", dir.display())]).unwrap_err();
+    assert!(matches!(error, qld::Error::Io { .. }), "{error}");
+    assert_eq!(std::fs::read(out).unwrap(), b"previous");
+}

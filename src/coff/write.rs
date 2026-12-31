@@ -305,7 +305,7 @@ fn sort_pdata(bytes: &mut [u8], machine: Machine) {
 ///
 /// Returns [`Error::Io`] if the output cannot be created or written, and
 /// [`Error::Limit`] if the image is too large for PE.
-pub fn write(input: &WriteInput<'_, '_>, contents: &[Vec<u8>]) -> Result<u64> {
+pub fn write(input: &WriteInput<'_, '_>, contents: &[Vec<u8>]) -> Result<OutputFile> {
     let layout = input.addresses.layout;
     let symbol_table = u64::try_from(input.symbols.bytes.len()).unwrap_or(0);
     let size = align_up64(layout.file_size, u64::from(input.options.file_alignment))
@@ -350,8 +350,7 @@ pub fn write(input: &WriteInput<'_, '_>, contents: &[Vec<u8>]) -> Result<u64> {
             *slot = checksum.to_le_bytes();
         }
     }
-    output.finish()?;
-    Ok(size)
+    Ok(output)
 }
 
 /// File offset of the optional header's `CheckSum` field.

@@ -110,7 +110,6 @@ pub mod separate_debug;
 pub mod symtab;
 pub mod synth;
 pub mod target;
-mod time_trace;
 pub mod tls_mismatch;
 pub mod values;
 pub mod write;

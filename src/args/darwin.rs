@@ -381,6 +381,8 @@ enum Act {
     NoExported,
     OrderFile,
     DependencyInfo,
+    TimeTrace,
+    TimeGranularity,
     MapFile,
     LtoLibrary,
     LtoObjectPath,
@@ -963,6 +965,24 @@ pub(crate) const DARWIN_OPTIONS: &[DarwinOption] = &[
     opt("map", V1, Act::MapFile, "Write an ld64 link map"),
     ignored("why_load", Flag),
     ignored("print_statistics", Flag),
+    opt(
+        "-time-trace",
+        Flag,
+        Act::TimeTrace,
+        "Write a time trace next to the output",
+    ),
+    opt(
+        "-time-trace=",
+        Joined,
+        Act::TimeTrace,
+        "Write a time trace to this path",
+    ),
+    opt(
+        "-time-trace-granularity=",
+        Joined,
+        Act::TimeGranularity,
+        "Minimum stage duration in microseconds",
+    ),
     ignored("arch_errors_fatal", Flag),
     ignored("warn_duplicate_libraries", Flag),
     ignored("no_warn_duplicate_libraries", Flag),
@@ -1160,6 +1180,7 @@ pub(crate) fn parse(args: &[&OsStr], reader: &dyn FileReader) -> Result<ParseOut
     }
     let mut state = Parser {
         options: LinkOptions::new(),
+        time_granularity: None,
         ignored: Vec::new(),
         reader,
     };
@@ -1288,6 +1309,7 @@ fn expand_responses(
 
 struct Parser<'r> {
     options: LinkOptions,
+    time_granularity: Option<u64>,
     /// [`Parsed::ignored`].
     ignored: Vec<OsString>,
     reader: &'r dyn FileReader,
@@ -1499,6 +1521,11 @@ impl Parser<'_> {
             Act::Unexported => darwin.unexported_symbols.push(first.to_owned()),
             Act::NoExported => darwin.no_exported_symbols = true,
             Act::MapFile => self.options.map_file = Some(PathBuf::from(first)),
+            Act::TimeTrace => {
+                self.options.time_trace.get_or_insert_default().path =
+                    (!first.is_empty()).then(|| PathBuf::from(first))
+            }
+            Act::TimeGranularity => self.time_granularity = Some(parse_decimal(name, first)?),
             Act::DependencyInfo => darwin.dependency_info = Some(PathBuf::from(first)),
             Act::OrderFile => darwin.order_file = Some(PathBuf::from(first)),
             Act::LtoLibrary => darwin.lto_library = Some(PathBuf::from(first)),
@@ -1628,6 +1655,9 @@ impl Parser<'_> {
 
     fn finish(&mut self) -> Result<()> {
         let options = &mut self.options;
+        if let (Some(trace), Some(granularity)) = (&mut options.time_trace, self.time_granularity) {
+            trace.granularity = granularity;
+        }
         if options.darwin.output_type != MachOutputType::Dylib {
             if options.soname.is_some() {
                 return Err(Error::Option(

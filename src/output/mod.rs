@@ -39,6 +39,7 @@
 pub(crate) mod archive;
 pub mod build_id;
 mod chunks;
+pub(crate) mod cref;
 pub mod depfile;
 mod file;
 pub mod hash;
@@ -47,6 +48,7 @@ mod mmap;
 mod positional;
 mod random;
 mod stats;
+pub(crate) mod timing;
 mod written;
 
 pub use chunks::{ChunkRange, LayoutError, split_chunks, validate_layout, write_chunks};

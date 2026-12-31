@@ -9,6 +9,22 @@ use crate::ids::FileId;
 use crate::output::map::Map;
 use crate::symbols::Resolution;
 
+pub(super) fn cross_reference(
+    files: &[CoffInput<'_>],
+    symbols: &crate::symbols::SymbolTable<'_>,
+    resolution: &Resolution<'_>,
+    options: &LinkOptions,
+) -> Option<String> {
+    crate::output::cref::render(
+        files,
+        symbols,
+        resolution,
+        options,
+        |file| (file.role != super::inputs::InputRole::Internal && !file.generated).then_some(true),
+        CoffInput::display,
+    )
+}
+
 /// Output section index, address (offset for -r), name, local binding.
 pub(super) type Symbol<'a> = (usize, u64, &'a [u8], bool);
 

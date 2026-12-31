@@ -443,6 +443,17 @@ fn trace() {
         messages,
         format!("note: {user}: reference to f\nnote: {library}(library.o): definition of f")
     );
+    options.trace = false;
+    options.cref = true;
+    text.lock().unwrap().clear();
+    qld_link(&options, &pe).unwrap();
+    let text = text.lock().unwrap();
+    let mut definition = text.lines().skip_while(|line| !line.starts_with("f "));
+    assert_eq!(
+        definition.next().unwrap().split_once(' ').unwrap().1.trim(),
+        format!("{library}(library.o)")
+    );
+    assert_eq!(definition.next().unwrap().trim(), user);
 }
 
 #[test]
@@ -551,11 +562,32 @@ fn pe_and_coff_maps_and_make_dependencies() {
             "-M",
             "-Map=map",
             "--print-map-locals",
+            "--cref",
+            "--stats",
+            "--time-trace-granularity=0",
+            "--time-trace",
             "--dependency-file=deps",
         ]);
         assert!(result.status.success(), "{result:?}");
         let text = std::fs::read_to_string(dir.join("map")).unwrap();
         assert_eq!(result.stdout, text.as_bytes());
+        let (_, cref) = text.split_once("Cross Reference Table").unwrap();
+        assert!(
+            cref.lines()
+                .any(|line| line.starts_with("start ") && line.ends_with("simple.o")),
+            "{cref}"
+        );
+        assert!(!cref.contains("inner"), "{cref}");
+        let standalone = invoke(&["--cref"]);
+        assert!(standalone.status.success(), "{standalone:?}");
+        assert!(text.ends_with(std::str::from_utf8(&standalone.stdout).unwrap()));
+        assert!(standalone.stdout.starts_with(b"\nCross Reference Table"));
+        let stats = String::from_utf8_lossy(&result.stderr);
+        assert!(stats.contains("total time in link"), "{stats}");
+        let trace = std::fs::read_to_string(dir.join(format!("{output}.time-trace"))).unwrap();
+        for name in ["link", "inputs", "resolution", "write"] {
+            assert!(trace.contains(&format!("\"name\":\"{name}\"")), "{trace}");
+        }
         for expected in ["simple.o:(.text)", " start", "(local) inner"] {
             assert!(text.contains(expected), "missing {expected} in {text}");
         }
@@ -577,7 +609,11 @@ fn pe_and_coff_maps_and_make_dependencies() {
             deps.starts_with(&format!("{output}:")) && deps.ends_with("\n\nsimple.o:\n"),
             "{deps}"
         );
-        for broken in ["-Map=missing/map", "--dependency-file=missing/out.d"] {
+        for broken in [
+            "-Map=missing/map",
+            "--dependency-file=missing/out.d",
+            "--time-trace=missing/trace",
+        ] {
             std::fs::write(dir.join(output), b"old").unwrap();
             let result = invoke(&[broken]);
             assert!(!result.status.success(), "{broken}: {result:?}");

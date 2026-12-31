@@ -85,3 +85,51 @@ impl<'o> TimeTrace<'o> {
         std::fs::write(&path, text).map_err(|e| Error::io(&path, e))
     }
 }
+
+/// A single timeline for text timings, structured reports and traces.
+/// The driver flushes it before committing the main output.
+pub(crate) struct Timer<'o> {
+    options: &'o LinkOptions,
+    start: Instant,
+    trace: Option<TimeTrace<'o>>,
+}
+
+impl<'o> Timer<'o> {
+    pub(crate) fn new(options: &'o LinkOptions) -> Self {
+        let start = Instant::now();
+        let trace = options
+            .time_trace
+            .as_ref()
+            .map(|opts| TimeTrace::new(opts, start));
+        Self {
+            options,
+            start,
+            trace,
+        }
+    }
+
+    pub(crate) fn stage(&self, what: &str) {
+        self.options.report_stage(what);
+        if let Some(trace) = &self.trace {
+            trace.stage(what);
+        }
+        if let Some(timing) = &self.options.timing {
+            timing.write_line(&format!(
+                "qld: {what}: {:.1} ms",
+                self.start.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+    }
+
+    pub(crate) fn write(&self) -> Result<()> {
+        if let Some(timing) = &self.options.timing {
+            timing.write_line(&format!(
+                "qld: total time in link: {:.6}",
+                self.start.elapsed().as_secs_f64()
+            ));
+        }
+        self.trace
+            .as_ref()
+            .map_or(Ok(()), |trace| trace.write(self.options))
+    }
+}

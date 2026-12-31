@@ -165,7 +165,7 @@ fn checked_u32(value: usize, what: &str) -> Result<u32> {
 ///
 /// Returns [`Error::Limit`] if the object does not fit the COFF format, and
 /// the errors of reading the inputs' symbols and writing the output.
-pub fn write(request: &Request<'_, '_>) -> Result<()> {
+pub fn write(request: &Request<'_, '_>) -> Result<OutputFile> {
     let mut object = Object {
         request,
         outs: Vec::new(),
@@ -195,16 +195,19 @@ pub fn write(request: &Request<'_, '_>) -> Result<()> {
     let size = u64::try_from(bytes.len()).map_err(|_| too_large("size"))?;
     let mut file = OutputFile::create(&request.options.output_path(), size, &options)?;
     file.write_at(0, &bytes)?;
-    crate::output::map::write(request.options, None, || object.render_map())?;
-    file.finish()?;
+    let cref = super::map::cross_reference(
+        request.files,
+        request.symbols,
+        request.resolution,
+        request.options,
+    );
+    crate::output::map::write(request.options, cref.as_deref(), || object.render_map())?;
     if let Some(report) = &request.options.report {
         report.sections(object.outs.iter().map(|s| {
             crate::args::LinkSection::new(s.name.to_vec(), 0, u64::from(s.size), u64::from(s.align))
         }));
     }
-    request.options.report_output(size);
-    request.options.report_stage("write");
-    Ok(())
+    Ok(file)
 }
 
 impl<'a> Object<'_, 'a> {

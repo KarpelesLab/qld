@@ -24,8 +24,6 @@
 //! Relocatable output (`-r`) leaves after step 2: optional `--gc-sections`
 //! (which then needs `-e` or `-u` roots), then [`relocatable`].
 
-use std::time::Instant;
-
 use rayon::prelude::*;
 
 use crate::args::{LinkOptions, OutputKind, StripMode};
@@ -67,7 +65,6 @@ use super::scan::{self, UndefinedRef};
 use super::sections::Sections;
 use super::symtab;
 use super::synth::{self, Synth};
-use super::time_trace::TimeTrace;
 use super::values::Addresses;
 use super::write::{self, WriteInput};
 use super::xref;
@@ -161,33 +158,9 @@ fn link_as<F: crate::elf::read::ElfFormat>(
     diagnostics: &dyn DiagnosticSink,
 ) -> Result<()> {
     let options = &prepared.options;
-    let timing = options.timing.as_ref();
-    let start = Instant::now();
-    let trace = options
-        .time_trace
-        .as_ref()
-        .map(|options| TimeTrace::new(options, start));
-    let lap = |what: &str| {
-        options.report_stage(what);
-        if let Some(trace) = &trace {
-            trace.stage(what);
-        }
-        if let Some(timing) = timing {
-            timing.write_line(&format!(
-                "qld: {what}: {:.1} ms",
-                start.elapsed().as_secs_f64() * 1000.0
-            ));
-        }
-    };
-    let report_times = || -> Result<()> {
-        if let Some(timing) = timing {
-            timing.write_line(&format!(
-                "qld: total time in link: {:.6}",
-                start.elapsed().as_secs_f64()
-            ));
-        }
-        trace.as_ref().map_or(Ok(()), |trace| trace.write(options))
-    };
+    let timer = crate::output::timing::Timer::new(options);
+    let lap = |what: &str| timer.stage(what);
+    let report_times = || timer.write();
 
     let wrap = WrapTable::new(&options.wrap);
     let mut internal = InternalNames::new(options);

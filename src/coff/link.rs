@@ -117,6 +117,7 @@ pub fn link_with(
     // point, add search directories and inputs, and may name the format.
     let prepared = script::prepare(options, pe.target())?;
     let options = prepared.options();
+    let timer = crate::output::timing::Timer::new(options);
     check_supported(options, pe)?;
     let relocatable = options.kind == OutputKind::Relocatable;
     if relocatable && prepared.script().is_some() {
@@ -229,6 +230,7 @@ pub fn link_with(
             &internal,
             &prepared,
             trace,
+            &timer,
         )?;
         if extra.is_empty() {
             return Ok(());
@@ -300,7 +302,7 @@ impl Halves {
 /// Returns what another attempt must have besides: the `__imp_` symbols
 /// auto-import needs, as roots, and what [`ec::missing`] finds. It is empty
 /// when the image was written.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn link_once<'a>(
     options: &LinkOptions,
     pe: &PeOptions,
@@ -309,9 +311,17 @@ fn link_once<'a>(
     internal: &'a InternalNames,
     prepared: &Prepared,
     trace: bool,
+    timer: &crate::output::timing::Timer<'_>,
 ) -> Result<ec::Extras> {
+    let complete = |output: crate::output::OutputFile| -> Result<()> {
+        timer.stage("write");
+        timer.write()?;
+        let finished = output.finish()?;
+        options.report_output(finished.stats().bytes);
+        Ok(())
+    };
     let mut inputs = inputs::collect(options, table, internal, pe, diagnostics)?;
-    options.report_stage("inputs");
+    timer.stage("inputs");
     if trace {
         crate::output::depfile::trace(options, table);
     }
@@ -344,7 +354,7 @@ fn link_once<'a>(
     crate::output::archive::record(options, table, files, &symbols, &resolution, |input| {
         input.file
     });
-    options.report_stage("resolution");
+    timer.stage("resolution");
     if options.strip >= StripMode::Debug {
         for file in files.iter_mut() {
             file.drop_debug_sections();
@@ -390,7 +400,7 @@ fn link_once<'a>(
             Vec::new()
         };
         dependencies()?;
-        super::relocatable::write(&super::relocatable::Request {
+        let output = super::relocatable::write(&super::relocatable::Request {
             files,
             symbols: &symbols,
             resolution: &resolution,
@@ -398,6 +408,7 @@ fn link_once<'a>(
             options,
             machine: pe.target(),
         })?;
+        complete(output)?;
         return Ok(ec::Extras::default());
     }
     let Halves {
@@ -757,7 +768,7 @@ fn link_once<'a>(
         }
     }
 
-    options.report_stage("scan");
+    timer.stage("scan");
     // Lay out, relocate, then lay out again with the real `.reloc` and
     // pseudo-relocation sizes, and with the ARM64 range-extension thunks the
     // relocation pass asked for. The two sizes only grow the end of a
@@ -1123,7 +1134,7 @@ fn link_once<'a>(
             let _ = half(&contents, false, diagnostics);
         }
         dependencies()?;
-        options.report_stage("layout and relocation");
+        timer.stage("layout and relocation");
         if let Some(report) = &options.report {
             report.sections(addresses.layout.sections.iter().map(|s| {
                 let base = addresses.image_base.wrapping_add(u64::from(s.rva));
@@ -1135,7 +1146,10 @@ fn link_once<'a>(
                 )
             }));
         }
-        crate::output::map::write(options, None, || super::map::render(&addresses, options))?;
+        let cref = super::map::cross_reference(files, addresses.symbols, &resolution, options);
+        crate::output::map::write(options, cref.as_deref(), || {
+            super::map::render(&addresses, options)
+        })?;
         // The import library and the `.def` file are written once the
         // link can no longer fail on its inputs, through the same output
         // machinery as the image: a cancelled link leaves neither, and a
@@ -1164,7 +1178,7 @@ fn link_once<'a>(
         if let Some(path) = &pe.output_def {
             implib::write_def(path, &exports, &side_output(&pe.def_buffer))?;
         }
-        let size = write::write(
+        let output = write::write(
             &WriteInput {
                 addresses: &addresses,
                 options: pe,
@@ -1179,8 +1193,7 @@ fn link_once<'a>(
             },
             &contents,
         )?;
-        options.report_output(size);
-        options.report_stage("write");
+        complete(output)?;
         if pe.force_exe_suffix && options.output_buffer.is_none() {
             add_exe_suffix(&output_path)?;
         }

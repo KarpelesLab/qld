@@ -799,6 +799,11 @@ Diagnostics, map files and `--print-*` output demangle names unless
   offsets in each output section. Input contributions precede the symbols
   in that section. `--print-map-locals` adds local symbols, and
   `--print-map-discarded` lists omitted input sections.
+- `--cref` lists symbols of live input objects, with the defining file
+  first. It follows the map, or goes to standard output on its own.
+  Internal references and synthesized import records are omitted.
+- `--stats` and `--time-trace` include the PE or COFF resolution and
+  writing stages. Auto-import and ARM64EC retries can repeat stages.
 - `--dependency-file` writes a make rule for objects, archives, scripts,
   included scripts and module definitions read during the link.
 - `--why-extract` and `--print-archive-stats` use the same tables as ELF.
@@ -1847,6 +1852,10 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   symbols of an image or relocatable object in ld64 text format.
   Dead-stripped symbols appear separately. A universal binary writes a
   complete map per slice in command-line architecture order to one file.
+- `--time-trace[=FILE]` writes a JSON trace in the same format as ELF.
+  The default name appends `.time-trace` to the output path.
+  `--time-trace-granularity=US` sets a minimum stage length. The
+  `link slices` interval includes all architectures of a universal link.
 - `-dependency_info FILE` writes ld64 binary records. Each starts with a
   byte tag followed by a NUL-terminated string. The tags are `0x00` for the
   linker version, `0x10` for a disk input, `0x11` for a missing search
