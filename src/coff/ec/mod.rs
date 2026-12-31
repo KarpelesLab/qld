@@ -32,9 +32,12 @@
 //! only once symbols are resolved, so the link resolves again with them as
 //! inputs ([`missing`]), as it does for the archive members auto-import
 //! asks for.
+//!
+//! An ARM64X image is this and a native ARM64 image in one: see [`hybrid`].
 
 #![deny(clippy::arithmetic_side_effects)]
 
+pub mod hybrid;
 pub mod implib;
 pub mod mangle;
 
@@ -56,8 +59,8 @@ use super::layout::{Layout, Marker, Piece};
 use super::object::{Global, GlobalKind, ParsedObject, RecordTarget, SectionKind};
 use super::read::IMP_PREFIX;
 use super::read::consts::{
-    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64EC, IMAGE_FILE_MACHINE_ARM64X,
-    IMAGE_SCN_MEM_EXECUTE, IMAGE_WEAK_EXTERN_ANTI_DEPENDENCY,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_ARM64EC,
+    IMAGE_FILE_MACHINE_ARM64X, IMAGE_SCN_MEM_EXECUTE, IMAGE_WEAK_EXTERN_ANTI_DEPENDENCY,
 };
 use super::reloc::{Addresses, Value};
 
@@ -229,13 +232,15 @@ pub struct Aliases {
 }
 
 /// Collects the fallbacks: weak externals, the ones made for x86-64
-/// objects, and `-alternatename:`.
+/// objects, and `-alternatename:`. `native` has the directives of the
+/// native inputs of an ARM64X link.
 #[must_use]
 pub fn aliases(
     symbols: &SymbolTable<'_>,
     files: &[CoffInput<'_>],
     resolution: &Resolution<'_>,
     directives: &Directives,
+    native: &Directives,
     requests: &[ExportRequest],
     internal: &InternalNames,
 ) -> Aliases {
@@ -313,10 +318,13 @@ pub fn aliases(
             }
         }
     }
-    for (alias, target) in &directives.alternate_names {
+    let alternates = [(directives, false), (native, true)]
+        .into_iter()
+        .flat_map(|(from, native)| from.alternate_names.iter().map(move |pair| (pair, native)));
+    for ((alias, target), native) in alternates {
         let (Some(from), Some(to)) = (
-            symbols.lookup(&SymbolName::new(alias)),
-            symbols.lookup(&SymbolName::new(target)),
+            symbols.lookup(&hybrid::symbol(alias, native)),
+            symbols.lookup(&hybrid::symbol(target, native)),
         ) else {
             continue;
         };
@@ -348,6 +356,8 @@ pub struct View<'v, 'a> {
     pub resolution: &'v Resolution<'a>,
     /// The fallbacks.
     pub aliases: &'v Aliases,
+    /// Whether to look names up in the native namespace of an ARM64X link.
+    pub native: bool,
 }
 
 /// The symbol through which x86-64 code calls an exported function.
@@ -389,7 +399,7 @@ impl<'v, 'a> View<'v, 'a> {
     }
 
     fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
-        self.symbols.lookup(&SymbolName::new(name))
+        self.symbols.lookup(&hybrid::symbol(name, self.native))
     }
 
     /// The defined symbol `name` stands for.
@@ -399,7 +409,8 @@ impl<'v, 'a> View<'v, 'a> {
     }
 
     /// [`find`](Self::find) for `name`, or else for its ARM64EC name.
-    fn find_function(&self, name: &[u8]) -> Option<SymbolId> {
+    #[must_use]
+    pub fn find_function(&self, name: &[u8]) -> Option<SymbolId> {
         self.find(name)
             .or_else(|| self.find(&mangle::mangle(name)?))
     }
@@ -510,19 +521,23 @@ impl<'v, 'a> View<'v, 'a> {
 /// What a link attempt found it needs before it can go on.
 #[derive(Debug, Default)]
 pub struct Extras {
-    /// Symbols to resolve from the start.
-    pub roots: Vec<Vec<u8>>,
+    /// Symbols to resolve from the start, and whether each is in the native
+    /// namespace of an ARM64X link.
+    pub roots: Vec<(Vec<u8>, bool)>,
     /// Objects to add, by name.
     pub objects: Vec<(String, Vec<u8>)>,
     /// The function each new export thunk stands for, by the thunk's name.
     pub thunk_targets: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The imports each half of an ARM64X image uses, if more than were
+    /// known.
+    pub uses: Option<super::imports::Uses>,
 }
 
 impl Extras {
     /// Whether nothing is missing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.roots.is_empty() && self.objects.is_empty()
+        self.roots.is_empty() && self.objects.is_empty() && self.uses.is_none()
     }
 
     fn thunk(&mut self, name: &[u8], target: &[u8]) -> Result<()> {
@@ -536,15 +551,23 @@ impl Extras {
         Ok(())
     }
 
-    fn root(&mut self, name: &[u8]) {
-        if !self.roots.iter().any(|known| known == name) {
-            self.roots.push(name.to_vec());
+    fn root(&mut self, name: &[u8], native: bool) {
+        let root = (name.to_vec(), native);
+        if !self.roots.contains(&root) {
+            self.roots.push(root);
         }
+    }
+
+    /// Adds what the other half of an ARM64X link lacks.
+    pub fn append(&mut self, mut other: Self) {
+        self.roots.append(&mut other.roots);
+        self.objects.append(&mut other.objects);
+        self.thunk_targets.append(&mut other.thunk_targets);
     }
 }
 
 /// Finds the archive members, export thunks and import pointers the link
-/// lacks.
+/// lacks, in the namespace of `view`.
 ///
 /// # Errors
 ///
@@ -561,7 +584,7 @@ pub fn missing(
     let mut extras = Extras::default();
     // Members that would define what an option names.
     if view.is_lazy(LOAD_CONFIG) {
-        extras.root(LOAD_CONFIG);
+        extras.root(LOAD_CONFIG, view.native);
     }
     for (alias, target) in &directives.alternate_names {
         let wanted = view.lookup(alias).is_some_and(|id| {
@@ -571,18 +594,18 @@ pub fn missing(
                 && view.resolve(id).is_none()
         });
         if wanted && view.is_lazy(target) {
-            extras.root(target);
+            extras.root(target, view.native);
         }
     }
     for request in requests.iter().filter(|r| r.forwarder.is_none()) {
         let symbol = request.symbol();
         if view.is_lazy(symbol) {
-            extras.root(symbol);
+            extras.root(symbol, view.native);
         } else if view.find(symbol).is_none()
             && let Some(mangled) = mangle::mangle(symbol)
             && view.is_lazy(&mangled)
         {
-            extras.root(&mangled);
+            extras.root(&mangled, view.native);
         }
     }
 
@@ -592,6 +615,9 @@ pub fn missing(
         let Some(local) = name.strip_prefix(IMP_PREFIX) else {
             continue;
         };
+        if hybrid::is_native(&undefined.name) != view.native {
+            continue;
+        }
         if view.resolve(undefined.symbol).is_some() || view.explicit(undefined, internal).is_empty()
         {
             continue;
@@ -602,15 +628,23 @@ pub fn missing(
         if let Some(target) = target {
             extras.objects.push((
                 format!("<import pointer {}>", String::from_utf8_lossy(name)),
-                super::implib::import_pointer(name, view.symbols.name(target).bytes())?,
+                super::implib::import_pointer(
+                    if view.native {
+                        IMAGE_FILE_MACHINE_ARM64
+                    } else {
+                        IMAGE_FILE_MACHINE_ARM64EC
+                    },
+                    name,
+                    view.symbols.name(target).bytes(),
+                )?,
             ));
         }
     }
 
     // Export thunks the inputs refer to: those of patchable functions.
-    for id in view.symbols.ids() {
+    for id in ec_symbols(view.symbols) {
         let name = view.symbols.name(id).bytes();
-        let Some(function) = name.strip_prefix(EXP_PREFIX) else {
+        let Some(function) = name.strip_prefix(EXP_PREFIX).filter(|_| !view.native) else {
             continue;
         };
         if view.symbols.definition_kind(id) != DefinitionKind::Undefined
@@ -626,7 +660,7 @@ pub fn missing(
     let mut callable = |given: &[u8], symbol: &[u8]| -> Result<()> {
         let callable = view.callable(given, symbol);
         if callable.lazy {
-            extras.root(&callable.symbol);
+            extras.root(&callable.symbol, view.native);
         } else if let Some(target) = &callable.target {
             extras.thunk(&callable.symbol, target)?;
         }
@@ -643,6 +677,13 @@ pub fn missing(
     Ok(extras)
 }
 
+/// The symbols that are not in the native namespace of an ARM64X link.
+fn ec_symbols(symbols: &SymbolTable<'_>) -> impl Iterator<Item = SymbolId> {
+    symbols
+        .ids()
+        .filter(|&id| !hybrid::is_native(&symbols.name(id)))
+}
+
 /// Whether `--export-all-symbols` leaves `name` out: thunks are no part of
 /// the interface.
 #[must_use]
@@ -656,19 +697,22 @@ pub fn is_thunk_name(name: &[u8]) -> bool {
             .any(|suffix| name.ends_with(suffix))
 }
 
-/// Reports the symbols nothing defines. Returns the number of errors.
+/// Reports the symbols nothing defines, saying which half of an ARM64X
+/// image lacks them if it is one. Returns the number of errors.
 pub fn report_undefined(
     view: &View<'_, '_>,
     internal: &InternalNames,
-    linker_defined: &[&[u8]],
+    linker_defined: &dyn Fn(&SymbolName<'_>) -> bool,
+    is_hybrid: bool,
     demangle: bool,
     diagnostics: &dyn DiagnosticSink,
 ) -> usize {
     let mut errors = 0usize;
     for undefined in view.resolution.undefined() {
         let name = undefined.name.bytes();
-        if linker_defined.contains(&name)
-            || SYMBOLS.iter().any(|&(known, _)| known == name)
+        let native = hybrid::is_native(&undefined.name);
+        if linker_defined(&undefined.name)
+            || symbols_for(native).any(|(known, _)| known == name)
             || name.starts_with(EXIT_PREFIX)
             || view.resolve(undefined.symbol).is_some()
         {
@@ -676,7 +720,7 @@ pub fn report_undefined(
         }
         // A fallback to a symbol only the linker defines.
         if let Some(target) = view.aliases.map.get(&undefined.symbol)
-            && linker_defined.contains(&view.symbols.name(*target).bytes())
+            && linker_defined(&view.symbols.name(*target))
         {
             continue;
         }
@@ -685,7 +729,12 @@ pub fn report_undefined(
             continue;
         }
         let shown = crate::hints::display_symbol(name, demangle);
-        let mut diagnostic = Diagnostic::error(format!("undefined symbol: {shown}"));
+        let half = match (is_hybrid, native) {
+            (false, _) => "",
+            (true, false) => " (EC symbol)",
+            (true, true) => " (native symbol)",
+        };
+        let mut diagnostic = Diagnostic::error(format!("undefined symbol: {shown}{half}"));
         for reference in references.iter().take(3) {
             let file = view
                 .files
@@ -723,7 +772,7 @@ pub fn check_import_tables(view: &View<'_, '_>) -> Result<()> {
         });
         if table {
             return Err(crate::Error::Unimplemented(format!(
-                "{} in an ARM64EC image: it holds part of an import address table, as the \
+                "{} in an ARM64EC or ARM64X image: it holds part of an import address table, as the \
                  import libraries of GNU dlltool do, and has no ARM64EC half (use a short \
                  import library, as llvm-dlltool and llvm-lib write, or the DLL itself)",
                 file.display()
@@ -865,7 +914,7 @@ pub fn hybrid_map(view: &View<'_, '_>, diagnostics: &dyn DiagnosticSink) -> (Hyb
 #[must_use]
 pub fn x64_imports(symbols: &SymbolTable<'_>) -> HashMap<SymbolId, SymbolId> {
     let mut map = HashMap::default();
-    for id in symbols.ids() {
+    for id in ec_symbols(symbols) {
         let Some(function) = symbols.name(id).bytes().strip_prefix(CHECK_PREFIX) else {
             continue;
         };
@@ -892,7 +941,7 @@ pub struct ExportThunk {
 #[must_use]
 pub fn export_thunks(view: &View<'_, '_>, internal: &InternalNames) -> Vec<ExportThunk> {
     let mut out = Vec::new();
-    for id in view.symbols.ids() {
+    for id in ec_symbols(view.symbols) {
         let name = view.symbols.name(id).bytes();
         let Some(function) = name.strip_prefix(EXP_PREFIX) else {
             continue;
@@ -1098,6 +1147,15 @@ const SYMBOLS: &[(&[u8], Source)] = &[
     (b"__enclave_config", Source::Zero),
 ];
 
+/// The symbols a namespace has: the native one has those that stand for what
+/// no image has, and none of the metadata.
+fn symbols_for(native: bool) -> impl Iterator<Item = (&'static [u8], Source)> {
+    SYMBOLS
+        .iter()
+        .copied()
+        .filter(move |(_, source)| !native || matches!(source, Source::Zero))
+}
+
 /// The values of the metadata's symbols, for the ones the link refers to
 /// and does not define.
 #[must_use]
@@ -1129,8 +1187,15 @@ pub fn symbol_values(
     };
     let count = |count: usize| Value::Absolute(u64::try_from(count).unwrap_or(0));
     let mut out = Vec::new();
-    for &(name, source) in SYMBOLS {
-        let Some(id) = symbols.lookup(&SymbolName::new(name)) else {
+    let names = [false, true]
+        .into_iter()
+        .flat_map(|native| symbols_for(native).map(move |(name, source)| (name, source, native)));
+    let extra_rfe = layout
+        .machine
+        .is_hybrid()
+        .then(|| hybrid::exception_tables(layout).1);
+    for (name, source, native) in names {
+        let Some(id) = symbols.lookup(&hybrid::symbol(name, native)) else {
             continue;
         };
         if matches!(
@@ -1140,6 +1205,15 @@ pub fn symbol_values(
             continue;
         }
         let value = match source {
+            // An ARM64X image has these for its native half; the dynamic
+            // relocations change them for the other.
+            Source::At(Marker::ArmPdata) if let Some(table) = extra_rfe => Value::Address {
+                rva: table.rva,
+                section: u32::MAX,
+            },
+            Source::ArmPdataSize if let Some(table) = extra_rfe => {
+                Value::Absolute(table.size.into())
+            }
             Source::At(marker) => {
                 at(marker).map_or(nowhere, |(rva, section)| Value::Address { rva, section })
             }
@@ -1179,7 +1253,7 @@ pub fn symbol_values(
 #[must_use]
 pub fn exit_values(addresses: &Addresses<'_, '_>, map: &HybridMap) -> Vec<(SymbolId, Value)> {
     let mut out = Vec::new();
-    for id in addresses.symbols.ids() {
+    for id in ec_symbols(addresses.symbols) {
         let name = addresses.symbols.name(id).bytes();
         let Some(function) = name.strip_prefix(EXIT_PREFIX) else {
             continue;

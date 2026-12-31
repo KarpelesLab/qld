@@ -417,6 +417,30 @@ impl<'a> ParsedObject<'a> {
         }
     }
 
+    /// Puts the object's symbols and COMDAT groups in the native namespace
+    /// of an ARM64X link.
+    pub fn make_native(&mut self) {
+        self.rename(|name| super::ec::hybrid::symbol(name.bytes(), true));
+        for section in &mut self.sections {
+            if let Some(comdat) = &mut section.comdat {
+                comdat.key = super::ec::hybrid::symbol(comdat.key.bytes(), true);
+            }
+        }
+    }
+
+    /// Puts the symbols the linker marked in an object it wrote in the
+    /// native namespace of an ARM64X link.
+    pub fn split_marked(&mut self) {
+        self.rename(|name| super::ec::hybrid::marked(name.bytes()));
+    }
+
+    fn rename(&mut self, new: impl Fn(SymbolName<'a>) -> SymbolName<'a>) {
+        for (global, name) in self.globals.iter_mut().zip(&mut self.names) {
+            global.name = new(global.name);
+            *name = global.name;
+        }
+    }
+
     /// Applies an `-aligncomm:` directive to a common symbol.
     pub fn align_common(&mut self, name: &[u8], align_log2: u32) {
         for global in &mut self.globals {

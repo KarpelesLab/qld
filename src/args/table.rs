@@ -281,6 +281,8 @@ pub(crate) enum PeAction {
     MinorSubsystemVersion,
     OutImplib,
     OutputDef,
+    /// `--native-def`.
+    NativeDef,
     ExcludeSymbols,
     ExcludeModulesForImplib,
     Export,
@@ -2126,6 +2128,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         A::Pe(P::OutputDef),
         "FILE",
         "Write a .def file describing the exported symbols",
+    ),
+    imp(
+        "native-def",
+        V,
+        A::Pe(P::NativeDef),
+        "FILE",
+        "Take the exports of an ARM64X image's native half from a .def file",
     ),
     imp(
         "export-all-symbols",

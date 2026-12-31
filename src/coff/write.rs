@@ -55,6 +55,13 @@ const SECTION_HEADER_SIZE: usize = 40;
 /// Size of the `PE\0\0` signature plus `IMAGE_FILE_HEADER`.
 const NT_HEADER_SIZE: usize = 24;
 
+/// RVA of the file header's `Machine`.
+pub(super) const MACHINE_OFFSET: u32 = 0x84;
+/// RVA of the PE32+ optional header's `AddressOfEntryPoint`.
+pub(super) const ENTRY_OFFSET: u32 = 0xa8;
+/// RVA of the PE32+ optional header's data directories.
+pub(super) const DIRECTORIES_OFFSET: u32 = 0x108;
+
 /// The unrounded size of everything before the first section.
 #[must_use]
 pub fn header_size(sections: usize, machine: Machine) -> usize {
@@ -131,7 +138,7 @@ pub fn render(
         }
         // GNU ld pads x86 code with `nop` between input sections.
         let fill = if section.characteristics & IMAGE_SCN_CNT_CODE_FLAG != 0
-            && !matches!(layout.machine, Machine::Arm64 | Machine::Arm64Ec)
+            && matches!(layout.machine, Machine::Amd64 | Machine::I386)
         {
             0x90
         } else {
@@ -250,7 +257,8 @@ pub fn render(
             }
         }
         if section.name == b".pdata" {
-            // The ARM64 entries of an ARM64EC image come first.
+            // The ARM64 entries of an ARM64EC image come first, native
+            // ones included.
             let arm = layout
                 .marker(Marker::X64Pdata)
                 .map_or(0, |start| start.wrapping_sub(section.rva) as usize);
@@ -653,14 +661,18 @@ pub fn section_directories(
 
 /// Fills the directories that point at a symbol: the TLS directory
 /// (`_tls_used`), the load configuration (`_load_config_used`) and the import
-/// address table (`__IAT_start__` … `__IAT_end__`).
+/// address table (`__IAT_start__` … `__IAT_end__`). `native` takes the
+/// symbols of an ARM64X image's native half.
 pub fn symbol_directories(
     addresses: &Addresses<'_, '_>,
     machine: Machine,
+    native: bool,
     directories: &mut [Directory; DATA_DIRECTORIES],
 ) {
     let mut set = |index: usize, name: &[u8], size: u32| {
-        if let Some(rva) = addresses.by_name(name).and_then(super::reloc::Value::rva)
+        if let Some(rva) = addresses
+            .by_name_in(name, native)
+            .and_then(super::reloc::Value::rva)
             && let Some(slot) = directories.get_mut(index)
         {
             *slot = Directory { rva, size };

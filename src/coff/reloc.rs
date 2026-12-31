@@ -18,7 +18,7 @@ use hashbrown::HashMap;
 
 use crate::diag::{Diagnostic, Location};
 use crate::ids::SymbolId;
-use crate::symbols::{Resolution, SymbolName, SymbolTable};
+use crate::symbols::{Resolution, SymbolTable};
 
 use super::inputs::CoffInput;
 use super::layout::Layout;
@@ -306,8 +306,23 @@ impl<'a> Addresses<'_, 'a> {
     /// The value of a name, if it is defined.
     #[must_use]
     pub fn by_name(&self, name: &[u8]) -> Option<Value> {
-        let id = self.symbols.lookup(&SymbolName::new(name))?;
+        self.by_name_in(name, false)
+    }
+
+    /// [`by_name`](Self::by_name), in the native namespace of an ARM64X
+    /// link if `native`.
+    #[must_use]
+    pub fn by_name_in(&self, name: &[u8], native: bool) -> Option<Value> {
+        let id = self
+            .symbols
+            .lookup(&super::ec::hybrid::symbol(name, native))?;
         self.value(id)
+    }
+
+    /// Whether input `file` is a native one of an ARM64X link.
+    #[must_use]
+    pub fn is_native(&self, file: usize) -> bool {
+        self.files.get(file).is_some_and(|input| input.native)
     }
 }
 
@@ -318,6 +333,9 @@ pub struct Applied {
     pub base_relocs: Vec<BaseReloc>,
     /// Sites the MinGW runtime relocator must fix up.
     pub pseudo_relocs: Vec<PseudoReloc>,
+    /// Those in the native inputs of an ARM64X image, whose runtime has a
+    /// list of its own.
+    pub native_pseudo_relocs: Vec<PseudoReloc>,
     /// ARM64 branches that cannot reach their destination and have no
     /// range-extension thunk yet, as `(file, section, target)`.
     pub thunk_requests: Vec<(u32, u32, super::arm64::ThunkTarget)>,
@@ -374,7 +392,12 @@ pub fn apply(
                 );
                 return;
             };
-            out.pseudo_relocs.push(PseudoReloc {
+            let list = if addresses.is_native(file) {
+                &mut out.native_pseudo_relocs
+            } else {
+                &mut out.pseudo_relocs
+            };
+            list.push(PseudoReloc {
                 sym: slot,
                 target: site,
                 flags: bits,
@@ -559,7 +582,9 @@ fn pseudo_reloc_bits(machine: u16, r_type: u16) -> Option<u32> {
             IMAGE_REL_I386_DIR32 | IMAGE_REL_I386_REL32 => Some(32),
             _ => None,
         },
-        Machine::Arm64 | Machine::Arm64Ec => (r_type == IMAGE_REL_ARM64_ADDR64).then_some(64),
+        Machine::Arm64 | Machine::Arm64Ec | Machine::Arm64X => {
+            (r_type == IMAGE_REL_ARM64_ADDR64).then_some(64)
+        }
     }
 }
 
@@ -613,7 +638,7 @@ fn write_field(
             IMAGE_REL_I386_SECTION => field.section_index(data),
             _ => Err(unknown()),
         },
-        Some(Machine::Arm64 | Machine::Arm64Ec) => {
+        Some(Machine::Arm64 | Machine::Arm64Ec | Machine::Arm64X) => {
             match super::arm64::apply(&field, data, r_type, out) {
                 Some(result) => result,
                 None => Err(unknown()),
@@ -714,7 +739,19 @@ impl Field<'_, '_, '_> {
 
     /// The value's offset in its output section, for `SECREL`.
     pub fn section_offset(self) -> u32 {
-        section_offset(self.addresses, self.value).unwrap_or(0)
+        let offset = section_offset(self.addresses, self.value).unwrap_or(0);
+        // In `.tls` it is the offset in the thread-local block, of which an
+        // ARM64X image has one for each half.
+        let layout = self.addresses.layout;
+        let block = match (self.value, &layout.native_tls) {
+            (Value::Address { section, .. }, Some((tls, start, end)))
+                if section == *tls && !self.addresses.is_native(self.site.file as usize) =>
+            {
+                end.wrapping_sub(*start)
+            }
+            _ => 0,
+        };
+        offset.checked_sub(block).unwrap_or(offset)
     }
 
     /// `SECREL`: a 32-bit offset in the output section.

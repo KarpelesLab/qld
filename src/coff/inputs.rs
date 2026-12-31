@@ -31,9 +31,10 @@ use crate::script::{CommandKind, InputName};
 use crate::symbols::{InputPosition, ResolveFile, SymbolName, SymbolUse};
 
 use super::ec;
-use super::imports::{self, Groups};
+use super::imports::{self, Groups, Uses};
 use super::machine::Machine;
 use super::object::ParsedObject;
+use super::read::consts::IMAGE_FILE_MACHINE_ARM64;
 use super::read::{CoffObject, PeImage, ShortImport, Source as CoffSource};
 
 /// What kind of input a [`CoffInput`] is.
@@ -61,6 +62,10 @@ pub struct InternalSymbols<'a> {
 pub struct InternalNames {
     /// Name and use of each linker-created symbol.
     pub names: Vec<(Vec<u8>, SymbolUse)>,
+    /// In an ARM64X link, names of the native namespace the link must have.
+    pub native: Vec<Vec<u8>>,
+    /// In an ARM64X link, the imports each half uses, once known.
+    pub uses: Uses,
     /// In an ARM64EC link, names among these whose fallback is another one:
     /// the entry point's ARM64EC name.
     pub aliases: Vec<(Vec<u8>, Vec<u8>)>,
@@ -92,7 +97,17 @@ impl InternalNames {
 
     /// Adds a name the link must keep, such as a `.drectve` `-include:`.
     pub fn push(&mut self, name: &[u8]) {
-        if !self.names.iter().any(|(existing, _)| existing == name) {
+        self.push_for(name, false);
+    }
+
+    /// [`push`](Self::push), for the native namespace of an ARM64X link if
+    /// `native`.
+    pub fn push_for(&mut self, name: &[u8], native: bool) {
+        if native {
+            if !self.native.iter().any(|existing| existing == name) {
+                self.native.push(name.to_vec());
+            }
+        } else if !self.names.iter().any(|(existing, _)| existing == name) {
             self.names
                 .push((name.to_vec(), SymbolUse::Reference { weak: false }));
         }
@@ -122,6 +137,12 @@ pub struct CoffInput<'a> {
     pub generated: bool,
     /// What loading takes in an ARM64EC link; `None` in any other.
     pub ec: Option<Arc<ec::Context<'a>>>,
+    /// Whether the input is a native ARM64 one of an ARM64X link, whose
+    /// symbols are in a namespace of their own.
+    pub native: bool,
+    /// What a generated object holds of the import tables of an ARM64X
+    /// image.
+    pub part: Option<imports::Part>,
 }
 
 impl<'a> CoffInput<'a> {
@@ -184,6 +205,11 @@ impl<'a> ResolveFile<'a> for CoffInput<'a> {
         let object = CoffObject::parse(file.data(), source_of(file))?;
         let mut parsed = Box::new(ParsedObject::parse(object)?);
         if let Some(context) = &self.ec {
+            if self.native {
+                parsed.make_native();
+            } else if self.generated {
+                parsed.split_marked();
+            }
             ec::prepare_object(&mut parsed, context)?;
         }
         self.parsed = Some(parsed);
@@ -291,6 +317,12 @@ pub fn collect<'a>(
         internal_symbols.names.push(SymbolName::new(name));
         internal_symbols.uses.push(*use_);
     }
+    for name in &internal.native {
+        internal_symbols.names.push(ec::hybrid::symbol(name, true));
+        internal_symbols
+            .uses
+            .push(SymbolUse::Reference { weak: false });
+    }
     let mut walker = Walker {
         table,
         search,
@@ -308,6 +340,8 @@ pub fn collect<'a>(
             exclude_from_implib: true,
             generated: false,
             ec: None,
+            native: false,
+            part: None,
         }],
         ordinal: 0,
         depth: 0,
@@ -315,7 +349,7 @@ pub fn collect<'a>(
     for (entry, id) in pending.iter().zip(loaded) {
         walker.add_found(id?, entry.attrs.clone(), entry.searched.as_ref())?;
     }
-    walker.add_generated_imports()?;
+    walker.add_generated_imports(&internal.uses)?;
     if Machine::or_default(machine).is_ec() {
         walker.add_objects(&internal.objects)?;
         drop_lazy_twins(&mut walker.files)?;
@@ -323,7 +357,9 @@ pub fn collect<'a>(
             .files
             .iter()
             .filter(|file| !file.live_at_start)
-            .flat_map(|file| file.lazy_names.iter().map(SymbolName::bytes))
+            .flat_map(|file| file.lazy_names.iter())
+            .filter(|name| !ec::hybrid::is_native(name))
+            .map(SymbolName::bytes)
             .collect();
         let context = Arc::new(ec::Context { table, lazy });
         for file in &mut walker.files {
@@ -361,6 +397,19 @@ impl<'a> Walker<'a, '_> {
         Machine::or_default(self.machine).accepts(machine)
     }
 
+    /// Whether an input for `machine` is a native one of an ARM64X link.
+    fn is_native(&self, machine: u16) -> bool {
+        Machine::or_default(self.machine).is_hybrid() && machine == IMAGE_FILE_MACHINE_ARM64
+    }
+
+    /// The ARM64EC half of an ARM64X DLL, for a link that can use it.
+    fn ec_view(&self, file: &InputFile) -> Result<Option<Vec<u8>>> {
+        if !Machine::or_default(self.machine).is_ec() {
+            return Ok(None);
+        }
+        ec::hybrid::ec_view(file.data(), source_of(file))
+    }
+
     fn next_position(&mut self) -> Result<u32> {
         self.ordinal = self
             .ordinal
@@ -381,6 +430,8 @@ impl<'a> Walker<'a, '_> {
             exclude_from_implib: false,
             generated: false,
             ec: None,
+            native: false,
+            part: None,
         }
     }
 
@@ -411,7 +462,11 @@ impl<'a> Walker<'a, '_> {
                 }
                 machines.next().is_some_and(|found| !self.compatible(found))
             }),
-            format => machine(format).is_some_and(|found| !self.compatible(found)),
+            format => {
+                machine(format).is_some_and(|found| !self.compatible(found))
+                    && !(matches!(format, FileFormat::Pe(_))
+                        && self.ec_view(file).is_ok_and(|view| view.is_some()))
+            }
         }
     }
 
@@ -465,8 +520,9 @@ impl<'a> Walker<'a, '_> {
                 let number = self.next_position()?;
                 let mut input = self.input(InputPosition::new(number, 0), InputRole::Object);
                 input.file = Some(file);
+                input.native = self.is_native(ident.machine);
                 if attrs.lazy {
-                    input.lazy_names = defined_names(file)?;
+                    input.lazy_names = defined_names(file, input.native)?;
                 } else {
                     input.live_at_start = true;
                 }
@@ -486,17 +542,28 @@ impl<'a> Walker<'a, '_> {
                 Ok(())
             }
             FileFormat::Pe(ident) => {
-                if !self.compatible(ident.machine) {
+                let view = self.ec_view(file)?;
+                if view.is_none() && !self.compatible(ident.machine) {
                     return Err(incompatible(file, ident.machine, self.machine));
                 }
                 let number = self.next_position()?;
-                let image = PeImage::parse(file.data(), source_of(file))?;
                 let fallback = file
                     .path()
                     .file_name()
                     .map_or(b"".as_slice(), |name| name.as_encoded_bytes());
-                self.groups
-                    .add_dll(&image, number, fallback, Machine::or_default(self.machine))
+                let machine = Machine::or_default(self.machine);
+                if self.compatible(ident.machine) {
+                    let image = PeImage::parse(file.data(), source_of(file))?;
+                    let native = self.is_native(ident.machine);
+                    self.groups
+                        .add_dll(&image, number, fallback, machine, native)?;
+                }
+                if let Some(view) = view {
+                    let image = PeImage::parse(&view, source_of(file))?;
+                    self.groups
+                        .add_dll(&image, number, fallback, machine, false)?;
+                }
+                Ok(())
             }
             FileFormat::Text(_) => self.add_script(file, &attrs),
             _ => Err(crate::input::identify::not_recognized(file.path())),
@@ -640,6 +707,8 @@ impl<'a> Walker<'a, '_> {
             }
             let mut input = self.input(InputPosition::new(number, ordinal), InputRole::Member);
             input.file = Some(member_file);
+            input.native = matches!(member_file.format(), FileFormat::Coff(ident)
+                if self.is_native(ident.machine));
             input.live_at_start = attrs.whole_archive;
             by_offset.push((member.header_offset, self.files.len()));
             self.files.push(input);
@@ -648,27 +717,31 @@ impl<'a> Walker<'a, '_> {
             return Ok(());
         }
         // An archive with an ARM64EC index names in it all that an ARM64EC
-        // image may link.
+        // image may link, but for the native half of an ARM64X image. For
+        // that, and in any other archive, the ordinary index has the names.
         let ec_index = if Machine::or_default(self.machine).is_ec() {
             super::read::ecsymbols::ec_symbols(file.data(), source_of(file))?
         } else {
             None
         };
+        by_offset.sort_unstable();
+        let has_ec_index = ec_index.is_some();
         if let Some(index) = ec_index {
-            by_offset.sort_unstable();
             for (name, offset) in index {
                 if let Ok(at) = by_offset.binary_search_by_key(&offset, |&(offset, _)| offset)
                     && let Some(&(_, slot)) = by_offset.get(at)
                     && let Some(input) = self.files.get_mut(slot)
+                    && !input.native
                 {
                     input.lazy_names.push(SymbolName::new(name));
                 }
             }
-            return Ok(());
+            if !Machine::or_default(self.machine).is_hybrid() {
+                return Ok(());
+            }
         }
         match archive.symbol_index() {
             Some(index) => {
-                by_offset.sort_unstable();
                 for symbol in index.iter() {
                     let symbol = symbol?;
                     let found = by_offset
@@ -677,7 +750,10 @@ impl<'a> Walker<'a, '_> {
                         .and_then(|at| by_offset.get(at))
                         .and_then(|&(_, slot)| self.files.get_mut(slot));
                     match found {
-                        Some(input) => input.lazy_names.push(SymbolName::new(symbol.name)),
+                        Some(input) if has_ec_index && !input.native => {}
+                        Some(input) => input
+                            .lazy_names
+                            .push(ec::hybrid::symbol(symbol.name, input.native)),
                         None if consumed.contains(&symbol.member_offset) => {}
                         None => {
                             return Err(Error::malformed(
@@ -695,7 +771,7 @@ impl<'a> Walker<'a, '_> {
                     if let Some(member) = input.file
                         && matches!(member.format(), FileFormat::Coff(_))
                     {
-                        input.lazy_names = defined_names(member)?;
+                        input.lazy_names = defined_names(member, input.native)?;
                     }
                     Ok(())
                 })?;
@@ -707,13 +783,13 @@ impl<'a> Walker<'a, '_> {
 
 impl<'a> Walker<'a, '_> {
     /// Turns the collected import groups into lazy COFF objects.
-    fn add_generated_imports(&mut self) -> Result<()> {
+    fn add_generated_imports(&mut self, uses: &Uses) -> Result<()> {
         if self.groups.is_empty() {
             return Ok(());
         }
         let machine = self.machine;
         imports::check_machine(machine)?;
-        for generated in imports::generate(self.table, &self.groups, machine)? {
+        for generated in imports::generate(self.table, &self.groups, machine, uses)? {
             let Some(file) = self.table.get(generated.id) else {
                 continue;
             };
@@ -730,9 +806,16 @@ impl<'a> Walker<'a, '_> {
                 .filter_map(|name| {
                     // The names live in the generated object's own string
                     // table, so they last as long as the link.
-                    find_name(file.data(), name).map(SymbolName::new)
+                    let name = find_name(file.data(), name)?;
+                    Some(if generated.native {
+                        ec::hybrid::symbol(name, true)
+                    } else {
+                        ec::hybrid::marked(name)
+                    })
                 })
                 .collect();
+            input.native = generated.native;
+            input.part = generated.part;
             self.files.push(input);
         }
         Ok(())
@@ -747,6 +830,10 @@ impl Walker<'_, '_> {
             let position = self.next_position()?;
             let mut input = self.input(InputPosition::new(position, 0), InputRole::Object);
             input.file = self.table.get(id);
+            input.native = matches!(
+                input.file.map(InputFile::format),
+                Some(FileFormat::Coff(ident)) if self.is_native(ident.machine)
+            );
             input.live_at_start = true;
             input.exclude_from_implib = true;
             input.generated = true;
@@ -765,11 +852,11 @@ fn drop_lazy_twins(files: &mut [CoffInput<'_>]) -> Result<()> {
     use hashbrown::HashMap;
     // The input that has each name first; objects are input 0.
     let mut first: HashMap<Vec<u8>, u32> = HashMap::default();
-    for file in files.iter().filter(|file| file.live_at_start) {
+    for file in files.iter().filter(|f| f.live_at_start && !f.native) {
         if let Some(object) = file.file
             && matches!(object.format(), FileFormat::Coff(_))
         {
-            for name in defined_names(object)? {
+            for name in defined_names(object, false)? {
                 first.insert(name.bytes().to_vec(), 0);
             }
         }
@@ -782,8 +869,9 @@ fn drop_lazy_twins(files: &mut [CoffInput<'_>]) -> Result<()> {
         };
         let input = file.position.input();
         file.lazy_names.retain(|name| {
+            let native = ec::hybrid::is_native(name);
             let name = name.bytes();
-            if name.starts_with(super::read::IMP_PREFIX) {
+            if native || name.starts_with(super::read::IMP_PREFIX) {
                 return true;
             }
             let twin = ec::mangle::mangle(name).or_else(|| ec::mangle::demangle(name));
@@ -863,13 +951,13 @@ fn find_name<'a>(data: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 
 /// The external symbols a COFF object defines, for an archive without a
 /// symbol index.
-fn defined_names(file: &InputFile) -> Result<Vec<SymbolName<'_>>> {
+fn defined_names(file: &InputFile, native: bool) -> Result<Vec<SymbolName<'_>>> {
     let object = CoffObject::parse(file.data(), source_of(file))?;
     let mut names = Vec::new();
     for symbol in object.symbols().iter() {
         let symbol = symbol?;
         if symbol.is_defined_external() {
-            names.push(SymbolName::new(symbol.name));
+            names.push(ec::hybrid::symbol(symbol.name, native));
         }
     }
     Ok(names)

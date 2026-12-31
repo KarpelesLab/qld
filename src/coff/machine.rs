@@ -1,5 +1,5 @@
 //! What differs between the PE machines qld links: x86-64 (PE32+), i386
-//! (PE32), ARM64 (PE32+) and ARM64EC (PE32+).
+//! (PE32), ARM64 (PE32+), ARM64EC (PE32+) and ARM64X (PE32+).
 //!
 //! | | x86-64 | i386 | ARM64 |
 //! | --- | --- | --- | --- |
@@ -12,10 +12,13 @@
 //!
 //! ARM64EC is ARM64 code with the x86-64 ABI's data layout, mixed with
 //! x86-64 code: its objects are ARM64 or x86-64, and its images say x86-64
-//! in their headers. See [`super::ec`] for what else it needs.
+//! in their headers. See [`super::ec`] for what else it needs. ARM64X is an
+//! ARM64EC image and an ARM64 one in the same file: its headers say ARM64,
+//! and dynamic relocations turn them into the x86-64 ones
+//! ([`super::ec::hybrid`]).
 //!
 //! GNU `ld` calls the first three emulations `i386pep`, `i386pe` and
-//! `arm64pe`; lld calls the last `arm64ecpe`.
+//! `arm64pe`; lld calls the last two `arm64ecpe` and `arm64xpe`.
 //! i386 is the only *underscoring* target: the C name `foo` is the COFF
 //! symbol `_foo`, a `__stdcall` function taking eight bytes of arguments is
 //! `_foo@8`, and a `__fastcall` one is `@foo@8`. Exports, import libraries,
@@ -31,12 +34,6 @@ use super::read::consts::{
     IMAGE_FILE_MACHINE_ARM64X, IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN,
 };
 
-/// Why ARM64X images are refused.
-pub const ARM64X: &str = "ARM64X images for PE/COFF (missing: a native ARM64 symbol namespace \
-                          beside the ARM64EC one, merged import and export tables, and the \
-                          dynamic value relocations that turn the ARM64EC view of the headers \
-                          into the native one; link ARM64EC and ARM64 images separately)";
-
 /// A machine qld writes PE images for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Machine {
@@ -50,6 +47,9 @@ pub enum Machine {
     /// ARM64EC (`IMAGE_FILE_MACHINE_ARM64EC`), PE32+: ARM64 and x86-64 code
     /// in one x86-64 process.
     Arm64Ec,
+    /// ARM64X (`IMAGE_FILE_MACHINE_ARM64X`), PE32+: an ARM64EC image that
+    /// is also a native ARM64 one.
+    Arm64X,
 }
 
 impl Machine {
@@ -58,16 +58,17 @@ impl Machine {
     /// # Errors
     ///
     /// Returns [`Error::Unimplemented`] for machines qld does not link:
-    /// ARM64X images, 32-bit ARM and the rest.
+    /// 32-bit ARM and the rest.
     pub fn from_coff(machine: u16) -> Result<Self> {
         match machine {
             IMAGE_FILE_MACHINE_AMD64 => Ok(Self::Amd64),
             IMAGE_FILE_MACHINE_I386 => Ok(Self::I386),
             IMAGE_FILE_MACHINE_ARM64 => Ok(Self::Arm64),
             IMAGE_FILE_MACHINE_ARM64EC => Ok(Self::Arm64Ec),
-            IMAGE_FILE_MACHINE_ARM64X => Err(Error::Unimplemented(ARM64X.into())),
+            IMAGE_FILE_MACHINE_ARM64X => Ok(Self::Arm64X),
             other => Err(Error::Unimplemented(format!(
-                "PE output for machine {other:#06x} (x86-64, i386, ARM64 and ARM64EC are supported)"
+                "PE output for machine {other:#06x} (x86-64, i386, ARM64, ARM64EC and \
+                 ARM64X are supported)"
             ))),
         }
     }
@@ -87,30 +88,41 @@ impl Machine {
             Self::I386 => IMAGE_FILE_MACHINE_I386,
             Self::Arm64 => IMAGE_FILE_MACHINE_ARM64,
             Self::Arm64Ec => IMAGE_FILE_MACHINE_ARM64EC,
+            Self::Arm64X => IMAGE_FILE_MACHINE_ARM64X,
         }
     }
 
     /// The `Machine` value of an image's file header: the loader sees an
-    /// ARM64EC image as an x86-64 one.
+    /// ARM64EC image as an x86-64 one, and an ARM64X image as an ARM64 one
+    /// until it has applied the dynamic relocations.
     #[must_use]
     pub const fn image_coff(self) -> u16 {
         match self {
             Self::Arm64Ec => IMAGE_FILE_MACHINE_AMD64,
+            Self::Arm64X => IMAGE_FILE_MACHINE_ARM64,
             other => other.coff(),
         }
     }
 
-    /// Whether this is ARM64EC.
+    /// Whether the image has ARM64EC code: an ARM64EC or ARM64X one.
     #[must_use]
     pub const fn is_ec(self) -> bool {
-        matches!(self, Self::Arm64Ec)
+        matches!(self, Self::Arm64Ec | Self::Arm64X)
+    }
+
+    /// Whether this is ARM64X, whose native ARM64 inputs have symbols of
+    /// their own.
+    #[must_use]
+    pub const fn is_hybrid(self) -> bool {
+        matches!(self, Self::Arm64X)
     }
 
     /// Whether an input for `machine` can go into an image for this
     /// machine. Machine 0 (`IMAGE_FILE_MACHINE_UNKNOWN`) is what
     /// machine-independent objects carry. An ARM64EC image takes x86-64
     /// inputs besides its own, and ARM64X objects, which are ARM64EC code
-    /// that also runs in native ARM64 images.
+    /// that also runs in native ARM64 images. An ARM64X image takes native
+    /// ARM64 inputs too.
     #[must_use]
     pub fn accepts(self, machine: u16) -> bool {
         machine == self.coff()
@@ -118,8 +130,11 @@ impl Machine {
             || (self.is_ec()
                 && matches!(
                     machine,
-                    IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64X
+                    IMAGE_FILE_MACHINE_AMD64
+                        | IMAGE_FILE_MACHINE_ARM64EC
+                        | IMAGE_FILE_MACHINE_ARM64X
                 ))
+            || (self.is_hybrid() && machine == IMAGE_FILE_MACHINE_ARM64)
     }
 
     /// Whether the image is PE32 rather than PE32+.
@@ -214,7 +229,7 @@ impl Machine {
         match self {
             // The exception directory of an ARM64EC image describes its
             // x86-64 code; see `super::ec` for the rest.
-            Self::Amd64 | Self::Arm64Ec => 12,
+            Self::Amd64 | Self::Arm64Ec | Self::Arm64X => 12,
             Self::Arm64 => 8,
             Self::I386 => 0,
         }
@@ -247,7 +262,7 @@ impl Machine {
             Self::Amd64 => &["pei-x86-64", "pe-x86-64"],
             Self::I386 => &["pei-i386", "pe-i386"],
             Self::Arm64 => &["pei-aarch64-little", "pe-aarch64-little"],
-            Self::Arm64Ec => &[],
+            Self::Arm64Ec | Self::Arm64X => &[],
         }
     }
 }
@@ -330,7 +345,18 @@ mod tests {
         assert!(ec.accepts(IMAGE_FILE_MACHINE_AMD64) && ec.accepts(IMAGE_FILE_MACHINE_ARM64X));
         assert!(!ec.accepts(IMAGE_FILE_MACHINE_ARM64));
         assert!(!Machine::Amd64.accepts(IMAGE_FILE_MACHINE_ARM64EC));
-        assert!(Machine::from_coff(IMAGE_FILE_MACHINE_ARM64X).is_err());
+        let x = Machine::from_coff(IMAGE_FILE_MACHINE_ARM64X).unwrap();
+        assert!(x.is_ec() && x.is_hybrid() && !ec.is_hybrid());
+        assert_eq!(x.image_coff(), IMAGE_FILE_MACHINE_ARM64);
+        for input in [
+            IMAGE_FILE_MACHINE_AMD64,
+            IMAGE_FILE_MACHINE_ARM64,
+            IMAGE_FILE_MACHINE_ARM64EC,
+            IMAGE_FILE_MACHINE_ARM64X,
+        ] {
+            assert!(x.accepts(input), "{input:#x}");
+        }
+        assert!(!x.accepts(IMAGE_FILE_MACHINE_I386));
         assert!(Machine::from_coff(0x1c4).is_err());
         assert_eq!(Machine::I386.default_image_base(false), 0x40_0000);
         assert_eq!(

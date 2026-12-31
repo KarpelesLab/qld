@@ -23,6 +23,7 @@ use hashbrown::HashMap;
 use crate::ids::SymbolId;
 use crate::symbols::{DefinitionKind, SymbolFlags, SymbolName, SymbolTable};
 
+use super::ec::hybrid::symbol;
 use super::layout::{Layout, Marker, align_up32};
 use super::options::PeOptions;
 use super::reloc::Value;
@@ -208,12 +209,17 @@ pub(super) fn at_marker(marker: Marker) -> impl Iterator<Item = (&'static [u8], 
 
 /// The header options GNU `ld`'s PE emulations define as symbols
 /// ([`super::script::option_symbol`]), as absolute numbers, for the inputs
-/// that refer to one and do not define it.
+/// that refer to one and do not define it. `native` takes the ones the
+/// native half of an ARM64X image refers to.
 #[must_use]
-pub fn option_values(options: &PeOptions, symbols: &SymbolTable<'_>) -> HashMap<SymbolId, Value> {
+pub fn option_values(
+    options: &PeOptions,
+    symbols: &SymbolTable<'_>,
+    native: bool,
+) -> HashMap<SymbolId, Value> {
     let mut defined = HashMap::default();
     for name in super::script::option_symbols() {
-        let Some(id) = symbols.lookup(&SymbolName::new(name)) else {
+        let Some(id) = symbols.lookup(&symbol(name, native)) else {
             continue;
         };
         let referenced = symbols
@@ -266,20 +272,22 @@ pub fn script_values(
 /// Computes the value of every linker-defined symbol that the link needs.
 ///
 /// A symbol is defined when it is an assignment (it always wins) or when it
-/// is `PROVIDE`d, referenced and otherwise undefined.
+/// is `PROVIDE`d, referenced and otherwise undefined. The symbols of the
+/// native namespace of an ARM64X link are computed apart.
 #[must_use]
 pub fn values(
     layout: &Layout,
     symbols: &SymbolTable<'_>,
     section_alignment: u32,
+    native: bool,
 ) -> HashMap<SymbolId, Value> {
     let mut defined = HashMap::default();
     for rule in RULES {
-        let Some(rva) = value_of(layout, &rule.source, section_alignment) else {
+        let Some(rva) = value_of(layout, &rule.source, section_alignment, native) else {
             continue;
         };
         for &name in rule.names {
-            let Some(id) = symbols.lookup(&SymbolName::new(name)) else {
+            let Some(id) = symbols.lookup(&symbol(name, native)) else {
                 continue;
             };
             if rule.provide {
@@ -298,15 +306,17 @@ pub fn values(
 }
 
 /// The RVA a rule's source names.
-fn value_of(layout: &Layout, source: &Source, section_alignment: u32) -> Option<Value> {
+fn value_of(
+    layout: &Layout,
+    source: &Source,
+    section_alignment: u32,
+    native: bool,
+) -> Option<Value> {
     let address = |rva: u32, section: u32| Some(Value::Address { rva, section });
     match source {
         Source::ImageBase => address(0, u32::MAX),
         Source::At(marker) => {
-            let &(_, section, offset) = layout
-                .markers
-                .iter()
-                .find(|&&(kind, _, _)| kind == *marker)?;
+            let (section, offset) = layout.place(*marker, native)?;
             let base = layout.sections.get(section as usize)?.rva;
             address(base.wrapping_add(offset), section)
         }

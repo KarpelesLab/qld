@@ -28,8 +28,8 @@
 //!
 //! Machines: x86-64 and ARM64 (PE32+) and i386 (PE32), the emulations
 //! `i386pep`, `arm64pe` and `i386pe`; [`machine`] lists what differs.
-//! ARM64EC (lld's `arm64ecpe`) is in [`ec`]. ARM64X and 32-bit ARM are
-//! refused.
+//! ARM64EC and ARM64X (lld's `arm64ecpe` and `arm64xpe`) are in [`ec`].
+//! 32-bit ARM is refused.
 //!
 //! Not implemented yet: `-r`, `--gc-sections`, and local symbols in the
 //! output symbol table.

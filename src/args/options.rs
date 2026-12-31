@@ -588,7 +588,7 @@ pub enum PeHybrid {
     /// `-m arm64ecpe`: ARM64EC and x86-64 code, for x86-64 processes.
     Arm64Ec,
     /// `-m arm64xpe`: an ARM64EC image that native ARM64 processes load
-    /// too. qld names the emulation to say that it cannot link one.
+    /// too.
     Arm64X,
 }
 
@@ -663,6 +663,10 @@ pub struct PeArgs {
     /// A module-definition file named as a positional input, as GNU ld's PE
     /// emulations accept it.
     pub def_file: Option<PathBuf>,
+    /// `--native-def FILE`: a module-definition file for the native half of
+    /// an ARM64X image, as lld's MinGW driver takes it.
+    /// [`def_file`](Self::def_file) is for the ARM64EC half.
+    pub native_def: Option<PathBuf>,
     /// `--export-all-symbols`.
     pub export_all_symbols: bool,
     /// `--exclude-all-symbols`.
@@ -769,6 +773,7 @@ impl Default for PeArgs {
             out_implib: None,
             output_def: None,
             def_file: None,
+            native_def: None,
             export_all_symbols: false,
             exclude_all_symbols: false,
             exclude_symbols: Vec::new(),

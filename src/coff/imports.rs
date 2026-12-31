@@ -19,18 +19,22 @@
 //! `<id>x<NNNNN>.o` and `<id>y<NNNNN>.o` hold the x86-64 and the ARM64EC
 //! jump thunk. ([`EcImport`]; for x86-64 code `__imp_f` is the regular
 //! table's entry, and for ARM64EC code the auxiliary one's, with
-//! `__imp_aux_f` naming the regular one.) They are lazy: nothing is linked in unless the image refers
+//! `__imp_aux_f` naming the regular one.) The halves of an ARM64X image
+//! share one set of tables ([`Part`]), and `<id>z<NNNNN>.o` is the native
+//! jump thunk. All are lazy: nothing is linked in unless the image refers
 //! to one of the symbols.
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::input::FileTable;
 
-use super::implib::{self, EcImport, Import, ImportName};
+use super::implib::{self, EcImport, Import, ImportName, NativeImport};
 use super::machine::Machine;
+use super::read::consts::IMAGE_FILE_MACHINE_ARM64;
 use super::read::{ExportTarget, PeImage, ShortImport};
 
 /// The imports of one DLL, collected while the inputs are walked.
@@ -43,6 +47,8 @@ pub struct DllGroup {
     pub position: u32,
     /// The imports, in the order they were seen, without duplicates.
     pub imports: Vec<Import>,
+    /// Those of the native half of an ARM64X image.
+    pub native: Vec<Import>,
 }
 
 impl DllGroup {
@@ -94,6 +100,12 @@ impl Groups {
     /// `position` is used only when the group is created, so a DLL keeps the
     /// place of its first import.
     pub fn add(&mut self, dll: &[u8], position: u32, import: Import) {
+        self.add_for(dll, position, import, false);
+    }
+
+    /// [`add`](Self::add), for the native half of an ARM64X image if
+    /// `native`.
+    fn add_for(&mut self, dll: &[u8], position: u32, import: Import, native: bool) {
         let key = dll.to_ascii_lowercase();
         let at = match self
             .groups
@@ -106,6 +118,7 @@ impl Groups {
                     dll: dll.to_vec(),
                     position,
                     imports: Vec::new(),
+                    native: Vec::new(),
                 });
                 self.groups.len().saturating_sub(1)
             }
@@ -113,12 +126,16 @@ impl Groups {
         let Some(group) = self.groups.get_mut(at) else {
             return;
         };
-        if !group
-            .imports
+        let imports = if native {
+            &mut group.native
+        } else {
+            &mut group.imports
+        };
+        if !imports
             .iter()
             .any(|existing| existing.symbol == import.symbol)
         {
-            group.imports.push(import);
+            imports.push(import);
         }
     }
 
@@ -126,8 +143,9 @@ impl Groups {
     /// `machine`. ARM64EC import libraries name a function `#f`; the group
     /// keeps the plain name.
     pub fn add_short_import(&mut self, import: &ShortImport<'_>, position: u32, machine: Machine) {
+        let native = machine.is_hybrid() && import.machine == IMAGE_FILE_MACHINE_ARM64;
         let plain = |name: &[u8]| {
-            if machine.is_ec() && import.defines_symbol_name() {
+            if machine.is_ec() && !native && import.defines_symbol_name() {
                 super::ec::mangle::plain(name)
             } else {
                 name.to_vec()
@@ -140,7 +158,7 @@ impl Groups {
                 name: plain(name),
             },
         };
-        self.add(
+        self.add_for(
             import.dll_name,
             position,
             Import {
@@ -148,6 +166,7 @@ impl Groups {
                 name,
                 data: !import.defines_symbol_name(),
             },
+            native,
         );
     }
 
@@ -159,13 +178,15 @@ impl Groups {
     /// directory cannot be read.
     ///
     /// The DLL's export names are C names; the symbols the image refers to
-    /// are decorated for `machine`.
+    /// are decorated for `machine`. `native` says that they are for the
+    /// native half of an ARM64X image.
     pub fn add_dll(
         &mut self,
         image: &PeImage<'_>,
         position: u32,
         fallback: &[u8],
         machine: Machine,
+        native: bool,
     ) -> Result<()> {
         let Some(directory) = image.exports()? else {
             return Ok(());
@@ -179,7 +200,7 @@ impl Groups {
             let Some(name) = export.name else {
                 // An ordinal-only export.
                 let ordinal = u16::try_from(export.ordinal).unwrap_or(0);
-                self.add(
+                self.add_for(
                     dll,
                     position,
                     Import {
@@ -187,10 +208,11 @@ impl Groups {
                         name: ImportName::Ordinal(ordinal),
                         data: true,
                     },
+                    native,
                 );
                 continue;
             };
-            self.add(
+            self.add_for(
                 dll,
                 position,
                 Import {
@@ -208,6 +230,7 @@ impl Groups {
                         ExportTarget::Forwarder(_) => false,
                     },
                 },
+                native,
             );
         }
         Ok(())
@@ -227,6 +250,87 @@ pub struct Generated {
     pub position: u32,
     /// Its ordinal within the group.
     pub ordinal: u32,
+    /// Whether it is an object for the native half of an ARM64X image.
+    pub native: bool,
+    /// What it is of the tables of an ARM64X image.
+    pub part: Option<Part>,
+}
+
+/// What a generated object holds of the import tables of an ARM64X image,
+/// which both halves share: the entries for the native half alone come
+/// first, then those for both, then those for the ARM64EC half alone.
+#[derive(Clone, Debug)]
+pub struct Part {
+    /// The index of the DLL's group.
+    pub group: usize,
+    /// The DLL, in lowercase.
+    pub dll: Vec<u8>,
+    /// The symbol of the import in the native half.
+    pub native: Option<Vec<u8>>,
+    /// The symbol of the import in the ARM64EC half. An object with
+    /// neither is the head, which holds the directory entry.
+    pub ec: Option<Vec<u8>>,
+}
+
+/// The imports each half of an ARM64X image uses, by DLL and symbol. They
+/// are known only once symbols are resolved, so the first attempt at the
+/// link starts with none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Uses {
+    /// Those of the native half.
+    pub native: BTreeSet<(Vec<u8>, Vec<u8>)>,
+    /// Those of the ARM64EC half.
+    pub ec: BTreeSet<(Vec<u8>, Vec<u8>)>,
+}
+
+/// The entries of a group's tables: the import in the native half, in the
+/// ARM64EC half, or in both, when they name the same export.
+fn merge<'g>(group: &'g DllGroup, uses: &Uses) -> Vec<(Option<&'g Import>, Option<&'g Import>)> {
+    let dll = group.dll.to_ascii_lowercase();
+    let used = |set: &BTreeSet<(Vec<u8>, Vec<u8>)>, import: &Import| {
+        set.contains(&(dll.clone(), import.symbol.clone()))
+    };
+    let mut natives = Vec::new();
+    let mut both = Vec::new();
+    let mut unused = Vec::new();
+    let mut taken = vec![false; group.imports.len()];
+    for native in &group.native {
+        if !used(&uses.native, native) {
+            unused.push((Some(native), None));
+            continue;
+        }
+        let twin = group.imports.iter().zip(&mut taken).find(|(ec, taken)| {
+            let same = match (&ec.name, &native.name) {
+                (ImportName::Name { name, .. }, ImportName::Name { name: other, .. }) => {
+                    name == other
+                }
+                (name, other) => name == other,
+            };
+            same && !**taken && used(&uses.ec, ec)
+        });
+        match twin {
+            Some((ec, taken)) => {
+                *taken = true;
+                both.push((Some(native), Some(ec)));
+            }
+            None => natives.push((Some(native), None)),
+        }
+    }
+    let mut ecs = Vec::new();
+    for (ec, taken) in group.imports.iter().zip(taken) {
+        if taken {
+            continue;
+        }
+        if used(&uses.ec, ec) {
+            ecs.push((None, Some(ec)));
+        } else {
+            unused.push((None, Some(ec)));
+        }
+    }
+    natives.append(&mut both);
+    natives.append(&mut ecs);
+    natives.append(&mut unused);
+    natives
 }
 
 /// Generates the COFF objects for every group and registers them in `table`.
@@ -234,20 +338,38 @@ pub struct Generated {
 /// # Errors
 ///
 /// Returns [`Error::Limit`] if an object does not fit the COFF format, and
-/// any error from registering the bytes.
-pub fn generate(table: &FileTable, groups: &Groups, machine: u16) -> Result<Vec<Generated>> {
+/// any error from registering the bytes. `uses` matters to ARM64X images
+/// only.
+pub fn generate(
+    table: &FileTable,
+    groups: &Groups,
+    machine: u16,
+    uses: &Uses,
+) -> Result<Vec<Generated>> {
     let mut out = Vec::new();
-    for group in groups.groups() {
+    for (number, group) in groups.groups().iter().enumerate() {
         let id = group.id();
         let text = String::from_utf8_lossy(&id).into_owned();
         let head_symbol = [b"_head_".as_slice(), &id].concat();
         let iname_symbol = [b"__".as_slice(), &id, b"_iname"].concat();
+        let hybrid = Machine::or_default(machine).is_hybrid();
+        let part = |native, ec| {
+            hybrid.then(|| Part {
+                group: number,
+                dll: group.dll.to_ascii_lowercase(),
+                native,
+                ec,
+            })
+        };
         let mut ordinal = 0u32;
         let mut push = |name: String,
                         bytes: Vec<u8>,
                         defines: Vec<Vec<u8>>,
+                        part: Option<Part>,
                         out: &mut Vec<Generated>|
          -> Result<()> {
+            let native =
+                hybrid && bytes.first_chunk::<2>() == Some(&IMAGE_FILE_MACHINE_ARM64.to_le_bytes());
             let file = table.add_bytes(name.clone(), Arc::from(bytes))?;
             out.push(Generated {
                 name,
@@ -255,6 +377,8 @@ pub fn generate(table: &FileTable, groups: &Groups, machine: u16) -> Result<Vec<
                 defines,
                 position: group.position,
                 ordinal,
+                native,
+                part,
             });
             ordinal = ordinal.saturating_add(1);
             Ok(())
@@ -263,25 +387,53 @@ pub fn generate(table: &FileTable, groups: &Groups, machine: u16) -> Result<Vec<
             format!("{text}h.o"),
             implib::head(machine, &head_symbol, &iname_symbol)?,
             vec![head_symbol.clone()],
+            part(None, None),
             &mut out,
         )?;
-        for (index, import) in group.imports.iter().enumerate() {
+        let entries = if hybrid {
+            merge(group, uses)
+        } else {
+            group.imports.iter().map(|ec| (None, Some(ec))).collect()
+        };
+        for (index, (native, import)) in entries.into_iter().enumerate() {
+            let symbol = |import: Option<&Import>| import.map(|import| import.symbol.clone());
+            let part = part(symbol(native), symbol(import));
+            if let Some(native) = native {
+                if let Some(bytes) = NativeImport::thunk(native)? {
+                    let defines = vec![native.symbol.clone()];
+                    let name = format!("{text}z{index:05}.o");
+                    push(name, bytes, defines, None, &mut out)?;
+                }
+                if import.is_none() {
+                    let made = NativeImport::new(native, &head_symbol)?;
+                    let defines = NativeImport::defines(native);
+                    let name = format!("{text}s{index:05}.o");
+                    push(name, made.tables, defines, part, &mut out)?;
+                    continue;
+                }
+            }
+            let Some(import) = import else {
+                continue;
+            };
             if Machine::or_default(machine).is_ec() {
-                let made = EcImport::new(import, &head_symbol)?;
+                let made = EcImport::new(import, native, &head_symbol)?;
                 push(
                     format!("{text}s{index:05}.o"),
                     made.tables,
-                    EcImport::defines(import),
+                    EcImport::defines(import, native),
+                    part,
                     &mut out,
                 )?;
                 if let Some(bytes) = made.x64_thunk {
                     let defines = vec![import.symbol.clone()];
-                    push(format!("{text}x{index:05}.o"), bytes, defines, &mut out)?;
+                    let name = format!("{text}x{index:05}.o");
+                    push(name, bytes, defines, None, &mut out)?;
                 }
                 if let Some(bytes) = made.ec_thunk {
                     let defines = super::ec::mangle::mangle(&import.symbol);
                     let defines = defines.into_iter().collect();
-                    push(format!("{text}y{index:05}.o"), bytes, defines, &mut out)?;
+                    let name = format!("{text}y{index:05}.o");
+                    push(name, bytes, defines, None, &mut out)?;
                 }
                 continue;
             }
@@ -289,6 +441,7 @@ pub fn generate(table: &FileTable, groups: &Groups, machine: u16) -> Result<Vec<
                 format!("{text}s{index:05}.o"),
                 implib::import_member(machine, import, &head_symbol)?,
                 import.defines(),
+                None,
                 &mut out,
             )?;
         }
@@ -296,6 +449,7 @@ pub fn generate(table: &FileTable, groups: &Groups, machine: u16) -> Result<Vec<
             format!("{text}t.o"),
             implib::tail(machine, &iname_symbol, &group.dll)?,
             vec![iname_symbol],
+            None,
             &mut out,
         )?;
     }
@@ -306,8 +460,8 @@ pub fn generate(table: &FileTable, groups: &Groups, machine: u16) -> Result<Vec<
 ///
 /// # Errors
 ///
-/// Returns [`Error::Unimplemented`] for anything but x86-64, i386, ARM64
-/// and ARM64EC.
+/// Returns [`Error::Unimplemented`] for anything but x86-64, i386, ARM64,
+/// ARM64EC and ARM64X.
 pub fn check_machine(machine: u16) -> Result<()> {
     if super::implib::supported_machine(machine) {
         return Ok(());
@@ -356,6 +510,7 @@ mod tests {
             &table,
             &groups,
             super::super::read::consts::IMAGE_FILE_MACHINE_AMD64,
+            &Uses::default(),
         )
         .unwrap();
         let names: Vec<&str> = generated.iter().map(|item| item.name.as_str()).collect();

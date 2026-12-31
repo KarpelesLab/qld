@@ -744,6 +744,8 @@ impl<'e> Engine<'e, '_, '_> {
             file_size: file_offset,
             rvas,
             outputs,
+            native_markers: Vec::new(),
+            native_tls: None,
             markers,
             commons: self.commons.iter().map(place).collect(),
             thunks: self.input.thunks.clone(),

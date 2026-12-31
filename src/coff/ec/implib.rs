@@ -16,6 +16,10 @@
 //! three objects; `/<ECSYMBOLS>/` names those and what the imports define:
 //! `#f`, `f`, `__imp_f` and `__imp_aux_f` for a function, `__imp_v` for a
 //! variable.
+//!
+//! The library of an ARM64X image also has a short import object for ARM64
+//! for each export of the native half. The ordinary indexes name what those
+//! define, `f` and `__imp_f`.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -42,22 +46,30 @@ const NAME_EXPORTAS: u16 = 4;
 struct Member {
     data: Vec<u8>,
     defines: Vec<Vec<u8>>,
+    /// Whether only the ordinary indexes name it.
+    native: bool,
 }
 
-/// Builds the import library for `exports`.
+/// Builds the import library for `exports`, and for the exports of the
+/// native half of an ARM64X image.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Limit`] if there are more members than the archive's
 /// 16-bit indexes can name, or the library is too large.
-pub fn build(exports: &Exports) -> Result<Vec<u8>> {
+pub fn build(exports: &Exports, native: Option<&Exports>) -> Result<Vec<u8>> {
     let dll = exports.dll_name.as_slice();
     let mut members = Vec::from(descriptors(dll)?);
-    let objects = members.len();
+    for export in native.iter().flat_map(|native| &native.entries) {
+        if !export.private {
+            members.push(native_import(dll, export)?);
+        }
+    }
+    let natives = members.len();
     for export in exports.entries.iter().filter(|export| !export.private) {
         members.push(import(dll, export)?);
     }
-    archive(dll, &members, objects)
+    archive(dll, &members, natives)
 }
 
 /// The three objects that make the import directory entry.
@@ -78,6 +90,7 @@ fn descriptors(dll: &[u8]) -> Result<[Member; 3]> {
         Ok(Member {
             data: object(IMAGE_FILE_MACHINE_ARM64, sections, symbols)?,
             defines: vec![name.to_vec()],
+            native: false,
         })
     };
 
@@ -132,20 +145,7 @@ fn import(dll: &[u8], export: &Export) -> Result<Member> {
         strings.extend_from_slice(name);
         strings.push(0);
     }
-
-    let mut data = Vec::with_capacity(strings.len().saturating_add(20));
-    let size = u32::try_from(strings.len())
-        .map_err(|_| Error::Limit("import library member too large".into()))?;
-    data.extend_from_slice(&0u16.to_le_bytes()); // Sig1
-    data.extend_from_slice(&0xffffu16.to_le_bytes()); // Sig2
-    data.extend_from_slice(&0u16.to_le_bytes()); // Version
-    data.extend_from_slice(&IMAGE_FILE_MACHINE_ARM64EC.to_le_bytes());
-    data.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
-    data.extend_from_slice(&size.to_le_bytes());
-    let ordinal = if export.noname { export.ordinal } else { 0 };
-    data.extend_from_slice(&ordinal.to_le_bytes());
-    data.extend_from_slice(&(name_type << 2 | u16::from(export.data)).to_le_bytes());
-    data.extend_from_slice(&strings);
+    let data = short_import(IMAGE_FILE_MACHINE_ARM64EC, export, name_type, &strings)?;
 
     // The readers drop the `#` of a variable's name too.
     let name = mangle::plain(name);
@@ -156,21 +156,62 @@ fn import(dll: &[u8], export: &Export) -> Result<Member> {
         defines.push(name.to_vec());
         defines.extend(mangled);
     }
-    Ok(Member { data, defines })
+    Ok(Member {
+        data,
+        defines,
+        native: false,
+    })
 }
 
-/// The archive: the first `objects` members are native ones, which the
-/// ordinary indexes name too.
-fn archive(dll: &[u8], members: &[Member], objects: usize) -> Result<Vec<u8>> {
+/// The short import object of one export of the native half.
+fn native_import(dll: &[u8], export: &Export) -> Result<Member> {
+    let name = export.name.as_slice();
+    let strings = [name, b"\0", dll, b"\0"].concat();
+    let name_type = if export.noname { 0 } else { NAME };
+    let mut defines = vec![[b"__imp_", name].concat()];
+    if !export.data {
+        defines.push(name.to_vec());
+    }
+    Ok(Member {
+        data: short_import(IMAGE_FILE_MACHINE_ARM64, export, name_type, &strings)?,
+        defines,
+        native: true,
+    })
+}
+
+/// A short import object: the header and the strings.
+fn short_import(machine: u16, export: &Export, name_type: u16, strings: &[u8]) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(strings.len().saturating_add(20));
+    let size = u32::try_from(strings.len())
+        .map_err(|_| Error::Limit("import library member too large".into()))?;
+    data.extend_from_slice(&0u16.to_le_bytes()); // Sig1
+    data.extend_from_slice(&0xffffu16.to_le_bytes()); // Sig2
+    data.extend_from_slice(&0u16.to_le_bytes()); // Version
+    data.extend_from_slice(&machine.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+    data.extend_from_slice(&size.to_le_bytes());
+    let ordinal = if export.noname { export.ordinal } else { 0 };
+    data.extend_from_slice(&ordinal.to_le_bytes());
+    data.extend_from_slice(&(name_type << 2 | u16::from(export.data)).to_le_bytes());
+    data.extend_from_slice(strings);
+    Ok(data)
+}
+
+/// The archive: the first `natives` members are ARM64 ones, which the
+/// ordinary indexes name.
+fn archive(dll: &[u8], members: &[Member], natives: usize) -> Result<Vec<u8>> {
     let too_large = || Error::Limit("import library too large".into());
     if members.len() > 0xfffe {
         return Err(Error::Limit(
             "too many exports for an ARM64EC import library".into(),
         ));
     }
-    let symbols = |members: &[Member]| -> Vec<(Vec<u8>, u16)> {
+    let symbols = |ec: bool| -> Vec<(Vec<u8>, u16)> {
         let mut symbols: Vec<(Vec<u8>, u16)> = (1u16..)
             .zip(members)
+            .enumerate()
+            .filter(|&(at, (_, member))| if ec { !member.native } else { at < natives })
+            .map(|(_, member)| member)
             .flat_map(|(index, member)| {
                 member.defines.iter().map(move |name| (name.clone(), index))
             })
@@ -178,8 +219,8 @@ fn archive(dll: &[u8], members: &[Member], objects: usize) -> Result<Vec<u8>> {
         symbols.sort();
         symbols
     };
-    let native = symbols(members.get(..objects).unwrap_or_default());
-    let all = symbols(members);
+    let native = symbols(false);
+    let ec = symbols(true);
 
     // The names of the members: the DLL's, in the `//` member if long.
     let (member_name, long_names) = if dll.len() <= 15 && !dll.contains(&b'/') {
@@ -196,7 +237,7 @@ fn archive(dll: &[u8], members: &[Member], objects: usize) -> Result<Vec<u8>> {
         out.extend_from_slice(b"!<arch>\n");
         push_special(&mut out, "/", first_index(&native, &offsets)?);
         push_special(&mut out, "/", second_index(&native, &offsets)?);
-        push_special(&mut out, "/<ECSYMBOLS>/", ec_index(&all)?);
+        push_special(&mut out, "/<ECSYMBOLS>/", ec_index(&ec)?);
         if !long_names.is_empty() {
             push_special(&mut out, "//", long_names.clone());
         }
@@ -286,6 +327,7 @@ mod tests {
             ],
             dll_name: b"test.dll".to_vec(),
             ordinal_base: 1,
+            native: false,
         }
     }
 
@@ -293,7 +335,7 @@ mod tests {
     /// same exports.
     #[test]
     fn matches_llvm_lib() {
-        let library = build(&exports()).unwrap();
+        let library = build(&exports(), None).unwrap();
         let source = crate::coff::read::Source {
             path: Path::new("test.lib"),
             member: None,
@@ -352,7 +394,7 @@ mod tests {
     fn long_names_have_a_member() {
         let mut exports = exports();
         exports.dll_name = b"a-rather-long-name.dll".to_vec();
-        let library = build(&exports).unwrap();
+        let library = build(&exports, None).unwrap();
         let archive = crate::input::archive::Archive::parse(Path::new("x.lib"), &library).unwrap();
         for member in archive.members() {
             assert_eq!(member.unwrap().display_name(), "a-rather-long-name.dll");

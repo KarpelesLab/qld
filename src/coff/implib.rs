@@ -51,7 +51,7 @@ fn rva_reloc(machine: u16) -> u16 {
     match Machine::or_default(machine) {
         Machine::Amd64 => IMAGE_REL_AMD64_ADDR32NB,
         Machine::I386 => IMAGE_REL_I386_DIR32NB,
-        Machine::Arm64 | Machine::Arm64Ec => IMAGE_REL_ARM64_ADDR32NB,
+        Machine::Arm64 | Machine::Arm64Ec | Machine::Arm64X => IMAGE_REL_ARM64_ADDR32NB,
     }
 }
 
@@ -71,7 +71,7 @@ fn jump_thunk(machine: u16) -> (Vec<u8>, Vec<(u32, u32, u16)>) {
             vec![0xff, 0x25, 0, 0, 0, 0, 0x90, 0x90],
             vec![(2, 2, IMAGE_REL_I386_DIR32)],
         ),
-        Machine::Arm64 | Machine::Arm64Ec => {
+        Machine::Arm64 | Machine::Arm64Ec | Machine::Arm64X => {
             let mut code = Vec::with_capacity(12);
             for word in [0x9000_0010u32, 0xf940_0210, 0xd61f_0200] {
                 code.extend_from_slice(&word.to_le_bytes());
@@ -97,8 +97,14 @@ fn jump_thunk(machine: u16) -> (Vec<u8>, Vec<(u32, u32, u16)>) {
 /// Returns [`Error::Io`] if the file cannot be written,
 /// [`Error::Limit`] if the library is too large for the `ar` format, and
 /// [`Error::Cancelled`] if the link was cancelled.
-pub fn write(path: &Path, exports: &Exports, machine: u16, output: &OutputOptions) -> Result<()> {
-    let bytes = build(path, exports, machine)?;
+pub fn write(
+    path: &Path,
+    exports: &Exports,
+    native: Option<&Exports>,
+    machine: u16,
+    output: &OutputOptions,
+) -> Result<()> {
+    let bytes = build(path, exports, native, machine)?;
     write_side_output(path, &bytes, output)
 }
 
@@ -120,14 +126,20 @@ fn write_side_output(path: &Path, bytes: &[u8], output: &OutputOptions) -> Resul
     Ok(())
 }
 
-/// Builds the import library's bytes.
+/// Builds the import library's bytes. `native` has the exports of the
+/// native half of an ARM64X image.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Limit`] if a member does not fit the `ar` format.
-pub fn build(path: &Path, exports: &Exports, machine: u16) -> Result<Vec<u8>> {
+pub fn build(
+    path: &Path,
+    exports: &Exports,
+    native: Option<&Exports>,
+    machine: u16,
+) -> Result<Vec<u8>> {
     if Machine::or_default(machine).is_ec() {
-        return super::ec::implib::build(exports);
+        return super::ec::implib::build(exports, native);
     }
     let id = library_id(path);
     let head_symbol = [b"_head_".as_slice(), &id].concat();
@@ -609,9 +621,11 @@ pub struct EcImport {
 }
 
 impl EcImport {
-    /// The symbols [`tables`](Self::tables) defines for `import`.
+    /// The symbols [`tables`](Self::tables) defines for `import`. The entry
+    /// may serve `native`, an import of the native half of an ARM64X image,
+    /// too.
     #[must_use]
-    pub fn defines(import: &Import) -> Vec<Vec<u8>> {
+    pub fn defines(import: &Import, native: Option<&Import>) -> Vec<Vec<u8>> {
         let mut prefixes = vec![&b"__imp_"[..], b"__imp_aux_", b"__auximpcopy_"];
         if !import.data {
             prefixes.push(super::ec::CHECK_PREFIX);
@@ -619,30 +633,22 @@ impl EcImport {
         prefixes
             .iter()
             .map(|prefix| [prefix, import.symbol.as_slice()].concat())
+            .chain(native.map(native_pointer))
             .collect()
     }
 
-    /// Makes the objects for `import`, whose symbol is the plain name.
+    /// Makes the objects for `import`, whose symbol is the plain name. See
+    /// [`defines`](Self::defines) for `native`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Limit`] if an object does not fit the COFF format.
-    pub fn new(import: &Import, head_symbol: &[u8]) -> Result<Self> {
+    pub fn new(import: &Import, native: Option<&Import>, head_symbol: &[u8]) -> Result<Self> {
         use super::read::consts::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64EC};
         let symbol = import.symbol.as_slice();
         let named = |prefix: &[u8]| [prefix, symbol].concat();
         let rva = IMAGE_REL_ARM64_ADDR32NB;
-        let (entry, entry_relocs, name) = match &import.name {
-            ImportName::Ordinal(ordinal) => {
-                let entry = (1u64 << 63) | u64::from(*ordinal);
-                (entry.to_le_bytes().to_vec(), Vec::new(), Vec::new())
-            }
-            ImportName::Name { hint, name } => (
-                vec![0u8; 8],
-                vec![(0u32, 0u32, rva)],
-                hint_name(*hint, name),
-            ),
-        };
+        let (entry, entry_relocs, name) = ec_entry(&import.name);
         // Symbols 0 to 3 are the hint/name, the head, the checker and the
         // regular table's entry.
         let auxiliary = if import.data {
@@ -702,21 +708,9 @@ impl EcImport {
             symbols.push(external(b"__icall_helper_arm64ec", 0));
         }
         symbols.push(external(&named(b"__auximpcopy_"), 6));
-        let thunk = |machine: u16, name: &[u8], pointer: &[u8]| -> Result<Vec<u8>> {
-            let (data, relocs) = jump_thunk(machine);
-            let symbols = [
-                static_symbol(b".text", 1),
-                external(name, 1),
-                external(pointer, 0),
-            ];
-            let section = Section {
-                name: b".text",
-                characteristics: IMAGE_SCN_ALIGN_4BYTES | CODE,
-                data,
-                relocs,
-            };
-            object(machine, &[section], &symbols)
-        };
+        if let Some(native) = native {
+            symbols.push(external(&native_pointer(native), 2));
+        }
         let mangled = super::ec::mangle::mangle(symbol).filter(|_| !import.data);
         Ok(Self {
             tables: object(IMAGE_FILE_MACHINE_ARM64EC, &sections, &symbols)?,
@@ -733,6 +727,120 @@ impl EcImport {
                 .map(|name| thunk(IMAGE_FILE_MACHINE_ARM64EC, &name, &named(b"__imp_")))
                 .transpose()?,
         })
+    }
+}
+
+/// The `__imp_` symbol of an import of the native half of an ARM64X image,
+/// for an object that is not native itself.
+fn native_pointer(import: &Import) -> Vec<u8> {
+    [super::ec::hybrid::MARK, b"__imp_", &import.symbol].concat()
+}
+
+/// The table entry of an import, its relocations (to symbol 0) and the
+/// hint/name.
+#[allow(clippy::type_complexity)]
+fn ec_entry(name: &ImportName) -> (Vec<u8>, Vec<(u32, u32, u16)>, Vec<u8>) {
+    match name {
+        ImportName::Ordinal(ordinal) => {
+            let entry = (1u64 << 63) | u64::from(*ordinal);
+            (entry.to_le_bytes().to_vec(), Vec::new(), Vec::new())
+        }
+        ImportName::Name { hint, name } => (
+            vec![0u8; 8],
+            vec![(0, 0, IMAGE_REL_ARM64_ADDR32NB)],
+            hint_name(*hint, name),
+        ),
+    }
+}
+
+/// Code for `machine` named `name` that jumps to the address in `pointer`.
+fn thunk(machine: u16, name: &[u8], pointer: &[u8]) -> Result<Vec<u8>> {
+    let (data, relocs) = jump_thunk(machine);
+    let symbols = [
+        static_symbol(b".text", 1),
+        external(name, 1),
+        external(pointer, 0),
+    ];
+    let section = Section {
+        name: b".text",
+        characteristics: IMAGE_SCN_ALIGN_4BYTES | CODE,
+        data,
+        relocs,
+    };
+    object(machine, &[section], &symbols)
+}
+
+/// The objects an import only the native half of an ARM64X image has gives
+/// it.
+#[derive(Debug)]
+pub struct NativeImport {
+    /// The entries in the import tables. The auxiliary import address
+    /// table, which runs beside the regular one, gets empty ones.
+    pub tables: Vec<u8>,
+    /// For a function, ARM64 code that jumps to the import.
+    pub thunk: Option<Vec<u8>>,
+}
+
+impl NativeImport {
+    /// The symbols [`tables`](Self::tables) defines for `import`.
+    #[must_use]
+    pub fn defines(import: &Import) -> Vec<Vec<u8>> {
+        vec![native_pointer(import)]
+    }
+
+    /// Makes the objects for `import`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Limit`] if an object does not fit the COFF format.
+    pub fn new(import: &Import, head_symbol: &[u8]) -> Result<Self> {
+        let (entry, entry_relocs, name) = ec_entry(&import.name);
+        let empty = |name| Section {
+            name,
+            characteristics: IDATA_POINTERS,
+            data: vec![0u8; 8],
+            relocs: Vec::new(),
+        };
+        let sections = [
+            idata(
+                b".idata$7",
+                vec![0; 4],
+                vec![(0, 1, IMAGE_REL_ARM64_ADDR32NB)],
+            ),
+            idata(b".idata$5", entry.clone(), entry_relocs.clone()),
+            idata(b".idata$4", entry, entry_relocs),
+            idata(b".idata$6", name, Vec::new()),
+            empty(b".idata$9"),
+            empty(b".idata$a"),
+        ];
+        let symbols = [
+            static_symbol(b".idata$6", 4),
+            external(head_symbol, 0),
+            external(&native_pointer(import), 2),
+        ];
+        Ok(Self {
+            // The object has no code: with an ARM64EC one the head it
+            // refers to is the ARM64EC half's.
+            tables: object(
+                super::read::consts::IMAGE_FILE_MACHINE_ARM64EC,
+                &sections,
+                &symbols,
+            )?,
+            thunk: Self::thunk(import)?,
+        })
+    }
+
+    /// The code that jumps to `import`, if it is a function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Limit`] if it does not fit the COFF format.
+    pub fn thunk(import: &Import) -> Result<Option<Vec<u8>>> {
+        let pointer = [&b"__imp_"[..], &import.symbol].concat();
+        let machine = super::read::consts::IMAGE_FILE_MACHINE_ARM64;
+        (!import.data)
+            .then(|| thunk(machine, &import.symbol, &pointer))
+            .transpose()
     }
 }
 
@@ -770,8 +878,8 @@ pub(super) fn export_thunk(name: &[u8], target: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The pointer `name` (`__imp_f`) to the function or variable `target` of
-/// the image itself.
-pub(super) fn import_pointer(name: &[u8], target: &[u8]) -> Result<Vec<u8>> {
+/// the image itself, in an object for `machine`.
+pub(super) fn import_pointer(machine: u16, name: &[u8], target: &[u8]) -> Result<Vec<u8>> {
     let section = Section {
         name: b".rdata",
         characteristics: IMAGE_SCN_ALIGN_8BYTES
@@ -781,11 +889,7 @@ pub(super) fn import_pointer(name: &[u8], target: &[u8]) -> Result<Vec<u8>> {
         relocs: vec![(0, 1, IMAGE_REL_ARM64_ADDR64)],
     };
     let symbols = [external(name, 1), external(target, 0)];
-    object(
-        super::read::consts::IMAGE_FILE_MACHINE_ARM64EC,
-        &[section],
-        &symbols,
-    )
+    object(machine, &[section], &symbols)
 }
 
 /// An entry of the hint/name table, padded to an even size.
@@ -951,8 +1055,8 @@ pub fn build_def(exports: &Exports) -> Vec<u8> {
     text
 }
 
-/// Whether qld writes import libraries for `machine`: x86-64, i386, ARM64
-/// and ARM64EC.
+/// Whether qld writes import libraries for `machine`: x86-64, i386, ARM64,
+/// ARM64EC and ARM64X.
 #[must_use]
 pub fn supported_machine(machine: u16) -> bool {
     Machine::from_coff(machine).is_ok()
@@ -994,6 +1098,7 @@ mod tests {
             ],
             dll_name: b"sample.dll".to_vec(),
             ordinal_base: 1,
+            native: false,
         }
     }
 
@@ -1008,6 +1113,7 @@ mod tests {
         let bytes = build(
             Path::new("libsample.dll.a"),
             &sample(),
+            None,
             IMAGE_FILE_MACHINE_AMD64,
         )
         .unwrap();
@@ -1077,7 +1183,7 @@ mod tests {
             export.ordinal = u16::try_from(index + 1).unwrap();
         }
         let path = Path::new("libh.a");
-        let bytes = build(path, &exports, IMAGE_FILE_MACHINE_AMD64).unwrap();
+        let bytes = build(path, &exports, None, IMAGE_FILE_MACHINE_AMD64).unwrap();
         let archive = Archive::parse(path, &bytes).unwrap();
         let mut hints = Vec::new();
         for member in archive.members().map(Result::unwrap) {
@@ -1105,10 +1211,10 @@ mod tests {
             capture: Some(buffer.clone()),
             ..OutputOptions::default()
         };
-        write(path, &sample(), IMAGE_FILE_MACHINE_AMD64, &output).unwrap();
+        write(path, &sample(), None, IMAGE_FILE_MACHINE_AMD64, &output).unwrap();
         assert_eq!(
             buffer.take(),
-            Some(build(path, &sample(), IMAGE_FILE_MACHINE_AMD64).unwrap())
+            Some(build(path, &sample(), None, IMAGE_FILE_MACHINE_AMD64).unwrap())
         );
         write_def(
             Path::new("/nonexistent-directory/s.def"),
@@ -1132,7 +1238,13 @@ mod tests {
 
     #[test]
     fn members_sort_head_then_symbols_then_tail() {
-        let bytes = build(Path::new("libs.a"), &sample(), IMAGE_FILE_MACHINE_AMD64).unwrap();
+        let bytes = build(
+            Path::new("libs.a"),
+            &sample(),
+            None,
+            IMAGE_FILE_MACHINE_AMD64,
+        )
+        .unwrap();
         let archive = Archive::parse(Path::new("libs.a"), &bytes).unwrap();
         let names: Vec<String> = archive
             .members()

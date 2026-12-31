@@ -111,11 +111,9 @@ pub fn link_with(
     check_supported(options, pe)?;
     if pe.target().is_ec() && prepared.script().is_some() {
         return Err(Error::Unimplemented(
-            "linker scripts for ARM64EC images for PE/COFF".into(),
+            "linker scripts for ARM64EC and ARM64X images for PE/COFF".into(),
         ));
     }
-
-    let entry_root = entry_symbol(options, pe);
 
     // A first pass reads the `.drectve` sections of the objects on the
     // command line: they may add `-defaultlib:` inputs and `-include:` roots,
@@ -135,7 +133,7 @@ pub fn link_with(
                 return Err(error);
             }
         };
-        let mut directives = Directives::default();
+        let mut directives = Halves::default();
         let mut files = scan.files;
         for file in &mut files {
             if file.live_at_start {
@@ -145,21 +143,47 @@ pub fn link_with(
         }
         directives
     };
+    // An object may name the entry point, a C name as in `link.exe`'s
+    // option of that name; `-e` and a script's `ENTRY` go first.
+    let named;
+    let options = match prescan.entry.as_deref().map(std::str::from_utf8) {
+        Some(Ok(entry)) if options.entry.is_none() => {
+            let symbol = pe.target().decorate(entry.as_bytes());
+            named = LinkOptions {
+                entry: Some(String::from_utf8_lossy(&symbol).into_owned()),
+                ..options.clone()
+            };
+            &named
+        }
+        Some(Err(_)) if options.entry.is_none() => {
+            return Err(Error::Unimplemented(
+                "an entry point whose name is not UTF-8 for PE/COFF".into(),
+            ));
+        }
+        _ => options,
+    };
+    let entry_root = entry_symbol(options, pe);
     let mut internal = InternalNames::new(options, Some(&entry_root));
     let ec = pe.target().is_ec();
     if ec && let Some(mangled) = ec::mangle::mangle(&entry_root) {
         internal.push(&mangled);
         internal.aliases.push((entry_root.clone(), mangled));
     }
-    for name in &prescan.includes {
+    if pe.target().is_hybrid() {
+        internal.push_for(&entry_root, true);
+    }
+    for name in &prescan.ec.includes {
         internal.push(name);
+    }
+    for name in &prescan.native.includes {
+        internal.push_for(name, true);
     }
     for (name, use_) in prepared.internal_names() {
         if !internal.names.iter().any(|(known, _)| *known == name) {
             internal.names.push((name, use_));
         }
     }
-    let extra_libraries = prescan.wanted_libraries(pe.no_default_lib);
+    let extra_libraries = prescan.libraries().wanted_libraries(pe.no_default_lib);
     let options = if extra_libraries.is_empty() {
         options.clone()
     } else {
@@ -184,8 +208,11 @@ pub fn link_with(
                 "the inputs did not settle after {attempts} resolution passes"
             )));
         }
-        for name in &extra.roots {
-            internal.push(name);
+        for (name, native) in &extra.roots {
+            internal.push_for(name, *native);
+        }
+        if let Some(uses) = extra.uses {
+            internal.uses = uses;
         }
         for (name, bytes) in extra.objects {
             internal.objects.push((name, bytes.into()));
@@ -193,6 +220,49 @@ pub fn link_with(
         internal.thunk_targets.extend(extra.thunk_targets);
     }
     Ok(())
+}
+
+/// The `.drectve` directives of the inputs. The native inputs of an ARM64X
+/// link are apart: their names are in another namespace.
+#[derive(Debug, Default)]
+struct Halves {
+    ec: Directives,
+    native: Directives,
+    /// The last `-entry:`, which is for both.
+    entry: Option<Vec<u8>>,
+}
+
+impl Halves {
+    fn add_from(&mut self, file: &CoffInput<'_>) -> Result<()> {
+        let half = if file.native {
+            &mut self.native
+        } else {
+            &mut self.ec
+        };
+        half.add_from(file)?;
+        if let Some(entry) = half.entry.take() {
+            self.entry = Some(entry);
+        }
+        Ok(())
+    }
+
+    /// What both ask for of libraries.
+    fn libraries(&self) -> Directives {
+        let mut all = Directives {
+            default_libs: self.ec.default_libs.clone(),
+            no_default_libs: self.ec.no_default_libs.clone(),
+            no_default_lib: self.ec.no_default_lib || self.native.no_default_lib,
+            ..Directives::default()
+        };
+        for name in &self.native.default_libs {
+            if !all.default_libs.contains(name) {
+                all.default_libs.push(name.clone());
+            }
+        }
+        all.no_default_libs
+            .extend(self.native.no_default_libs.iter().cloned());
+        all
+    }
 }
 
 /// One resolution and link attempt.
@@ -226,11 +296,23 @@ fn link_once<'a>(
 
     // `.drectve` directives from every live file: exports, aligncomm and
     // alternate names.
-    let mut directives = Directives::default();
+    let mut directives = Halves::default();
     for file in files {
         directives.add_from(file)?;
     }
+    let Halves {
+        ec: directives,
+        native: native_directives,
+        ..
+    } = directives;
     let is_ec = pe.target().is_ec();
+    let is_hybrid = pe.target().is_hybrid();
+    // The exports of an ARM64X image's native half; those the command line
+    // and the `.def` file name are the ARM64EC half's.
+    let mut native_requests = native_directives.exports.clone();
+    if is_hybrid && let Some(path) = &pe.native_def {
+        native_requests.extend(def_exports(path)?);
+    }
     let mut requests = directives.exports.clone();
     if is_ec {
         requests.extend(command_line_exports(pe, &crate::diag::Collect::new()));
@@ -244,6 +326,7 @@ fn link_once<'a>(
             files,
             &resolution,
             &directives,
+            &native_directives,
             &requests,
             internal,
         )
@@ -255,16 +338,34 @@ fn link_once<'a>(
         files,
         resolution: &resolution,
         aliases: &ec_aliases,
+        native: false,
+    };
+    let native_view = ec::View {
+        native: true,
+        ..view
     };
     if is_ec {
         ec::check_import_tables(&view)?;
         let quiet = crate::diag::Collect::new();
-        let exports = edata::plan(&requests, &symbols, files, &resolution, pe, b"", &quiet);
+        let plan = |requests: &[ExportRequest], others: &[ExportRequest], native: bool| {
+            let half = (native, !others.is_empty());
+            edata::plan(
+                requests,
+                &symbols,
+                files,
+                &resolution,
+                pe,
+                b"",
+                half,
+                &quiet,
+            )
+        };
+        let exports = plan(&requests, &native_requests, false);
         let entry = options
             .entry
             .clone()
             .map_or_else(|| entry_symbol(options, pe), String::into_bytes);
-        let extras = ec::missing(
+        let mut extras = ec::missing(
             &view,
             internal,
             &directives,
@@ -272,6 +373,16 @@ fn link_once<'a>(
             &exports,
             Some(&entry),
         )?;
+        if is_hybrid {
+            extras.append(ec::missing(
+                &native_view,
+                internal,
+                &native_directives,
+                &native_requests,
+                &plan(&native_requests, &requests, true),
+                Some(&entry),
+            )?);
+        }
         if !extras.is_empty() {
             return Ok(extras);
         }
@@ -304,6 +415,17 @@ fn link_once<'a>(
     } else {
         HashMap::default()
     };
+    if is_hybrid {
+        // The order of the entries in the import tables is that of who uses
+        // them.
+        let uses = ec::hybrid::uses(files, &resolution, &internal.uses);
+        if uses != internal.uses {
+            return Ok(ec::Extras {
+                uses: Some(uses),
+                ..ec::Extras::default()
+            });
+        }
+    }
     if pe.enable_stdcall_fixup.is_none() {
         let mut warned = false;
         for (from, to) in &fixups {
@@ -311,12 +433,16 @@ fn link_once<'a>(
         }
     }
     let (hybrid, hybrid_errors) = if is_ec {
-        let mut defined: Vec<&[u8]> = linker_defined(prepared.script());
-        defined.extend(auto_imported.keys().map(|&id| symbols.name(id).bytes()));
+        let names = linker_defined(prepared.script());
+        let imported: Vec<SymbolName<'_>> =
+            auto_imported.keys().map(|&id| symbols.name(id)).collect();
+        let defined =
+            |name: &SymbolName<'_>| names.contains(&name.bytes()) || imported.contains(name);
         errors = errors.saturating_add(ec::report_undefined(
             &view,
             internal,
             &defined,
+            is_hybrid,
             options.demangle,
             diagnostics,
         ));
@@ -341,7 +467,12 @@ fn link_once<'a>(
         return Err(Error::Reported { errors });
     }
 
-    let commons = allocate_commons(&symbols, files, &resolution, &directives);
+    let commons = allocate_commons(
+        &symbols,
+        files,
+        &resolution,
+        [&directives, &native_directives],
+    );
     let seh = safeseh::plan(pe, &symbols, files, &resolution)?;
     let emit_relocs = pe.dynamicbase && !pe.disable_reloc_section;
     let output_path = options.output_path();
@@ -363,9 +494,28 @@ fn link_once<'a>(
         &resolution,
         pe,
         &dll_name,
+        (false, !native_requests.is_empty()),
         diagnostics,
     );
-    let export_size = exports.size();
+    let native_exports = is_hybrid.then(|| {
+        let mut exports = edata::plan(
+            &native_requests,
+            &symbols,
+            files,
+            &resolution,
+            pe,
+            &dll_name,
+            (true, !requests.is_empty()),
+            diagnostics,
+        );
+        native_view.bind_exports(&mut exports);
+        exports
+    });
+    let export_sizes = match &native_exports {
+        Some(native) => ec::hybrid::export_tables(&exports, native),
+        None => (exports.size(), 0),
+    };
+    let export_size = export_sizes.0.saturating_add(export_sizes.1);
     let mut reservation = None;
     let mut export_thunks = Vec::new();
     let mut x64_imports = HashMap::default();
@@ -374,13 +524,14 @@ fn link_once<'a>(
         export_thunks = ec::export_thunks(&view, internal);
         x64_imports = ec::x64_imports(&symbols);
         reservation = Some(ec::Reservation::new(&hybrid, &export_thunks));
-        if symbols
-            .lookup(&SymbolName::new(b"_load_config_used"))
-            .is_none_or(|id| symbols.definition_kind(id) != DefinitionKind::Regular)
-        {
-            diagnostics.emit(Diagnostic::warning(
-                "EC version of '_load_config_used' is missing".to_string(),
-            ));
+        let warn = |text: &str| diagnostics.emit(Diagnostic::warning(text.to_owned()));
+        if is_hybrid && native_view.find(b"_load_config_used").is_none() {
+            warn("native version of '_load_config_used' is missing for ARM64X target");
+        }
+        if view.find(b"_load_config_used").is_none() {
+            warn("EC version of '_load_config_used' is missing");
+        } else if is_hybrid && view.find(b"__chpe_metadata").is_none() {
+            warn("'__chpe_metadata' is missing for ARM64X target");
         }
     }
 
@@ -392,6 +543,8 @@ fn link_once<'a>(
     // for no branch to ask for a new one.
     let mut reloc_size = 0u32;
     let mut pseudo_size = 0u32;
+    let mut native_pseudo_size = 0u32;
+    let mut fixup_size = 0u32;
     let mut thunks = Thunks::default();
     let mut attempt = 0u32;
     loop {
@@ -405,7 +558,8 @@ fn link_once<'a>(
             synthetic.push((ec::REDIRECTION_SECTION.to_vec(), size, 4));
         }
         if emit_relocs && reloc_size > 0 {
-            synthetic.push((b".reloc".to_vec(), reloc_size, 4));
+            let size = reloc_size.saturating_add(fixup_size);
+            synthetic.push((b".reloc".to_vec(), size, 4));
         }
         let request = LayoutInput {
             files,
@@ -413,6 +567,7 @@ fn link_once<'a>(
             commons: &commons,
             synthetic: &synthetic,
             pseudo_reloc_size: pseudo_size,
+            native_pseudo_reloc_size: native_pseudo_size,
             thunks: &thunks,
             safe_seh_size: seh.reserved_size(),
             ec: reservation.as_ref(),
@@ -429,11 +584,15 @@ fn link_once<'a>(
             )?,
             None => layout::layout(&request)?,
         };
-        let mut linker = defined::option_values(pe, &symbols);
+        let mut linker = defined::option_values(pe, &symbols, false);
         linker.extend(match &plan.script {
             Some(outcome) => defined::script_values(outcome, &symbols),
-            None => defined::values(&plan, &symbols, pe.section_alignment),
+            None => defined::values(&plan, &symbols, pe.section_alignment, false),
         });
+        if is_hybrid {
+            linker.extend(defined::option_values(pe, &symbols, true));
+            linker.extend(defined::values(&plan, &symbols, pe.section_alignment, true));
+        }
         let mut addresses = Addresses {
             files,
             symbols: &symbols,
@@ -452,6 +611,15 @@ fn link_once<'a>(
             addresses.linker.extend(values);
             let values = ec::exit_values(&addresses, &hybrid);
             addresses.linker.extend(values);
+            // For a native process, the entry point of the other half.
+            if is_hybrid
+                && let Some(id) = symbols.lookup(&SymbolName::new(b"__arm64x_native_entrypoint"))
+                && let Some(value) = view
+                    .find_function(&entry_symbol(options, pe))
+                    .and_then(|entry| addresses.value(entry))
+            {
+                addresses.linker.insert(id, value);
+            }
         }
         // The SafeSEH table's symbols must be known before relocating the
         // load configuration that refers to them.
@@ -490,10 +658,13 @@ fn link_once<'a>(
         if export_size > 0
             && let Some((_, rva, _)) = plan.generated(b".edata")
         {
-            generated.push((
-                b".edata".to_vec(),
-                exports.render(&addresses, rva, &export_diagnostics),
-            ));
+            let mut tables = exports.render(&addresses, rva, &export_diagnostics);
+            if let Some(native) = &native_exports {
+                tables.resize(export_sizes.0 as usize, 0);
+                let rva = rva.wrapping_add(export_sizes.0);
+                tables.extend(native.render(&addresses, rva, &export_diagnostics));
+            }
+            generated.push((b".edata".to_vec(), tables));
         }
         let mut code_map_size = 0;
         if is_ec {
@@ -503,8 +674,57 @@ fn link_once<'a>(
             generated.push((ec::CODE_RANGES.to_vec(), tables.code_ranges));
             generated.push((ec::REDIRECTION_SECTION.to_vec(), tables.redirection));
         }
-        let (contents, applied) = write::render(&addresses, &generated, &hybrid.entries);
-        let encoded = if emit_relocs {
+        let (mut contents, mut applied) = write::render(&addresses, &generated, &hybrid.entries);
+        let half = |contents: &[Vec<u8>], native: bool, diagnostics: &dyn DiagnosticSink| {
+            let subsystem = subsystem(&addresses, pe);
+            let entry_name = |name: &[u8]| match is_ec && !native {
+                true => view.entry(name),
+                false => name.to_vec(),
+            };
+            let entry = entry_rva(
+                &addresses,
+                options,
+                pe,
+                subsystem,
+                &entry_name,
+                native,
+                diagnostics,
+            );
+            let mut directories = write::section_directories(files, &plan);
+            if is_hybrid {
+                let other = ec::hybrid::native_directories(
+                    &plan,
+                    export_sizes,
+                    reloc_size,
+                    &mut directories,
+                );
+                if native {
+                    directories = other;
+                }
+            }
+            write::symbol_directories(&addresses, pe.target(), native, &mut directories);
+            write::load_config_size(&plan, pe, subsystem, contents, &mut directories);
+            ec::hybrid::Half { entry, directories }
+        };
+        // Completes the native image, and finds what the other has instead.
+        let finish = |contents: &mut [Vec<u8>], applied: &mut reloc::Applied| {
+            if !is_hybrid {
+                return Vec::new();
+            }
+            let quiet = crate::diag::Collect::new();
+            let native = half(contents, true, &quiet);
+            let ec = half(contents, false, &quiet);
+            ec::hybrid::encode(&ec::hybrid::finish(
+                &addresses,
+                contents,
+                (&native, &ec),
+                reloc_size,
+                &mut applied.base_relocs,
+                &mut applied.warnings,
+            ))
+        };
+        let mut fixups = finish(&mut contents, &mut applied);
+        let mut encoded = if emit_relocs {
             // The loader never maps the debugging sections, so their
             // addresses are not rebased (GNU ld writes none for them).
             let loaded: Vec<reloc::BaseReloc> = applied
@@ -524,8 +744,11 @@ fn link_once<'a>(
             Vec::new()
         };
         let pseudo = reloc::encode_pseudo_relocs(&applied.pseudo_relocs);
+        let native_pseudo = reloc::encode_pseudo_relocs(&applied.native_pseudo_relocs);
         let wanted = u32::try_from(encoded.len()).unwrap_or(u32::MAX);
         let wanted_pseudo = u32::try_from(pseudo.len()).unwrap_or(u32::MAX);
+        let wanted_native_pseudo = u32::try_from(native_pseudo.len()).unwrap_or(u32::MAX);
+        let wanted_fixups = u32::try_from(fixups.len()).unwrap_or(u32::MAX);
         attempt = attempt.saturating_add(1);
         let more_thunks = thunks.add(&applied.thunk_requests);
         let map_grew = reservation
@@ -533,6 +756,8 @@ fn link_once<'a>(
             .is_some_and(|ec| ec.code_map != code_map_size);
         if (emit_relocs && wanted != reloc_size)
             || wanted_pseudo != pseudo_size
+            || wanted_native_pseudo != native_pseudo_size
+            || wanted_fixups != fixup_size
             || more_thunks
             || map_grew
         {
@@ -543,6 +768,8 @@ fn link_once<'a>(
             }
             reloc_size = wanted;
             pseudo_size = wanted_pseudo;
+            native_pseudo_size = wanted_native_pseudo;
+            fixup_size = wanted_fixups;
             if let Some(ec) = &mut reservation {
                 ec.code_map = code_map_size;
             }
@@ -574,25 +801,28 @@ fn link_once<'a>(
             return Err(Error::Reported { errors });
         }
         let has_relocs = !encoded.is_empty();
+        encoded.append(&mut fixups);
         generated.push((b".reloc".to_vec(), encoded));
-        let (mut contents, _) = if has_relocs {
-            write::render(&addresses, &generated, &hybrid.entries)
+        let mut contents = if has_relocs {
+            let (mut contents, mut applied) =
+                write::render(&addresses, &generated, &hybrid.entries);
+            finish(&mut contents, &mut applied);
+            contents
         } else {
-            (contents, applied)
+            contents
         };
         // The pseudo-relocation list sits inside `.rdata`, between the
         // bounds `__RUNTIME_PSEUDO_RELOC_LIST__` names.
-        if !pseudo.is_empty()
-            && let Some(&(_, section, offset)) = plan
-                .markers
-                .iter()
-                .find(|&&(marker, _, _)| marker == layout::Marker::PseudoStart)
-            && let Some(bytes) = contents.get_mut(section as usize)
-        {
-            let start = offset as usize;
-            let end = start.saturating_add(pseudo.len());
-            if let Some(slot) = bytes.get_mut(start..end) {
-                slot.copy_from_slice(&pseudo);
+        for (pseudo, native) in [(&pseudo, false), (&native_pseudo, true)] {
+            if !pseudo.is_empty()
+                && let Some((section, offset)) = plan.place(layout::Marker::PseudoStart, native)
+                && let Some(bytes) = contents.get_mut(section as usize)
+            {
+                let start = offset as usize;
+                let end = start.saturating_add(pseudo.len());
+                if let Some(slot) = bytes.get_mut(start..end) {
+                    slot.copy_from_slice(pseudo);
+                }
             }
         }
 
@@ -612,14 +842,11 @@ fn link_once<'a>(
             super::symtab::build(&addresses, &plan, long_names)
         };
         let subsystem = subsystem(&addresses, pe);
-        let entry_name = |name: &[u8]| match is_ec {
-            true => view.entry(name),
-            false => name.to_vec(),
-        };
-        let entry = entry_rva(&addresses, options, pe, subsystem, &entry_name, diagnostics);
-        let mut directories = write::section_directories(files, &plan);
-        write::symbol_directories(&addresses, pe.target(), &mut directories);
-        write::load_config_size(&plan, pe, subsystem, &contents, &mut directories);
+        // An ARM64X file is the native image.
+        let ec::hybrid::Half { entry, directories } = half(&contents, is_hybrid, diagnostics);
+        if is_hybrid {
+            let _ = half(&contents, false, diagnostics);
+        }
         // The import library and the `.def` file are written once the
         // link can no longer fail on its inputs, through the same output
         // machinery as the image: a cancelled link leaves neither, and a
@@ -630,7 +857,13 @@ fn link_once<'a>(
                 ..crate::output::OutputOptions::for_link(options)
             };
         if let Some(path) = &pe.out_implib {
-            implib::write(path, &exports, pe.machine, &side_output(&pe.implib_buffer))?;
+            implib::write(
+                path,
+                &exports,
+                native_exports.as_ref(),
+                pe.machine,
+                &side_output(&pe.implib_buffer),
+            )?;
         }
         if let Some(path) = &pe.output_def {
             implib::write_def(path, &exports, &side_output(&pe.def_buffer))?;
@@ -703,6 +936,7 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
                 super::machine::Machine::I386 => "i386pe",
                 super::machine::Machine::Arm64 => "arm64pe",
                 super::machine::Machine::Arm64Ec => "arm64ecpe",
+                super::machine::Machine::Arm64X => "arm64xpe",
             },
             match machine.bfd_names() {
                 [] => "BFD has no name for its format".to_owned(),
@@ -804,13 +1038,15 @@ fn subsystem(addresses: &Addresses<'_, '_>, pe: &PeOptions) -> u16 {
     }
 }
 
-/// The entry point's RVA. `symbol` names the symbol an entry point is at.
+/// The entry point's RVA. `symbol` names the symbol an entry point is at,
+/// and says whether that is of the native half of an ARM64X image.
 fn entry_rva(
     addresses: &Addresses<'_, '_>,
     options: &LinkOptions,
     pe: &PeOptions,
     subsystem: u16,
     symbol: &dyn Fn(&[u8]) -> Vec<u8>,
+    native: bool,
     diagnostics: &dyn DiagnosticSink,
 ) -> u32 {
     let machine = pe.target();
@@ -826,7 +1062,7 @@ fn entry_rva(
         candidates.push(machine.default_entry(false, false));
     }
     for name in &candidates {
-        if let Some(Value::Address { rva, .. }) = addresses.by_name(&symbol(name)) {
+        if let Some(Value::Address { rva, .. }) = addresses.by_name_in(&symbol(name), native) {
             return rva;
         }
     }
@@ -946,7 +1182,7 @@ fn stdcall_fixups(
 fn pending_auto_imports(
     symbols: &SymbolTable<'_>,
     aliases: &HashMap<SymbolId, SymbolId>,
-) -> Vec<Vec<u8>> {
+) -> Vec<(Vec<u8>, bool)> {
     let mut pending = Vec::new();
     for id in symbols.ids() {
         if symbols.definition_kind(id) != DefinitionKind::Undefined
@@ -962,11 +1198,12 @@ fn pending_auto_imports(
             continue;
         }
         let imp = [super::read::IMP_PREFIX, name].concat();
+        let native = ec::hybrid::is_native(&symbols.name(id));
         if symbols
-            .lookup(&SymbolName::new(&imp))
+            .lookup(&ec::hybrid::symbol(&imp, native))
             .is_some_and(|slot| symbols.definition_kind(slot) == DefinitionKind::Lazy)
         {
-            pending.push(imp);
+            pending.push((imp, native));
         }
     }
     pending.sort_unstable();
@@ -1001,7 +1238,8 @@ fn auto_import_table(
             continue;
         }
         let imp = [super::read::IMP_PREFIX, name].concat();
-        let Some(slot) = symbols.lookup(&SymbolName::new(&imp)) else {
+        let native = ec::hybrid::is_native(&symbols.name(id));
+        let Some(slot) = symbols.lookup(&ec::hybrid::symbol(&imp, native)) else {
             continue;
         };
         if is_unresolved(symbols, slot) {
@@ -1027,16 +1265,21 @@ fn is_unresolved(symbols: &SymbolTable<'_>, id: SymbolId) -> bool {
 }
 
 /// Common symbols, in symbol ID order so the `.bss` layout is deterministic.
+/// The directives are those of the inputs, and of the native ones of an
+/// ARM64X link.
 fn allocate_commons<'a>(
     symbols: &SymbolTable<'a>,
     files: &[CoffInput<'a>],
     resolution: &crate::symbols::Resolution<'a>,
-    directives: &Directives,
+    directives: [&Directives; 2],
 ) -> Vec<CommonSymbol> {
-    let mut requested: HashMap<&[u8], u32> = HashMap::default();
-    for (name, log2) in &directives.align_comm {
-        let entry = requested.entry(name.as_slice()).or_insert(0);
-        *entry = (*entry).max(*log2);
+    let mut requested: HashMap<SymbolName<'_>, u32> = HashMap::default();
+    for (directives, native) in directives.into_iter().zip([false, true]) {
+        for (name, log2) in &directives.align_comm {
+            let name = ec::hybrid::symbol(name, native);
+            let entry = requested.entry(name).or_insert(0);
+            *entry = (*entry).max(*log2);
+        }
     }
     let mut commons = Vec::new();
     for id in symbols.ids() {
@@ -1054,7 +1297,7 @@ fn allocate_commons<'a>(
             .and_then(CoffInput::object)
             .and_then(|parsed| parsed.globals.get(definition.index as usize))
             .map_or(0, |global| global.align_log2);
-        let from_directive = requested.get(name.bytes()).copied().unwrap_or(0);
+        let from_directive = requested.get(&name).copied().unwrap_or(0);
         let log2 = declared.max(from_directive);
         let align = if log2 == 0 {
             size.next_power_of_two().clamp(1, MAX_COMMON_ALIGN)

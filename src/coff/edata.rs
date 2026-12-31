@@ -19,6 +19,7 @@ use crate::ids::SymbolId;
 use crate::symbols::{DefinitionKind, SymbolName, SymbolTable};
 
 use super::directives::ExportRequest;
+use super::ec::hybrid;
 use super::inputs::CoffInput;
 use super::object::GlobalKind;
 use super::options::PeOptions;
@@ -58,6 +59,9 @@ pub struct Exports {
     pub dll_name: Vec<u8>,
     /// The lowest ordinal in use.
     pub ordinal_base: u16,
+    /// Whether these are the exports of the native half of an ARM64X
+    /// image.
+    pub native: bool,
 }
 
 impl Exports {
@@ -151,7 +155,7 @@ impl Exports {
             let index = usize::from(export.ordinal.wrapping_sub(self.ordinal_base));
             let value = match (&export.forwarder, &export.symbol) {
                 (Some(forwarder), _) => push_string(&mut strings, forwarder),
-                (None, Some(symbol)) => match addresses.by_name(symbol) {
+                (None, Some(symbol)) => match addresses.by_name_in(symbol, self.native) {
                     Some(Value::Address { rva, .. }) => rva,
                     _ => {
                         diagnostics.emit(Diagnostic::error(format!(
@@ -214,7 +218,11 @@ fn string_size(text: &[u8]) -> u32 {
 /// symbol is not defined may be bound to its stdcall twin (`name` to
 /// `_name@N`, or `name@N` to `_name`), as GNU `ld`'s stdcall fixup does,
 /// with the same warning unless `--enable-stdcall-fixup` was given.
+///
+/// An ARM64X image has two tables: `native` says which one this is, and
+/// `others` whether anything was requested for the other one.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     requests: &[ExportRequest],
     symbols: &SymbolTable<'_>,
@@ -222,9 +230,11 @@ pub fn plan(
     resolution: &crate::symbols::Resolution<'_>,
     pe: &PeOptions,
     dll_name: &[u8],
+    (native, others): (bool, bool),
     diagnostics: &dyn DiagnosticSink,
 ) -> Exports {
     let machine = pe.target();
+    let is_ec = machine.is_ec() && !native;
     let mut entries: Vec<Export> = Vec::new();
     let mut fixups = Fixups::default();
     for request in requests {
@@ -236,7 +246,7 @@ pub fn plan(
             fixups.resolve(symbols, pe, wanted, diagnostics)
         });
         let mut name = maybe_kill_at(&request.name, pe.kill_at);
-        if machine.is_ec() && !request.data {
+        if is_ec && !request.data {
             name = super::ec::mangle::plain(&name);
         }
         let alias = stdcall_alias(&name, pe);
@@ -261,11 +271,14 @@ pub fn plan(
     }
     // GNU ld exports everything a DLL defines when nothing asked for a
     // specific set, and `--export-all-symbols` forces it.
-    let export_all =
-        !pe.exclude_all_symbols && (pe.export_all_symbols || (pe.dll && entries.is_empty()));
+    let export_all = !pe.exclude_all_symbols
+        && (pe.export_all_symbols || (pe.dll && entries.is_empty() && !others));
     if export_all {
         for id in symbols.ids() {
             let definition = symbols.definition(id);
+            if hybrid::is_native(&symbols.name(id)) != native {
+                continue;
+            }
             if definition.kind != DefinitionKind::Regular || !resolution.is_live(definition.file) {
                 continue;
             }
@@ -293,13 +306,16 @@ pub fn plan(
                             .get(definition.file.index())
                             .is_some_and(|file| file.generated))
             };
-            if symbols.lookup(&SymbolName::new(&imp)).is_some_and(imported) {
+            if symbols
+                .lookup(&hybrid::symbol(&imp, native))
+                .is_some_and(imported)
+            {
                 continue;
             }
-            if machine.is_ec() && super::ec::is_thunk_name(symbol) {
+            if is_ec && super::ec::is_thunk_name(symbol) {
                 continue;
             }
-            let ec_name = machine.is_ec().then(|| super::ec::mangle::plain(symbol));
+            let ec_name = is_ec.then(|| super::ec::mangle::plain(symbol));
             let name = match &ec_name {
                 Some(name) => name.as_slice(),
                 None => machine.undecorate(symbol),
@@ -342,6 +358,7 @@ pub fn plan(
         entries,
         dll_name: dll_name.to_vec(),
         ordinal_base,
+        native,
     }
 }
 
@@ -653,6 +670,7 @@ mod tests {
             entries: vec![export(b"alpha", 1), export(b"beta", 2)],
             dll_name: b"sample.dll".to_vec(),
             ordinal_base: 1,
+            native: false,
         };
         // 40 + 2*4 (EAT) + 2*4 (names) + 2*2 (ordinals) + strings.
         let strings = b"sample.dll\0alpha\0beta\0".len() as u32;

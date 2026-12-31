@@ -517,7 +517,8 @@ pub fn usage() -> String {
     text.push_str(
         "qld: supported emulations: elf_x86_64 elf32_x86_64 elf_i386 \
          aarch64linux armelf_linux_eabi elf64lriscv elf32lriscv elf64lppc elf64ppc \
-         elf64loongarch elf64_s390 m68kelf i386pep i386pe arm64pe arm64ecpe\n",
+         elf64loongarch elf64_s390 m68kelf i386pep i386pe arm64pe arm64ecpe \
+         arm64xpe\n",
     );
     text
 }
@@ -1280,6 +1281,7 @@ impl GnuParser {
             PeAction::MinorSubsystemVersion => pe.minor_subsystem_version = version_field(m)?,
             PeAction::OutImplib => pe.out_implib = Some(path(m)?),
             PeAction::OutputDef => pe.output_def = Some(path(m)?),
+            PeAction::NativeDef => pe.native_def = Some(path(m)?),
             PeAction::ExcludeSymbols => pe.exclude_symbols.extend(comma_list(m)?),
             PeAction::ExcludeModulesForImplib => {
                 pe.exclude_modules_for_implib.extend(comma_list(m)?);

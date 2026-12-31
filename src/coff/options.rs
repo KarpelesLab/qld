@@ -141,6 +141,10 @@ pub struct PeOptions {
     pub def_buffer: Option<crate::args::OutputBuffer>,
     /// A `.def` file naming exports and the output name.
     pub def_file: Option<PathBuf>,
+    /// `--native-def`: a `.def` file naming the exports of an ARM64X
+    /// image's native half. [`def_file`](Self::def_file) is for the
+    /// ARM64EC half.
+    pub native_def: Option<PathBuf>,
     /// `--export-all-symbols`.
     pub export_all_symbols: bool,
     /// `--exclude-all-symbols`.
@@ -209,7 +213,7 @@ impl PeOptions {
         let (os_version, image_version, subsystem_version) = match target {
             Machine::Amd64 => (Version::new(4, 0), Version::new(0, 0), Version::new(5, 2)),
             Machine::I386 => (Version::new(4, 0), Version::new(1, 0), Version::new(4, 0)),
-            Machine::Arm64 | Machine::Arm64Ec => {
+            Machine::Arm64 | Machine::Arm64Ec | Machine::Arm64X => {
                 (Version::new(6, 0), Version::new(0, 0), Version::new(6, 0))
             }
         };
@@ -243,6 +247,7 @@ impl PeOptions {
             implib_buffer: None,
             def_buffer: None,
             def_file: None,
+            native_def: None,
             export_all_symbols: false,
             exclude_all_symbols: false,
             exclude_symbols: Vec::new(),
@@ -354,6 +359,7 @@ impl PeOptions {
             implib_buffer: None,
             def_buffer: None,
             def_file: pe.def_file.clone(),
+            native_def: pe.native_def.clone(),
             export_all_symbols: pe.export_all_symbols || (dll && options.export_dynamic),
             exclude_all_symbols: pe.exclude_all_symbols,
             exclude_symbols: names(&pe.exclude_symbols),
@@ -442,9 +448,16 @@ impl PeOptions {
         }
         // Windows refuses to load an ARM64 image that cannot be relocated,
         // and lld rejects the combination for the same reason.
-        if matches!(machine, Machine::Arm64 | Machine::Arm64Ec) && !self.dynamicbase {
+        if (machine == Machine::Arm64 || machine.is_ec()) && !self.dynamicbase {
             return Err(Error::Option(
                 "--disable-dynamicbase is not compatible with ARM64".into(),
+            ));
+        }
+        if machine.is_hybrid() && self.disable_reloc_section {
+            return Err(Error::Option(
+                "--disable-reloc-section is not compatible with ARM64X: the dynamic relocations \
+                 are in .reloc"
+                    .into(),
             ));
         }
         Ok(())

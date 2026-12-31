@@ -43,7 +43,9 @@
 //! `.hexpthk`, the thunks, are code. `.rdata` starts with the import
 //! address table, on pages of its own, and ends with the metadata tables
 //! and the auxiliary import address table. `.pdata` holds the ARM64 entries
-//! first.
+//! first. In an ARM64X image ([`super::ec::hybrid`]) native ARM64 code
+//! comes before the ARM64EC code, on pages of its own too, and the lists of
+//! the C runtime and the thread-local template are laid out twice.
 //!
 //! A linker script replaces all of this; see [`super::script`], which
 //! produces the same [`Layout`]. [`default_script`] is the recipe as a
@@ -102,6 +104,26 @@ struct Rule {
     output: &'static [u8],
     pattern: Match,
     sort: Sort,
+    half: Half,
+}
+
+/// The inputs a rule takes: those of either half of an ARM64X image, or all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Half {
+    All,
+    Native,
+    Ec,
+}
+
+impl Rule {
+    fn matches(&self, name: &[u8], native: bool) -> bool {
+        let half = match self.half {
+            Half::All => true,
+            Half::Native => native,
+            Half::Ec => !native,
+        };
+        half && self.pattern.matches(name)
+    }
 }
 
 const fn rule(output: &'static [u8], pattern: Match, sort: Sort) -> Rule {
@@ -109,6 +131,7 @@ const fn rule(output: &'static [u8], pattern: Match, sort: Sort) -> Rule {
         output,
         pattern,
         sort,
+        half: Half::All,
     }
 }
 
@@ -195,6 +218,10 @@ enum Step {
     AlignWide(&'static [u8], u32),
     /// An alignment for the inputs of the next rule, if there are any.
     AlignNext(&'static [u8], u32),
+    /// The alignment of the output section.
+    AlignSelf(&'static [u8]),
+    /// [`Insert`](Self::Insert), for the native half of an ARM64X image.
+    InsertNative(&'static [u8], Marker),
 }
 
 impl Step {
@@ -203,6 +230,8 @@ impl Step {
         match self {
             Self::Place(rule) => rule.output,
             Self::Insert(name, _)
+            | Self::InsertNative(name, _)
+            | Self::AlignSelf(name)
             | Self::Align(name, _)
             | Self::AlignWide(name, _)
             | Self::AlignNext(name, _) => name,
@@ -380,7 +409,53 @@ fn recipe(machine: Machine) -> Cow<'static, [Step]> {
             )));
         }
     }
+    if machine.is_hybrid() {
+        // What the runtime finds between two symbols, each half has for
+        // itself: the lists in `.rdata`, and the thread-local template.
+        let is = |pattern: &'static [u8]| {
+            move |step: &Step| {
+                matches!(step, Step::Place(rule)
+                    if matches!(rule.pattern, Match::Prefix(name) if name == pattern))
+            }
+        };
+        let starts = |step: &Step| matches!(step, Step::Insert(_, Marker::PseudoStart));
+        split(&mut steps, starts, is(b".CRT$"), Step::Align(RDATA, 8));
+        let starts = |step: &Step| matches!(step, Step::Insert(_, Marker::TlsStart));
+        let ends = |step: &Step| matches!(step, Step::Insert(_, Marker::TlsEnd));
+        split(&mut steps, starts, ends, Step::AlignSelf(b".tls"));
+    }
     Cow::Owned(steps)
+}
+
+/// Repeats the steps from the first that `starts` to the one that `ends`:
+/// once for the native inputs and once for the others, with `between` in
+/// the middle.
+fn split(
+    steps: &mut Vec<Step>,
+    starts: impl Fn(&Step) -> bool,
+    ends: impl Fn(&Step) -> bool,
+    between: Step,
+) {
+    let (Some(start), Some(end)) = (steps.iter().position(starts), steps.iter().position(ends))
+    else {
+        return;
+    };
+    let mut native = Vec::new();
+    for step in steps.get_mut(start..=end).unwrap_or_default() {
+        native.push(match *step {
+            Step::Place(rule) => Step::Place(Rule {
+                half: Half::Native,
+                ..rule
+            }),
+            Step::Insert(name, marker) => Step::InsertNative(name, marker),
+            other => other,
+        });
+        if let Step::Place(rule) = step {
+            rule.half = Half::Ec;
+        }
+    }
+    native.push(between);
+    steps.splice(start..start, native);
 }
 
 /// Code of different kinds, and the import address tables, never share a
@@ -515,6 +590,11 @@ pub struct Layout {
     pub file_size: u64,
     /// Offset of each marker in its output section, by [`Marker`].
     pub markers: Vec<(Marker, u32, u32)>,
+    /// Those of the native half of an ARM64X image, where it has its own.
+    pub native_markers: Vec<(Marker, u32, u32)>,
+    /// The output section of the thread-local template of an ARM64X image,
+    /// and the RVAs where the native template and the other one start.
+    pub native_tls: Option<(u32, u32, u32)>,
     /// The range-extension thunks laid out, as planned.
     pub thunks: Thunks,
     /// RVA of each thunk block, by `(file, section)`.
@@ -573,6 +653,22 @@ impl Layout {
                     chunk.size,
                 ))
             })
+    }
+
+    /// The section index and offset of a marker, for the native half of an
+    /// ARM64X image if `native`.
+    #[must_use]
+    pub fn place(&self, marker: Marker, native: bool) -> Option<(u32, u32)> {
+        let find = |markers: &[(Marker, u32, u32)]| {
+            markers
+                .iter()
+                .find(|&&(kind, _, _)| kind == marker)
+                .map(|&(_, section, offset)| (section, offset))
+        };
+        native
+            .then(|| find(&self.native_markers))
+            .flatten()
+            .or_else(|| find(&self.markers))
     }
 
     /// The RVA and section index of a marker.
@@ -673,6 +769,8 @@ pub struct LayoutInput<'i, 'a> {
     /// Bytes to reserve for the MinGW runtime pseudo-relocation list, which
     /// sits between the `__RUNTIME_PSEUDO_RELOC_LIST__` bounds in `.rdata`.
     pub pseudo_reloc_size: u32,
+    /// The same for the native half of an ARM64X image.
+    pub native_pseudo_reloc_size: u32,
     /// ARM64 range-extension thunks, each block placed after the input
     /// section whose branches need it.
     pub thunks: &'i Thunks,
@@ -719,7 +817,7 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
             }
             let name: &[u8] = &section.name;
             let step = recipe.iter().position(|step| match step {
-                Step::Place(rule) => rule.pattern.matches(name),
+                Step::Place(rule) => rule.matches(name, file.native),
                 _ => false,
             });
             let (at, sort, step_index) = match step {
@@ -809,6 +907,7 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
     let pointer = options.target().pointer_size();
     let wide = !options.target().is_pe32();
     let mut markers = Vec::new();
+    let mut native_markers = Vec::new();
     let mut common_places: Vec<(u32, u32)> = Vec::with_capacity(input.commons.len());
     for at in 0..build.sections.len() {
         let mut list = std::mem::take(&mut build.order[at]);
@@ -849,8 +948,19 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                 Step::AlignWide(step_name, step_align) if wide && *step_name == name.as_slice() => {
                     offset = align_up32(offset, *step_align);
                 }
-                Step::Insert(step_name, marker) if *step_name == name.as_slice() => {
+                Step::AlignSelf(step_name) if *step_name == name.as_slice() => {
+                    offset = align_up32(offset, align.max(1));
+                }
+                Step::Insert(step_name, marker) | Step::InsertNative(step_name, marker)
+                    if *step_name == name.as_slice() =>
+                {
+                    let native = matches!(step, Step::InsertNative(..));
                     let bytes = marker_bytes(*marker, pointer);
+                    let markers = if native {
+                        &mut native_markers
+                    } else {
+                        &mut markers
+                    };
                     markers.push((*marker, u32::try_from(at).unwrap_or(u32::MAX), offset));
                     if !bytes.is_empty() {
                         let size = u32::try_from(bytes.len()).unwrap_or(0);
@@ -866,6 +976,7 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                     // same name: inside the `__RUNTIME_PSEUDO_RELOC_LIST__`
                     // bounds. Its bytes are patched in after layout.
                     let reserved = match marker {
+                        Marker::PseudoStart if native => input.native_pseudo_reloc_size,
                         Marker::PseudoStart => input.pseudo_reloc_size,
                         Marker::SafeSehTable => input.safe_seh_size,
                         Marker::CodeMap => input.ec.map_or(0, |ec| ec.code_map),
@@ -903,7 +1014,7 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
                         offset = align_up32(offset, *step_align);
                     }
                 }
-                Step::Align(..) | Step::AlignWide(..) | Step::AlignNext(..) | Step::Insert(..) => {}
+                _ => {}
             }
         }
         while let Some(placed) = list.get(cursor).copied() {
@@ -964,13 +1075,17 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
             *slot = remap.get(*slot as usize).copied().unwrap_or(u32::MAX);
         }
     }
-    let markers: Vec<(Marker, u32, u32)> = markers
-        .into_iter()
-        .filter_map(|(marker, at, offset)| {
-            let at = remap.get(at as usize).copied()?;
-            (at != u32::MAX).then_some((marker, at, offset))
-        })
-        .collect();
+    let remapped = |markers: Vec<(Marker, u32, u32)>| -> Vec<(Marker, u32, u32)> {
+        markers
+            .into_iter()
+            .filter_map(|(marker, at, offset)| {
+                let at = remap.get(at as usize).copied()?;
+                (at != u32::MAX).then_some((marker, at, offset))
+            })
+            .collect()
+    };
+    let markers = remapped(markers);
+    let native_markers = remapped(native_markers);
 
     let commons = common_places
         .into_iter()
@@ -1043,6 +1158,14 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
         rvas.push(file_rvas);
     }
 
+    let tls_start = |markers: &[(Marker, u32, u32)]| {
+        let &(_, section, offset) = markers.iter().find(|m| m.0 == Marker::TlsStart)?;
+        let rva = sections.get(section as usize)?.rva.wrapping_add(offset);
+        Some((section, rva))
+    };
+    let native_tls = tls_start(&native_markers)
+        .and_then(|(section, native)| Some((section, native, tls_start(&markers)?.1)));
+
     Ok(Layout {
         size_of_image: rva,
         size_of_headers,
@@ -1051,6 +1174,8 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
         rvas,
         outputs: placements,
         markers,
+        native_markers,
+        native_tls,
         thunks: input.thunks.clone(),
         thunk_rvas,
         machine: options.target(),
@@ -1120,6 +1245,8 @@ pub fn default_script(machine: Machine) -> String {
                     let _ = writeln!(out, "    . = ALIGN ({align});");
                 }
             }
+            // Only the recipe of an ARM64X image has these.
+            Step::AlignSelf(_) | Step::InsertNative(..) => {}
             Step::Insert(_, marker) => {
                 symbols(&mut out, *marker);
                 for word in marker_bytes(*marker, machine.pointer_size()).chunks(4) {
@@ -1442,7 +1569,12 @@ fn sort_contributions(list: &mut [Placed], files: &[CoffInput<'_>]) {
             Sort::ByName => name_of(placed),
             Sort::ByFile => file_of(placed),
         };
-        (placed.step, key, placed.file, placed.section)
+        // A group of an ARM64X image is a list for each half.
+        let ec = placed.sort == Sort::ByName
+            && files
+                .get(placed.file as usize)
+                .is_some_and(|file| !file.native);
+        (placed.step, ec, key, placed.file, placed.section)
     });
 }
 
