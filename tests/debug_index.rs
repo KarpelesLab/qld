@@ -384,9 +384,41 @@ fn gdb_index_scans_dies_without_pubnames() {
         let mut args = link_args(&["a.o", "b.o"]);
         args.extend(["-o", "out"]);
         qld(&pub_dir, &args);
-        let with = read_gdb_index(&pub_dir.join("out")).unwrap();
+        let mut with = read_gdb_index(&pub_dir.join("out")).unwrap();
+        if static_outside_its_function(&pub_dir.join("b.o")) {
+            // The DIEs do not say which function `calls` is in.
+            let entry = with.names.remove("(anonymous namespace)::anon_fn::calls");
+            let name = "(anonymous namespace)::calls".to_owned();
+            with.names.insert(name, entry.unwrap());
+        }
         assert_eq!(index.names, with.names);
     }
+}
+
+/// Whether the compiler put `anon_fn`'s static variable in a subprogram
+/// DIE without a name, next to the function's own: Clang 18 to 20 do when
+/// the function is only left inlined, though their pubnames still give the
+/// variable's full name. Those are in DIE order, so the variable is then
+/// before the function rather than after it.
+fn static_outside_its_function(object: &Path) -> bool {
+    let names = section_bytes(object, b".debug_gnu_pubnames").unwrap();
+    let find = |name: &[u8]| names.windows(name.len()).position(|w| w == name).unwrap();
+    find(b"(anonymous namespace)::anon_fn::calls\0") < find(b"(anonymous namespace)::anon_fn\0")
+}
+
+/// A subprogram with neither a name nor code, as Clang 18 to 20 write to
+/// hold a static variable, is not listed; the variable is.
+#[test]
+fn gdb_index_skips_subprograms_that_only_hold_statics() {
+    let Some((cc, _)) = compilers() else { return };
+    let dir = scratch("scan-holder");
+    let unit =
+        asm_unit(".uleb128 6\n.uleb128 4, 8\n.asciz \"sv\"\n.uleb128 9\n.byte 3\n.quad 0\n.byte 0");
+    assemble(&dir, &cc, "holder", &unit);
+    qld(&dir, &["holder.o", "-e", "0", "--gdb-index", "-o", "out"]);
+    let index = read_gdb_index(&dir.join("out")).expect("no .gdb_index");
+    let names: Vec<&str> = index.names.keys().map(String::as_str).collect();
+    assert_eq!(names, ["sv"]);
 }
 
 #[test]
@@ -1461,7 +1493,8 @@ fn asm_unit(dies: &str) -> String {
 /// 1: compile unit; 2: abstract subprogram with an inline name; 3:
 /// subprogram with `DW_AT_abstract_origin` (`ref_addr`) and an address; 4:
 /// variable with `DW_FORM_string` name through `DW_FORM_indirect` and a
-/// location; 5: base type with a `DW_FORM_strp` name.
+/// location; 5: base type with a `DW_FORM_strp` name; 6: subprogram with
+/// children and no attributes.
 const ASM_ABBREVS: &str = "
 .section .debug_abbrev,\"\",@progbits
 .uleb128 1, 0x11
@@ -1478,6 +1511,9 @@ const ASM_ABBREVS: &str = "
 .uleb128 5, 0x24
 .byte 0
 .uleb128 0x03, 0x0e, 0, 0
+.uleb128 6, 0x2e
+.byte 1
+.uleb128 0, 0
 .byte 0
 ";
 

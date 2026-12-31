@@ -103,6 +103,7 @@ struct Die<'a> {
     abstract_origin: bool,
     declaration: bool,
     external: bool,
+    address: bool,
     static_location: bool,
 }
 
@@ -125,6 +126,7 @@ impl<'a> DieRecord<'a> for Die<'a> {
             abstract_origin: shape.abstract_origin,
             declaration: shape.declaration,
             external: shape.external,
+            address: shape.address,
             static_location: false,
         }
     }
@@ -520,8 +522,15 @@ impl<'a, F: crate::elf::read::ElfFormat> Scan<'_, '_, 'a, F> {
                 if die.declaration || die.abstract_origin {
                     return None;
                 }
-                // Unnamed entities are listed with an empty name.
-                let name = self.name_of(die).unwrap_or_default();
+                // Functions without a name are listed with an empty one, if
+                // they have code. Clang 18 to 20 also write a subprogram
+                // without any attribute, to hold the static variables of a
+                // function that is only left inlined: not a definition.
+                let name = match self.name_of(die) {
+                    Some(name) => name,
+                    None if die.address => b"",
+                    None => return None,
+                };
                 Some((
                     self.qualified(self.scope_of(die), name),
                     bits(KIND_FUNCTION, self.linkage(die)),
