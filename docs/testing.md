@@ -12,7 +12,7 @@
 | Real projects | Build and test suites of external projects with qld as the linker, with `.dynsym`/`DT_*` comparison against GNU ld relinks | `tests/projects/*.sh` (see `tests/projects/README.md`) | manual / nightly |
 | Corruption | Every committed fixture mutated by a seeded generator and fed back to the readers and the link drivers; nothing may panic, hang or grow without bound | `tests/corrupt.rs` | every commit (short), nightly (long) |
 | Fuzzing | `cargo fuzz` targets for every parser and the linker script evaluator | `fuzz/` | deferred: needs a second crate (see below) |
-| Determinism | Each fixture and benchmark linked with 1, 2 and N threads; outputs must be byte-identical | harness option | every commit |
+| Determinism | Fixture checks and a debug qld self-link at 1, 2 and 4 threads | fixture harness and `benches/ci.py` | Linux CI, larger corpus manually |
 | Diagnostics | The rendered shape of an error, a warning and a note, compared with GNU ld and lld | `tests/diag.rs`, `src/diag.rs` unit tests | every commit |
 
 ### Fixture format
@@ -388,11 +388,25 @@ method, corpus and latest results are in
 3. `benches/run.py SPECS --determinism QLD` checks that qld's output is
    identical across thread counts; `benches/report.py` renders tables.
 
-**Standard corpus:** clang (release and debug), chromium (debug), rustc,
-Linux kernel `vmlinux`, Firefox `libxul.so`, and a large debug-info Rust
-binary (for example `cargo` built in debug mode).
+Linux CI runs a small subset after the release build. Use the same commands
+from the crate root on x86-64 Linux with GNU binutils, Python 3 and Rust.
 
-**Compared against:** GNU ld, gold, lld, mold, wild — each at its latest release.
+```sh
+cargo build --release --locked
+python3 benches/test_capture.py
+python3 benches/ci.py target/release/qld /tmp/qld-measurements
+```
 
-The results are published per commit, so a regression shows up in the commit
-that introduced it.
+The script asks Cargo to relink the debug qld binary with a temporary
+capture shim. It replays the link with qld and GNU ld, runs the resulting
+binaries and verifies qld's output hashes at 1, 2 and 4 threads. It also
+measures `-r` on 4,000 to 32,000 distinct code and data sections. The
+Linux job summary includes the tables. Its `linux-link-benchmarks`
+artifact contains Markdown, timings, hashes and section measurements.
+A link, execution or determinism failure fails the step. No wall-time
+threshold applies on shared runners.
+
+The larger manual corpus includes release and debug Clang, libclang-cpp,
+LLVM count, GNU gold, Rust's compiler driver, the Linux kernel and qld.
+See [the benchmark notes](../tests/projects/bench.md) for linker versions,
+input preparation and exclusions.
