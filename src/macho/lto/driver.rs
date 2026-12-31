@@ -465,7 +465,7 @@ fn resolve(
         let config = Config::new(&options, arch, None)?;
         let table = FileTable::new();
         let collected = inputs::collect(&options, &config, &table, quiet, &generated.inputs)?;
-        let internal = InternalNames::new(&options, &config);
+        let internal = InternalNames::new(&options, &config)?;
         let mut files = collected.files(&internal)?;
         let mut symbols = SymbolTable::new();
         let resolution = resolve_symbols(&mut symbols, &MachRules, &mut files)?;

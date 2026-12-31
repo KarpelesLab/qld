@@ -19,6 +19,9 @@ pub struct ExportEntry {
     pub flags: u64,
     /// Address relative to the image base (for re-exports: the ordinal).
     pub address: u64,
+    /// For re-exports, the name in the other library; empty when it is the
+    /// same.
+    pub import: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -72,6 +75,7 @@ fn terminal_bytes(entry: &ExportEntry) -> Vec<u8> {
     push_uleb(&mut info, entry.flags);
     push_uleb(&mut info, entry.address);
     if entry.flags & EXPORT_SYMBOL_FLAGS_REEXPORT != 0 {
+        info.extend_from_slice(&entry.import);
         info.push(0);
     }
     info
@@ -186,6 +190,7 @@ mod tests {
                 name: n.as_bytes().to_vec(),
                 flags: (i % 2) as u64 * 4,
                 address: 0x1000 * (i as u64 + 1) + 0x7_0000,
+                import: Vec::new(),
             })
             .collect();
         for i in 0..300u64 {
@@ -193,6 +198,7 @@ mod tests {
                 name: format!("_sym{i:04}").into_bytes(),
                 flags: 0,
                 address: i * 0x40_0000,
+                import: Vec::new(),
             });
         }
         let trie = build(&entries);

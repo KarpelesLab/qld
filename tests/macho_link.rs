@@ -55,6 +55,8 @@ mod namespace;
 mod objc;
 #[path = "macho_link/relocatable_debug.rs"]
 mod relocatable_debug;
+#[path = "macho_link/relocatable_exports.rs"]
+mod relocatable_exports;
 #[path = "macho_link/search_paths.rs"]
 mod search_paths;
 #[path = "macho_link/suite.rs"]
@@ -464,6 +466,138 @@ struct Summary {
     dylibs: Vec<String>,
     /// The `__unwind_info` encodings, in function order, without addresses.
     unwind: Vec<String>,
+    /// The `__unwind_info` encoding that covers each named function, in
+    /// name order.
+    functions: Vec<(String, String)>,
+}
+
+impl Summary {
+    /// Compares qld's output with `ld64.lld`'s. When this `ld64.lld` leaves
+    /// cold functions where they are ([`lld_places_cold_last`]), the order
+    /// of the functions is not compared, but the unwind information of each
+    /// one still is.
+    fn assert_matches_lld(mut self, mut theirs: Self, context: &str) {
+        if !lld_places_cold_last() {
+            self.unwind.clear();
+            theirs.unwind.clear();
+        }
+        assert_eq!(self, theirs, "{context}: qld vs ld64.lld");
+    }
+}
+
+/// Two functions, the first of them cold (`N_COLD_FUNC`).
+const COLD_SOURCE: &str = "\
+    .text
+    .globl _cold
+    .p2align 2
+    .desc _cold, 0x400
+_cold:
+    ret
+    .globl _warm
+    .p2align 2
+_warm:
+    ret
+    .subsections_via_symbols
+";
+
+/// Whether `ld64.lld` places functions marked `N_COLD_FUNC` after the
+/// others, as ld64 (`passes/order.cpp`) and qld do. LLVM does since 23 (llvm-project
+/// 8c64020b2397, "[lld][MachO] Add N_COLD_FUNC support"); older versions
+/// ignore the mark, so the order of functions differs from qld's.
+fn lld_places_cold_last() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let Some(lld) = ld64_lld() else {
+            return true;
+        };
+        let Some(arch) = ["arm64", "x86_64"].into_iter().find(|a| clang_for(a)) else {
+            return true;
+        };
+        let dir = scratch("cold-probe");
+        let object = cold_object(arch, &dir);
+        let output = dir.join("cold.dylib");
+        let status = Command::new(lld)
+            .args(base_args(arch))
+            .arg("-dylib")
+            .arg(&object)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "ld64.lld failed on the cold function probe"
+        );
+        let bytes = std::fs::read(&output).unwrap();
+        symbol_address(&bytes, "_cold").unwrap() > symbol_address(&bytes, "_warm").unwrap()
+    })
+}
+
+fn cold_object(arch: &str, dir: &Path) -> PathBuf {
+    let source = dir.join("cold.s");
+    std::fs::write(&source, COLD_SOURCE).unwrap();
+    let object = dir.join(format!("cold-{arch}.o"));
+    assert!(tool_works(
+        "clang",
+        &[
+            &format!("--target={}", triple(arch)),
+            "-c",
+            source.to_str().unwrap(),
+            "-o",
+            object.to_str().unwrap(),
+        ]
+    ));
+    object
+}
+
+/// The encoding `__unwind_info` gives each function whose name starts with
+/// an underscore, from `llvm-objdump --unwind-info`'s `text`: the entry at
+/// or before its address. Entries with equal neighbors are folded, so this
+/// does not depend on the order of the functions.
+fn function_encodings(
+    data: &[u8],
+    text: &str,
+    name_of: impl Fn(u32) -> String,
+) -> Vec<(String, String)> {
+    let hex = |text: &str| u64::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok();
+    let mut entries: Vec<(u64, u32)> = Vec::new();
+    let mut end = 0;
+    for line in text.lines() {
+        let Some((_, rest)) = line.split_once("function offset=") else {
+            continue;
+        };
+        let Some(offset) = rest.split(',').next().and_then(hex) else {
+            continue;
+        };
+        // `encoding[2]=0x…` in compressed pages, `encoding=0x…` in regular
+        // ones.
+        if let Some((_, encoding)) = rest.split_once("encoding")
+            && let Some(encoding) = encoding.split_once('=').and_then(|(_, e)| hex(e))
+        {
+            entries.push((offset, u32::try_from(encoding).unwrap()));
+        } else if rest.contains("2nd level page offset=0x00000000") {
+            end = offset;
+        }
+    }
+    let base = load_commands(data)
+        .into_iter()
+        .filter(|c| {
+            use qld::macho::read::consts::{LC_SEGMENT, LC_SEGMENT_64};
+            matches!(c.0, LC_SEGMENT | LC_SEGMENT_64)
+        })
+        .find(|c| data[c.1 + 8..c.1 + 24].starts_with(b"__TEXT\0"))
+        .map_or(0, |c| pointer(data, c.1 + 24, c.0 != 1));
+    let mut out: Vec<(String, String)> = symbols(data)
+        .into_iter()
+        .filter(|s| s.is_defined() && s.name.starts_with('_'))
+        .filter_map(|s| {
+            let offset = s.n_value.checked_sub(base).filter(|&o| o < end)?;
+            let entry = entries.partition_point(|e| e.0 <= offset).checked_sub(1)?;
+            Some((s.name, name_of(entries[entry].1)))
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// `sections` without those of lazy binding: they come and go with the
@@ -541,21 +675,26 @@ fn summarize(file: &Path) -> Option<Summary> {
     // CIEs a linker keeps.
     let arm64 = cpu_type != qld::macho::read::consts::CPU_TYPE_X86_64;
     let dwarf_mode = if arm64 { 0x0300_0000 } else { 0x0400_0000 };
-    let unwind = objdump(&["--macho", "--unwind-info"], file)?
+    let encoding_name = |value: u32| {
+        if value & 0x0f00_0000 == dwarf_mode {
+            "dwarf".to_owned()
+        } else {
+            format!("{value:#010x}")
+        }
+    };
+    let unwind_info = objdump(&["--macho", "--unwind-info"], file)?;
+    let unwind = unwind_info
         .lines()
         .filter_map(|l| {
             let (_, encoding) = l.split_once("encoding[")?;
             let text = encoding.split_once('=')?.1.trim();
             let value = u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()?;
-            Some(if value & 0x0f00_0000 == dwarf_mode {
-                "dwarf".to_owned()
-            } else {
-                text.to_owned()
-            })
+            Some(encoding_name(value))
         })
         .collect();
-    let (sections, imports, unwind) = if parsed.is64() {
-        (sections, imports, unwind)
+    let functions = function_encodings(&data, &unwind_info, encoding_name);
+    let (sections, imports, unwind, functions) = if parsed.is64() {
+        (sections, imports, unwind, functions)
     } else {
         // ld64.lld takes arm64_32's frame encodings for x86_64's DWARF
         // ones and drops them, with their personality functions
@@ -563,7 +702,12 @@ fn summarize(file: &Path) -> Option<Summary> {
         // binds lazily.
         let mut imports = imports;
         imports.remove("___gxx_personality_v0");
-        (lazy_sections_removed(sections), imports, Vec::new())
+        (
+            lazy_sections_removed(sections),
+            imports,
+            Vec::new(),
+            Vec::new(),
+        )
     };
     Some(Summary {
         sections,
@@ -571,6 +715,7 @@ fn summarize(file: &Path) -> Option<Summary> {
         imports,
         dylibs,
         unwind,
+        functions,
     })
 }
 
@@ -728,13 +873,48 @@ fn hello_executables() {
                 .unwrap();
             assert!(status.success());
             if let (Some(ours), Some(theirs)) = (summarize(&output), summarize(&reference)) {
-                assert_eq!(ours, theirs, "{arch}: qld vs ld64.lld");
+                ours.assert_matches_lld(theirs, arch);
             }
         }
 
         if host_can_run(arch) {
             let stdout = run(&output).unwrap();
             assert_eq!(stdout, "hello from qld 3 42\n");
+        }
+    }
+}
+
+/// Functions marked `N_COLD_FUNC` go after the others, in input order, as
+/// ld64 and newer versions of `ld64.lld` place them.
+#[test]
+fn cold_functions_go_last() {
+    for arch in ARCHS {
+        if !clang_for(arch) {
+            skip(
+                "cold_functions_go_last",
+                &format!("clang cannot target {arch}-apple-macos"),
+            );
+            continue;
+        }
+        let dir = scratch("cold");
+        let object = cold_object(arch, &dir);
+        let output = dir.join(format!("cold-{arch}.dylib"));
+        let mut args = base_args(arch);
+        args.extend(strings(&["-dylib", "-install_name", "/libcold.dylib"]));
+        args.push(object.to_str().unwrap().to_owned());
+        let bytes = link_and_compare(&args, &output);
+        let address = |data: &[u8], name| symbol_address(data, name).unwrap();
+        assert!(
+            address(&bytes, "_warm") < address(&bytes, "_cold"),
+            "{arch}: the cold function is not last"
+        );
+        if ld64_lld().is_some() && lld_places_cold_last() {
+            let reference = PathBuf::from(format!("{}-lld", output.display()));
+            let theirs = std::fs::read(reference).unwrap();
+            assert!(
+                address(&theirs, "_warm") < address(&theirs, "_cold"),
+                "{arch}"
+            );
         }
     }
 }
@@ -797,7 +977,7 @@ fn link_and_compare(args: &[String], output: &Path) -> Vec<u8> {
             .unwrap();
         assert!(status.success(), "ld64.lld failed on {args:?}");
         if let (Some(ours), Some(theirs)) = (summarize(output), summarize(&reference)) {
-            assert_eq!(ours, theirs, "{}: qld vs ld64.lld", output.display());
+            ours.assert_matches_lld(theirs, &output.display().to_string());
         }
     }
     bytes
@@ -2622,7 +2802,7 @@ fn rust_binary() {
                 )
                 .unwrap_or_else(|e| panic!("{variant}: rustc with ld64.lld failed:\n{e}"));
                 if let (Some(ours), Some(theirs)) = (summarize(&exe), summarize(&reference)) {
-                    assert_eq!(ours, theirs, "{variant}: qld vs ld64.lld");
+                    ours.assert_matches_lld(theirs, &variant);
                 }
             }
             if host_can_run(arch) {

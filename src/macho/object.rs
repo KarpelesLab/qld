@@ -3,6 +3,8 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use hashbrown::HashSet;
+
 use crate::error::Result;
 use crate::macho::read::consts::{N_ABS, N_INDR, N_SECT, N_UNDF};
 use crate::macho::read::{AtomRelocation, Atomization, ObjectFile, Symbol, SymbolKind};
@@ -22,10 +24,14 @@ pub struct LinkObject<'a> {
     pub names: Vec<SymbolName<'a>>,
     /// How each global takes part in resolution.
     pub uses: Vec<SymbolUse>,
-    /// Symbol table index of each global.
+    /// Symbol table index of each global ([`NOT_GLOBAL`] for a reference
+    /// that only an indirect symbol makes).
     pub global_symbols: Vec<u32>,
     /// Global index of each symbol table entry, or [`NOT_GLOBAL`].
     pub global_of_symbol: Vec<u32>,
+    /// The external `N_INDR` symbols: the global index of each, and the name
+    /// it stands for. That name is always among [`names`](Self::names) too.
+    pub indirect: Vec<(u32, &'a [u8])>,
     /// Relocations of each section, mapped to atoms; filled after resolution.
     pub relocations: Vec<Vec<AtomRelocation>>,
 }
@@ -47,6 +53,7 @@ impl<'a> LinkObject<'a> {
         let mut uses = Vec::new();
         let mut global_symbols = Vec::new();
         let mut global_of_symbol = vec![NOT_GLOBAL; symtab.len()];
+        let mut indirect = Vec::new();
         for symbol in symtab.iter() {
             let symbol = symbol?;
             if !symbol.is_external() {
@@ -60,9 +67,24 @@ impl<'a> LinkObject<'a> {
             {
                 *slot = index;
             }
+            if symbol.kind() == SymbolKind::Indirect {
+                indirect.push((index, symtab.indirect_name(&symbol)?));
+            }
             names.push(SymbolName::new(symbol.name));
             uses.push(use_);
             global_symbols.push(symbol.index);
+        }
+        // Assemblers list what an indirect symbol stands for as undefined;
+        // make it a reference when an object does not.
+        if !indirect.is_empty() {
+            let mut known: HashSet<&[u8]> = names.iter().map(SymbolName::bytes).collect();
+            for &(_, target) in &indirect {
+                if known.insert(target) {
+                    names.push(SymbolName::new(target));
+                    uses.push(SymbolUse::Reference { weak: false });
+                    global_symbols.push(NOT_GLOBAL);
+                }
+            }
         }
         Ok(Self {
             file,
@@ -71,6 +93,7 @@ impl<'a> LinkObject<'a> {
             uses,
             global_symbols,
             global_of_symbol,
+            indirect,
             relocations: Vec::new(),
         })
     }

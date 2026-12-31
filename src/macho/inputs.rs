@@ -202,12 +202,18 @@ pub struct InternalNames {
     pub names: Vec<(Vec<u8>, SymbolUse)>,
     /// `-alias` definitions among `names`: (alias, target).
     pub aliases: Vec<(Vec<u8>, Vec<u8>)>,
+    /// With `-r`, the symbols the export lists name (without wildcards):
+    /// they have to be defined.
+    pub exported: Vec<Vec<u8>>,
 }
 
 impl InternalNames {
     /// The internal symbols of a link with `config`.
-    #[must_use]
-    pub fn new(options: &LinkOptions, config: &Config) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// With `-r`, unreadable export lists.
+    pub fn new(options: &LinkOptions, config: &Config) -> Result<Self> {
         let reference = SymbolUse::Reference { weak: false };
         let definition = SymbolUse::Definition {
             kind: DefinitionKind::Weak,
@@ -248,11 +254,23 @@ impl InternalNames {
             MachOutputType::Bundle => b"__mh_bundle_header",
             // A relocatable object has no header of its own to point at:
             // references stay undefined for the final link.
-            MachOutputType::Object => return Self { names, aliases },
+            MachOutputType::Object => {
+                let exported = super::symtab::ExportFilter::new(options)?.exact_names();
+                names.extend(exported.iter().map(|name| (name.clone(), reference)));
+                return Ok(Self {
+                    names,
+                    aliases,
+                    exported,
+                });
+            }
         };
         names.push((header.to_vec(), definition));
         names.push((b"___dso_handle".to_vec(), definition));
-        Self { names, aliases }
+        Ok(Self {
+            names,
+            aliases,
+            exported: Vec::new(),
+        })
     }
 }
 

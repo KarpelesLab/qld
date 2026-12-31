@@ -319,7 +319,7 @@ fn link_arch_once(
     let config = Config::new(options, arch, infer_platform(options, arch))?;
     let table = FileTable::for_link(options);
     let collected = inputs::collect(options, &config, &table, diagnostics, generated)?;
-    let internal = InternalNames::new(options, &config);
+    let internal = InternalNames::new(options, &config)?;
     let mut files = collected.files(&internal)?;
 
     options.check_cancelled()?;
@@ -422,7 +422,8 @@ fn link_arch_once(
     let entry_id = config
         .entry
         .as_ref()
-        .and_then(|entry| link.symbols.lookup(&crate::symbols::SymbolName::new(entry)));
+        .and_then(|entry| link.symbols.lookup(&crate::symbols::SymbolName::new(entry)))
+        .map(|id| link.follow(id));
     if config.is_exec() {
         let defined = entry_id
             .is_some_and(|id| matches!(link.defs.get(id.index()), Some(SymbolDef::Object { .. })));

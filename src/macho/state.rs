@@ -3,6 +3,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use hashbrown::HashMap;
 use rayon::prelude::*;
 
 use crate::args::darwin::{LoadMode, UndefinedTreatment};
@@ -55,6 +56,13 @@ pub enum SymbolDef {
         /// A thread-local variable.
         tlv: bool,
     },
+    /// An `N_INDR` symbol: another name of `target`. References to it go to
+    /// the target ([`Link::global_id`]); a relocatable object keeps the
+    /// symbol itself, as [`Object`](Self::Object).
+    Indirect {
+        /// What it stands for, never itself an indirect symbol.
+        target: SymbolId,
+    },
     /// `__mh_execute_header` and friends: the Mach-O header.
     Header,
     /// `___dso_handle`: the Mach-O header too.
@@ -95,6 +103,10 @@ pub struct Link<'a> {
     /// (`N_WEAK_DEF | N_WEAK_REF`, `.weak_def_can_be_hidden`): a final
     /// link makes them private externs, as ld64 does.
     pub auto_hidden: Vec<bool>,
+    /// Whether each alias is a private extern: the symbols `-alias` defines
+    /// (never) and `N_INDR` symbols, whose visibility is not that of their
+    /// target.
+    pub alias_private: HashMap<SymbolId, bool>,
     /// Index of each file's first atom in the global atom numbering.
     pub atom_base: Vec<u32>,
     /// Total number of atoms.
@@ -189,6 +201,7 @@ impl<'a> Link<'a> {
             defs: Vec::new(),
             strong_ref: Vec::new(),
             auto_hidden: Vec::new(),
+            alias_private: HashMap::new(),
             atom_base,
             atom_count: usize::try_from(count).unwrap_or(usize::MAX),
             live: Vec::new(),
@@ -299,11 +312,17 @@ impl<'a> Link<'a> {
             };
         }
 
+        self.indirect_symbols(&mut defs)?;
+
         // `-alias`: the alias resolves to what its target resolved to.
         for (alias, target) in &self.internal.aliases {
             let lookup = |name: &[u8]| self.symbols.lookup(&crate::symbols::SymbolName::new(name));
             let (Some(alias_id), Some(target_id)) = (lookup(alias), lookup(target)) else {
                 continue;
+            };
+            let target_id = match defs.get(target_id.index()) {
+                Some(SymbolDef::Indirect { target }) => *target,
+                _ => target_id,
             };
             let def = match defs.get(target_id.index()) {
                 Some(def @ SymbolDef::Object { .. }) => def.clone(),
@@ -316,6 +335,20 @@ impl<'a> Link<'a> {
             };
             if let Some(slot) = defs.get_mut(alias_id.index()) {
                 *slot = def;
+            }
+            self.alias_private.insert(alias_id, false);
+        }
+
+        // What an exported alias stands for has to be defined, whether
+        // code uses it or not.
+        let mut behind_alias = vec![false; count];
+        if !self.config.is_exec() {
+            for def in &defs {
+                if let SymbolDef::Indirect { target } = def
+                    && let Some(slot) = behind_alias.get_mut(target.index())
+                {
+                    *slot = true;
+                }
             }
         }
 
@@ -349,13 +382,25 @@ impl<'a> Link<'a> {
         let mut errors = 0usize;
         let mut pending = Vec::new();
         for (index, def) in defs.iter_mut().enumerate() {
-            if *def != SymbolDef::Undefined
-                || !referenced.get(index).copied().unwrap_or(false)
-                || self.config.is_relocatable()
-            {
+            let id = SymbolId::new(index);
+            if self.config.is_relocatable() {
+                // What the export list names has to be there, as in ld64.
+                let name = self.symbols.name(id).bytes();
+                if matches!(def, SymbolDef::Undefined | SymbolDef::Dylib { .. })
+                    && self.internal.exported.iter().any(|e| e == name)
+                {
+                    let shown = display_name(name, options.demangle);
+                    diagnostics.emit(
+                        Diagnostic::error(format!("undefined symbol: {shown}"))
+                            .detail("referenced by -exported_symbol[s_list]"),
+                    );
+                    errors = errors.saturating_add(1);
+                }
                 continue;
             }
-            let id = SymbolId::new(index);
+            if *def != SymbolDef::Undefined || !referenced.get(index).copied().unwrap_or(false) {
+                continue;
+            }
             let name = self.symbols.name(id).bytes();
             if let Some(boundary) = boundary(name) {
                 *def = boundary;
@@ -378,7 +423,8 @@ impl<'a> Link<'a> {
             } else {
                 self.config.undefined
             };
-            let internal = self.referenced_internally(id);
+            let internal =
+                self.referenced_internally(id) || behind_alias.get(index).copied().unwrap_or(false);
             // Only lazily bound stubs need `dyld_stub_binder`: it is
             // looked for once it is known that there are some.
             if name == super::inputs::STUB_BINDER
@@ -422,6 +468,74 @@ impl<'a> Link<'a> {
         Ok(())
     }
 
+    /// Turns the `N_INDR` symbols among `defs` into
+    /// [`SymbolDef::Indirect`], following chains of them. A relocatable
+    /// object keeps them as they are.
+    fn indirect_symbols(&mut self, defs: &mut [SymbolDef]) -> Result<()> {
+        if self.config.is_relocatable() {
+            return Ok(());
+        }
+        // Each indirect symbol, what it names, and whether it is private.
+        let mut found: Vec<(SymbolId, SymbolId, bool)> = Vec::new();
+        for index in 0..self.files.len() {
+            let Some(object) = self.object(index) else {
+                continue;
+            };
+            for &(global, target) in &object.indirect {
+                if !self.global_wins(index, usize::try_from(global).unwrap_or(usize::MAX)) {
+                    continue;
+                }
+                let ids = self.resolution.symbol_ids(FileId::new(index));
+                let (Some(&id), Some(target)) = (
+                    ids.get(usize::try_from(global).unwrap_or(usize::MAX)),
+                    self.symbols
+                        .lookup(&crate::symbols::SymbolName::new(target)),
+                ) else {
+                    continue;
+                };
+                let private = self.files.get(index).is_some_and(|f| f.hidden)
+                    || object
+                        .global_symbols
+                        .get(usize::try_from(global).unwrap_or(usize::MAX))
+                        .and_then(|&symbol| object.file.symbols().get(symbol).ok())
+                        .is_some_and(|entry| entry.is_private_external());
+                found.push((id, target, private));
+            }
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        let next: HashMap<SymbolId, SymbolId> = found.iter().map(|f| (f.0, f.1)).collect();
+        for &(id, first, private) in &found {
+            let mut target = first;
+            let mut steps = 0usize;
+            while let Some(&further) = next.get(&target) {
+                target = further;
+                steps = steps.saturating_add(1);
+                if steps > found.len() {
+                    return Err(Error::Option(format!(
+                        "indirect symbol {} stands for itself",
+                        String::from_utf8_lossy(self.symbols.name(id).bytes())
+                    )));
+                }
+            }
+            if let Some(slot) = defs.get_mut(id.index()) {
+                *slot = SymbolDef::Indirect { target };
+            }
+            self.alias_private.insert(id, private);
+        }
+        Ok(())
+    }
+
+    /// What `id` stands for: itself, but for an `N_INDR` symbol.
+    #[must_use]
+    pub fn follow(&self, id: SymbolId) -> SymbolId {
+        match self.defs.get(id.index()) {
+            Some(SymbolDef::Indirect { target }) => *target,
+            _ => id,
+        }
+    }
+
     /// Which symbols have only definitions that can be hidden
     /// automatically. A relocatable object keeps the marks for the final
     /// link instead.
@@ -459,7 +573,8 @@ impl<'a> Link<'a> {
 
     /// Whether the definition of `id` (symbol table entry `entry` of file
     /// `file`) stays out of the exports: a private extern, a member of a
-    /// `-hidden-l` archive, or an automatically hidden weak definition.
+    /// `-hidden-l` archive, or an automatically hidden weak definition. An
+    /// alias has a visibility of its own.
     #[must_use]
     pub fn is_hidden(
         &self,
@@ -467,6 +582,9 @@ impl<'a> Link<'a> {
         file: usize,
         entry: &crate::macho::read::Symbol<'_>,
     ) -> bool {
+        if let Some(&private) = self.alias_private.get(&id) {
+            return private;
+        }
         entry.is_private_external()
             || self.files.get(file).is_some_and(|f| f.hidden)
             || self.auto_hidden.get(id.index()).copied().unwrap_or(false)
@@ -630,13 +748,14 @@ impl<'a> Link<'a> {
             )
     }
 
-    /// The symbol ID of global `global` of file `file`.
+    /// The symbol ID of global `global` of file `file`; what an indirect
+    /// symbol stands for.
     #[must_use]
     pub fn global_id(&self, file: usize, global: u32) -> Option<SymbolId> {
         self.resolution
             .symbol_ids(FileId::new(file))
             .get(usize::try_from(global).ok()?)
-            .copied()
+            .map(|&id| self.follow(id))
     }
 
     /// Whether a symbol is bound at run time (a dylib export or a dynamic
@@ -904,7 +1023,16 @@ impl<'a> Link<'a> {
                 .symbols
                 .lookup(&crate::symbols::SymbolName::new(name.as_bytes()))
             {
-                root_symbol(id, &mut roots);
+                root_symbol(self.follow(id), &mut roots);
+            }
+        }
+        if exports_are_roots {
+            for (index, def) in self.defs.iter().enumerate() {
+                if let SymbolDef::Indirect { target } = def
+                    && self.alias_private.get(&SymbolId::new(index)) == Some(&false)
+                {
+                    root_symbol(*target, &mut roots);
+                }
             }
         }
         for file_index in 0..self.files.len() {

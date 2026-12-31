@@ -1341,9 +1341,28 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   ld64 and lld.
 - `-r` keeps `.subsections_via_symbols`, compact unwind, `__eh_frame`,
   linker options, data-in-code entries and linker optimization hints, and
-  merges weak definitions and literals. Export lists and `N_INDR` symbols
-  are rejected. ld64.lld has no `-r`; qld's output is compared with Apple's
-  `ld -r` in CI.
+  merges weak definitions and literals. ld64.lld has no `-r`; qld's output
+  is compared with Apple's `ld -r` in CI.
+- `-r` and visibility, as in ld64:
+  - Globals the export lists (`-exported_symbol(s_list)`,
+    `-unexported_symbol(s_list)`, `-no_exported_symbols`) leave out are
+    treated as private externs: local symbols in the output, or private
+    externs with `-keep_private_externs`. Common symbols always stay
+    global, marked private extern. A name listed for export (not a
+    wildcard) that is undefined or a private extern is an error, and takes
+    its definition out of an archive. ld64 applies that error to wildcard
+    matches too; qld lets wildcards select among the visible definitions.
+  - Aliases of undefined symbols (`N_INDR`, which assemblers write for
+    `.set _alias, _undefined`) are written through. When the target becomes
+    a local symbol in the same `-r`, the alias is written as a second symbol
+    at its address, because no later link could find the target by name
+    (ld64 leaves a dangling alias).
+  - `-alias` defines a strong global symbol, whatever its target is.
+- In a final link, an `N_INDR` symbol is a second name of its target's
+  definition with a visibility of its own, or, when a dylib defines the
+  target, a re-export under another name (ld64.lld has no support for the
+  latter). An alias of a private extern made with `-alias` is global, as in
+  ld64; ld64.lld hides it.
 - `-r` and debug information: as in ld64, DWARF sections are not copied.
   The output gets a STABS debug map (`N_OSO` and friends) naming the input
   objects, which a later link passes through, so `dsymutil` and debuggers

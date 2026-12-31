@@ -179,6 +179,7 @@ impl Addresses<'_, '_> {
                     address.unwrap_or_else(|| self.header_address()),
                 ))
             }
+            SymbolDef::Indirect { target } => self.symbol(*target),
             SymbolDef::Undefined => None,
         }
     }

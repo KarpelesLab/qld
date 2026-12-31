@@ -13,7 +13,13 @@
 //!   included, since relocations name them), then the external
 //!   definitions sorted by name, then the undefined and common symbols
 //!   sorted by name. Private externs become local symbols unless
-//!   `-keep_private_externs` is given.
+//!   `-keep_private_externs` is given. Globals the export lists leave out
+//!   are treated as private externs, as in ld64, and exporting a private
+//!   extern by name is an error.
+//! - An alias of an undefined symbol (`N_INDR`) is written through, with
+//!   the undefined symbols, for the final link to follow. When its target
+//!   becomes a local symbol here, no later link could find it by name, so
+//!   the alias becomes a second symbol at the target's address.
 //! - Relocations keep their form: an external relocation names the same
 //!   symbol in the output's table, and a section relocation names the
 //!   output section its target moved to. The stored values move with what
@@ -71,6 +77,7 @@ use super::object::LinkObject;
 use super::reloc::{self, Place, Referent};
 use super::scan::Synthetic;
 use super::state::{Link, NONE, SymbolDef};
+use super::symtab::ExportFilter;
 use super::thunks::Thunks;
 
 /// Size of an `nlist_64` (an `nlist` has 12 bytes).
@@ -83,21 +90,12 @@ const RELOCATION_SIZE: u64 = 8;
 ///
 /// # Errors
 ///
-/// [`Error::Unimplemented`] for what `-r` does not support yet (export
-/// lists, `N_INDR` symbols, relocations into coalesced code), and
-/// relocation errors.
+/// [`Error::Unimplemented`] for what `-r` does not support yet (relocations
+/// into coalesced code), [`Error::Option`] for an export list that names a
+/// private extern, and relocation errors.
 pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
     let darwin = &options.darwin;
-    if !darwin.exported_symbols.is_empty()
-        || !darwin.exported_symbols_lists.is_empty()
-        || !darwin.unexported_symbols.is_empty()
-        || !darwin.unexported_symbols_lists.is_empty()
-        || darwin.no_exported_symbols
-    {
-        return Err(Error::Unimplemented(
-            "export lists with -r (relocatable Mach-O output)".into(),
-        ));
-    }
+    let filter = ExportFilter::new(options)?;
     let arm64 = link.config.is_arm64();
     let is64 = link.config.is64();
     let word = link.config.word_size();
@@ -127,7 +125,7 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
         ));
     }
 
-    let symbols = Symbols::build(link, &layout, darwin.keep_private_externs)?;
+    let symbols = Symbols::build(link, &layout, &filter, darwin.keep_private_externs)?;
     let linker_options = linker_options(link)?;
     let data_in_code = data_in_code(link, &layout, &canonical);
     let hints = optimization_hints(link, &layout, &canonical)?;
@@ -771,6 +769,9 @@ struct Entry {
     n_sect: u8,
     n_desc: u16,
     n_value: u64,
+    /// The name of an `N_INDR` symbol's target, which `n_value` is to
+    /// locate in the string table.
+    indirect: Option<Vec<u8>>,
 }
 
 /// The output symbol table and where each input symbol went.
@@ -786,7 +787,12 @@ struct Symbols {
 
 impl Symbols {
     #[allow(clippy::too_many_lines)]
-    fn build(link: &Link<'_>, layout: &Layout, keep_private_externs: bool) -> Result<Self> {
+    fn build(
+        link: &Link<'_>,
+        layout: &Layout,
+        filter: &ExportFilter,
+        keep_private_externs: bool,
+    ) -> Result<Self> {
         // Where a section symbol of `object` lands: its ordinal and address.
         let place_symbol = |file: usize, object: &LinkObject<'_>, symbol: u32, value: u64| {
             let atom = object.atoms.symbol_atom(symbol)?;
@@ -841,6 +847,7 @@ impl Symbols {
                         n_sect,
                         n_desc: symbol.n_desc,
                         n_value,
+                        indirect: None,
                     },
                     Some((file, symbol.index)),
                 ));
@@ -877,6 +884,7 @@ impl Symbols {
                         n_sect: ordinal,
                         n_desc: 0,
                         n_value: address,
+                        indirect: None,
                     },
                     None,
                 ));
@@ -902,7 +910,20 @@ impl Symbols {
 
         let mut extdefs: Vec<(Entry, SymbolId)> = Vec::new();
         let mut undefs: Vec<(Entry, SymbolId)> = Vec::new();
+        let mut indirect: Vec<(Entry, SymbolId)> = Vec::new();
         let mut hidden: Vec<(Entry, SymbolId)> = Vec::new();
+        // The scope of a global definition: a private extern in its file,
+        // or left out by the export lists. Listing a private extern is an
+        // error, as in ld64.
+        let is_private = |name: &[u8], private: bool| -> Result<bool> {
+            if private && link.internal.exported.iter().any(|e| e == name) {
+                return Err(Error::Option(format!(
+                    "cannot export hidden symbol {} with -r",
+                    String::from_utf8_lossy(name)
+                )));
+            }
+            Ok(private || !filter.exports(name))
+        };
         for (index, def) in link.defs.iter().enumerate() {
             let id = SymbolId::new(index);
             let name = link.symbols.name(id).bytes().to_vec();
@@ -912,7 +933,12 @@ impl Symbols {
                     let Some(object) = link.object(file) else {
                         continue;
                     };
-                    let entry = object.file.symbols().get(*symbol)?;
+                    let mut entry = object.file.symbols().get(*symbol)?;
+                    if link.alias_private.contains_key(&id) {
+                        // `-alias` makes a strong definition.
+                        entry.n_desc &= !(N_WEAK_DEF | N_WEAK_REF);
+                    }
+                    let private = is_private(&name, link.is_hidden(id, file, &entry))?;
                     let (n_type, n_sect, n_value) = match entry.n_type & N_TYPE {
                         N_SECT => match place_symbol(file, object, *symbol, entry.n_value) {
                             Some((n_sect, n_value)) => (N_SECT, n_sect, n_value),
@@ -920,15 +946,22 @@ impl Symbols {
                         },
                         N_ABS => (N_ABS, 0, entry.n_value),
                         N_INDR => {
-                            return Err(Error::Unimplemented(format!(
-                                "indirect symbol {} with -r",
-                                String::from_utf8_lossy(&name)
-                            )));
+                            let target = object.file.symbols().indirect_name(&entry)?;
+                            indirect.push((
+                                Entry {
+                                    name,
+                                    n_type: N_INDR | N_EXT | if private { N_PEXT } else { 0 },
+                                    n_sect: 0,
+                                    n_desc: 0,
+                                    n_value: 0,
+                                    indirect: Some(target.to_vec()),
+                                },
+                                id,
+                            ));
+                            continue;
                         }
                         _ => continue,
                     };
-                    let private = entry.is_private_external()
-                        || link.files.get(file).is_some_and(|f| f.hidden);
                     // An alias shares its target's debug map entry.
                     if n_type == N_SECT && entry.name == name {
                         origins.push((file, *symbol));
@@ -941,6 +974,7 @@ impl Symbols {
                                 n_sect,
                                 n_desc: entry.n_desc & !(N_WEAK_DEF | N_WEAK_REF),
                                 n_value,
+                                indirect: None,
                             },
                             id,
                         ));
@@ -951,19 +985,27 @@ impl Symbols {
                             name,
                             n_type: n_type | N_EXT | if private { N_PEXT } else { 0 },
                             n_sect,
-                            n_desc: entry.n_desc,
+                            // `N_WEAK_REF` lets a later link hide a global
+                            // weak definition.
+                            n_desc: entry.n_desc & !if private { N_WEAK_REF } else { 0 },
                             n_value,
+                            indirect: None,
                         },
                         id,
                     ));
                 }
                 SymbolDef::Common {
-                    file, size, align, ..
+                    file,
+                    symbol,
+                    size,
+                    align,
                 } => {
-                    let private = link
-                        .files
-                        .get(to_usize(u64::from(*file)))
-                        .is_some_and(|f| f.hidden);
+                    let file = to_usize(u64::from(*file));
+                    let Some(object) = link.object(file) else {
+                        continue;
+                    };
+                    let entry = object.file.symbols().get(*symbol)?;
+                    let private = is_private(&name, link.is_hidden(id, file, &entry))?;
                     undefs.push((
                         Entry {
                             name,
@@ -971,6 +1013,7 @@ impl Symbols {
                             n_sect: 0,
                             n_desc: u16::try_from((*align).min(15)).unwrap_or(0) << 8,
                             n_value: *size,
+                            indirect: None,
                         },
                         id,
                     ));
@@ -987,10 +1030,55 @@ impl Symbols {
                             n_sect: 0,
                             n_desc: if strong { 0 } else { N_WEAK_REF },
                             n_value: 0,
+                            indirect: None,
                         },
                         id,
                     ));
                 }
+            }
+        }
+        // An alias of what is a local symbol from now on takes its place:
+        // by name, a later link would not find the target.
+        let mut placed: Vec<(Entry, SymbolId)> = Vec::new();
+        if !indirect.is_empty() {
+            let locals: HashMap<&[u8], &Entry> = hidden
+                .iter()
+                .map(|(entry, _)| (entry.name.as_slice(), entry))
+                .collect();
+            let names: HashMap<&[u8], &[u8]> = indirect
+                .iter()
+                .filter_map(|(entry, _)| Some((entry.name.as_slice(), entry.indirect.as_deref()?)))
+                .collect();
+            for (alias, id) in &indirect {
+                let mut target = alias.indirect.as_deref().unwrap_or_default();
+                // Follow aliases of aliases; one that stands for itself is
+                // left for the final link to report.
+                for _ in 0..names.len() {
+                    match names.get(target) {
+                        Some(&further) => target = further,
+                        None => break,
+                    }
+                }
+                match locals.get(target) {
+                    Some(&entry) => placed.push((
+                        Entry {
+                            name: alias.name.clone(),
+                            n_type: entry.n_type | (alias.n_type & (N_EXT | N_PEXT)),
+                            indirect: None,
+                            ..entry.clone()
+                        },
+                        *id,
+                    )),
+                    None => undefs.push((alias.clone(), *id)),
+                }
+            }
+        }
+        for (entry, id) in placed {
+            if entry.n_type & N_PEXT != 0 && !keep_private_externs {
+                let n_type = entry.n_type & !(N_EXT | N_PEXT);
+                hidden.push((Entry { n_type, ..entry }, id));
+            } else {
+                extdefs.push((entry, id));
             }
         }
         extdefs.sort_by(|a, b| a.0.name.cmp(&b.0.name));
@@ -1020,6 +1108,7 @@ impl Symbols {
                         n_sect: stab.n_sect,
                         n_desc: stab.n_desc,
                         n_value: stab.n_value,
+                        indirect: None,
                     },
                     None,
                 )
@@ -1109,24 +1198,26 @@ impl Symbols {
         );
         // " \0": offset 1 is the empty string.
         let mut strings: Vec<u8> = vec![b' ', 0];
-        let mut offsets: HashMap<&[u8], u32> = HashMap::new();
+        let mut offsets: HashMap<&[u8], u32> = HashMap::from_iter([(b"".as_slice(), 1)]);
         for entry in entries {
-            let strx = if entry.name.is_empty() {
-                1
-            } else if let Some(&offset) = offsets.get(entry.name.as_slice()) {
-                offset
-            } else {
-                let offset = u32::try_from(strings.len()).unwrap_or(u32::MAX);
-                strings.extend_from_slice(&entry.name);
-                strings.push(0);
-                offsets.insert(&entry.name, offset);
-                offset
+            let mut string = |name| {
+                *offsets.entry(name).or_insert_with(|| {
+                    let offset = u32::try_from(strings.len()).unwrap_or(u32::MAX);
+                    strings.extend_from_slice(name);
+                    strings.push(0);
+                    offset
+                })
+            };
+            let strx = string(entry.name.as_slice());
+            let n_value = match &entry.indirect {
+                Some(target) => u64::from(string(target.as_slice())),
+                None => entry.n_value,
             };
             push32(&mut nlist, strx);
             nlist.push(entry.n_type);
             nlist.push(entry.n_sect);
             nlist.extend_from_slice(&entry.n_desc.to_le_bytes());
-            push_word(&mut nlist, entry.n_value, is64);
+            push_word(&mut nlist, n_value, is64);
         }
         pad_to(&mut strings, 8);
         (nlist, strings)

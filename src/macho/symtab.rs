@@ -15,8 +15,9 @@ use crate::ids::SymbolId;
 use crate::macho::read::consts::{
     BIND_SPECIAL_DYLIB_FLAT_LOOKUP, BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE, DYNAMIC_LOOKUP_ORDINAL,
     EXECUTABLE_ORDINAL, EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE, EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL,
-    EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION, N_ABS, N_EXT, N_PEXT, N_SECT, N_UNDF, N_WEAK_DEF,
-    N_WEAK_REF, REFERENCED_DYNAMICALLY, S_THREAD_LOCAL_VARIABLES, SECTION_TYPE,
+    EXPORT_SYMBOL_FLAGS_REEXPORT, EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION, N_ABS, N_EXT, N_PEXT,
+    N_SECT, N_UNDF, N_WEAK_DEF, N_WEAK_REF, REFERENCED_DYNAMICALLY, S_THREAD_LOCAL_VARIABLES,
+    SECTION_TYPE,
 };
 
 use super::addr::Addresses;
@@ -159,6 +160,13 @@ impl ExportFilter {
         Ok(filter)
     }
 
+    /// The names listed for export as such, without wildcards.
+    #[must_use]
+    pub fn exact_names(&self) -> Vec<Vec<u8>> {
+        let exact = |name: &&Vec<u8>| !name.iter().any(|b| b"*?[".contains(b));
+        self.exported.iter().filter(exact).cloned().collect()
+    }
+
     /// Whether a global definition named `name` is exported.
     #[must_use]
     pub fn exports(&self, name: &[u8]) -> bool {
@@ -189,6 +197,106 @@ fn section_ordinal(sections: &[OutSection], address: u64) -> u8 {
         .or_else(|| sections.iter().position(|s| address == s.end()))
         .and_then(|i| u8::try_from(i.saturating_add(1)).ok())
         .unwrap_or(0)
+}
+
+/// The entries of the `N_INDR` symbol `alias` (ID, name, and whether it is
+/// private), which stands for `target`: a second symbol at the target's
+/// address, or a re-export under another name when a dylib defines it.
+fn indirect_symbol(
+    addresses: &Addresses<'_, '_>,
+    options: &LinkOptions,
+    alias: (SymbolId, &[u8], bool),
+    target: SymbolId,
+    (locals, extdefs, exports): (
+        &mut Vec<Nlist>,
+        &mut Vec<(SymbolId, Nlist)>,
+        &mut Vec<ExportEntry>,
+    ),
+) {
+    let link = addresses.link;
+    let sections = &addresses.layout.sections;
+    let (id, name, private) = alias;
+    let mut n_desc = 0;
+    let value = match link.defs.get(target.index()) {
+        Some(SymbolDef::Object { file, symbol }) => {
+            let file = to_usize(u64::from(*file));
+            let Some(entry) = link
+                .object(file)
+                .and_then(|object| object.file.symbols().get(*symbol).ok())
+            else {
+                return;
+            };
+            if entry.n_type & 0x0e == N_SECT
+                && !link
+                    .symbol_atom(target)
+                    .is_some_and(|atom| link.live.get(atom).copied().unwrap_or(false))
+            {
+                return;
+            }
+            n_desc = entry.n_desc & (N_WEAK_DEF | 0x0020);
+            addresses.object_symbol(file, *symbol)
+        }
+        Some(SymbolDef::Dylib { dylib, .. }) => {
+            let ordinal = addresses
+                .synthetic
+                .dylib_ordinals
+                .get(to_usize(u64::from(*dylib)))
+                .and_then(|&o| u64::try_from(o).ok())
+                .filter(|&o| o > 0);
+            if let (Some(ordinal), false) = (ordinal, private) {
+                exports.push(ExportEntry {
+                    name: name.to_vec(),
+                    flags: EXPORT_SYMBOL_FLAGS_REEXPORT,
+                    address: ordinal,
+                    import: link.symbols.name(target).bytes().to_vec(),
+                });
+            }
+            return;
+        }
+        _ => addresses.symbol(target),
+    };
+    let (n_type, n_sect, address) = match value {
+        Some(Value::Absolute(v)) => (N_ABS, 0, v),
+        Some(Value::Address(a)) => (N_SECT, section_ordinal(sections, a), a),
+        _ => return,
+    };
+    let entry = |n_type| Nlist {
+        name: name.to_vec(),
+        n_type,
+        n_sect,
+        n_desc,
+        n_value: address,
+    };
+    if private {
+        if options.discard != DiscardMode::All {
+            locals.push(entry(n_type | N_PEXT));
+        }
+        return;
+    }
+    let mut flags = 0u64;
+    if n_desc & N_WEAK_DEF != 0 {
+        flags |= EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION;
+    }
+    let mut export_address = address;
+    if n_type == N_ABS {
+        flags |= EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE;
+    } else {
+        export_address = address.wrapping_sub(addresses.header_address());
+        if usize::from(n_sect)
+            .checked_sub(1)
+            .and_then(|i| sections.get(i))
+            .is_some_and(|s| s.flags & SECTION_TYPE == S_THREAD_LOCAL_VARIABLES)
+        {
+            flags |= EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL;
+        }
+    }
+    exports.push(ExportEntry {
+        name: name.to_vec(),
+        flags,
+        address: export_address,
+        import: Vec::new(),
+    });
+    extdefs.push((id, entry(n_type | N_EXT)));
 }
 
 /// Builds the tables. `stabs` are the debug map entries (already in order).
@@ -339,6 +447,7 @@ pub fn build(
                     name: name.to_vec(),
                     flags,
                     address: export_address,
+                    import: Vec::new(),
                 });
                 // An alias shares its target's debug map entry.
                 if n_type == N_SECT && entry.name == name {
@@ -355,16 +464,22 @@ pub fn build(
                     },
                 ));
             }
-            Some(SymbolDef::Common { .. }) => {
+            Some(SymbolDef::Common { file, symbol, .. }) => {
+                let file = to_usize(u64::from(*file));
+                let hidden = link
+                    .object(file)
+                    .and_then(|object| object.file.symbols().get(*symbol).ok())
+                    .is_some_and(|entry| link.is_hidden(id, file, &entry));
                 let Some(Value::Address(address)) = addresses.symbol(id) else {
                     continue;
                 };
                 let n_sect = section_ordinal(sections, address);
-                if filter.exports(name) {
+                if !hidden && filter.exports(name) {
                     exports.push(ExportEntry {
                         name: name.to_vec(),
                         flags: 0,
                         address: address.wrapping_sub(base),
+                        import: Vec::new(),
                     });
                     extdefs.push((
                         id,
@@ -392,6 +507,7 @@ pub fn build(
                         name: name.to_vec(),
                         flags: 0,
                         address: 0,
+                        import: Vec::new(),
                     });
                     extdefs.push((
                         id,
@@ -448,6 +564,17 @@ pub fn build(
                         n_value: 0,
                     },
                 ));
+            }
+            Some(SymbolDef::Indirect { target }) => {
+                let private =
+                    link.alias_private.get(&id).copied().unwrap_or(false) || !filter.exports(name);
+                indirect_symbol(
+                    addresses,
+                    options,
+                    (id, name, private),
+                    *target,
+                    (&mut locals, &mut extdefs, &mut exports),
+                );
             }
             _ => {}
         }

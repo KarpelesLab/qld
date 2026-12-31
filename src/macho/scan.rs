@@ -266,6 +266,17 @@ pub fn scan(
         }
     }
 
+    // A re-export under another name needs its dylib loaded.
+    for (index, def) in link.defs.iter().enumerate() {
+        if let SymbolDef::Indirect { target } = def
+            && link.alias_private.get(&SymbolId::new(index)) == Some(&false)
+            && filter.exports(link.symbols.name(SymbolId::new(index)).bytes())
+            && let Some(slot) = wants.get_mut(target.index())
+        {
+            slot.used = true;
+        }
+    }
+
     // A stub binds lazily when dyld can look its symbol up in one dylib (or
     // by flat lookup). Weak definitions are bound at load time, since they
     // also take part in weak binding, though their stubs load

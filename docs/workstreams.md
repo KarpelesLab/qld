@@ -781,11 +781,9 @@ still compared byte for byte.
   stays in the inputs, as with ld64) and carries data-in-code entries and
   LOHs; legacy dyld-info output binds stubs lazily; `-v` with inputs
   prints the version and the search paths on stderr. Open: `-v` alone
-  prints on stdout where ld64 uses stderr (`src/main.rs`);
-  `tests/macho_link` expects an `ld64.lld`
-  that places `N_COLD_FUNC` functions last (LLVM 20 does not, so three
-  comparisons fail with it). The `src/output/hash/mod.rs` doc comment
-  could mention SHA-256 (code signatures).
+  prints on stdout where ld64 uses stderr (`src/main.rs`). `-r` applies
+  export lists and keeps `N_INDR` symbols. The `src/output/hash/mod.rs`
+  doc comment could mention SHA-256 (code signatures).
 
 Changes requested by merged workstreams that need a frozen shared file, or
 that cross workstream boundaries. The integrator does these between merges.
