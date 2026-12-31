@@ -551,7 +551,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Link the ARM64 fixtures with qld
+      - name: Link the ARM64 and ARM64EC fixtures with qld
         run: cargo test --all-features --test coff_link_arm64
       - name: Run the images qld produced
         shell: pwsh
@@ -566,7 +566,9 @@ jobs:
               Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if ($dir) { Join-Path $dir.FullName $leaf } else { "target/tmp/coff-link/$name-*/$leaf" }
           }
-          foreach ($exe in (Find-Image "arm64-program" "qld.exe"), (Find-Image "arm64-dll" "client.exe")) {
+          foreach ($exe in (Find-Image "arm64-program" "qld.exe"), (Find-Image "arm64-dll" "client.exe"),
+              (Find-Image "arm64ec-program" "qld.exe"), (Find-Image "arm64ec-dll" "client.exe"),
+              (Find-Image "arm64ec-dll" "direct.exe")) {
             if (-not (Test-Path $exe)) { Write-Host "MISSING $exe"; $failed = 1; continue }
             Push-Location (Split-Path $exe)
             $out = & (".\" + (Split-Path $exe -Leaf)) 2>&1 | Out-String

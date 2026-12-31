@@ -9,6 +9,9 @@
 //! `llvm-readobj` and `llvm-objdump`, and compared with lld's (`ld.lld -m
 //! arm64pe`, the linker llvm-mingw uses) when it is installed.
 //!
+//! The `arm64ec_*` tests do the same for ARM64EC images, with fixtures of
+//! that machine and `ld.lld -m arm64ecpe`.
+//!
 //! The fixtures marked `RUN ON WINDOWS` are what the `pe-windows-arm64` CI
 //! job executes on a Windows on ARM runner.
 //!
@@ -20,7 +23,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use qld::args::{InputAttrs, InputKind, LinkOptions, OutputBuffer, OutputKind};
+use qld::args::{InputAttrs, InputKind, LinkOptions, OutputBuffer, OutputKind, PeHybrid};
 use qld::coff::PeOptions;
 use qld::diag::Collect;
 use qld::target::{Architecture, BinaryFormat, Endianness, OperatingSystem, PointerWidth, Target};
@@ -632,15 +635,341 @@ fn arm64_branch26_thunks_past_128_mib() {
     }
 }
 
-/// ARM64EC and ARM64X hybrids are refused rather than linked as ARM64.
+/// Link options for an ARM64EC image, as `-m arm64ecpe` sets them.
+fn ec_options(inputs: &[PathBuf], output: &Path) -> (LinkOptions, PeOptions) {
+    let mut options = options(inputs, output);
+    options.pe.hybrid = Some(PeHybrid::Arm64Ec);
+    let pe = PeOptions::from_link_options(&options);
+    (options, pe)
+}
+
+/// The ARM64EC program: `arm64ec-main.o`, what a C runtime provides, and
+/// `others`.
+fn ec_program(others: &[PathBuf]) -> Vec<PathBuf> {
+    let mut inputs = vec![fixture("arm64ec-main.o"), fixture("arm64ec-crt.o")];
+    inputs.extend_from_slice(others);
+    inputs.push(fixture("libkernel32-arm64ec.a"));
+    inputs
+}
+
+fn link_ec(options: &LinkOptions, pe: &PeOptions) {
+    if let Err(error) = qld_link(options, pe) {
+        panic!("qld failed to link for ARM64EC:\n{error}");
+    }
+}
+
+/// Links `inputs` with lld's `arm64ecpe` emulation.
+fn lld_ec_link(dir: &Path, inputs: &[PathBuf], name: &str) -> bool {
+    let Some(lld) = lld() else {
+        skip("ld.lld not found");
+        return false;
+    };
+    let mut args = vec!["-m", "arm64ecpe", "-o", name];
+    args.extend(inputs.iter().map(|path| path.to_str().unwrap()));
+    llvm(&lld, &args, dir).is_some()
+}
+
+/// What `llvm-readobj` says about the CHPE metadata of `file`, without the
+/// addresses: the kinds of code in the code map, and how many entries the
+/// tables have.
+fn chpe_metadata(dir: &Path, file: &str) -> Option<Vec<String>> {
+    let text = llvm("llvm-readobj", &["--coff-load-config", file], dir)?;
+    let start = text
+        .find("CHPEMetadata [")
+        .unwrap_or_else(|| panic!("no CHPE metadata in {file}:\n{text}"));
+    let mut lines = Vec::new();
+    for line in text[start..].lines() {
+        let line = line.trim();
+        let shown = match line.split_once("->") {
+            Some(_) => "entry".to_owned(),
+            None if line.starts_with("0x") => {
+                line.split_whitespace().last().unwrap_or("").to_owned()
+            }
+            None => match line.split_once(": ") {
+                Some((name, "0x0" | "0")) => format!("{name}: none"),
+                Some((name, _)) => name.to_owned(),
+                None => line.to_owned(),
+            },
+        };
+        lines.push(shown);
+        if line.starts_with("HybridImageInfoBitfield") {
+            break;
+        }
+    }
+    Some(lines)
+}
+
+/// The symbols each DLL in `file`'s import table provides.
+fn imports(dir: &Path, file: &str) -> Option<Vec<String>> {
+    let text = llvm("llvm-readobj", &["--coff-imports", file], dir)?;
+    let mut names: Vec<String> = Vec::new();
+    let mut dll = String::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix("Name: ") {
+            dll = name.to_owned();
+        } else if let Some(symbol) = line.strip_prefix("Symbol: ") {
+            let symbol = symbol.split_whitespace().next().unwrap_or("");
+            names.push(format!("{dll}: {symbol}"));
+        }
+    }
+    names.sort();
+    Some(names)
+}
+
+/// The function whose entry thunk offset is just before `function`.
+fn entry_thunk(image: &Image, function: &str) -> u32 {
+    let function = image.symbol(function);
+    let offset = image.insn(function - 4);
+    assert_eq!(offset & 3, 1, "no entry thunk before {function:#x}");
+    function.wrapping_add(offset & !3)
+}
+
+/// The destination of the `jmp` in the export thunk at `rva`.
+fn export_thunk_target(image: &Image, rva: u32) -> u32 {
+    // mov rax, rsp; mov [rax+0x20], rbx; push rbp; pop rbp; jmp rel32
+    assert_eq!(image.insn(rva), 0x48c4_8b48, "export thunk at {rva:#x}");
+    assert_eq!(image.insn(rva + 4), 0x5520_5889, "export thunk at {rva:#x}");
+    let (first, second) = (image.insn(rva + 8), image.insn(rva + 12));
+    assert_eq!(first & 0xffff, 0xe95d, "export thunk at {rva:#x}");
+    let offset = first >> 16 | second << 16;
+    rva.wrapping_add(14).wrapping_add(offset)
+}
+
+/// An ARM64EC program in two halves, ARM64EC and x86-64, that call each
+/// other and kernel32: entry, exit and export thunks, both import address
+/// tables, and the metadata that tells the loader of them.
+///
+/// RUN ON WINDOWS (ARM64): the image should print `hello from qld
+/// arm64ec`, then `42 7 5 9 42`, and exit 0.
 #[test]
-fn arm64ec_is_refused() {
-    let dir = scratch("arm64ec");
-    let mut object = padding_object(4);
-    object[0..2].copy_from_slice(&0xa641u16.to_le_bytes());
-    let path = dir.join("ec.o");
-    std::fs::write(&path, object).unwrap();
-    let options = options(&[path], &dir.join("ec.exe"));
+fn arm64ec_program() {
+    let dir = scratch("arm64ec-program");
+    let inputs = ec_program(&[fixture("arm64ec-twice.o"), fixture("arm64ec-x64.o")]);
+    let (options, pe) = ec_options(&inputs, &dir.join("qld.exe"));
+    link_ec(&options, &pe);
+
+    let bytes = std::fs::read(dir.join("qld.exe")).unwrap();
+    let header = Image::u32_at(&bytes, 0x3c) as usize;
+    // ARM64EC images say they are x86-64 ones.
+    assert_eq!(Image::u16_at(&bytes, header + 4), 0x8664);
+    let entry = Image::u32_at(&bytes, header + 24 + 16);
+    let image = Image::parse(bytes);
+
+    // The loader starts x86-64 code, which goes on to `mainCRTStartup`.
+    assert_eq!(entry, image.symbol("EXP+#mainCRTStartup"));
+    assert_eq!(
+        export_thunk_target(&image, entry),
+        image.symbol("#mainCRTStartup")
+    );
+    // The thunks x86-64 callers enter the functions through.
+    assert_eq!(
+        entry_thunk(&image, "#mainCRTStartup"),
+        image.symbol("$ientry_thunk$cdecl$v$v")
+    );
+    assert_eq!(
+        entry_thunk(&image, "#ec_twice"),
+        image.symbol("$ientry_thunk$cdecl$i8$i8")
+    );
+    // The two kinds of code are on different pages, ARM64EC first.
+    assert!(image.symbol("#ec_twice") >> 12 < image.symbol("x64_add") >> 12);
+    // Each function's entry in the auxiliary table goes to its checker,
+    // and the tables run in parallel.
+    let distance = image.symbol("__imp_GetStdHandle") - image.symbol("__imp_aux_GetStdHandle");
+    for name in ["ExitProcess", "GetStdHandle", "WriteFile"] {
+        let auxiliary = image.symbol(&format!("__imp_{name}"));
+        assert_eq!(
+            image.insn(auxiliary),
+            0x4000_0000 + image.symbol(&format!("__impchk_{name}")),
+            "auxiliary import address of {name}"
+        );
+        assert_eq!(
+            auxiliary - image.symbol(&format!("__imp_aux_{name}")),
+            distance
+        );
+    }
+
+    if !lld_ec_link(&dir, &inputs, "lld.exe") {
+        return;
+    }
+    assert_eq!(
+        chpe_metadata(&dir, "qld.exe"),
+        chpe_metadata(&dir, "lld.exe")
+    );
+    assert_eq!(imports(&dir, "qld.exe"), imports(&dir, "lld.exe"));
+    // The same unwind entries in both halves of `.pdata`.
+    let headers = |file: &str| llvm("llvm-readobj", &["--file-headers", file], &dir);
+    let (Some(ours), Some(theirs)) = (headers("qld.exe"), headers("lld.exe")) else {
+        return;
+    };
+    for name in [
+        "Machine",
+        "MajorSubsystemVersion",
+        "ExceptionTableSize",
+        "LoadConfigTableSize",
+    ] {
+        assert_eq!(field(&ours, name), field(&theirs, name), "{name}");
+    }
+}
+
+/// The program's other half in an ARM64EC DLL qld wrote, with its import
+/// library, and with the DLL itself in its place.
+///
+/// RUN ON WINDOWS (ARM64): `client.exe`, next to `half.dll`, should print
+/// `hello from qld arm64ec`, then `42 7 5 9 42`, and exit 0.
+#[test]
+fn arm64ec_dll_and_import_library() {
+    let dir = scratch("arm64ec-dll");
+    let inputs = ["arm64ec-twice.o", "arm64ec-x64.o", "arm64ec-crt.o"].map(fixture);
+    let (mut options, _) = ec_options(&inputs, &dir.join("half.dll"));
+    options.kind = OutputKind::Shared;
+    for name in [
+        "ec_twice",
+        "x64_add",
+        "x64_apply",
+        "x64_calls_ec",
+        "x64_pointer",
+    ] {
+        options.pe.exports.push(name.to_owned());
+    }
+    let mut pe = PeOptions::from_link_options(&options);
+    pe.out_implib = Some(dir.join("libhalf.dll.a"));
+    link_ec(&options, &pe);
+
+    let dll = Image::parse(std::fs::read(dir.join("half.dll")).unwrap());
+    assert_eq!(
+        export_thunk_target(&dll, dll.symbol("EXP+#ec_twice")),
+        dll.symbol("#ec_twice")
+    );
+
+    for (library, client) in [("libhalf.dll.a", "client.exe"), ("half.dll", "direct.exe")] {
+        let inputs = ec_program(&[dir.join(library)]);
+        let (options, pe) = ec_options(&inputs, &dir.join(client));
+        link_ec(&options, &pe);
+    }
+    if let Some(exports) = llvm("llvm-readobj", &["--coff-exports", "half.dll"], &dir) {
+        // An ARM64EC function is exported as its export thunk, x86-64
+        // code as it is.
+        for (name, symbol) in [("ec_twice", "EXP+#ec_twice"), ("x64_add", "x64_add")] {
+            let entry = format!("Name: {name}\n  RVA: 0x{:X}\n", dll.symbol(symbol));
+            assert!(exports.contains(&entry), "{entry} not in\n{exports}");
+        }
+        assert!(!exports.contains('#'), "{exports}");
+    }
+    let Some(expected) = imports(&dir, "client.exe") else {
+        return;
+    };
+    assert!(
+        expected.iter().any(|name| name == "half.dll: x64_calls_ec"),
+        "{expected:?}"
+    );
+    assert_eq!(imports(&dir, "direct.exe").as_ref(), Some(&expected));
+    // lld must accept qld's import library and bind the same functions.
+    let inputs = ec_program(&[dir.join("libhalf.dll.a")]);
+    if lld_ec_link(&dir, &inputs, "lld-client.exe") {
+        assert_eq!(imports(&dir, "lld-client.exe"), Some(expected));
+        assert_eq!(
+            chpe_metadata(&dir, "client.exe"),
+            chpe_metadata(&dir, "lld-client.exe")
+        );
+    }
+}
+
+/// An ARM64EC image does not depend on how many threads link it.
+#[test]
+fn arm64ec_output_is_deterministic() {
+    let dir = scratch("arm64ec-threads");
+    let inputs = ec_program(&[fixture("arm64ec-twice.o"), fixture("arm64ec-x64.o")]);
+    let link = |threads: usize| {
+        let (mut options, _) = ec_options(&inputs, &dir.join("unused.exe"));
+        options.threads = Some(threads);
+        let buffer = OutputBuffer::new();
+        options.output_buffer = Some(buffer.clone());
+        link_ec(&options, &PeOptions::from_link_options(&options));
+        buffer.take().expect("the link fills the buffer")
+    };
+    assert!(link(1) == link(2), "the image depends on the thread count");
+}
+
+/// What an ARM64EC link cannot do is refused by name: native ARM64 inputs,
+/// linker scripts, undefined ARM64EC functions (by their plain names), and
+/// ARM64X images altogether.
+#[test]
+fn arm64ec_errors_and_refusals() {
+    let dir = scratch("arm64ec-errors");
+    let fails = |inputs: &[PathBuf], hybrid: PeHybrid, script: Option<PathBuf>| {
+        let mut options = options(inputs, &dir.join("no.exe"));
+        options.pe.hybrid = Some(hybrid);
+        if let Some(script) = script {
+            options.push_input(InputKind::Script(script), InputAttrs::default());
+        }
+        qld_link(&options, &PeOptions::from_link_options(&options)).unwrap_err()
+    };
+    let whole = ec_program(&[fixture("arm64ec-twice.o"), fixture("arm64ec-x64.o")]);
+
+    let mut native = whole.clone();
+    native.push(fixture("arm64-far.o"));
+    let error = fails(&native, PeHybrid::Arm64Ec, None);
+    assert!(
+        error.contains("arm64-far.o") && error.contains("incompatible with arm64ec output"),
+        "{error}"
+    );
+
+    let error = fails(
+        &ec_program(&[fixture("arm64ec-x64.o")]),
+        PeHybrid::Arm64Ec,
+        None,
+    );
+    assert!(error.contains("undefined symbol: ec_twice"), "{error}");
+    assert_eq!(error.matches("undefined symbol").count(), 1, "{error}");
+
+    let script = dir.join("layout.ld");
+    std::fs::write(&script, "SECTIONS { .text : { *(.text*) } }").unwrap();
+    let error = fails(&whole, PeHybrid::Arm64Ec, Some(script));
+    assert!(error.contains("linker scripts for ARM64EC"), "{error}");
+
+    let error = fails(&whole, PeHybrid::Arm64X, None);
+    assert!(
+        error.contains("ARM64X") && error.contains("dynamic value relocations"),
+        "{error}"
+    );
+
+    // An ARM64 link takes no ARM64EC object.
+    let options = options(&whole, &dir.join("no.exe"));
     let error = qld_link(&options, &PeOptions::from_link_options(&options)).unwrap_err();
     assert!(error.contains("arm64ec"), "{error}");
+}
+
+/// Truncated and damaged ARM64EC inputs give errors, or a link, but no
+/// panic.
+#[test]
+fn arm64ec_corrupt_inputs() {
+    let names = ["arm64ec-main.o", "arm64ec-crt.o", "libkernel32-arm64ec.a"];
+    let all: Vec<(&str, Vec<u8>)> = ["arm64ec-twice.o", "arm64ec-x64.o"]
+        .iter()
+        .chain(&names)
+        .map(|&name| (name, std::fs::read(fixture(name)).unwrap()))
+        .collect();
+    let link = |damaged: &str, data: Vec<u8>| {
+        let mut options = LinkOptions::new();
+        options.target = Some(arm64_target());
+        options.pe.hybrid = Some(PeHybrid::Arm64Ec);
+        options.output = Some(PathBuf::from("corrupt.exe"));
+        options.output_buffer = Some(OutputBuffer::new());
+        for (name, bytes) in &all {
+            let bytes = if *name == damaged { &data } else { bytes };
+            options.push_input(
+                InputKind::bytes((*name).to_owned(), bytes.clone()),
+                InputAttrs::default(),
+            );
+        }
+        let _ = qld_link(&options, &PeOptions::from_link_options(&options));
+    };
+    for (name, data) in all.iter().filter(|(name, _)| names.contains(name)) {
+        for at in (0..data.len()).step_by(61) {
+            link(name, data[..at].to_vec());
+            let mut damaged = data.clone();
+            damaged[at] ^= 0xff;
+            link(name, damaged);
+        }
+    }
 }
