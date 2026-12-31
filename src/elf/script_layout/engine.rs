@@ -2346,17 +2346,11 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
     let max_page = options
         .max_page_size
         .filter(|p| p.is_power_of_two())
-        .unwrap_or_else(|| {
-            if script.order.is_empty() {
-                crate::elf::layout::DEFAULT_PAGE
-            } else {
-                input.synth.arch.default_max_page()
-            }
-        });
+        .unwrap_or_else(|| input.synth.arch.default_max_page());
     let common_page = options
         .common_page_size
         .filter(|p| p.is_power_of_two())
-        .unwrap_or(crate::elf::layout::DEFAULT_PAGE)
+        .unwrap_or_else(|| input.synth.arch.default_common_page())
         .min(max_page);
 
     let relro_effective = options.relro && has_relro_section(input, script, placed, &entries);
@@ -3120,7 +3114,7 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         regions: &section_regions,
         load_phdrs: engine_used_sizeof_headers(script, placed),
         kind: input.kind(),
-        separate_code: input.synth.arch.separate_code_by_default(),
+        arch: input.synth.arch,
         reserved_headers: engine.headers_size.max(input.kind().ehdr_size()),
         defer_room_error: engine.headers_estimated
             && phdr_specs.is_none()

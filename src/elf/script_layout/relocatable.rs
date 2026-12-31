@@ -31,6 +31,7 @@
 use hashbrown::HashMap;
 
 use crate::args::LinkOptions;
+use crate::elf::arch::Arch;
 use crate::elf::inputs::ElfInput;
 use crate::elf::place::Placement;
 use crate::elf::read::SectionIndex;
@@ -316,11 +317,19 @@ impl<F: crate::elf::read::ElfFormat> EvalContext for Context<'_, '_, F> {
     }
 
     fn max_page_size(&self) -> std::result::Result<u64, EvalError> {
-        Ok(self.options.max_page_size.unwrap_or(0x1000))
+        let arch = Arch::of(self.options, self.files);
+        Ok(self
+            .options
+            .max_page_size
+            .unwrap_or_else(|| arch.default_max_page()))
     }
 
     fn common_page_size(&self) -> std::result::Result<u64, EvalError> {
-        Ok(self.options.common_page_size.unwrap_or(0x1000))
+        let arch = Arch::of(self.options, self.files);
+        Ok(self
+            .options
+            .common_page_size
+            .unwrap_or_else(|| arch.default_common_page()))
     }
 
     fn assertion_failed(&mut self, message: &[u8]) -> std::result::Result<(), EvalError> {
@@ -591,8 +600,7 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
     let wanted = |name: &[u8]| applied.iter().any(|(n, ..)| n == name);
     // LoongArch alone needs alignment written down as relocations, so that
     // a later relaxing link of this output keeps it ([`align_padding`]).
-    let synthesize_align =
-        crate::elf::arch::Arch::of(options, files) == crate::elf::arch::Arch::LoongArch64;
+    let synthesize_align = Arch::of(options, files) == Arch::LoongArch64;
 
     let hasher = || foldhash::fast::FixedState::with_seed(0x7265_6c6f_6373);
     let mut previous: HashMap<Vec<u8>, Value<Handle>, _> = HashMap::with_hasher(hasher());

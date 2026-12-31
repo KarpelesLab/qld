@@ -942,6 +942,15 @@ impl Arch {
         }
     }
 
+    /// The default common page size (GNU ld's `COMMONPAGESIZE`).
+    #[must_use]
+    pub fn default_common_page(self) -> u64 {
+        match self {
+            Self::M68k | Self::LoongArch64 => self.default_max_page(),
+            _ => crate::elf::layout::DEFAULT_PAGE,
+        }
+    }
+
     /// The address a non-PIE executable is linked at by default (GNU ld's
     /// text start, headers included).
     #[must_use]

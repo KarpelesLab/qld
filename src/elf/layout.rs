@@ -1227,7 +1227,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         .options
         .common_page_size
         .filter(|p| p.is_power_of_two())
-        .unwrap_or(DEFAULT_PAGE)
+        .unwrap_or_else(|| input.synth.arch.default_common_page())
         .min(page);
     // Whether the first writable segment (GNU ld's DATA_SEGMENT_ALIGN) has
     // started.

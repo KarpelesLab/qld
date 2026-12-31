@@ -2718,3 +2718,96 @@ fn non_contiguous_regions_like_gnu_ld() {
         "{stderr}"
     );
 }
+
+/// Links through the script engine use the page sizes of the target, both
+/// for `CONSTANT(...)` and for the alignment of segments. The expected
+/// values are GNU ld 2.42's; where its cross linker is installed it is
+/// asked too.
+#[test]
+fn page_sizes_follow_the_target() {
+    let (Some(clang), Some(readelf)) = (tool("clang"), tool("readelf")) else {
+        println!("SKIPPED: clang or readelf not found");
+        return;
+    };
+    let dir = scratch("page-sizes");
+    let text = ".globl _start\n_start:\n\tnop\n\t.data\n\t.long 1\n";
+    std::fs::write(dir.join("p.s"), text).unwrap();
+    std::fs::write(
+        dir.join("p.ld"),
+        "SECTIONS { m = CONSTANT(MAXPAGESIZE); c = CONSTANT(COMMONPAGESIZE);
+          . = 0x500000; .text : { *(.text) } .data : { *(.data) } }",
+    )
+    .unwrap();
+    let run_ok = |program: &Path, args: &[&str]| {
+        let output = Command::new(program)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        output.status.success().then_some(output)
+    };
+    // (max, common) as the constants say, and the alignment of every load
+    // segment.
+    let pages = |file: &str| -> (u64, u64, Vec<u64>) {
+        let hex = |text: &str| u64::from_str_radix(text.trim_start_matches("0x"), 16).unwrap();
+        let symbols = run_ok(&readelf, &["-sW", file]).unwrap();
+        let symbols = String::from_utf8_lossy(&symbols.stdout).into_owned();
+        let value = |name: &str| {
+            symbols
+                .lines()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>())
+                .find(|words| words.last() == Some(&name))
+                .map_or(0, |words| hex(words[1]))
+        };
+        let headers = run_ok(&readelf, &["-lW", file]).unwrap();
+        let headers = String::from_utf8_lossy(&headers.stdout).into_owned();
+        let aligns = headers
+            .lines()
+            .filter(|line| line.trim_start().starts_with("LOAD"))
+            .map(|line| hex(line.split_whitespace().last().unwrap()))
+            .collect();
+        (value("m"), value("c"), aligns)
+    };
+    let mut linked = 0;
+    for (target, emulation, max, common) in [
+        ("x86_64-linux-gnu", "elf_x86_64", 0x1000, 0x1000),
+        ("aarch64-linux-gnu", "aarch64linux", 0x1_0000, 0x1000),
+        ("powerpc64le-linux-gnu", "elf64lppc", 0x1_0000, 0x1000),
+        ("powerpc64-linux-gnu", "elf64ppc", 0x1_0000, 0x1000),
+        ("riscv64-linux-gnu", "elf64lriscv", 0x1000, 0x1000),
+        ("s390x-linux-gnu", "elf64_s390", 0x1000, 0x1000),
+        ("loongarch64-linux-gnu", "elf64loongarch", 0x4000, 0x4000),
+        ("m68k-linux-gnu", "m68kelf", 0x2000, 0x2000),
+    ] {
+        let compile = [&format!("--target={target}"), "-c", "p.s", "-o", "p.o"];
+        if run_ok(&clang, &compile).is_none() {
+            println!("SKIPPED: clang cannot assemble for {target}");
+            continue;
+        }
+        linked += 1;
+        // Later releases of GNU ld assume 64 KiB for LoongArch.
+        let gnu = tool(&format!("{target}-ld")).filter(|_| emulation != "elf64loongarch");
+        for args in [["-T", "p.ld"], ["-Ttext", "0x500000"]] {
+            let scripted = args[0] == "-T";
+            let check = |file: &str, linker: &str| {
+                let (m, c, aligns) = pages(file);
+                let what = format!("{linker} {target} {args:?}");
+                if scripted {
+                    assert_eq!((m, c), (max, common), "{what}");
+                }
+                assert!(!aligns.is_empty(), "{what}");
+                assert!(aligns.iter().all(|&a| a == max), "{what}: {aligns:x?}");
+            };
+            let full = ["-m", emulation, args[0], args[1], "p.o", "-o"];
+            let output = run_ok(&qld_path(), &[&full[..], &["qld.out"]].concat());
+            assert!(output.is_some(), "qld failed: {target} {args:?}");
+            check("qld.out", "qld");
+            if let Some(gnu) = &gnu
+                && run_ok(gnu, &[&full[..], &["gnu.out"]].concat()).is_some()
+            {
+                check("gnu.out", "GNU ld");
+            }
+        }
+    }
+    assert!(linked > 0);
+}

@@ -20,6 +20,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::args::{ExecStack, LinkOptions, MagicMode, SeparateCode};
+use crate::elf::arch::Arch;
 use crate::elf::layout::{OutSection, Segment, Trailer, align_up};
 use crate::elf::read::ElfKind;
 use crate::elf::read::consts::{
@@ -52,9 +53,9 @@ pub struct SegmentInput<'s> {
     pub options: &'s LinkOptions,
     /// The ELF class and byte order of the output.
     pub kind: ElfKind,
-    /// Whether code gets segments of its own when no `-z separate-code`
-    /// or `-z noseparate-code` says so: GNU ld's default for the target.
-    pub separate_code: bool,
+    /// The architecture, for its page sizes and whether code gets segments
+    /// of its own by default.
+    pub arch: Arch,
     /// `PHDRS`, evaluated, when the script has them.
     pub phdrs: Option<&'s [PhdrSpec]>,
     /// For each section (by position), its `:phdr` names after
@@ -194,12 +195,14 @@ pub(super) fn default_maps(
     let separate = paged
         && options
             .separate_code
-            .map_or(input.separate_code, |mode| mode != SeparateCode::None)
+            .map_or(input.arch.separate_code_by_default(), |mode| {
+                mode != SeparateCode::None
+            })
         || paged && options.execute_only;
     let max_page = options
         .max_page_size
         .filter(|p| p.is_power_of_two())
-        .unwrap_or(crate::elf::layout::DEFAULT_PAGE);
+        .unwrap_or_else(|| input.arch.default_max_page());
     let mut alloc: Vec<usize> = sections
         .iter()
         .enumerate()
@@ -539,12 +542,17 @@ pub fn assign(input: &SegmentInput<'_>, sections: &mut [OutSection<'_>]) -> Resu
         options
             .max_page_size
             .filter(|p| p.is_power_of_two())
-            .unwrap_or(crate::elf::layout::DEFAULT_PAGE)
+            .unwrap_or_else(|| input.arch.default_max_page())
     } else {
         1
     };
     let max_page_set = options.max_page_size.is_some();
-    let min_page = crate::elf::layout::DEFAULT_PAGE;
+    // GNU ld's `ELF_P_ALIGN`, which only its x86 targets have: segments are
+    // laid out for the maximum page size but ask for this one.
+    let small_page = match input.arch {
+        Arch::X86_64 | Arch::X32 | Arch::I386 => Some(crate::elf::layout::DEFAULT_PAGE),
+        _ => None,
+    };
     // Sections of each map in address order.
     for map in &mut maps {
         if map.sections.len() > 1 {
@@ -611,7 +619,7 @@ pub fn assign(input: &SegmentInput<'_>, sections: &mut [OutSection<'_>]) -> Resu
         let mut align_pagesize = 0u64;
         if map.p_type == PT_LOAD && paged {
             if !max_page_set {
-                align_pagesize = min_page;
+                align_pagesize = small_page.unwrap_or(0);
             }
             p.align = max_page;
         } else if let Some(align) = map.align {
@@ -632,7 +640,7 @@ pub fn assign(input: &SegmentInput<'_>, sections: &mut [OutSection<'_>]) -> Resu
                 .map(|s| s.align.max(1))
                 .max()
                 .unwrap_or(1);
-            if section_align > min_page {
+            if small_page.is_some_and(|page| section_align > page) {
                 align_pagesize = 0;
             }
             let align = if section_align < max_page {
