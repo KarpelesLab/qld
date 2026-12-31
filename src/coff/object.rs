@@ -34,7 +34,8 @@ pub enum SectionKind {
     /// `.drectve`: read for directives, never emitted.
     Directive,
     /// Dropped: `IMAGE_SCN_LNK_REMOVE`, CodeView (`.debug$*`), LTO IR
-    /// leftovers and `.llvm_addrsig`.
+    /// leftovers, `.llvm_addrsig` and, with `-S` or `-s`, debugging
+    /// sections.
     Dropped,
 }
 

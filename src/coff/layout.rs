@@ -1558,15 +1558,18 @@ fn sort_contributions(list: &mut [Placed], files: &[CoffInput<'_>]) {
             .and_then(|parsed| parsed.section(placed.section))
             .map_or_else(Vec::new, |section| section.name.to_vec())
     };
-    let file_of = |placed: &Placed| -> Vec<u8> {
+    let file_of = |placed: &Placed| -> (Vec<u8>, Vec<u8>) {
         files
             .get(placed.file as usize)
-            .map_or_else(Vec::new, |file| file.sort_name().to_vec())
+            .map_or_else(Default::default, |file| {
+                let (path, member) = file.sort_name();
+                (path.to_vec(), member.to_vec())
+            })
     };
     list.sort_by_cached_key(|placed| {
         let key = match placed.sort {
-            Sort::None => Vec::new(),
-            Sort::ByName => name_of(placed),
+            Sort::None => Default::default(),
+            Sort::ByName => (name_of(placed), Vec::new()),
             Sort::ByFile => file_of(placed),
         };
         // A group of an ARM64X image is a list for each half.

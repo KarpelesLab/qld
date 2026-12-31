@@ -999,6 +999,85 @@ fn import_hints(dir: &Path, file: &str, dll: &str) -> Option<Vec<(String, String
     )
 }
 
+/// `-S` and `-s` leave out the debugging sections, as GNU `ld` does; only
+/// `-s` drops the symbol table.
+#[test]
+fn stripping_drops_debugging_sections() {
+    let dir = scratch("strip-debug");
+    let source = "int start(void) { return 0; }";
+    let Some(object) = compile(&dir, "main", source, &["-gdwarf-4"]) else {
+        return;
+    };
+    let link = |flag: Option<&str>| {
+        let mut words = vec!["-e".to_owned(), "start".to_owned(), object.clone()];
+        words.extend(flag.map(str::to_owned));
+        let output = dir.join("main.exe");
+        let options = options_from(&words, &output);
+        if let Err(error) = qld_link(&options, &PeOptions::from_link_options(&options)) {
+            panic!("qld failed to link with {flag:?}:\n{error}");
+        }
+        let image = std::fs::read(&output).unwrap();
+        let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+        let symbols = u32::from_le_bytes(image[pe + 16..pe + 20].try_into().unwrap());
+        // Names over eight bytes are `/offset` into the string table.
+        let debug = section_table(&output)
+            .iter()
+            .any(|section| section.0.starts_with(".debug") || section.0.starts_with('/'));
+        (debug, symbols > 0)
+    };
+    assert_eq!(link(None), (true, true));
+    assert_eq!(link(Some("-S")), (false, true));
+    assert_eq!(link(Some("-s")), (false, false));
+}
+
+/// Two import libraries whose members have the same names: each DLL's import
+/// table holds its own functions only, as GNU `ld`'s `SORT(*)` makes it by
+/// ordering by archive first.
+#[test]
+fn import_libraries_with_the_same_member_names_stay_apart() {
+    let dlltool = mingw("dlltool");
+    if tool(&dlltool).is_none() {
+        skip(&format!("{dlltool} not found"));
+        return;
+    }
+    let dir = scratch("same-members");
+    for (dll, names) in [("one", "a1\n a2"), ("two", "b1\n b2")] {
+        let (def, library) = (format!("{dll}.def"), format!("lib{dll}.a"));
+        std::fs::write(
+            dir.join(&def),
+            format!("LIBRARY {dll}.dll\nEXPORTS\n {names}\n"),
+        )
+        .unwrap();
+        let args = ["-d", &def, "-l", &library, "--temp-prefix", "t"];
+        assert!(run(&dlltool, &args, &dir).is_some());
+    }
+    let source = "int a1(void), a2(void), b1(void), b2(void);
+        int start(void) { return a1() + a2() + b1() + b2(); }";
+    let Some(object) = compile(&dir, "main", source, &[]) else {
+        return;
+    };
+    let words = ["-e", "start", &object].map(str::to_owned);
+    let mut options = options_from(&words, &dir.join("main.exe"));
+    for input in ["libone.a", "libtwo.a"] {
+        options.push_input(InputKind::File(dir.join(input)), InputAttrs::default());
+    }
+    if let Err(error) = qld_link(&options, &PeOptions::from_link_options(&options)) {
+        panic!("qld failed to link:\n{error}");
+    }
+    let output = run(&mingw("objdump"), &["-p", "main.exe"], &dir);
+    let text = String::from_utf8_lossy(&output.unwrap().stdout).into_owned();
+    for (dll, own) in [("one.dll", ["a1", "a2"]), ("two.dll", ["b1", "b2"])] {
+        let names: Vec<&str> = text
+            .lines()
+            .skip_while(|line| !line.contains(&format!("DLL Name: {dll}")))
+            .skip(2)
+            .take_while(|line| !line.trim().is_empty())
+            .filter_map(|line| line.split_whitespace().last())
+            .collect();
+        assert_eq!(names, own, "{dll}");
+    }
+}
+
 /// The `__nm_` symbols an import library defines.
 fn nm_symbols(dir: &Path, file: &str) -> Option<Vec<String>> {
     let output = run("llvm-nm", &["--defined-only", "--extern-only", file], dir)?;
@@ -2856,6 +2935,25 @@ fn section_table(path: &Path) -> Vec<SectionHeader> {
         .collect()
 }
 
+/// Fails with the first bytes that differ, not with both images.
+fn assert_same_image(left: &[u8], right: &[u8], what: &str) {
+    let differing: Vec<String> = left
+        .iter()
+        .zip(right)
+        .enumerate()
+        .filter(|(_, (l, r))| l != r)
+        .map(|(at, (l, r))| format!("{at:#x}: {l:02x} {r:02x}"))
+        .collect();
+    assert!(
+        differing.is_empty() && left.len() == right.len(),
+        "{what}: {} and {} bytes, {} differ: {}",
+        left.len(),
+        right.len(),
+        differing.len(),
+        differing[..differing.len().min(32)].join(", ")
+    );
+}
+
 /// The bytes of section `name` of an image.
 fn section_bytes(path: &Path, name: &str) -> Vec<u8> {
     let image = std::fs::read(path).unwrap();
@@ -2998,10 +3096,10 @@ int __attribute__((section(".worph"))) writable = 1;
     // Not only the table: the images are the same. The built-in layout is
     // binutils 2.44's script; another version may pad differently.
     let reference = std::fs::read(&built_in).unwrap();
-    assert!(std::fs::read(&inserted).unwrap() == reference, "INSERT");
+    assert_same_image(&reference, &std::fs::read(&inserted).unwrap(), "INSERT");
     if gnu_script_is_ours() {
         assert_eq!(section_table(&scripted), table);
-        assert!(std::fs::read(&scripted).unwrap() == reference, "-T");
+        assert_same_image(&reference, &std::fs::read(&scripted).unwrap(), "-T");
     }
 
     // GNU ld with the same script: same sections, in the same order, with

@@ -288,6 +288,11 @@ fn link_once<'a>(
     let mut symbols = SymbolTable::new();
     let mut hook = ComdatHook::new(options.timing.clone());
     let resolution = resolve_symbols_with(&mut symbols, &rules, files, &mut hook)?;
+    if options.strip >= StripMode::Debug {
+        for file in files.iter_mut() {
+            file.drop_debug_sections();
+        }
+    }
     let files = &inputs.files;
     options.check_cancelled()?;
 

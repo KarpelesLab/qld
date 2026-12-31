@@ -33,7 +33,7 @@ use crate::symbols::{InputPosition, ResolveFile, SymbolName, SymbolUse};
 use super::ec;
 use super::imports::{self, Groups, Uses};
 use super::machine::Machine;
-use super::object::ParsedObject;
+use super::object::{ParsedObject, SectionKind};
 use super::read::consts::IMAGE_FILE_MACHINE_ARM64;
 use super::read::{CoffObject, PeImage, ShortImport, Source as CoffSource};
 
@@ -159,19 +159,28 @@ impl<'a> CoffInput<'a> {
         }
     }
 
-    /// The archive member name, or the file name, used to order grouped
-    /// sections the way GNU `ld`'s `SORT(*)` does.
+    /// What GNU `ld`'s `SORT(*)` orders files by: the path of the file or of
+    /// its archive, then the member name. The import tables rely on it: the
+    /// members of one import library have to stay together, and two
+    /// libraries may use the same member names.
     #[must_use]
-    pub fn sort_name(&self) -> &[u8] {
-        match self.file {
-            None => b"",
-            Some(file) => match file.member() {
-                Some(member) => member.as_bytes(),
-                None => file
-                    .path()
-                    .file_name()
-                    .map_or(b"".as_slice(), |name| name.as_encoded_bytes()),
-            },
+    pub fn sort_name(&self) -> (&[u8], &[u8]) {
+        self.file.map_or((b"", b""), |file| {
+            (
+                file.path().as_os_str().as_encoded_bytes(),
+                file.member().map_or(b"", |member| member.as_bytes()),
+            )
+        })
+    }
+
+    /// Leaves the debugging sections out of the image (`-S`, `-s`).
+    pub fn drop_debug_sections(&mut self) {
+        for section in self.parsed.iter_mut().flat_map(|p| &mut p.sections) {
+            if section.kind == SectionKind::Regular
+                && super::layout::is_debug_section(&section.name)
+            {
+                section.kind = SectionKind::Dropped;
+            }
         }
     }
 
