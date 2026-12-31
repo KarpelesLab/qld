@@ -276,7 +276,8 @@ cross)
         > /etc/apt/sources.list.d/$a.sources"
   done
   as_root apt-get update -q
-  for a in "$@"; do install_packages "crossbuild-essential-$a"; done
+  # dpkg-shlibdeps looks the libraries of what was built up in the root.
+  for a in "$@"; do install_packages "crossbuild-essential-$a" "libc6-dev:$a" "libstdc++6:$a"; done
   QLD=$(mktemp); cp "$R$D/qld" "$QLD"; install_linker; rm -f "$QLD"
   ;;
 deps)

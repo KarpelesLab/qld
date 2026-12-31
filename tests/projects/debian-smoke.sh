@@ -14,7 +14,8 @@ path_of() { ls -d "x/usr/bin/$1" "x/bin/$1" 2> /dev/null | head -n1; }
 run() {
   local p; p=$(path_of "$1"); shift
   # LC_ALL=C: the native locale files have the wrong byte order for s390x.
-  "$qemu" -E LD_LIBRARY_PATH="$lib" -E LC_ALL=C "$p" "$@"
+  # A broken program may as well never end.
+  timeout 300 "$qemu" -E LD_LIBRARY_PATH="$lib" -E LC_ALL=C "$p" "$@"
 }
 # check PROGRAM EXPECTED FUNCTION: FUNCTION prints EXPECTED.
 check() {

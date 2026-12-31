@@ -29,7 +29,7 @@ tests/projects/coreutils.sh ~/.cache/qld-projects/qld ~/.cache/qld-projects
 | `bench-capture.sh` | M5: captures the benchmark corpus (clang, clang with debug info, `libclang-cpp.so`, `vmlinux`, qld's debug binary) for `benches/run.py` | [bench.md](bench.md) |
 | `packaging.sh` | M9: installs qld into a temporary prefix and links hello world with `gcc -B…/libexec/qld` and `clang -fuse-ld=qld` | [packaging.md](packaging.md) |
 | `macos-suite.sh` | M8: zlib, Lua, SQLite and {fmt} built with `-fuse-ld=qld` on macOS, running their own tests | [macos-suite.md](macos-suite.md) |
-| `debian.sh` | M4: Ubuntu 24.04 source packages built with qld as `/usr/bin/ld`, native with their test suites and cross, compared with the archive's packages (`debian-compare.py`) | [testing.md](../../docs/testing.md#a-distributions-packages) |
+| `debian.sh` | Ubuntu 24.04 source packages built with qld as `/usr/bin/ld`, native with their test suites and cross, compared with the archive's packages (`debian-compare.py`); Debian sid for loong64, m68k and ppc64 | [testing.md](../../docs/testing.md#a-distributions-packages) |
 | `baremetal.sh` | M3: a firmware image from a linker script, compared with GNU ld down to the raw bytes | [baremetal.md](baremetal.md) |
 
 `coreutils.sh`, `curl.sh`, `openssl.sh` and `python.sh` take a third
