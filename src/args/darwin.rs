@@ -1233,6 +1233,9 @@ pub(crate) fn parse(args: &[&OsStr], reader: &dyn FileReader) -> Result<ParseOut
             Flag => {}
             Joined => match joined {
                 Some(value) if !value.is_empty() => values.push(value.to_owned()),
+                _ if option.name.ends_with('=') => {
+                    return Err(missing(option.name.trim_end_matches('=')));
+                }
                 _ => {
                     let value = expanded.get(index).ok_or_else(|| missing(option.name))?;
                     index = index.saturating_add(1);
@@ -1549,7 +1552,9 @@ impl Parser<'_> {
                 self.options.time_trace.get_or_insert_default().path =
                     (!first.is_empty()).then(|| PathBuf::from(first))
             }
-            Act::TimeGranularity => self.time_granularity = Some(parse_decimal(name, first)?),
+            Act::TimeGranularity => {
+                self.time_granularity = Some(parse_decimal(name.trim_end_matches('='), first)?)
+            }
             Act::DependencyInfo => darwin.dependency_info = Some(PathBuf::from(first)),
             Act::OrderFile => darwin.order_file = Some(PathBuf::from(first)),
             Act::LtoLibrary => darwin.lto_library = Some(PathBuf::from(first)),
@@ -1797,7 +1802,10 @@ mod tests {
                 | Act::CurrentVersion
                 | Act::CompatibilityVersion => "1.2",
                 Act::Headerpad | Act::ImageBase | Act::PagezeroSize | Act::StackSize => "0x1000",
-                Act::LtoPruneInterval | Act::LtoPruneAfter | Act::LtoMaxCacheSize => "10",
+                Act::TimeGranularity
+                | Act::LtoPruneInterval
+                | Act::LtoPruneAfter
+                | Act::LtoMaxCacheSize => "10",
                 _ => "x",
             };
             let mut args = vec![format!("-{}", option.name)];
@@ -1838,6 +1846,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn empty_report_paths_do_not_take_the_next_input() {
+        for name in [
+            "--time-trace=",
+            "--time-trace-granularity=",
+            "--why-extract=",
+            "--print-archive-stats=",
+        ] {
+            assert!(
+                parse_err(&[name, "main.o"]).contains("missing argument"),
+                "{name}"
+            );
+        }
+        assert!(parse_err(&["--time-trace-granularity=x"]).contains("malformed number"));
     }
 
     #[test]
