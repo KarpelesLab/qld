@@ -11,7 +11,7 @@
 //! - **One hunk.** All sections named `__MERGED`, `.sdata` or `.sbss`, and
 //!   all that a base-relative relocation refers to together with the others
 //!   of their name, are merged into one hunk, whatever their type
-//!   ([`place`]). The uninitialized ones come last, so that they are the
+//!   (`place`). The uninitialized ones come last, so that they are the
 //!   part of the hunk's allocation that its block does not store. Common
 //!   symbols join them when a base-relative reference names one. With a
 //!   linker script the hunk is the first output section that holds any of
@@ -118,7 +118,7 @@ pub struct Range {
 }
 
 impl Range {
-    /// The range of the output section [`place`] chose. Its uninitialized
+    /// The range of the output section `place` chose. Its uninitialized
     /// part is what follows the last initialized section.
     #[must_use]
     pub fn of<F: ElfFormat>(
