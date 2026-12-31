@@ -638,7 +638,7 @@ mod pool {
             Some(unsafe { self.base.add(start) })
         }
 
-        /// Commits the reservation up to `end` bytes, and a step ahead.
+        /// Commits the reservation up to `end` bytes and a step ahead.
         fn commit_to(&mut self, end: usize) -> Option<()> {
             if end <= self.committed {
                 return Some(());
@@ -744,7 +744,7 @@ mod pool {
     /// it just freed again.
     fn keep() -> usize {
         let threads = THREAD_COUNT.load(Ordering::Relaxed);
-        (1 + 2 * threads).clamp(4, 48) << 20
+        (2 + threads).min(16) << 20
     }
 
     /// Frees whole pages of the arena. What was freed last is kept for the
@@ -1877,6 +1877,38 @@ mod tests {
                 assert!(bytes.iter().all(|&b| b == 0), "size {size}");
                 Allocator.dealloc(ptr, layout);
             }
+        }
+    }
+
+    /// Free ranges are split and merged with stale and fresh parts in them:
+    /// whatever a zeroed block is cut from, it reads as zero.
+    #[test]
+    fn large_zeroed_blocks_from_mixed_ranges() {
+        let mut rng = Rng(0x9e37_79b9);
+        let mut live: Vec<(*mut u8, Layout)> = Vec::new();
+        for _ in 0..800 {
+            if live.len() > 12 || (!live.is_empty() && rng.below(2) == 0) {
+                let (ptr, layout) = live.swap_remove(rng.below(live.len() as u64));
+                // SAFETY: allocated below with this layout.
+                unsafe { Allocator.dealloc(ptr, layout) };
+                continue;
+            }
+            let size = pool::MEDIUM_MAX + 1 + rng.below(3 << 20);
+            let align = 1usize << (3 + rng.below(18));
+            let layout = Layout::from_size_align(size, align).unwrap();
+            // SAFETY: a valid layout; the block holds `size` bytes, zeroed.
+            unsafe {
+                let ptr = Allocator.alloc_zeroed(layout);
+                assert!(!ptr.is_null());
+                let words = std::slice::from_raw_parts(ptr.cast::<u64>(), size / 8);
+                assert!(words.iter().all(|&word| word == 0), "size {size}");
+                ptr.write_bytes(0xa5, size);
+                live.push((ptr, layout));
+            }
+        }
+        for (ptr, layout) in live {
+            // SAFETY: allocated above with this layout.
+            unsafe { Allocator.dealloc(ptr, layout) };
         }
     }
 
