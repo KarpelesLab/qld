@@ -55,6 +55,8 @@ enum Chunk {
     /// gap before the next member of a code section.
     PaddedInput(SectionId, u32),
     Merge(u32),
+    /// What of a large merge group starts at this offset in it.
+    MergePart(u32, u64),
     Synthetic(Synthetic),
     /// The GOT entries of a PowerPC64 TOC group's own.
     TocGot(u32),
@@ -73,6 +75,25 @@ enum Chunk {
     /// The Cortex-A53 erratum patches of a section: section position,
     /// index of their block in its data.
     Patches(u32, u32),
+}
+
+/// Adds the chunks of a merge group of `size` bytes at file offset `start`:
+/// one per block of the file, so that the merged strings of a debug build,
+/// hundreds of megabytes, are not one buffer written by one thread.
+fn push_merge(group: u32, start: u64, size: u64, chunks: &mut Vec<(ChunkRange, Chunk)>) {
+    const BLOCK: u64 = crate::output::build_id::BLOCK_SIZE as u64;
+    if size <= BLOCK {
+        chunks.push((ChunkRange::new(start, size), Chunk::Merge(group)));
+        return;
+    }
+    let mut offset = 0u64;
+    while offset < size {
+        let at = start.saturating_add(offset);
+        let to_block = BLOCK.saturating_sub(at.checked_rem(BLOCK).unwrap_or(0));
+        let len = to_block.max(1).min(size.saturating_sub(offset));
+        chunks.push((ChunkRange::new(at, len), Chunk::MergePart(group, offset)));
+        offset = offset.saturating_add(len);
+    }
 }
 
 /// Adds no-op padding for the gaps of an executable section that nothing
@@ -288,7 +309,11 @@ pub fn write<F: crate::elf::read::ElfFormat>(input: &WriteInput<'_, '_, '_, F>) 
                     }
                     let chunk = match placed.member {
                         Member::Input(id) => Chunk::Input(id),
-                        Member::Merge(group) => Chunk::Merge(group),
+                        Member::Merge(group) => {
+                            let start = section.offset.saturating_add(placed.offset);
+                            push_merge(group, start, placed.size, &mut chunks);
+                            continue;
+                        }
                         Member::Synthetic(Synthetic::DynBss | Synthetic::Common) => continue,
                         Member::Synthetic(kind) => Chunk::Synthetic(kind),
                         Member::TocGot(group) => Chunk::TocGot(group),
@@ -538,6 +563,11 @@ fn write_chunk<F: crate::elf::read::ElfFormat>(
             .merged
             .merged
             .write_group(group as usize, out)
+            .map_err(Error::from),
+        Chunk::MergePart(group, offset) => addresses
+            .merged
+            .merged
+            .write_group_part(group as usize, offset, out)
             .map_err(Error::from),
         Chunk::Synthetic(kind) => write_synthetic(input, kind, out),
         Chunk::TocGot(group) => {
@@ -1579,7 +1609,7 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
                         .wrapping_add(context.arch.entry_offset(rel.r_type, st_other))
                 };
                 let mut reloc = dyn_reloc(context.arch, place, 0, DynKind::Relative, value as i64);
-                reloc.packable = reloc::packable(section.header.sh_addralign, rel.offset);
+                reloc.packable = reloc::packable(section.alignment(), rel.offset);
                 out.push(reloc);
             }
             Dynamic::Symbolic(dyn_kind) => {

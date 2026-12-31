@@ -2415,7 +2415,7 @@ pub(crate) fn member_size<F: crate::elf::read::ElfFormat>(
                 let removed = input.relax.map_or(0, |relax| relax.removed(id));
                 return Ok((
                     section.header.sh_size.saturating_sub(removed),
-                    section.header.sh_addralign,
+                    section.alignment(),
                 ));
             }
             if input.synth.arch.is_arm() {
@@ -2424,7 +2424,7 @@ pub(crate) fn member_size<F: crate::elf::read::ElfFormat>(
                     id,
                     section.header.sh_type,
                     section.header.sh_size,
-                    section.header.sh_addralign,
+                    section.alignment(),
                 ));
             }
             // PowerPC64: `.gnu.attributes` is one vendor section, not a
@@ -2444,7 +2444,7 @@ pub(crate) fn member_size<F: crate::elf::read::ElfFormat>(
             // `--non-overlapping-opd` makes it longer instead, by a
             // negative number.
             let size = section.header.sh_size.wrapping_sub(removed);
-            (size, section.header.sh_addralign)
+            (size, section.alignment())
         }
         Member::Merge(group) => {
             let merged = input
@@ -2485,7 +2485,7 @@ fn riscv_member_size<F: crate::elf::read::ElfFormat>(
     let removed = input.relax.map_or(0, |relax| relax.removed(id));
     (
         section.header.sh_size.saturating_sub(removed),
-        section.header.sh_addralign,
+        section.alignment(),
     )
 }
 
@@ -2500,8 +2500,8 @@ pub(crate) fn entsize_of<F: crate::elf::read::ElfFormat>(
             Member::Input(id) => input
                 .sections
                 .locate(id)
-                .and_then(|(f, i)| input.files.get(f)?.object.as_ref()?.section(i))
-                .map_or(0, |s| s.header.sh_entsize),
+                .and_then(|(f, i)| Some(input.files.get(f)?.object.as_ref()?.entsize(i)))
+                .unwrap_or(0),
             Member::Merge(group) => input
                 .merged
                 .groups

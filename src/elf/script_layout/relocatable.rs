@@ -436,7 +436,7 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
             file: path,
             member,
             name: section.name,
-            align: section.header.sh_addralign.max(1),
+            align: section.alignment().max(1),
             id: id.as_u32(),
         })
     };
@@ -542,7 +542,7 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
                 continue;
             };
             let header = &section.header;
-            slot.0 = align_up(slot.0, header.sh_addralign).wrapping_add(header.sh_size);
+            slot.0 = align_up(slot.0, section.alignment()).wrapping_add(header.sh_size);
             slot.1 |= header.sh_flags & SHF_ALLOC != 0;
             slot.2 = true;
         }
@@ -708,7 +708,7 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
                         .filter_map(|&(_, id)| {
                             let (f, i) = sections.locate(id)?;
                             let section = files.get(f)?.object.as_ref()?.section(i)?;
-                            Some(subalign.unwrap_or(section.header.sh_addralign).max(1))
+                            Some(subalign.unwrap_or(section.alignment()).max(1))
                         })
                         .max()
                         .unwrap_or(1);
@@ -955,7 +955,7 @@ fn lay_out_output<F: crate::elf::read::ElfFormat>(
                     else {
                         continue;
                     };
-                    let align = subalign.unwrap_or(section.header.sh_addralign).max(1);
+                    let align = subalign.unwrap_or(section.alignment()).max(1);
                     laid.align = laid.align.max(align);
                     // LoongArch `-r`: the assembler writes `R_LARCH_ALIGN`
                     // only for a section it marked relaxable, so a later
@@ -1056,7 +1056,7 @@ fn lay_out_output<F: crate::elf::read::ElfFormat>(
         else {
             continue;
         };
-        let align = subalign.unwrap_or(section.header.sh_addralign).max(1);
+        let align = subalign.unwrap_or(section.alignment()).max(1);
         laid.align = laid.align.max(align);
         let at = align_up(ctx.dot, align);
         laid.members.push(ScriptMember {

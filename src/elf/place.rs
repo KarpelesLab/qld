@@ -329,10 +329,14 @@ struct FlagFold {
 
 impl FlagFold {
     /// The fold of one input section.
-    fn of(header: &crate::elf::read::SectionHeader) -> Self {
+    fn of<F: crate::elf::read::ElfFormat>(
+        object: &super::object::ObjectInput<'_, F>,
+        index: u32,
+        header: &super::object::InputHeader,
+    ) -> Self {
         let bits = header.sh_flags & (SHF_MERGE | SHF_STRINGS);
         let entsize = if bits & SHF_MERGE != 0 {
-            header.sh_entsize
+            object.entsize(index)
         } else {
             0
         };
@@ -410,15 +414,15 @@ impl Placement<'_> {
                     return folds;
                 };
                 for (index, section) in object.sections.iter().enumerate() {
-                    let Some(id) = sections.id(file_index, u32::try_from(index).unwrap_or(NONE))
-                    else {
+                    let index = u32::try_from(index).unwrap_or(NONE);
+                    let Some(id) = sections.id(file_index, index) else {
                         continue;
                     };
                     if !sections.is_live(id) {
                         continue;
                     }
                     let output = out.get(id.index()).copied().unwrap_or(NONE);
-                    let fold = FlagFold::of(&section.header);
+                    let fold = FlagFold::of(object, index, &section.header);
                     // Files usually list an output's sections together, and
                     // a file touches few outputs: a short list suffices.
                     match folds.iter_mut().rev().find(|(o, _)| *o == output) {

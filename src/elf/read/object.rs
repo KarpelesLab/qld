@@ -10,8 +10,8 @@ use super::format::{ElfFormat, RawRecord};
 use super::group::Group;
 use super::note::GnuProperties;
 use super::reloc::{RelaSlice, RelocationSection, Relocations};
-use super::section::{CompressionHeader, SectionHeader};
-use super::source::Source;
+use super::section::{CompressionHeader, HeaderSource, SectionHeader};
+use super::source::{Source, to_u64};
 use super::symbol::{SectionIndex, SymbolTable};
 use crate::error::Result;
 use crate::target::Architecture;
@@ -152,7 +152,7 @@ impl<'a, F: ElfFormat> ObjectFile<'a, F> {
     ///
     /// Returns `Error::Malformed` if the contents lie outside the file.
     #[inline]
-    pub fn section_data(&self, header: &SectionHeader) -> Result<&'a [u8]> {
+    pub fn section_data(&self, header: &impl HeaderSource) -> Result<&'a [u8]> {
         self.elf.section_data(header)
     }
 
@@ -182,7 +182,7 @@ impl<'a, F: ElfFormat> ObjectFile<'a, F> {
     pub fn relocation_section(
         &self,
         index: u32,
-        header: &SectionHeader,
+        header: &impl HeaderSource,
     ) -> Result<Option<RelocationSection<'a, F>>> {
         self.elf.relocation_section(index, header)
     }
@@ -343,12 +343,12 @@ impl<'a, F: ElfFormat> ObjectFile<'a, F> {
     /// [`split_eh_frame`].
     pub fn eh_frame(
         &self,
-        header: &SectionHeader,
+        header: &impl HeaderSource,
         relocations: Option<&RelocationSection<'a, F>>,
     ) -> Result<Vec<EhFrameEntry<'a>>> {
         let data = self.section_data(header)?;
         let relocs = relocations.map_or(Relocations::Rela(RelaSlice::default()), |r| r.relocations);
-        split_eh_frame::<F>(data, relocs, header.sh_offset, self.source())
+        split_eh_frame::<F>(data, relocs, header.extent().offset, self.source())
     }
 
     /// Whether the object contains GCC LTO IR (sections named `.gnu.lto_*`).

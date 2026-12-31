@@ -414,7 +414,7 @@ fn got_sections<F: crate::elf::read::ElfFormat>(
             if placement.output_of(id) == Some(got) && refs.sections.is_live(id) {
                 let sub = placement.sub.get(id.index()).copied().unwrap_or(0);
                 let header = &section.header;
-                found.push((sub, id, header.sh_size, header.sh_addralign.max(1)));
+                found.push((sub, id, header.sh_size, section.alignment().max(1)));
             }
         }
     }

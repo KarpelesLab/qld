@@ -21,7 +21,8 @@ use std::sync::Arc;
 use crate::debug::section::{CompressedSection, ZDEBUG_PREFIX};
 use crate::elf::read::consts::SHF_COMPRESSED;
 use crate::elf::read::{
-    Elf64Le, ElfFormat, GnuProperties, ObjectFile, SectionHeader, SectionIndex, Source,
+    Elf64Le, ElfFile, ElfFormat, Extent, GnuProperties, HeaderSource, ObjectFile, SectionHeader,
+    SectionIndex, Source,
 };
 use crate::error::{Error, Result};
 use crate::input::FileTable;
@@ -50,15 +51,56 @@ pub enum SectionKind {
     EhFrame,
 }
 
+/// What the link keeps of a section header. The rest is read from the file
+/// when it is needed: [`ObjectInput::file_header`].
+///
+/// Packed so that an [`InputSection`] fits a cache line: a large link has a
+/// million sections, and looks at them from every stage.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, packed(4))]
+pub struct InputHeader {
+    /// Flags (`SHF_*`).
+    pub sh_flags: u64,
+    /// File offset of the contents.
+    pub sh_offset: u64,
+    /// Size of the contents (in the file, unless `SHT_NOBITS`).
+    pub sh_size: u64,
+    /// Section type (`SHT_*`).
+    pub sh_type: u32,
+}
+
+impl From<&SectionHeader> for InputHeader {
+    fn from(header: &SectionHeader) -> Self {
+        Self {
+            sh_flags: header.sh_flags,
+            sh_offset: header.sh_offset,
+            sh_size: header.sh_size,
+            sh_type: header.sh_type,
+        }
+    }
+}
+
+impl HeaderSource for InputHeader {
+    fn extent(&self) -> Extent {
+        Extent {
+            nobits: self.sh_type == SHT_NOBITS,
+            offset: self.sh_offset,
+            size: self.sh_size,
+        }
+    }
+
+    fn full<F: ElfFormat>(&self, file: &ElfFile<'_, F>, index: u32) -> Result<SectionHeader> {
+        file.section_header(index)
+    }
+}
+
 /// One section of an input object.
 #[derive(Clone, Copy, Debug)]
 pub struct InputSection<'a> {
     /// The section name.
     pub name: &'a [u8],
-    /// The section header.
-    pub header: SectionHeader,
-    /// How the section is used.
-    pub kind: SectionKind,
+    /// The parts of the section header most stages need.
+    pub header: InputHeader,
     /// Index of the relocation section that applies to this one, or 0.
     pub relocs: u32,
     /// Index plus one of the COMDAT group (in [`ObjectInput::groups`]) this
@@ -67,12 +109,36 @@ pub struct InputSection<'a> {
     /// For [`SectionKind::Merge`], the index of its split in
     /// [`ObjectInput::splits`].
     pub split: u32,
-    /// The decompressed contents of a compressed section, whose header then
-    /// describes the decompressed data.
-    pub contents: Option<&'a [u8]>,
+    /// For a compressed section, whose header then describes the
+    /// decompressed data, the index plus one of that data in
+    /// [`ObjectInput::decompressed`]; else 0.
+    pub contents: u32,
+    /// How the section is used.
+    pub kind: SectionKind,
+    /// The base-2 logarithm of the alignment, or [`NO_ALIGNMENT`].
+    alignment: u8,
+    /// `sh_entsize`, or [`LARGE_ENTSIZE`].
+    entsize: u16,
 }
 
+/// [`InputSection::entsize`] of a section whose entry size is that or more.
+const LARGE_ENTSIZE: u16 = u16::MAX;
+
+/// [`InputSection::alignment`] of a section whose header has 0 for it.
+const NO_ALIGNMENT: u8 = u8::MAX;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<InputSection<'_>>() == 64);
+
 impl InputSection<'_> {
+    /// `sh_addralign`: a power of two, or 0. A table the link reads and does
+    /// not copy, whose alignment is not checked, may have another in the
+    /// file; that one reads as 0.
+    #[must_use]
+    pub fn alignment(&self) -> u64 {
+        1u64.checked_shl(u32::from(self.alignment)).unwrap_or(0)
+    }
+
     /// Whether the section occupies memory at run time.
     #[must_use]
     pub fn is_alloc(&self) -> bool {
@@ -234,6 +300,13 @@ fn decompress_section<'a, F: ElfFormat>(
     Ok(Some((patched, name, contents)))
 }
 
+/// The decompressed contents of a compressed section, from those of its
+/// object.
+fn contents_of<'a>(section: &InputSection<'a>, decompressed: &[&'a [u8]]) -> Option<&'a [u8]> {
+    let index = section.contents.checked_sub(1)?;
+    decompressed.get(usize::try_from(index).ok()?).copied()
+}
+
 /// A parsed input object.
 #[derive(Debug)]
 pub struct ObjectInput<'a, F: ElfFormat = Elf64Le> {
@@ -247,6 +320,8 @@ pub struct ObjectInput<'a, F: ElfFormat = Elf64Le> {
     pub uses: Vec<SymbolUse>,
     /// Every section, by section index.
     pub sections: Vec<InputSection<'a>>,
+    /// The contents of the compressed sections.
+    pub decompressed: Vec<&'a [u8]>,
     /// COMDAT groups.
     pub groups: Vec<ComdatGroup<'a>>,
     /// Whether a `.note.GNU-stack` section was present.
@@ -337,11 +412,14 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
         let mut addrsig = 0u32;
         let mut warnings = Vec::new();
         let mut has_lto_ir = false;
+        let mut decompressed = Vec::new();
+        // Of the sections to merge, in order.
+        let mut merges = Vec::new();
         for (index, header) in elf.elf().enumerate_sections() {
             let mut name = elf.section_name(&header)?;
             has_lto_ir |= name.starts_with(GCC_LTO_PREFIX);
             let mut header = header;
-            let mut contents = None;
+            let mut contents = 0;
             let stripped =
                 config.strip_debug && header.sh_flags & SHF_ALLOC == 0 && is_debug_name(name);
             if !stripped && (header.is_compressed() || name.starts_with(ZDEBUG_PREFIX)) {
@@ -356,7 +434,9 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                 {
                     header = patched;
                     name = output_name;
-                    contents = Some(data);
+                    decompressed.push(data);
+                    contents = u32::try_from(decompressed.len())
+                        .map_err(|_| Error::Limit("too many sections in one object".into()))?;
                 }
             }
             let flags = header.sh_flags;
@@ -399,6 +479,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                     && flags & SHF_WRITE == 0
                     && header.sh_type != SHT_NOBITS =>
                 {
+                    merges.push((sections.len(), header));
                     SectionKind::Merge
                 }
                 _ => SectionKind::Regular,
@@ -409,7 +490,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                 // ignored ones too (`.note.GNU-stack`, `SHF_EXCLUDE`), so
                 // check both here. GNU ld likewise rejects an object with
                 // "a section extending past end of file".
-                if contents.is_none() {
+                if contents == 0 {
                     elf.section_data(&header)?;
                 }
                 if header.sh_addralign > 1 && !header.sh_addralign.is_power_of_two() {
@@ -438,8 +519,14 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             }
             sections.push(InputSection {
                 name,
-                header,
+                header: InputHeader::from(&header),
                 kind,
+                alignment: if header.sh_addralign.is_power_of_two() {
+                    u8::try_from(header.sh_addralign.trailing_zeros()).unwrap_or(NO_ALIGNMENT)
+                } else {
+                    NO_ALIGNMENT
+                },
+                entsize: u16::try_from(header.sh_entsize).unwrap_or(LARGE_ENTSIZE),
                 relocs: 0,
                 group: 0,
                 split: 0,
@@ -522,19 +609,23 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
 
         // Split mergeable sections into pieces now, while the file is hot.
         let mut splits = Vec::new();
-        for section in &mut sections {
+        for (index, header) in &merges {
+            let Some(section) = sections.get_mut(*index) else {
+                continue;
+            };
+            // One with relocations is no longer to be merged.
             if section.kind != SectionKind::Merge {
                 continue;
             }
-            let Some(kind) = merge_kind(&section.header) else {
+            let Some(kind) = merge_kind(header) else {
                 section.kind = SectionKind::Regular;
                 continue;
             };
-            let data = match section.contents {
+            let data = match contents_of(section, &decompressed) {
                 Some(contents) => contents,
                 None => elf.section_data(&section.header)?,
             };
-            let alignment = section.header.sh_addralign.max(1);
+            let alignment = section.alignment().max(1);
             if !alignment.is_power_of_two() {
                 section.kind = SectionKind::Regular;
                 continue;
@@ -614,6 +705,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             names,
             uses,
             sections,
+            decompressed,
             groups,
             has_gnu_stack_note,
             exec_stack,
@@ -687,10 +779,33 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
     ///
     /// Returns [`Error::Malformed`] if the contents lie outside the file.
     pub fn section_data(&self, section: &InputSection<'a>) -> Result<&'a [u8]> {
-        match section.contents {
+        match contents_of(section, &self.decompressed) {
             Some(contents) => Ok(contents),
             None => self.elf.section_data(&section.header),
         }
+    }
+
+    /// The whole header of section `index`, as the file has it: for a
+    /// compressed section, that of the compressed data. `None` if there is
+    /// no such section.
+    #[must_use]
+    pub fn file_header(&self, index: u32) -> Option<SectionHeader> {
+        self.elf.section_header(index).ok()
+    }
+
+    /// `sh_entsize` of section `index`, or 0 if there is no such section.
+    #[must_use]
+    pub fn entsize(&self, index: u32) -> u64 {
+        match self.section(index).map_or(0, |section| section.entsize) {
+            LARGE_ENTSIZE => self.file_header(index).map_or(0, |h| h.sh_entsize),
+            entsize => u64::from(entsize),
+        }
+    }
+
+    /// `sh_link` of section `index`, or 0 if there is no such section.
+    #[must_use]
+    pub fn link(&self, index: u32) -> u32 {
+        self.file_header(index).map_or(0, |header| header.sh_link)
     }
 
     /// The object's source, for diagnostics.

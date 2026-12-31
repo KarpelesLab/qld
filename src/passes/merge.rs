@@ -318,6 +318,53 @@ impl<'a> MergedSections<'_, 'a> {
         write_pieces(&self.splits, &merged.pieces, 0, out);
         Ok(())
     }
+
+    /// Writes the part of the merged contents of `group` that starts at
+    /// `offset` into `out`, on this thread. Bytes of `out` not covered by a
+    /// piece are left alone. The parts of a group, written in any order into
+    /// zero-filled memory, give what [`write_group`](Self::write_group)
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InputError::OutOfRange`] if `group` does not exist.
+    pub fn write_group_part(
+        &self,
+        group: usize,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(), InputError> {
+        let merged = self.groups.get(group).ok_or(InputError::OutOfRange {
+            what: "merge group",
+            index: group as u64,
+            len: self.groups.len(),
+        })?;
+        let end = offset.saturating_add(out.len() as u64);
+        let first = merged
+            .pieces
+            .partition_point(|p| p.output_offset.saturating_add(p.len) <= offset);
+        for piece in merged.pieces.iter().skip(first) {
+            if piece.output_offset >= end {
+                break;
+            }
+            // The piece may start before the part, and end after it.
+            let skip = offset.saturating_sub(piece.output_offset);
+            let at = piece.output_offset.saturating_sub(offset);
+            let len = (piece.len - skip).min(end - offset - at);
+            let bytes = self.splits.get(piece.section as usize).and_then(|section| {
+                let start = usize::try_from(piece.input_offset.checked_add(skip)?).ok()?;
+                let len = usize::try_from(len).ok()?;
+                section.data().get(start..start.checked_add(len)?)
+            });
+            if let Some(bytes) = bytes
+                && let Ok(at) = usize::try_from(at)
+                && let Some(dest) = out.get_mut(at..at.saturating_add(bytes.len()))
+            {
+                dest.copy_from_slice(bytes);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Writes `pieces` (sorted by output offset, non-overlapping, all starting at
@@ -1017,6 +1064,14 @@ mod tests {
         let size = merged.group(group).unwrap().size() as usize;
         let mut out = vec![0xff; size];
         merged.write_group(group, &mut out).unwrap();
+        for part in [1, 3, 64] {
+            let mut parts = vec![0; size];
+            for (index, out) in parts.chunks_mut(part).enumerate() {
+                let offset = (index * part) as u64;
+                merged.write_group_part(group, offset, out).unwrap();
+            }
+            assert_eq!(parts, out, "in parts of {part}");
+        }
         out
     }
 

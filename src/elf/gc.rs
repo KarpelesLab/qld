@@ -84,10 +84,10 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
                 if section.header.sh_flags & SHF_LINK_ORDER == 0 {
                     continue;
                 }
+                let index = u32::try_from(index).unwrap_or(u32::MAX);
                 let (Some(from), Some(to)) = (
-                    refs.sections.id(file_index, section.header.sh_link),
-                    refs.sections
-                        .id(file_index, u32::try_from(index).unwrap_or(u32::MAX)),
+                    refs.sections.id(file_index, object.link(index)),
+                    refs.sections.id(file_index, index),
                 ) else {
                     continue;
                 };

@@ -9,7 +9,7 @@ use super::format::{ElfFormat, Endian, RawRecord};
 use super::header::FileHeader;
 use super::note::{GnuProperties, NoteIter};
 use super::reloc::{RelSlice, RelaSlice, RelocationSection, Relocations, RelrSlice};
-use super::section::{SectionHeader, SectionTable};
+use super::section::{HeaderSource, SectionHeader, SectionTable};
 use super::segment::{ProgramHeader, ProgramHeaderTable};
 use super::source::{Source, entry_offset, subslice, to_u64};
 use super::strtab::StringTable;
@@ -271,13 +271,14 @@ impl<'a, F: ElfFormat> ElfFile<'a, F> {
     ///
     /// Returns `Error::Malformed` if the contents lie outside the file.
     #[inline]
-    pub fn section_data(&self, header: &SectionHeader) -> Result<&'a [u8]> {
-        if header.is_nobits() {
+    pub fn section_data(&self, header: &impl HeaderSource) -> Result<&'a [u8]> {
+        let extent = header.extent();
+        if extent.nobits {
             return Ok(&[]);
         }
-        subslice(self.data, header.sh_offset, header.sh_size).ok_or_else(|| {
+        subslice(self.data, extent.offset, extent.size).ok_or_else(|| {
             self.source
-                .malformed(header.sh_offset, "section contents (out of bounds)")
+                .malformed(extent.offset, "section contents (out of bounds)")
         })
     }
 
@@ -424,8 +425,9 @@ impl<'a, F: ElfFormat> ElfFile<'a, F> {
     pub fn relocation_section(
         &self,
         index: u32,
-        header: &SectionHeader,
+        header: &impl HeaderSource,
     ) -> Result<Option<RelocationSection<'a, F>>> {
+        let header = &header.full(self, index)?;
         let relocations = match header.sh_type {
             SHT_RELA => Relocations::Rela(RelaSlice::new(
                 self.section_records::<F::Rela>(header, "relocation section")?,

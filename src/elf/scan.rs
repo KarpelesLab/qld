@@ -451,7 +451,7 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
                 Dynamic::None => {}
                 Dynamic::Relative => {
                     dyn_section.relative = dyn_section.relative.saturating_add(1);
-                    if reloc::packable(section.header.sh_addralign, rel.offset) {
+                    if reloc::packable(section.alignment(), rel.offset) {
                         dyn_section.packable = dyn_section.packable.saturating_add(1);
                     }
                 }

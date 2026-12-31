@@ -1388,7 +1388,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                 *slot = true;
             }
             if let Some(slot) = aligns.get_mut(o) {
-                *slot = (*slot).max(section.header.sh_addralign);
+                *slot = (*slot).max(section.alignment());
             }
             if let Some(slot) = types.get_mut(o)
                 && slot.is_none()
@@ -1543,7 +1543,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                     section.header.sh_type,
                     section.name,
                 ),
-                align: section.header.sh_addralign.max(1),
+                align: section.alignment().max(1),
                 tentative: false,
                 special: relocatable && in_group(section) || unique_sections.orphan(section),
                 what: OrphanWhat::Section(id),

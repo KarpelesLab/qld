@@ -173,7 +173,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
             }
             let header = &section.header;
             if header.sh_type == SHT_ARM_EXIDX {
-                let text = refs.sections.id(file_index, header.sh_link);
+                let text = refs.sections.id(file_index, object.link(index));
                 if let Some(text) = text.filter(|&t| refs.sections.is_live(t)) {
                     exidx.push((text, id, header.sh_size));
                 }

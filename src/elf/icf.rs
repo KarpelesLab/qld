@@ -54,7 +54,8 @@ fn foldable_section<F: crate::elf::read::ElfFormat>(
         return None;
     }
     let (file, index) = refs.sections.locate(id)?;
-    let section = refs.files.get(file)?.object.as_ref()?.section(index)?;
+    let object = refs.files.get(file)?.object.as_ref()?;
+    let section = object.section(index)?;
     let header = &section.header;
     let flags = header.sh_flags;
     if section.kind != SectionKind::Regular
@@ -76,8 +77,8 @@ fn foldable_section<F: crate::elf::read::ElfFormat>(
     Some((
         header.sh_type,
         flags,
-        header.sh_entsize,
-        header.sh_addralign,
+        object.entsize(index),
+        section.alignment(),
         output,
         header.sh_size,
     ))

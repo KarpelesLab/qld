@@ -73,7 +73,9 @@ pub use reloc::{
     RelIter, RelSlice, RelaIter, RelaSlice, Relocation, RelocationSection, Relocations, RelrIter,
     RelrSlice,
 };
-pub use section::{CompressionHeader, SectionHeader, SectionIter, SectionTable};
+pub use section::{
+    CompressionHeader, Extent, HeaderSource, SectionHeader, SectionIter, SectionTable,
+};
 pub use segment::{ProgramHeader, ProgramHeaderTable};
 pub use source::Source;
 pub use strtab::StringTable;

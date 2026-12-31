@@ -383,19 +383,16 @@ impl<'a> OutSection<'a> {
     }
 
     /// Takes the flags, merge settings, type and alignment of a new member.
-    fn absorb(&mut self, header: &crate::elf::read::SectionHeader) {
+    fn absorb(&mut self, section: &InputSection<'_>, entsize: u64) {
+        let header = &section.header;
         self.flags |= header.sh_flags & !(SHF_MERGE | SHF_STRINGS | SHF_GROUP);
-        if (
-            header.sh_flags & (SHF_MERGE | SHF_STRINGS),
-            header.sh_entsize,
-        ) != (self.merge.0, self.merge.1)
-        {
+        if (header.sh_flags & (SHF_MERGE | SHF_STRINGS), entsize) != (self.merge.0, self.merge.1) {
             self.merge.2 = true;
         }
         if self.sh_type == SHT_NOBITS && header.sh_type != SHT_NOBITS {
             self.sh_type = SHT_PROGBITS;
         }
-        self.align = self.align.max(header.sh_addralign.max(1));
+        self.align = self.align.max(section.alignment().max(1));
     }
 
     fn has_file_bytes(&self) -> bool {
@@ -1137,28 +1134,25 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             new.align = output.align.max(1);
             new.size = output.size;
             for (position, member) in output.members.iter().enumerate() {
-                let Some(section) = files
+                let Some((object, section)) = files
                     .get(member.file as usize)
                     .and_then(|f| f.object.as_ref())
-                    .and_then(|o| o.section(member.section))
+                    .and_then(|o| Some((o, o.section(member.section)?)))
                 else {
                     continue;
                 };
+                let entsize = object.entsize(member.section);
                 let header = &section.header;
                 if position == 0 {
                     if !output.nobits && output.data.is_empty() {
                         new.sh_type = header.sh_type;
                     }
-                    new.merge = (
-                        header.sh_flags & (SHF_MERGE | SHF_STRINGS),
-                        header.sh_entsize,
-                        false,
-                    );
+                    new.merge = (header.sh_flags & (SHF_MERGE | SHF_STRINGS), entsize, false);
                     if header.sh_flags & SHF_LINK_ORDER != 0 {
-                        new.link_source = Some((member.file, header.sh_link));
+                        new.link_source = Some((member.file, object.link(member.section)));
                     }
                 }
-                new.absorb(header);
+                new.absorb(section, entsize);
                 if output.nobits {
                     new.sh_type = SHT_NOBITS;
                 }
@@ -1265,15 +1259,19 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                 continue;
             }
             let header = &section.header;
-            if header.sh_flags & SHF_LINK_ORDER != 0
-                && !sections.is_live_in(file_index, header.sh_link)
-            {
+            let entsize = object.entsize(index);
+            let link = if header.sh_flags & SHF_LINK_ORDER != 0 {
+                object.link(index)
+            } else {
+                0
+            };
+            if header.sh_flags & SHF_LINK_ORDER != 0 && !sections.is_live_in(file_index, link) {
                 continue;
             }
             let group = group_of(file_index, index as usize, section);
             let key = if header.sh_flags & SHF_LINK_ORDER != 0 {
                 let linked = sections
-                    .id(file_index, header.sh_link)
+                    .id(file_index, link)
                     .map(|linked| slot(&section_key, linked.index()))
                     .filter(|&k| k != NONE && group == NONE);
                 match linked {
@@ -1295,14 +1293,10 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                 Entry::Vacant(entry) => {
                     let out = index_u32(outs.len())?;
                     let mut new = OutSection::new(section.name, OutKind::Content, header.sh_type);
-                    new.merge = (
-                        header.sh_flags & (SHF_MERGE | SHF_STRINGS),
-                        header.sh_entsize,
-                        false,
-                    );
+                    new.merge = (header.sh_flags & (SHF_MERGE | SHF_STRINGS), entsize, false);
                     new.group = group;
                     if header.sh_flags & SHF_LINK_ORDER != 0 {
-                        new.link_source = Some((file_u32, header.sh_link));
+                        new.link_source = Some((file_u32, link));
                     }
                     outs.push(new);
                     entry.insert(out);
@@ -1312,7 +1306,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             let Some(out) = outs.get_mut(out_index as usize) else {
                 continue;
             };
-            out.absorb(header);
+            out.absorb(section, entsize);
             out.members.push(Member {
                 file: file_u32,
                 section: index,
@@ -1457,7 +1451,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             };
             let mut pad = member.align_pad;
             if synthesize_align && !keep_offsets {
-                let align = section.header.sh_addralign;
+                let align = section.alignment();
                 let need = match relocations_of(object, section, arch)? {
                     Some(crate::elf::read::Relocations::Rela(relocs)) => {
                         crate::elf::arch::loongarch::relax::section_align(&relocs, align)
@@ -1479,12 +1473,12 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                 if grown == 0 {
                     moved
                 } else {
-                    align_to(moved, section.header.sh_addralign)?
+                    align_to(moved, section.alignment())?
                 }
             } else if pad != 0 {
                 add(size, pad)?
             } else {
-                align_to(size, section.header.sh_addralign)?
+                align_to(size, section.alignment())?
             };
             member.offset = offset;
             let id = sections.id(member.file as usize, member.section);
@@ -1826,7 +1820,7 @@ fn sort_link_order<F: crate::elf::read::ElfFormat>(
             .get(member.file as usize)
             .and_then(|f| f.object.as_ref())
             .and_then(|o| {
-                let link = o.section(member.section)?.header.sh_link;
+                let link = o.link(member.section);
                 let id = sections.id(member.file as usize, link)?;
                 Some(slot(addresses, id.index()).wrapping_add(slot(offsets, id.index())))
             });

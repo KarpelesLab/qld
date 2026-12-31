@@ -3,7 +3,9 @@
 use core::marker::PhantomData;
 
 use super::consts::{SHF_ALLOC, SHF_COMPRESSED, SHF_GROUP, SHF_TLS, SHT_NOBITS};
+use super::file::ElfFile;
 use super::format::ElfFormat;
+use crate::error::Result;
 
 /// A decoded section header, with address-sized fields widened to 64 bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,6 +30,47 @@ pub struct SectionHeader {
     pub sh_addralign: u64,
     /// Entry size for sections holding fixed-size entries.
     pub sh_entsize: u64,
+}
+
+/// Where the contents of a section are.
+#[derive(Clone, Copy, Debug)]
+pub struct Extent {
+    /// Whether it has none in the file (`SHT_NOBITS`).
+    pub nobits: bool,
+    /// File offset.
+    pub offset: u64,
+    /// Size.
+    pub size: u64,
+}
+
+/// A section header, or what a caller kept of one.
+pub trait HeaderSource {
+    /// Where the contents are.
+    fn extent(&self) -> Extent;
+
+    /// The whole header, given the file and the section index.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Malformed` if it must be read and there is no such
+    /// section.
+    fn full<F: ElfFormat>(&self, file: &ElfFile<'_, F>, index: u32) -> Result<SectionHeader>;
+}
+
+impl HeaderSource for SectionHeader {
+    #[inline]
+    fn extent(&self) -> Extent {
+        Extent {
+            nobits: self.is_nobits(),
+            offset: self.sh_offset,
+            size: self.sh_size,
+        }
+    }
+
+    #[inline]
+    fn full<F: ElfFormat>(&self, _file: &ElfFile<'_, F>, _index: u32) -> Result<SectionHeader> {
+        Ok(*self)
+    }
 }
 
 impl SectionHeader {
