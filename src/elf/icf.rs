@@ -14,8 +14,10 @@
 //!
 //! **Address significance** for `--icf=safe`: a file's `.llvm_addrsig`
 //! table when it has one; otherwise (GCC objects) an executable section is
-//! significant when any relocation other than `R_X86_64_PLT32` refers to
-//! it, and read-only data never is (`docs/optimizations.md`).
+//! significant when any relocation other than a call's refers to it, and
+//! data always is. So is whatever the output exports. The options
+//! `--ignore-function-address-equality` and `--ignore-data-address-equality`
+//! say that no code, or no data, is significant (`docs/optimizations.md`).
 //!
 //! Folded sections leave the output; references to them, their symbols and
 //! their `.eh_frame` FDEs go to the kept section.
@@ -30,13 +32,11 @@ use rayon::prelude::*;
 use crate::args::LinkOptions;
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::elf::read::Relocations;
-use crate::elf::read::consts::{
-    SHF_ALLOC, SHF_EXECINSTR, SHF_TLS, SHF_WRITE, SHT_NOBITS, x86_64::R_X86_64_PLT32,
-};
+use crate::elf::read::consts::{SHF_ALLOC, SHF_EXECINSTR, SHF_TLS, SHF_WRITE, SHT_NOBITS};
 use crate::error::{Error, Result};
-use crate::ids::SectionId;
+use crate::ids::{SectionId, SymbolId};
 use crate::passes::{Csr, IcfInput, IcfMode, IcfReloc, IcfSection, IcfTarget, fold_identical};
-use crate::symbols::SymbolName;
+use crate::symbols::{SymbolFlags, SymbolName};
 
 use super::merge::Merged;
 use super::object::SectionKind;
@@ -108,6 +108,135 @@ fn addrsig_symbols(data: &[u8]) -> Vec<usize> {
     out
 }
 
+/// Whether `rel`, a PC-relative relocation of x86 code, is the target of a
+/// `call` or `jmp`: assemblers use the plain type for a local function. The
+/// byte before the field is then the opcode, where every other instruction
+/// has a ModRM byte that is neither of these.
+fn x86_jump(
+    arch: crate::elf::arch::Arch,
+    section: &super::object::InputSection<'_>,
+    code: &[u8],
+    rel: &crate::elf::read::Relocation,
+) -> bool {
+    use crate::elf::arch::Arch;
+    use crate::elf::read::consts::{i386::R_386_PC32, x86_64::R_X86_64_PC32};
+    let relative = match arch {
+        Arch::X86_64 | Arch::X32 => R_X86_64_PC32,
+        Arch::I386 => R_386_PC32,
+        _ => return false,
+    };
+    rel.r_type == relative
+        && section.header.sh_flags & SHF_EXECINSTR != 0
+        && rel
+            .offset
+            .checked_sub(1)
+            .and_then(|at| code.get(usize::try_from(at).ok()?))
+            .is_some_and(|opcode| matches!(opcode, 0xe8 | 0xe9))
+}
+
+/// For each section, whether something may compare its address with
+/// another's (see the module documentation).
+fn significant_sections<F: crate::elf::read::ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    arch: crate::elf::arch::Arch,
+    options: &LinkOptions,
+) -> Vec<AtomicBool> {
+    let total = refs.sections.len();
+    let significant: Vec<AtomicBool> = (0..total).map(|_| AtomicBool::new(false)).collect();
+    let ignored = |executable: bool| {
+        if executable {
+            options.ignore_function_address_equality
+        } else {
+            options.ignore_data_address_equality
+        }
+    };
+    let section_of = |id: SectionId| {
+        let (file, index) = refs.sections.locate(id)?;
+        let object = refs.files.get(file)?.object.as_ref()?;
+        Some((object, object.section(index)?))
+    };
+    let mark = |id: SectionId| {
+        if let Some((_, section)) = section_of(id)
+            && !ignored(section.header.sh_flags & SHF_EXECINSTR != 0)
+            && let Some(flag) = significant.get(id.index())
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+    };
+    // Other modules can compare the addresses of what the output exports.
+    let ids: Vec<SymbolId> = refs.symbols.ids().collect();
+    ids.into_par_iter()
+        .filter(|&id| refs.symbols.flags(id).contains(SymbolFlags::EXPORTED))
+        .filter_map(|id| refs.target_section(&refs.global_target(id, true)))
+        .for_each(mark);
+    refs.files
+        .par_iter()
+        .enumerate()
+        .for_each(|(file_index, file)| {
+            let Some(object) = &file.object else {
+                return;
+            };
+            if object.addrsig != 0
+                && let Some(section) = object.section(object.addrsig)
+                && let Ok(data) = object.elf.section_data(&section.header)
+            {
+                for symbol in addrsig_symbols(data) {
+                    if let Some(target) = refs.target(file_index, symbol)
+                        && let Some(id) = refs.target_section(&target)
+                    {
+                        mark(id);
+                    }
+                }
+            }
+            for (index, section) in object.sections.iter().enumerate() {
+                let Some(id) = refs
+                    .sections
+                    .id(file_index, u32::try_from(index).unwrap_or(NONE))
+                else {
+                    continue;
+                };
+                if !refs.sections.is_live(id) {
+                    continue;
+                }
+                // A load of data looks like taking its address: without a
+                // table, all data counts.
+                if object.addrsig == 0 && section.header.sh_flags & SHF_EXECINSTR == 0 {
+                    mark(id);
+                }
+                // Unwind and debug information compares no addresses.
+                if section.relocs == 0
+                    || section.kind == SectionKind::EhFrame
+                    || !section.is_alloc()
+                {
+                    continue;
+                }
+                let Some(Ok(Some(relocations))) = object
+                    .section(section.relocs)
+                    .map(|r| object.elf.relocation_section(section.relocs, &r.header))
+                else {
+                    continue;
+                };
+                let code = object.section_data(section).unwrap_or_default();
+                for index in 0..relocations.relocations.len() {
+                    let Some(rel) = relocations.relocations.get(index) else {
+                        continue;
+                    };
+                    if arch.is_branch(rel.r_type) || x86_jump(arch, section, code, &rel) {
+                        continue;
+                    }
+                    let target = refs.target(file_index, rel.symbol as usize);
+                    if let Some(target) = target
+                        && let Some(id) = refs.target_section(&target)
+                        && section_of(id).is_some_and(|(object, _)| object.addrsig == 0)
+                    {
+                        mark(id);
+                    }
+                }
+            }
+        });
+    significant
+}
+
 /// Runs ICF and marks folded sections in `refs.sections`' fold map, which
 /// the caller installs. Returns `fold_into` (with [`NONE`] for sections that
 /// are not folded).
@@ -156,69 +285,11 @@ pub fn fold<F: crate::elf::read::ElfFormat>(
         })
         .collect();
 
-    // Address significance.
-    let significant: Vec<AtomicBool> = (0..total).map(|_| AtomicBool::new(false)).collect();
-    refs.files
-        .par_iter()
-        .enumerate()
-        .for_each(|(file_index, file)| {
-            let Some(object) = &file.object else {
-                return;
-            };
-            if object.addrsig != 0
-                && let Some(section) = object.section(object.addrsig)
-                && let Ok(data) = object.elf.section_data(&section.header)
-            {
-                for symbol in addrsig_symbols(data) {
-                    if let Some(target) = refs.target(file_index, symbol)
-                        && let Some(id) = refs.target_section(&target)
-                        && let Some(flag) = significant.get(id.index())
-                    {
-                        flag.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
-            for (index, section) in object.sections.iter().enumerate() {
-                let Some(id) = refs
-                    .sections
-                    .id(file_index, u32::try_from(index).unwrap_or(NONE))
-                else {
-                    continue;
-                };
-                if section.relocs == 0 || !refs.sections.is_live(id) {
-                    continue;
-                }
-                let Some(Ok(Some(relocations))) = object
-                    .section(section.relocs)
-                    .map(|r| object.elf.relocation_section(section.relocs, &r.header))
-                else {
-                    continue;
-                };
-                for index in 0..relocations.relocations.len() {
-                    let Some(rel) = relocations.relocations.get(index) else {
-                        continue;
-                    };
-                    if rel.r_type == R_X86_64_PLT32 {
-                        continue;
-                    }
-                    let Some(target) = refs.target(file_index, rel.symbol as usize) else {
-                        continue;
-                    };
-                    let Some(target_id) = refs.target_section(&target) else {
-                        continue;
-                    };
-                    let target_file = refs
-                        .files
-                        .get(refs.sections.locate(target_id).map_or(0, |l| l.0));
-                    let has_addrsig = target_file
-                        .and_then(|f| f.object.as_ref())
-                        .is_some_and(|o| o.addrsig != 0);
-                    if !has_addrsig && let Some(flag) = significant.get(target_id.index()) {
-                        flag.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
-        });
+    // Which addresses matter; `--icf=all` does not ask.
+    let significant: Vec<AtomicBool> = match mode {
+        IcfMode::Safe => significant_sections(refs, arch, options),
+        IcfMode::All => Vec::new(),
+    };
 
     let sections: Vec<IcfSection<'_>> = (0..total)
         .into_par_iter()
@@ -238,15 +309,13 @@ pub fn fold<F: crate::elf::read::ElfFormat>(
                     .unwrap_or_default(),
                 _ => &[],
             };
-            let executable = section.is_some_and(|s| s.header.sh_flags & SHF_EXECINSTR != 0);
             IcfSection {
                 contents,
                 key: key.unwrap_or(u64::MAX),
                 foldable: key.is_some(),
-                address_significant: executable
-                    && significant
-                        .get(index)
-                        .is_some_and(|f| f.load(Ordering::Relaxed)),
+                address_significant: significant
+                    .get(index)
+                    .is_some_and(|f| f.load(Ordering::Relaxed)),
             }
         })
         .collect();

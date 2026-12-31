@@ -137,7 +137,6 @@ above `--warn-*` are in `qld --help` too.
 | Option | What qld does instead |
 | --- | --- |
 | `--warn-backrefs`, `--warn-backrefs-exclude` | No warning |
-| `--ignore-data-address-equality`, `--ignore-function-address-equality` | `--icf=safe` folds no more than without them |
 | `--warn-*` and `--error-*` options GNU ld has for sections, segments, `once`, constructors, executable stacks and IFUNC text relocations | No diagnostic, whether the option asks for it or GNU ld gives it by default |
 | `-z isa-level-report=`, `-z lam-report=`, `-z bti-report=`, `-z gcs-report=`, `-z pauth-report=`, `-z execute-only-report=`, `-z zicf…-report=`, `-z report-relative-reloc` | No report (`-z cet-report=` works) |
 | `--stats`, `--time-trace`, `--print-map-discarded`, `--print-map-locals` | Nothing is printed or written |
@@ -353,7 +352,8 @@ succeed. The error message names the missing search path.
   elsewhere, as in GNU ld (lld: an error). On x86, a non-PIC address of a
   protected function is an error too, except, as in GNU ld, a PC-relative
   one in a position-dependent executable; the function then has two
-  addresses.
+  addresses. lld's `--ignore-data-address-equality` and
+  `--ignore-function-address-equality` allow both.
 - **`-z mark-plt`** on x86-64 writes `DT_X86_64_PLT`, `DT_X86_64_PLTSZ` and
   `DT_X86_64_PLTENT`, and the address of each PLT entry's jump into its
   `JUMP_SLOT` relocation, as GNU ld does: glibc's

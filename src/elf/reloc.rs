@@ -114,6 +114,10 @@ pub struct Context {
     pub relax: bool,
     /// `-z copyreloc` (the default).
     pub copy_relocs: bool,
+    /// `--ignore-function-address-equality` and
+    /// `--ignore-data-address-equality`: an executable may use another
+    /// address for a protected function, or data, than its library does.
+    pub split_addresses: [bool; 2],
     /// The architecture, chosen once per link.
     pub arch: Arch,
     /// Undefined weak symbols are 0 in an x86 executable, and in a

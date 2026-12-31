@@ -245,11 +245,15 @@ fn protected_reference<F: crate::elf::read::ElfFormat>(
     if raw.st_other & 3 != STV_PROTECTED {
         return None;
     }
+    let copy = decision.flags.contains(SymbolFlags::NEEDS_COPY_RELOC);
+    if context.split_addresses[usize::from(copy)] {
+        return None;
+    }
     let symbol = refs.symbols.name(id);
     let name = symbol.display();
     let library = file.display();
     let x86 = matches!(context.arch, Arch::I386 | Arch::X32 | Arch::X86_64);
-    if decision.flags.contains(SymbolFlags::NEEDS_COPY_RELOC) {
+    if copy {
         let message = format!("copy relocation against protected symbol '{name}' in {library}");
         return Some(if x86 {
             Diagnostic::error(message + "; recompile with -fPIC")

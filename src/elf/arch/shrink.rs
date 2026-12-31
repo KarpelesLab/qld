@@ -804,6 +804,7 @@ fn relax_pass<'a, F: crate::elf::read::ElfFormat>(
             mode: input.mode,
             relax: input.options.relax,
             copy_relocs: input.options.copy_relocs,
+            split_addresses: [false; 2],
             arch,
             weak_zero: Context::weak_zero(arch, input.mode),
             got_pointer: None,

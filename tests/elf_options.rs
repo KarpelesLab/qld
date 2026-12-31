@@ -523,16 +523,10 @@ fn a_rewritten_plt_works() {
     let prefix = format!("-B{}", dir.display());
     for extra in ["-Wl,-z,ibtplt", "-Wl,-z,now"] {
         let mark = "-Wl,-z,now,-z,mark-plt";
-        let args = [
-            &prefix,
-            "-O2",
-            "-fno-builtin",
-            "main.c",
-            "-omain",
-            mark,
-            extra,
-        ];
-        run_ok(&dir, "cc", &args);
+        let library = ["-shared", "-fPIC", "-fno-builtin", "lib.c", "-olib.so"];
+        let options = [&prefix, mark, extra];
+        run_ok(&dir, "cc", &[&library[..], &options].concat());
+        run_ok(&dir, "cc", &[&prefix, "main.c", "./lib.so", "-omain"]);
         let output = Command::new(dir.join("main"))
             .current_dir(&dir)
             .env("GLIBC_TUNABLES", "glibc.cpu.plt_rewrite=1")
@@ -593,4 +587,120 @@ data:   .quad 5";
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// --ignore-data-address-equality, --ignore-function-address-equality
+// ---------------------------------------------------------------------------
+
+/// `--icf=safe` keeps the functions and the data whose addresses may be
+/// compared, unless the options say that nothing compares them.
+#[test]
+fn address_equality_in_safe_folding() {
+    require!("as");
+    let dir = scratch("address-equality");
+    let mut source = String::new();
+    // Pairs of functions: called only, address taken, exported; and data.
+    for (name, value) in [("called", 1), ("taken", 2), ("shown", 3)] {
+        for copy in ["1", "2"] {
+            let symbol = format!("{name}{copy}");
+            source.push_str(&format!(
+                ".section .text.{symbol},\"ax\",@progbits
+                {symbol}: .cfi_startproc
+                movl ${value}, %eax
+                ret
+                .cfi_endproc\n"
+            ));
+        }
+    }
+    source.push_str(".globl shown1, shown2\n");
+    for copy in ["1", "2"] {
+        source.push_str(&format!(
+            ".section .rodata.data{copy},\"a\",@progbits\ndata{copy}: .quad 5\n"
+        ));
+    }
+    source.push_str(
+        ".text
+        .globl _start
+        _start: call called1
+        call called2
+        lea taken1(%rip), %rax
+        lea taken2(%rip), %rax
+        mov data1(%rip), %rax
+        mov data2(%rip), %rax\n",
+    );
+    assemble(&dir, "plain", &source);
+    let folded = |linker: &str, args: &[&str]| -> Vec<String> {
+        let output = run(
+            &dir,
+            linker,
+            &[&["-oout", "--print-icf-sections"], args].concat(),
+        );
+        assert!(output.status.success(), "{linker} {args:?}: {output:?}");
+        let text = [output.stdout, output.stderr].concat();
+        let mut names: Vec<String> = String::from_utf8_lossy(&text)
+            .lines()
+            .filter(|line| line.contains("removing identical section"))
+            .filter_map(|line| Some(line.split_once(":(.")?.1.split_once("2)")?.0.to_owned()))
+            .collect();
+        names.sort();
+        names
+    };
+    for linker in linkers("ld.lld") {
+        // Without a table, only lld takes every section as significant.
+        let functions = folded(linker, &["--icf=safe", "plain.o"]);
+        if linker == QLD {
+            assert_eq!(functions, ["text.called", "text.shown"]);
+            assert_eq!(
+                folded(
+                    linker,
+                    &["--icf=safe", "--export-dynamic", "-pie", "plain.o"]
+                ),
+                ["text.called"]
+            );
+        }
+        let args = ["--icf=all", "--ignore-data-address-equality", "plain.o"];
+        let all = ["rodata.data", "text.called", "text.shown", "text.taken"];
+        assert_eq!(folded(linker, &args), all, "{linker}");
+    }
+    let (data, code) = (
+        "--ignore-data-address-equality",
+        "--ignore-function-address-equality",
+    );
+    for (args, expected) in [
+        (
+            &[data][..],
+            &["rodata.data", "text.called", "text.shown"][..],
+        ),
+        (&[code], &["text.called", "text.shown", "text.taken"]),
+        (
+            &[data, code],
+            &["rodata.data", "text.called", "text.shown", "text.taken"],
+        ),
+    ] {
+        let args = [&["--icf=safe", "plain.o"], args].concat();
+        assert_eq!(folded(QLD, &args), expected, "{args:?}");
+    }
+    // A table says which addresses matter, of functions and of data.
+    if !has("llvm-mc") {
+        println!("SKIPPED: llvm-mc not found, no address significance table");
+        return;
+    }
+    let table = "\n.addrsig\n.addrsig_sym taken1\n.addrsig_sym taken2\n";
+    fs::write(dir.join("table.s"), source + table).unwrap();
+    let args = [
+        "-filetype=obj",
+        "-triple=x86_64",
+        "table.s",
+        "-o",
+        "table.o",
+    ];
+    run_ok(&dir, "llvm-mc", &args);
+    for linker in linkers("ld.lld") {
+        let args = ["--icf=safe", data, "table.o"];
+        let expected = ["rodata.data", "text.called", "text.shown"];
+        assert_eq!(folded(linker, &args), expected, "{linker}");
+    }
+    let expected = ["rodata.data", "text.called", "text.shown"];
+    assert_eq!(folded(QLD, &["--icf=safe", "table.o"]), expected);
 }

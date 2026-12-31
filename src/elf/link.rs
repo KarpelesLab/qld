@@ -960,6 +960,10 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         mode,
         relax: options.relax,
         copy_relocs: options.copy_relocs,
+        split_addresses: [
+            options.ignore_function_address_equality,
+            options.ignore_data_address_equality,
+        ],
         arch,
         weak_zero: reloc::Context::weak_zero(arch, mode),
         got_pointer: arch.got_pointer_symbol(symbols),

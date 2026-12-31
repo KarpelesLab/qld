@@ -39,11 +39,15 @@ reference graph is built only when `--why-live` needs it.
 ## Identical code folding
 
 - `--icf=all`: fold any sections with identical contents and equivalent
-  relocations, even if their addresses are compared somewhere.
+  relocations, even if their addresses are compared somewhere. (lld folds
+  read-only data only with `--ignore-data-address-equality`.)
 - `--icf=safe`: fold only sections whose address is not significant, according
-  to `.llvm_addrsig`. Clang emits that table by default; GCC does not, so for
-  GCC objects `safe` folds only read-only data and functions that are not
-  address-taken.
+  to `.llvm_addrsig`, and that the output does not export. Clang emits that
+  table by default; GCC does not, so for GCC objects `safe` folds only
+  functions that are not address-taken.
+- `--ignore-function-address-equality` and `--ignore-data-address-equality`:
+  no function, or no read-only data, has a significant address, so that
+  `safe` folds all of them that are identical.
 - **Algorithm:** a parallel initial hash over contents, flags and relocation
   shapes, followed by iterative refinement: each round rehashes every section
   using the current equivalence class of its relocation targets, until no
