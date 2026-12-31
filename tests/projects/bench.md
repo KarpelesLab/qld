@@ -120,6 +120,117 @@ varied with load, including a 0.63–1.66 s gap between the minimum and
 median for the baseline single-thread clang link. The percentages above
 measure instructions only.
 
+## Focused scaling tests
+
+`benches/scaling.py` generates its inputs in a temporary directory. Give
+it one qld build or several. It alternates builds for each size, checks
+the linked bytes and diagnostics against the first run and reports the
+median elapsed time and peak RSS. `--json FILE` saves all samples.
+On x86-64 Linux, with GNU as, MinGW binutils for both x86 targets,
+Clang, llvm-dlltool, llvm-ar and llvm-lipo on PATH, run
+
+```sh
+python3 benches/scaling.py imports /path/to/old/qld target/release/qld
+python3 benches/scaling.py frames /path/to/old/qld target/release/qld
+python3 benches/scaling.py why-live /path/to/old/qld target/release/qld
+python3 benches/scaling.py universal /path/to/old/qld target/release/qld
+```
+
+Each row below is the median of five runs on a shared Linux machine,
+comparing earlier release builds with the build containing f9d86ea.
+These cases isolate particular costs. Assembly, archive creation and
+output comparisons are outside the measured interval.
+
+| Input | Earlier build | Before (ms) | After (ms) |
+| --- | --- | ---: | ---: |
+| 32,000 PE imports, one used | b0c37dc | 1,708.81 | 202.50 |
+| 32,000 i386 unwind entries, one live | ebd7d8f | 129.54 | 21.99 |
+| 16,000 ELF functions, `--why-live=func*` | 76e6071 | 104.83 | 15.02 |
+| Universal object, explicit platform | 76e6071 | 43.12 | 2.55 |
+| Universal object, inferred platform | 76e6071 | 129.13 | 2.52 |
+| Universal archive, explicit platform | 76e6071 | 39.94 | 2.33 |
+| Universal archive, inferred platform | 76e6071 | 127.55 | 2.28 |
+
+The first three run on a single linker thread. The import case exercises
+indexed library lookup. The unwind case exercises section GC and
+relocation filtering. The ELF case verifies one explanation for each live
+function and one removal for each dead function. Half are live.
+The universal cases use x86-64 and arm64 slices with 64 MiB of unused
+DWARF each. The driver uses `-map /dev/null` to measure the linker in the
+foreground. Borrowing the selected bytes reduced median peak RSS for
+the inferred archive from 385 to 21 MiB.
+
+## Real links and allocator choice
+
+Keep the system allocator as the default. The Linux binary's
+`QLD_ALLOC=qld` opt-in reduced peak RSS on 14 of 24 workload and thread
+combinations. The median change was −0.93%. It saved 118 MiB on the
+16-thread Clang debug link and added around 4 MiB on LLVM count. The
+median change in CPU time was +2.77%. The eight workloads below include
+the 64-byte input section representation and relocation changes. With
+glibc, qld used less memory than lld on 22 of 24 combinations. The two
+exceptions were gold at eight and sixteen threads.
+
+Maximum peak RSS in MiB at **1 / 8 / 16 threads** with qld from 76e6071
+and lld 22.1.8, three foreground measurements per cell.
+
+| Link | qld | QLD_ALLOC=qld | lld |
+| --- | ---: | ---: | ---: |
+| gold | 399 / 426 / 457 | 395 / 414 / 430 | 418 / 415 / 413 |
+| vmlinux | 153 / 207 / 229 | 154 / 209 / 229 | 336 / 332 / 328 |
+| clang | 528 / 560 / 582 | 528 / 550 / 575 | 723 / 717 / 713 |
+| librustc_driver | 608 / 653 / 663 | 597 / 647 / 666 | 746 / 755 / 752 |
+| rust-qld-debug | 1,091 / 1,124 / 1,138 | 1,081 / 1,098 / 1,109 | 1,483 / 1,485 / 1,482 |
+| libclang-cpp | 281 / 304 / 315 | 286 / 301 / 321 | 398 / 393 / 390 |
+| small-count | 28 / 27 / 26 | 32 / 31 / 30 | 46 / 45 / 45 |
+| clang-debug | 3,338 / 3,461 / 3,523 | 3,347 / 3,382 / 3,405 | 4,663 / 4,661 / 4,672 |
+
+A second run used ebd7d8f, both allocators, lld 22.1.8, mold 2.42.1 and
+Wild 0.8.0. All six common workloads passed the smoke checks at 1, 8 and
+16 threads (`--strict --no-sync --runs 3 --rusage-runs 2`). The table
+shows median wall time in milliseconds at **8 threads**. Load averages
+on the shared 64-thread Threadripper 9970X ranged from 35 to 115. These
+measurements are too noisy for a speed ranking. M5 remains open.
+
+| Link | qld | QLD_ALLOC=qld | lld | mold | Wild |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| gold | 198 | 1,140 | 172 | 1,161 | 136 |
+| clang | 725 | 172 | 403 | 240 | 183 |
+| rust-qld-debug | 2,403 | 2,070 | 1,933 | 3,279 | 2,764 |
+| libclang-cpp | 180 | 204 | 399 | 164 | 133 |
+| small-count | 14.2 | 18.7 | 17.3 | 16.8 | 6.4 |
+| clang-debug | 6,627 | 6,787 | 6,457 | 6,942 | 5,588 |
+
+The kernel linker script failed with mold. Wild rejected the kernel's
+`--emit-relocs` and rustc's `--compress-debug-sections=zlib`. We kept
+those flags and excluded both links from the five-way comparison.
+
+## Garbage collection and string scanning
+
+With the same Callgrind settings as the relocation tests above,
+ebd7d8f reduced instructions for `--gc-sections` by 3.79% on Clang,
+3.53% on libclang-cpp and 3.01% on librustc_driver relative to
+76e6071. All three outputs compared equal.
+
+A later pass (f9d86ea) finds the NUL terminator and version separator
+of unversioned symbols in one scan, and skips whole blocks in long
+merge strings. The rust-qld-debug input included 442,504 symbol names
+averaging 337 bytes, plus 665,687 debug strings averaging 452 bytes.
+Callgrind measured the following changes relative to the preceding
+build with COFF GC and relocation improvements.
+
+| Link | Before (billions of instructions) | After | Change |
+| --- | ---: | ---: | ---: |
+| rust-qld-debug | 7.300 | 6.748 | −7.55% |
+| librustc_driver | 5.701 | 5.570 | −2.29% |
+| clang | 4.053 | 4.009 | −1.10% |
+| libclang-cpp | 2.778 | 2.749 | −1.03% |
+| gold | 6.165 | 6.185 | +0.32% |
+| vmlinux | 2.519 | 2.519 | +0.01% |
+
+All six profiled binaries matched byte for byte. All eight workloads
+matched the saved SHA-256 values with 1, 2, 8, 16 and 32 linker threads.
+
 ## Standing after the memory round (December 2026), stated plainly
 
 Three changes: a 64-byte `InputSection` (112 before) with merge groups

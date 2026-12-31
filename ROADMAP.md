@@ -21,12 +21,6 @@ flavor), and the finished parts of M5 and M9.
   at 8 threads or on one thread; wild leads on every large link. What is
   left, in order: page faults, the write at its backing's floor, the
   instructions of parsing an object and of `--gc-sections`.
-- Decide whether the binary's allocator (`QLD_ALLOC=qld`,
-  `src/bin_alloc.rs`) becomes the default: its peak RSS is below glibc's at
-  8 and 16 threads and within 1 % of it, on either side, on one thread.
-- The allocator, the 64-byte `InputSection` and the shorter relocation
-  loops were measured on synthetic links only: run the benchmark suite
-  again.
 
 **Exit criteria:** On the benchmark suite, qld's wall-clock time is at or
 below mold's and wild's on x86-64, on both 8-core and 64-core machines, with
