@@ -680,11 +680,8 @@ still compared byte for byte.
   `ROADMAP.md` (the oracle run, the CPU32/ColdFire PLT forms, multi-GOT).
 
 - **W51 (diagnostics):** the GNU wording is done (W60); a truncated object
-  still gets qld's more precise `malformed …` message (documented). A
-  relocation overflow could carry lld's `is not in [min, max]` if
-  `ApplyError` carried the value. `SourceLocation::column` is always `None`
-  until the DWARF line table tracks a column. `Stderr` holds every
-  diagnostic until flush.
+  still gets qld's more precise `malformed …` message (documented).
+  `Stderr` holds every diagnostic until flush.
 
 - **W54 (PE):** done: orphan sections follow GNU ld's `place_orphan` (code
   after `.text`, writable data after `.data`, read-only data after `.rdata`,
@@ -694,9 +691,7 @@ still compared byte for byte.
   `OUTPUT_FORMAT` from `-T`) and `--verbose` are done: `ParseOutcome::Print`
   carries an `args::print::PrintRequest`, `src/main.rs` prints its text,
   and `src/elf/default_script.rs` writes the built-in layout as a script
-  (`tests/args_print.rs`). Left unsupported with reasons: `--unique` (needs per-input output sections),
-  `--execute-only` (AArch64 segment splitting), `--no-define-common`,
-  `--no-fortran-common`.
+  (`tests/args_print.rs`).
 
 - **W48 (PowerPC64 BE):** dynamic ELFv1 output is in: `DT_PLTGOT` names
   the `.got.plt` part, whose slots are 24-byte descriptors there

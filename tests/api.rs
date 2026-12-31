@@ -465,6 +465,29 @@ fn stage_timings_go_to_a_caller_supplied_writer() {
     assert!(text.lines().any(|line| line.starts_with("qld: ")), "{text}");
 }
 
+/// `-v` with a Mach-O link prints its search directories to
+/// `LinkOptions::notice_output`, before the inputs are read.
+#[test]
+fn mach_o_search_paths_go_to_a_caller_supplied_writer() {
+    use qld::args::{NoFiles, TextOutput, parse_darwin_with};
+
+    let argv = ["ld64.qld", "-v", "-arch", "arm64", "/no/such/qld-input.o"];
+    let mut options = match parse_darwin_with(&argv, &NoFiles) {
+        Ok(qld::ParseOutcome::Link(parsed)) => parsed.into_options(),
+        other => panic!("{other:?}"),
+    };
+    let notices = Arc::new(std::sync::Mutex::new(String::new()));
+    let collected = Arc::clone(&notices);
+    options.notice_output = Some(TextOutput::new(move |text| {
+        collected.lock().unwrap().push_str(text);
+    }));
+    assert!(qld::link(&options, &Collect::new()).is_err());
+    let text = notices.lock().unwrap();
+    assert_eq!(text.lines().next(), Some(qld::version_line().as_str()));
+    assert!(text.contains("\nLibrary search paths:\n"), "{text}");
+    assert!(text.contains("\nFramework search paths:\n"), "{text}");
+}
+
 /// `use_process_defaults` is the only door to the environment and to the
 /// process's streams, and options that did not go through it have neither.
 #[test]
@@ -472,6 +495,7 @@ fn process_defaults_are_opt_in() {
     let hermetic = LinkOptions::new();
     assert!(hermetic.map_output.is_none());
     assert!(hermetic.timing.is_none());
+    assert!(hermetic.notice_output.is_none());
     assert!(hermetic.env_run_path.is_empty());
     assert!(hermetic.env_library_path.is_empty());
     assert!(!hermetic.zero_ar_date);
@@ -480,6 +504,7 @@ fn process_defaults_are_opt_in() {
     let mut binary_like = LinkOptions::new();
     binary_like.use_process_defaults();
     assert!(binary_like.map_output.is_some());
+    assert!(binary_like.notice_output.is_some());
 
     // The GNU front end describes the link the `qld` binary runs, the
     // hermetic one does not.

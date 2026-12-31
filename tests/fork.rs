@@ -215,4 +215,14 @@ fn help_and_version_do_not_fork() {
     let output = Command::new(QLD).arg("--help").output().unwrap();
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--no-fork"));
+    // ld64's command line has a help text of its own.
+    let output = Command::new(QLD)
+        .args(["-flavor", "darwin", "-help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.starts_with("Usage: ld64.qld "), "{text}");
+    assert!(text.contains("-platform_version"), "{text}");
+    assert!(!text.contains("--no-fork"), "{text}");
 }

@@ -157,7 +157,10 @@ impl Parsed {
 ///         }
 ///         qld::link(parsed.options(), &diagnostics)?;
 ///     }
-///     ParseOutcome::Help => print!("{}", qld::args::usage()),
+///     ParseOutcome::Help => {
+///         let (flavor, _) = qld::args::select_flavor(&args)?;
+///         print!("{}", qld::args::usage_for(flavor));
+///     }
 ///     ParseOutcome::Version => println!("{}", qld::version_line()),
 ///     ParseOutcome::Print(request) => {
 ///         use std::io::Write as _;
@@ -425,7 +428,30 @@ fn wasm_unimplemented() -> Error {
     Error::Unimplemented("the wasm-ld command line (not scheduled)".into())
 }
 
-/// Returns the `--help` text: every implemented option and `-z` keyword.
+/// Returns the help text of the command line that `flavor` stands for: the
+/// `-help` text of ld64's options for [`Flavor::Darwin`], and [`usage`] for
+/// the others.
+///
+/// [`ParseOutcome::Help`] does not say which command line asked;
+/// [`select_flavor`] does.
+///
+/// ```
+/// use qld::args::{select_flavor, usage_for};
+///
+/// let (flavor, _) = select_flavor(&["ld64.qld", "-help"])?;
+/// assert!(usage_for(flavor).contains("-platform_version"));
+/// # Ok::<(), qld::Error>(())
+/// ```
+#[must_use]
+pub fn usage_for(flavor: Flavor) -> String {
+    match flavor {
+        Flavor::Darwin => super::darwin::darwin_usage(),
+        _ => usage(),
+    }
+}
+
+/// Returns the GNU `--help` text: every implemented option and `-z`
+/// keyword. See [`usage_for`] for the other command lines.
 #[must_use]
 pub fn usage() -> String {
     let mut text = format!(

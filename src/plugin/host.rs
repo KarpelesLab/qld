@@ -55,12 +55,17 @@ use super::types::{
     ClaimedFile, ClaimedSymbol, FileResolution, InputFile, LtoOutput, MessageLevel, PluginMessage,
     SectionKind, SectionRef, SymbolKind, SymbolResolution, SymbolType, UniqueSegment, Visibility,
 };
+use crate::args::TextOutput;
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::elf::read::{Elf32Be, Elf32Le, Elf64Be, Elf64Le, ElfFile, ElfFormat, ElfKind, Source};
 use crate::error::{Error, Result};
 
 /// The active session's state, if any.
 static STATE: Mutex<Option<Host>> = Mutex::new(None);
+
+/// Where the messages of plugin threads that outlive their session go: the
+/// last session's [`SessionOptions::late_output`].
+static LATE_OUTPUT: Mutex<Option<TextOutput>> = Mutex::new(None);
 
 /// `dlopen` identities of plugins whose `onload` has run in this process.
 /// Plugins keep process-level state that does not survive a second link (see
@@ -77,6 +82,11 @@ const LINKER_VERSION: &CStr =
 
 fn lock() -> MutexGuard<'static, Option<Host>> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Locked after [`lock`] where both are held.
+fn late_output() -> MutexGuard<'static, Option<TextOutput>> {
+    LATE_OUTPUT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Where the session is in the plugin protocol.
@@ -1002,7 +1012,13 @@ pub(super) fn end(diagnostics: Option<&dyn DiagnosticSink>) -> Result<()> {
         outcome
     });
     // Dropping the state closes and unmaps the files the plugins used.
-    let host = lock().take();
+    let host = {
+        let mut state = lock();
+        if let Some(host) = state.as_ref() {
+            late_output().clone_from(&host.options.late_output);
+        }
+        state.take()
+    };
     drop(host);
     match outcome {
         Some(outcome) if outcome.errors > 0 => Err(Error::Reported {
@@ -1481,9 +1497,14 @@ fn record_message(level: c_int, format: *const c_char, words: &[usize]) -> Statu
                     hook
                 }
                 None => {
-                    // A plugin thread outliving its session: there is no sink.
-                    eprintln!("{}: plugin: {message}", crate::PROGRAM_NAME);
-                    None
+                    // A plugin thread outliving its session: the link's sink
+                    // is gone.
+                    drop(state);
+                    let output = late_output().clone();
+                    if let Some(output) = output {
+                        output.write_line(&format!("{}: plugin: {message}", crate::PROGRAM_NAME));
+                    }
+                    return STATUS_OK;
                 }
             }
         };
@@ -1812,5 +1833,21 @@ mod tests {
     fn handles_are_never_null() {
         assert!(!handle_for(0).is_null());
         assert_eq!(handle_for(41).addr(), 42);
+    }
+
+    /// No unit test holds a session, so every message here is a late one.
+    #[test]
+    fn late_messages_go_where_the_last_session_said() {
+        let received = std::sync::Arc::new(Mutex::new(String::new()));
+        let sink = std::sync::Arc::clone(&received);
+        *late_output() = Some(TextOutput::new(move |text| {
+            sink.lock().unwrap().push_str(text);
+        }));
+        assert_eq!(record_message(1, c"late %d".as_ptr(), &[7]), STATUS_OK);
+        *late_output() = None;
+        assert_eq!(record_message(1, c"dropped".as_ptr(), &[]), STATUS_OK);
+        let text = received.lock().unwrap();
+        assert!(text.starts_with("qld: plugin: "), "{text}");
+        assert!(text.ends_with("late 7\n"), "{text}");
     }
 }

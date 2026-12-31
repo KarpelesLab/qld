@@ -2371,3 +2371,319 @@ fn version_definitions_get_symtab_symbols() {
     run_ok(&dir, "ld.bfd", &gnu_args);
     assert_eq!(ours, rows("libver-gnu.so"));
 }
+
+/// The output sections of `file` as `name flags size`, in order. qld's own
+/// `.comment` and the tables GNU ld lays out elsewhere are left out.
+fn section_list(dir: &Path, file: &str) -> Vec<String> {
+    readelf(dir, &["-S", file])
+        .lines()
+        .filter_map(|line| line.split_once("] ").map(|(_, rest)| rest))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (name, size) = (*fields.first()?, *fields.get(4)?);
+            let ignored = [
+                "Name",
+                "NULL",
+                ".comment",
+                ".symtab",
+                ".strtab",
+                ".shstrtab",
+                ".note.gnu.property",
+            ];
+            (!ignored.contains(&name)).then(|| {
+                let size = size.trim_start_matches('0');
+                format!("{name} {size}")
+            })
+        })
+        .collect()
+}
+
+/// Links with qld and, where it is installed, with GNU ld, which has to
+/// agree on what `look` finds. Returns that.
+fn agree_with_gnu(dir: &Path, args: &[&str], look: impl Fn(&str) -> Vec<String>) -> Vec<String> {
+    let mut all = args.to_vec();
+    all.extend_from_slice(&["-o", "ours"]);
+    qld_ok(dir, &all);
+    let ours = look("ours");
+    if tool("ld.bfd").is_none() {
+        println!("SKIPPED: the comparison with GNU ld (ld.bfd not found)");
+        return ours;
+    }
+    let mut all = args.to_vec();
+    all.extend_from_slice(&["-o", "theirs"]);
+    run_ok(dir, "ld.bfd", &all);
+    assert_eq!(ours, look("theirs"), "GNU ld differs for {args:?}");
+    ours
+}
+
+const UNIQUE: &str = "
+    .globl _start
+    .text
+_start:
+    ret
+    .section .text.a,\"ax\"
+    .byte 1
+    .section foo,\"aw\"
+    .long 1
+    .section .odd,\"a\"
+    .long 9
+    .section .data.x,\"aw\"
+    .long 7
+    .section .other.x,\"\"
+    .long 7
+";
+
+/// `--unique` keeps orphan sections of one name apart; `--unique=PATTERN`
+/// does so for the named input sections, whatever the script says of them.
+#[test]
+fn unique_sections() {
+    require!("as", "readelf");
+    let dir = scratch("unique");
+    assemble(&dir, "a", UNIQUE);
+    assemble(&dir, "b", &UNIQUE.replace("_start", "other"));
+    fs::write(
+        dir.join("u.ld"),
+        "SECTIONS { . = 0x10000; .text : { *(.text .text.*) } .data : { *(.data .data.*) }\n\
+         /DISCARD/ : { *(.other.x) } }\n",
+    )
+    .unwrap();
+    let list = |args: &[&str]| {
+        let mut all = vec!["a.o", "b.o"];
+        all.extend_from_slice(args);
+        agree_with_gnu(&dir, &all, |file| section_list(&dir, file))
+    };
+    let count = |list: &[String], name: &str| {
+        list.iter()
+            .filter(|s| s.split(' ').next() == Some(name))
+            .count()
+    };
+    let plain = list(&[]);
+    assert_eq!((count(&plain, "foo"), count(&plain, ".odd")), (1, 1));
+    // Orphans only: `.data.x` and `.text.a` have a place of their own.
+    let orphans = list(&["--unique"]);
+    assert_eq!((count(&orphans, "foo"), count(&orphans, ".odd")), (2, 2));
+    assert_eq!(
+        (count(&orphans, ".data.x"), count(&orphans, ".text")),
+        (0, 1)
+    );
+    let named = list(&["--unique=.text.a", "--unique=f*"]);
+    assert_eq!((count(&named, ".text.a"), count(&named, "foo")), (2, 2));
+    assert_eq!(count(&named, ".odd"), 1);
+
+    let script = list(&["-T", "u.ld", "--unique"]);
+    assert_eq!((count(&script, "foo"), count(&script, ".other.x")), (2, 0));
+    // Even `/DISCARD/` does not match a section named by the option.
+    let script = list(&["-T", "u.ld", "--unique=.data.x", "--unique=.other.x"]);
+    assert_eq!(count(&script, ".data.x"), 2);
+    assert_eq!((count(&script, ".other.x"), count(&script, "foo")), (2, 1));
+
+    let relocatable = list(&["-r", "--unique"]);
+    assert_eq!(count(&relocatable, "foo"), 2);
+    let relocatable = list(&["-r", "--unique=.data.x"]);
+    assert_eq!(count(&relocatable, ".data.x"), 2);
+}
+
+/// A common symbol extracts an archive member that defines it for real, as
+/// in GNU ld, and does not under lld's `--no-fortran-common`.
+#[test]
+fn commons_extract_archive_definitions() {
+    require!("as", "ar", "nm");
+    let dir = scratch("fortran-common");
+    assemble(
+        &dir,
+        "main",
+        ".globl _start\n_start: mov blk(%rip), %eax\n ret\n.comm blk,4,4\n",
+    );
+    assemble(&dir, "data", ".data\n.globl blk\nblk: .long 42\n");
+    assemble(&dir, "weak", ".data\n.weak blk\nblk: .long 42\n");
+    assemble(&dir, "func", ".globl blk\n.type blk,@function\nblk: ret\n");
+    assemble(&dir, "common", ".comm blk,64,4\n");
+    for member in ["data", "weak", "func", "common"] {
+        run_ok(
+            &dir,
+            "ar",
+            &["rc", &format!("lib{member}.a"), &format!("{member}.o")],
+        );
+    }
+    let kind = |file: &str| -> Vec<String> {
+        run_ok(&dir, "nm", &[file])
+            .lines()
+            .filter(|line| line.ends_with(" blk"))
+            .filter_map(|line| line.split_whitespace().nth(1).map(str::to_string))
+            .collect()
+    };
+    let link = |args: &[&str]| agree_with_gnu(&dir, args, kind);
+    assert_eq!(link(&["main.o", "libdata.a"]), ["D"]);
+    // An archive before the common symbol, and members that hold no data
+    // definition, do not count.
+    assert_eq!(link(&["libdata.a", "main.o"]), ["B"]);
+    assert_eq!(link(&["main.o", "libweak.a"]), ["B"]);
+    assert_eq!(link(&["main.o", "libfunc.a"]), ["B"]);
+    assert_eq!(link(&["main.o", "libcommon.a"]), ["B"]);
+
+    qld_ok(
+        &dir,
+        &["--no-fortran-common", "main.o", "libdata.a", "-o", "ours"],
+    );
+    assert_eq!(kind("ours"), ["B"]);
+    if tool("ld.lld").is_some() {
+        let args = ["--no-fortran-common", "main.o", "libdata.a", "-o", "theirs"];
+        run_ok(&dir, "ld.lld", &args);
+        assert_eq!(kind("theirs"), ["B"]);
+    }
+}
+
+/// `--no-define-common` leaves the common symbols of a shared library to
+/// the program that loads it.
+#[test]
+fn no_define_common() {
+    require!("as", "nm");
+    let dir = scratch("no-define-common");
+    assemble(
+        &dir,
+        "a",
+        ".globl f\nf: mov blk@GOTPCREL(%rip), %rax\n ret\n.data\n.quad blk\n.comm blk,64,32\n",
+    );
+    fs::write(dir.join("inhibit.ld"), "INHIBIT_COMMON_ALLOCATION\n").unwrap();
+    let dynamic = |file: &str| -> Vec<String> {
+        run_ok(&dir, "nm", &["-D", file])
+            .lines()
+            .filter(|line| line.ends_with(" blk"))
+            .map(|line| line.trim().to_string())
+            .collect()
+    };
+    assert_eq!(
+        agree_with_gnu(&dir, &["-shared", "--no-define-common", "a.o"], dynamic),
+        ["U blk"]
+    );
+    // The script command is the same thing (GNU ld 2.46 aborts on it here).
+    qld_ok(&dir, &["-shared", "inhibit.ld", "a.o", "-o", "ours"]);
+    assert_eq!(dynamic("ours"), ["U blk"]);
+
+    let refused = "--no-define-common may not be used without -shared";
+    let gnu = tool("ld.bfd").is_some();
+    for (args, message) in [
+        (&["--no-define-common", "a.o", "-o", "x"][..], refused),
+        (
+            &[
+                "-shared",
+                "--no-define-common",
+                "-z",
+                "defs",
+                "a.o",
+                "-o",
+                "x",
+            ][..],
+            "blk",
+        ),
+    ] {
+        let mut linkers = vec![env!("CARGO_BIN_EXE_qld")];
+        if gnu {
+            linkers.push("ld.bfd");
+        }
+        for linker in linkers {
+            let output = run(&dir, linker, args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{linker} {args:?}");
+            assert!(stderr.contains(message), "{linker}: {stderr}");
+        }
+    }
+}
+
+/// `--execute-only` drops the read permission of AArch64 code segments, and
+/// refuses data that would land in one, with lld's messages.
+#[test]
+fn execute_only() {
+    require!("clang", "readelf", "as");
+    let dir = scratch("execute-only");
+    let build = |name: &str, source: &str| {
+        fs::write(dir.join(format!("{name}.s")), source).unwrap();
+        run(
+            &dir,
+            "clang",
+            &[
+                "--target=aarch64-linux-gnu",
+                "-c",
+                &format!("{name}.s"),
+                "-o",
+                &format!("{name}.o"),
+            ],
+        )
+        .status
+        .success()
+    };
+    if !build(
+        "a",
+        ".globl _start\n_start: ret\n.section .rodata,\"a\"\n.word 1\n.data\n.word 2\n",
+    ) || !build("d", ".section .code.x,\"a\"\n.word 6\n")
+    {
+        println!("SKIPPED: clang has no AArch64 target");
+        return;
+    }
+    assemble(&dir, "x86", EXIT_42);
+    fs::write(
+        dir.join("mix.ld"),
+        "SECTIONS { . = 0x10000; .rodata : { *(.rodata) } . = 0x20000;\n\
+         .text : { *(.text*) *(.code.x) } . = 0x30000; .data : { *(.data) } }\n",
+    )
+    .unwrap();
+    let flags = |file: &str| -> Vec<String> {
+        readelf(&dir, &["-l", file])
+            .lines()
+            .filter(|line| line.trim_start().starts_with("LOAD"))
+            .map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                fields[6..fields.len() - 1].concat()
+            })
+            .collect()
+    };
+    let lld = tool("ld.lld").is_some();
+    if !lld {
+        println!("SKIPPED: the comparison with lld (ld.lld not found)");
+    }
+    qld_ok(&dir, &["--execute-only", "a.o", "-o", "ours"]);
+    assert_eq!(flags("ours"), ["R", "E", "R", "RW"]);
+    qld_ok(
+        &dir,
+        &["--execute-only", "--no-execute-only", "a.o", "-o", "ours"],
+    );
+    assert!(flags("ours").contains(&"RE".to_string()));
+    qld_ok(
+        &dir,
+        &["--execute-only", "-T", "mix.ld", "a.o", "-o", "ours"],
+    );
+    assert_eq!(flags("ours"), ["R", "E", "RW"]);
+    if lld {
+        let args = ["--execute-only", "-T", "mix.ld", "a.o", "-o", "theirs"];
+        run_ok(&dir, "ld.lld", &args);
+        assert_eq!(flags("theirs"), ["R", "E", "RW"]);
+    }
+    for (args, message) in [
+        (
+            &["-T", "mix.ld", "a.o", "d.o"][..],
+            "error: cannot place d.o:(.code.x) into .text: --execute-only does not support \
+             intermingling data and code",
+        ),
+        (
+            &["--no-rosegment", "a.o"][..],
+            "error: --execute-only and --no-rosegment cannot be used together",
+        ),
+        (
+            &["x86.o"][..],
+            "error: --execute-only is only supported on AArch64 targets",
+        ),
+    ] {
+        let mut all = vec!["--execute-only", "-o", "x"];
+        all.extend_from_slice(args);
+        let mut linkers = vec![env!("CARGO_BIN_EXE_qld")];
+        if lld {
+            linkers.push("ld.lld");
+        }
+        for linker in linkers {
+            let output = run(&dir, linker, &all);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{linker}: {stderr}");
+            assert!(stderr.contains(message), "{linker}: {stderr}");
+        }
+    }
+}

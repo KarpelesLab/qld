@@ -15,7 +15,7 @@ are made; see [What the breaking pass changed](#what-the-breaking-pass-changed).
 withdraw (auto traits, derives, exhaustiveness, trait bounds, public
 dependencies) is decided; see
 [What the semver pass changed](#what-the-semver-pass-changed).
-What remains is listed in [Open decisions](#open-decisions). The tables
+Nothing is left in [Open decisions](#open-decisions). The tables
 below are the original review and are not updated row by row.
 
 This review covers the public surface of the `qld` crate at `65d6536` plus
@@ -536,15 +536,16 @@ hidden-module items, which that tool does not expand.
 
 ## Open decisions
 
-- **Printing left in the library:** `src/plugin/host.rs` prints a plugin
-  message that arrives after the session is gone, when there is no sink to
-  send it to, and `-v` on a Mach-O link (`print_version` in
-  `src/macho/link.rs`) writes the search directories to standard error
-  itself, as ld64 does, rather than to a `TextOutput`.
-- **ld64 `-help`:** `ParseOutcome::Help` does not say which flavor asked,
-  so the binary prints the GNU `usage()` for `ld64.qld -help`, and the
-  crate-private `darwin_usage` text is never printed. A flavor-aware
-  `usage` (a new function, or a field on a new variant) is additive.
+None. The last ones, made after 0.2.0 and additive:
+
+- **Printing left in the library:** a plugin message that arrives after
+  its session is gone, and the search directories of `-v` on a Mach-O link,
+  go to the new `LinkOptions::notice_output` (`None` by default, standard
+  error in the binary through `use_process_defaults`). Nothing in the
+  library prints on its own any more.
+- **ld64 `-help`:** the new `args::usage_for(Flavor)` returns the help text
+  of either command line, and the binary prints the one that
+  `args::select_flavor` names. `args::usage()` stays the GNU text.
 
 ## Semver policy to adopt at 1.0
 

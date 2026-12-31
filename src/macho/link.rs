@@ -99,9 +99,12 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
 }
 
 /// `-v` with a link: the version line, then the library and framework
-/// search directories that exist, on standard error, as ld64 and ld64.lld
-/// print them.
+/// search directories that exist, as ld64 and ld64.lld print them, to
+/// [`LinkOptions::notice_output`].
 fn print_version(options: &LinkOptions) {
+    let Some(output) = &options.notice_output else {
+        return;
+    };
     use std::fmt::Write as _;
     let search = super::inputs::SearchPaths::new(options);
     let mut text = crate::version_line();
@@ -113,7 +116,7 @@ fn print_version(options: &LinkOptions) {
     for directory in search.frameworks.iter().filter(|d| d.is_dir()) {
         let _ = writeln!(text, "\t{}", directory.display());
     }
-    crate::args::TextOutput::stderr().write(&text);
+    output.write(&text);
 }
 
 /// Links and returns the output bytes instead of writing a file: a thin

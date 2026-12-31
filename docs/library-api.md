@@ -57,7 +57,8 @@ doctests.
 - **Hermetic by default:** a `LinkOptions::new()` link prints nothing and
   reads no environment variable. Map and `--cref` text goes to
   `LinkOptions::map_output`, stage timings (symbol resolution's included)
-  to `LinkOptions::timing`, and
+  to `LinkOptions::timing`, what `-v` asks of a Mach-O link and the late
+  messages of an LTO plugin's threads to `LinkOptions::notice_output`, and
   `env_run_path`, `env_library_path`, `zero_ar_date` and `output_backing`
   carry what the `qld` binary reads from the environment.
   `LinkOptions::use_process_defaults()` is the documented opt-in, applied by
@@ -155,7 +156,7 @@ for diagnostic in diagnostics.take_sorted() {
 | `MemoryFiles`, `InputProvider` | Files served by path from memory, ahead of the disk |
 | `OutputBuffer` | Receives the output image instead of the output file |
 | `CancelToken` | Stops a link from another thread |
-| `TextOutput` | Receives the link map and stage timings, which are otherwise dropped |
+| `TextOutput` | Receives the link map, stage timings and notices, which are otherwise dropped |
 | `DiagnosticSink` | Trait receiving each `Diagnostic` (severity, message, `Location`s, details, notes, order); `Collect` and `Stderr` implement it |
 | `Error` | Non-exhaustive enum. Fatal errors only; warnings go to the sink |
 | `LinkReport` *(planned)* | Per-stage timing, statistics and map data as values rather than text |

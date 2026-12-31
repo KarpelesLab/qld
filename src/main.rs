@@ -112,7 +112,8 @@ fn run_link(
 ) -> qld::Result<u8> {
     let parsed = match qld::parse_gnu(args)? {
         ParseOutcome::Help => {
-            print!("{}", qld::args::usage());
+            let (flavor, _) = qld::args::select_flavor(args)?;
+            print!("{}", qld::args::usage_for(flavor));
             return Ok(0);
         }
         ParseOutcome::Version => {

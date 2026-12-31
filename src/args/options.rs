@@ -987,11 +987,12 @@ impl CancelToken {
 }
 
 /// Receives text a link would otherwise print, set in
-/// [`LinkOptions::map_output`] and [`LinkOptions::timing`].
+/// [`LinkOptions::map_output`], [`LinkOptions::timing`] and
+/// [`LinkOptions::notice_output`].
 ///
 /// A link never writes to the process's standard output or standard error
-/// on its own: the two options above are the only text it produces outside
-/// its [`DiagnosticSink`](crate::DiagnosticSink), and both are `None` by
+/// on its own: the options above are the only text it produces outside
+/// its [`DiagnosticSink`](crate::DiagnosticSink), and all are `None` by
 /// default, which drops the text. [`LinkOptions::use_process_defaults`]
 /// sets them the way the `qld` binary does.
 ///
@@ -1532,6 +1533,12 @@ pub struct LinkOptions {
     /// `QLD_TIMING` asks the `qld` binary for. `None` by default, which
     /// measures nothing. See [`LinkOptions::use_process_defaults`].
     pub timing: Option<TextOutput>,
+    /// Receives what is neither a diagnostic nor a result: the version line
+    /// and search directories that `-v` asks of a Mach-O link, and the
+    /// messages an LTO plugin's threads still send after the link, when its
+    /// [`DiagnosticSink`](crate::DiagnosticSink) is gone. `None` by default,
+    /// which drops them. See [`LinkOptions::use_process_defaults`].
+    pub notice_output: Option<TextOutput>,
     /// `LD_RUN_PATH`, split into directories: searched for the dependencies
     /// of shared libraries when no `-rpath` was given, as GNU ld does.
     /// Empty by default; a library link reads no environment of its own.
@@ -1745,6 +1752,7 @@ impl LinkOptions {
             output_buffer: Default::default(),
             cancel: Default::default(),
             map_output: Default::default(),
+            notice_output: Default::default(),
             timing: Default::default(),
             env_run_path: Default::default(),
             env_library_path: Default::default(),
@@ -1770,6 +1778,8 @@ impl LinkOptions {
     ///   writes the map of `-M` and a `--cref` table with no `-Map` file;
     /// - [`timing`](Self::timing) to standard error when `QLD_TIMING` is
     ///   set in the environment;
+    /// - [`notice_output`](Self::notice_output) to standard error, where
+    ///   ld64 prints what `-v` asks for;
     /// - [`env_run_path`](Self::env_run_path) from `LD_RUN_PATH` and
     ///   [`env_library_path`](Self::env_library_path) from
     ///   `LD_LIBRARY_PATH`, which GNU ld also searches;
@@ -1784,6 +1794,7 @@ impl LinkOptions {
     /// [`parse_darwin_with`]: crate::args::parse_darwin_with
     pub fn use_process_defaults(&mut self) {
         self.map_output = Some(TextOutput::stdout());
+        self.notice_output = Some(TextOutput::stderr());
         if std::env::var_os("QLD_TIMING").is_some() {
             self.timing = Some(TextOutput::stderr());
         }

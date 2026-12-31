@@ -333,7 +333,6 @@ pub(crate) struct DarwinOption {
     /// Whether qld implements, ignores or rejects it.
     pub status: Status,
     /// One-line description for `-help`; empty for aliases.
-    #[cfg_attr(not(test), allow(dead_code, reason = "read by darwin_usage"))]
     pub help: &'static str,
     action: Act,
 }
@@ -1115,9 +1114,7 @@ pub(crate) fn find_option(name: &str) -> Option<&'static DarwinOption> {
 
 /// Returns the `-help` text of the ld64 flavor.
 ///
-/// Nothing prints it yet: [`ParseOutcome::Help`] does not say which flavor
-/// asked, and the `qld` binary prints [`usage`](super::usage).
-#[cfg_attr(not(test), expect(dead_code, reason = "ld64 -help is not wired up"))]
+/// [`usage_for`](super::usage_for) gives it to callers.
 #[must_use]
 pub(crate) fn darwin_usage() -> String {
     let mut out = String::from("Usage: ld64.qld [options] file...\n\nOptions:\n");

@@ -66,11 +66,6 @@ for every benchmark.
   32-bit Arm have theirs, compared with `ld.bfd` and `arm-none-eabi-ld`);
   inputs that mix `SHT_REL` and `SHT_RELA`.
 - `.debug_names` built from DIEs for objects with no index.
-- Options left unsupported: `--unique`, `--execute-only`,
-  `--no-define-common`, `--no-fortran-common`.
-- Diagnostics: lld's `is not in [min, max]` for relocation overflows;
-  `SourceLocation::column`; duplicate-definition explanations (which
-  reference extracted which member).
 
 ## PE/COFF leftovers
 
@@ -90,10 +85,6 @@ for every benchmark.
 
 ## M9: Library API stabilization and 1.0
 
-- What [api-review.md](tests/projects/api-review.md) still lists under
-  "Open decisions": the plugin message printed after its session is gone,
-  `-v` on a Mach-O link printing the search paths itself, and ld64
-  `-help` printing the GNU usage.
 - **Exit criteria:** every milestone's exit criteria still pass, and the API
   has had no breaking changes for one release cycle.
 

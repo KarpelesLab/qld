@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use super::types::{
     ClaimedFile, FileResolution, InputFile, LtoOutput, OutputKind, PluginMessage, UniqueSegment,
 };
-use crate::args::LinkOptions;
+use crate::args::{LinkOptions, TextOutput};
 use crate::diag::DiagnosticSink;
 use crate::error::{Error, Result};
 
@@ -39,6 +39,9 @@ pub struct SessionOptions {
     /// message and exit here. A library caller that leaves it `None` gets an
     /// error from the current session call instead, and accepts that risk.
     pub fatal_hook: Option<fn(&PluginMessage)>,
+    /// Receives the messages that plugin threads send once the session is
+    /// gone, one line each. `None` drops them.
+    pub late_output: Option<TextOutput>,
 }
 
 impl SessionOptions {
@@ -61,6 +64,7 @@ impl SessionOptions {
                 .collect(),
             save_temps: options.plugin_save_temps,
             fatal_hook: None,
+            late_output: options.notice_output.clone(),
         }
     }
 }

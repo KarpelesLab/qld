@@ -593,3 +593,62 @@ fn an_archive_is_judged_by_its_first_member() {
         stderr(&ours)
     );
 }
+
+/// `--no-warn-search-mismatch` skips such a library without a word, as in
+/// GNU `ld`.
+#[test]
+fn no_warn_search_mismatch() {
+    let fixtures = fixtures!();
+    let base = [
+        "-m",
+        "elf_x86_64",
+        "-e",
+        "main",
+        "-o",
+        "out-quiet",
+        "u.o",
+        "-Llib32",
+        "-Llib64",
+        "-lpick",
+    ];
+    let quiet = "--no-warn-search-mismatch";
+    // GNU ld has no positive form; the last of qld's two wins.
+    for (options, silent, gnu) in [
+        (&[][..], false, true),
+        (&[quiet][..], true, true),
+        (&[quiet, "--warn-search-mismatch"][..], false, false),
+    ] {
+        let mut args = options.to_vec();
+        args.extend_from_slice(&base);
+        let ours = fixtures.qld(&args);
+        assert!(ours.status.success(), "qld said: {}", stderr(&ours));
+        assert_eq!(skipped(&ours).is_empty(), silent, "{}", stderr(&ours));
+        if gnu {
+            let theirs = fixtures.gnu(&args);
+            assert!(theirs.status.success(), "GNU ld said: {}", stderr(&theirs));
+            assert_eq!(skipped(&ours), skipped(&theirs));
+        }
+    }
+    // Finding nothing is still an error.
+    let args = [
+        "--no-warn-search-mismatch",
+        "-m",
+        "elf_x86_64",
+        "-o",
+        "out-quiet",
+        "u.o",
+        "-Llib32",
+        "-lpick",
+    ];
+    let ours = fixtures.qld(&args);
+    let theirs = fixtures.gnu(&args);
+    assert!(!ours.status.success() && !theirs.status.success());
+    assert!(skipped(&ours).is_empty() && skipped(&theirs).is_empty());
+    for output in [&ours, &theirs] {
+        assert!(
+            stderr(output).contains("cannot find -lpick"),
+            "{}",
+            stderr(output)
+        );
+    }
+}

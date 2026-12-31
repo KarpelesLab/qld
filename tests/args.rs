@@ -851,6 +851,46 @@ fn output_kind() {
     assert!(error(&["-r", "-pie", "a.o"]).contains("-pie"));
 }
 
+/// Options added after 0.2.0, with their defaults.
+#[test]
+fn section_and_common_options() {
+    let default = link(&["a.o"]);
+    assert!(!default.unique_orphans && default.unique_sections.is_empty());
+    assert!(!default.execute_only && !default.no_define_common);
+    assert!(default.fortran_common && default.warn_search_mismatch);
+
+    // `--unique` alone never takes the next argument.
+    let unique = link(&["--unique", "a.o", "--unique=.text.*", "--unique=foo"]);
+    assert!(unique.unique_orphans);
+    assert_eq!(unique.unique_sections, [".text.*", "foo"]);
+    assert_eq!(unique.inputs.len(), 1);
+
+    assert!(link(&["--execute-only", "a.o"]).execute_only);
+    assert!(!link(&["--execute-only", "--no-execute-only", "a.o"]).execute_only);
+    assert!(!link(&["--no-fortran-common", "a.o"]).fortran_common);
+    assert!(link(&["--no-fortran-common", "--fortran-common", "a.o"]).fortran_common);
+    assert!(!link(&["--no-warn-search-mismatch", "a.o"]).warn_search_mismatch);
+
+    assert!(link(&["-shared", "--no-define-common", "a.o"]).no_define_common);
+    assert!(
+        error(&["--no-define-common", "a.o"])
+            .contains("--no-define-common may not be used without -shared")
+    );
+}
+
+/// No message sends the user to a plan that may no longer exist.
+#[test]
+fn messages_name_no_milestone() {
+    for args in [
+        &["--why-extract=x", "a.o"][..],
+        &["--incremental", "a.o"],
+        &["-z", "retpolineplt", "a.o"],
+    ] {
+        let message = error(args);
+        assert!(!message.contains("roadmap"), "{message}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Response files
 // ---------------------------------------------------------------------------

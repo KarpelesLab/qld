@@ -107,7 +107,7 @@ each one a status:
 | --- | --- |
 | **implemented** | Works as documented upstream |
 | **accepted-ignored** | Parsed and ignored with no diagnostic. Only for options that have no observable effect for qld (e.g. `--no-keep-memory`, `--reduce-memory-overheads`, `--hash-size`) |
-| **unsupported** | An error that names the option and, when support is planned, the roadmap milestone (`unsupported option: --subsystem (not implemented yet (roadmap M7: PE/COFF))`). Used when silently ignoring it could produce a wrong binary |
+| **unsupported** | An error that names the option and the reason (`unsupported option: --incremental (incremental linking is not supported)`). Used when silently ignoring it could produce a wrong binary |
 
 The table lives in `src/args/table.rs` (about 600 options and 100 `-z`
 keywords), and `qld --help` is generated from it.
@@ -245,6 +245,25 @@ succeed. The error message names the missing search path.
 - **Compressed debug output bytes** differ from GNU ld's (different zlib
   implementation and chunked parallel compression); the decompressed contents
   are the same.
+
+### Common symbols, `--unique` and `--execute-only`
+
+- **`--fortran-common`** is the default, as in GNU ld: a common symbol
+  extracts a later archive member that holds a global data definition of it
+  (not a weak one, a function, or another common). lld defaults to
+  `--no-fortran-common`, and its `--fortran-common` takes functions too.
+- **`--no-define-common`** (and a script's `INHIBIT_COMMON_ALLOCATION`)
+  leaves the common symbols of a shared library undefined, and is an error
+  without `-shared`, as in GNU ld 2.46. The undefined symbol has type
+  `NOTYPE` like every other one qld writes, where GNU ld keeps `OBJECT`.
+  The script command works; GNU ld 2.46 aborts on it with `-shared`.
+- **`--unique[=SECTION]`** follows GNU ld: alone it gives every orphan input
+  section its own output section, and with a pattern the matching sections
+  are kept apart whatever the script says, `/DISCARD/` included. `.eh_frame`
+  is always merged into one section.
+- **`--execute-only`** (lld, AArch64) has lld's errors. Where a `-T` script
+  puts code on the same page as something else, the shared segment stays
+  readable; lld starts a new segment there.
 
 ### Dynamic linking and `-r`
 
@@ -517,7 +536,23 @@ estimated; and without `PHDRS`, code gets segments of its own only where
   qld writes to stdout, such as the link map; GNU ld and lld stream theirs.
 - The rendering follows lld: `>>> referenced by` with the source position,
   and the object reference aligned under it. A note attached to a
-  diagnostic renders `>>> note: …`, where lld writes a bare `>>>`.
+  diagnostic renders `>>> note: …`, where lld writes a bare `>>>`. The
+  source position includes the column when the compiler recorded one
+  (`main.c:3:9`); lld leaves it out.
+- A relocation that does not fit its field says so in lld's words, without
+  the input position up front: `relocation R_X86_64_32 out of range:
+  8589934591 is not in [0, 4294967295]; references 'big'`. The value is
+  printed signed, where lld prints it unsigned for an unsigned field, and
+  the range is what the field's encoder takes: the high half of an address
+  pair that rounds has a range shifted by half its low part. A value in range
+  but misaligned `is not a multiple of 4`. A few PowerPC64 and Arm cases
+  whose value is not known where they are reported leave the detail out.
+- A `duplicate symbol` that comes from an archive member says why the
+  member is in the link: `>>> note: libx.a(b.o) was extracted for helper,
+  referenced by main.o`, followed by a note for that input if it was
+  extracted itself. Up to 5 notes per diagnostic; neither GNU ld nor lld
+  prints them. After LTO the members the plugin's link extracted are not
+  explained.
 - No `N errors` summary is printed, matching both linkers.
 - `--error-limit` defaults to 20 with lld's message and its
   `--error-limit=0` escape hatch; GNU ld has no such option.
@@ -1014,8 +1049,8 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
     target's; qld compares the class, byte order and architecture the
     name stands for, and a name it does not know as an ELF target (an OS
     variant such as `elf64-x86-64-freebsd`) does not skip the script.
-  - `--no-warn-search-mismatch` is accepted and ignored: the message is
-    always printed (`-w` silences it).
+  - `--no-warn-search-mismatch` silences the message, as in GNU ld; qld
+    also takes the positive form, to undo it.
   - qld prefixes it `warning:`, and `-w` suppresses it; GNU ld has no `-w`.
   - GNU ld replays the whole search after `cannot find -lfoo`, repeating
     every message, and prints the message twice for `-l:name`; qld prints

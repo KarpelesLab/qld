@@ -87,7 +87,7 @@ pub use options::{
 };
 pub use parse::{
     ParseOutcome, Parsed, parse_darwin, parse_darwin_with, parse_gnu, parse_gnu_with,
-    select_flavor, usage,
+    select_flavor, usage, usage_for,
 };
 pub use print::PrintRequest;
 pub use response::{FileReader, FsReader, NoFiles};
