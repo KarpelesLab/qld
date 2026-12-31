@@ -24,6 +24,10 @@
 
 use std::borrow::Cow;
 
+use super::dies::{
+    DW_AT_DECLARATION, DW_AT_EXTERNAL, DW_AT_LOCATION, DW_AT_SIGNATURE, DW_AT_SPECIFICATION,
+    DieRecord, Dies, NONE, Shape, read_dies,
+};
 use super::input::{DebugObject, Malformed, Section};
 use super::names::{NameEntry, gdb_hash};
 use super::unit::{self, AbbrevTable, Abbrevs, DW_AT_NAME, UnitHeader, UnitInfo, Value};
@@ -64,12 +68,6 @@ const OTHER_TYPES: [u64; 17] = [
 ];
 
 // Attributes.
-const DW_AT_LOCATION: u64 = 0x02;
-const DW_AT_ABSTRACT_ORIGIN: u64 = 0x31;
-const DW_AT_DECLARATION: u64 = 0x3c;
-const DW_AT_EXTERNAL: u64 = 0x3f;
-const DW_AT_SPECIFICATION: u64 = 0x47;
-const DW_AT_SIGNATURE: u64 = 0x69;
 
 // Location operations that give a static address.
 const DW_OP_ADDR: u8 = 0x03;
@@ -91,9 +89,6 @@ const TYPE_UNIT_BITS: u32 = KIND_TYPE << 4;
 /// nests far less, and the bound keeps crafted inputs linear.
 const MAX_DEPTH: usize = 256;
 
-/// No DIE.
-const NONE: u32 = u32::MAX;
-
 /// What the scan keeps of a DIE.
 #[derive(Clone, Copy)]
 struct Die<'a> {
@@ -111,10 +106,62 @@ struct Die<'a> {
     static_location: bool,
 }
 
-/// The DIEs of a unit, and the type signatures it refers to.
-struct Dies<'a> {
-    list: Vec<Die<'a>>,
-    signatures: Vec<u64>,
+impl<'a> DieRecord<'a> for Die<'a> {
+    fn wants(_tag: u64, at: u64) -> bool {
+        matches!(
+            at,
+            DW_AT_NAME | DW_AT_SPECIFICATION | DW_AT_LOCATION | DW_AT_SIGNATURE
+        )
+    }
+
+    fn start(offset: usize, parent: u32, shape: &Shape) -> Self {
+        Self {
+            offset,
+            parent,
+            tag: shape.tag,
+            name: None,
+            spec: None,
+            signature: None,
+            abstract_origin: shape.abstract_origin,
+            declaration: shape.declaration,
+            external: shape.external,
+            static_location: false,
+        }
+    }
+
+    fn attribute(&mut self, at: u64, value: Value<'a>, _pos: usize, unit: &UnitHeader) {
+        match (at, value) {
+            (DW_AT_NAME, _) => self.name = Some(value),
+            (DW_AT_SPECIFICATION, Value::Ref(o)) => {
+                self.spec = usize::try_from(o)
+                    .ok()
+                    .and_then(|o| unit.offset.checked_add(o));
+            }
+            (DW_AT_SPECIFICATION, Value::RefAddr(o, _)) => {
+                self.spec = usize::try_from(o).ok();
+            }
+            (DW_AT_SIGNATURE, Value::Signature(s)) => self.signature = Some(s),
+            (DW_AT_LOCATION, Value::Block(block)) => {
+                self.static_location = matches!(
+                    block.first(),
+                    Some(
+                        &(DW_OP_ADDR
+                            | DW_OP_ADDRX
+                            | DW_OP_GNU_ADDR_INDEX
+                            | DW_OP_CONST4U
+                            | DW_OP_CONST8U)
+                    )
+                );
+            }
+            (DW_AT_DECLARATION, _) => {
+                self.declaration = value.unsigned().is_some_and(|v| v != 0);
+            }
+            (DW_AT_EXTERNAL, _) => {
+                self.external = value.unsigned().is_some_and(|v| v != 0);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A type unit, as the units that refer to it see it.
@@ -144,7 +191,7 @@ impl<'a> TypeUnits<'a> {
     ) -> Self {
         let mut this = Self::default();
         // (unit header, section, its DIEs, unit DIE) of every type unit.
-        let mut read: Vec<(UnitHeader, &Section<'a, F>, Dies<'a>, UnitInfo)> = Vec::new();
+        let mut read: Vec<(UnitHeader, &Section<'a, F>, Dies<Die<'a>>, UnitInfo)> = Vec::new();
         for (section, types) in &obj.type_units {
             let (headers, error) = unit::unit_headers(obj, section, *types);
             if let Some(error) = error {
@@ -273,7 +320,7 @@ pub(crate) fn names<'a, F: crate::elf::read::ElfFormat>(
     if !die.children {
         return Ok(());
     }
-    let dies = read_dies(obj, info, unit, abbrevs, die.children_at)?;
+    let dies: Dies<Die<'a>> = read_dies(obj, info, unit, abbrevs, die.children_at)?;
     let scan = Scan {
         obj,
         unit,
@@ -352,206 +399,6 @@ fn dedup<'a>(list: Vec<Listed<'a>>) -> Vec<(Cow<'a, [u8]>, u32)> {
 /// Whether `DW_AT_language` is a C++ dialect (LLVM's `isCPlusPlus`).
 fn is_cplusplus(language: u64) -> bool {
     matches!(language, 0x04 | 0x19 | 0x1a | 0x21 | 0x2a | 0x2b)
-}
-
-/// What reading a DIE does with one attribute.
-#[derive(Clone, Copy)]
-enum Step {
-    /// Skip this many bytes (runs of fixed-size attributes).
-    Skip(u64),
-    /// Skip a value of this variable-size form.
-    Skip1(u64),
-    /// Read an attribute the scan uses: (attribute, form, implicit value).
-    Read(u64, u64, i64),
-    /// Read a type signature (a `DW_FORM_ref_sig8` of any attribute).
-    Signature,
-}
-
-/// How to read the DIEs of one abbreviation.
-struct Plan {
-    tag: u64,
-    children: bool,
-    steps: Vec<Step>,
-    abstract_origin: bool,
-    declaration: bool,
-    external: bool,
-}
-
-/// Compiles abbreviation `abbrev` for `unit`: attributes the scan does not
-/// use are skipped, fixed-size runs at once.
-fn plan(abbrev: &unit::Abbrev, unit: &UnitHeader) -> Plan {
-    let mut plan = Plan {
-        tag: abbrev.tag,
-        children: abbrev.children,
-        steps: Vec::with_capacity(abbrev.attrs.len()),
-        abstract_origin: false,
-        declaration: false,
-        external: false,
-    };
-    let mut run = 0u64;
-    let flush = |steps: &mut Vec<Step>, run: &mut u64| {
-        if *run > 0 {
-            steps.push(Step::Skip(*run));
-            *run = 0;
-        }
-    };
-    for &(at, form, implicit) in &abbrev.attrs {
-        let wanted = matches!(
-            at,
-            DW_AT_NAME | DW_AT_SPECIFICATION | DW_AT_LOCATION | DW_AT_SIGNATURE
-        );
-        if at == DW_AT_ABSTRACT_ORIGIN {
-            plan.abstract_origin = true;
-        }
-        if matches!(at, DW_AT_DECLARATION | DW_AT_EXTERNAL) {
-            if form == unit::DW_FORM_FLAG_PRESENT {
-                if at == DW_AT_DECLARATION {
-                    plan.declaration = true;
-                } else {
-                    plan.external = true;
-                }
-                continue;
-            }
-            flush(&mut plan.steps, &mut run);
-            plan.steps.push(Step::Read(at, form, implicit));
-            continue;
-        }
-        if wanted {
-            flush(&mut plan.steps, &mut run);
-            plan.steps.push(Step::Read(at, form, implicit));
-        } else if form == unit::DW_FORM_REF_SIG8 {
-            flush(&mut plan.steps, &mut run);
-            plan.steps.push(Step::Signature);
-        } else if let Some(size) = unit::fixed_size(form, unit) {
-            run = run.saturating_add(size);
-        } else {
-            flush(&mut plan.steps, &mut run);
-            plan.steps.push(Step::Skip1(form));
-        }
-    }
-    flush(&mut plan.steps, &mut run);
-    plan
-}
-
-/// Reads the DIEs of a unit after the unit DIE.
-fn read_dies<'a, F: crate::elf::read::ElfFormat>(
-    obj: &DebugObject<'_, 'a, F>,
-    info: &Section<'a, F>,
-    unit: &UnitHeader,
-    abbrevs: &AbbrevTable,
-    start: usize,
-) -> Result<Dies<'a>, Malformed> {
-    let data = info.data.get(..unit.end).unwrap_or_default();
-    let mut r = info.reader_over(data, start);
-    let mut dies: Vec<Die<'a>> = Vec::new();
-    let mut signatures = Vec::new();
-    // Compiled abbreviations, by code (codes are small and dense).
-    let mut plans: Vec<Option<Plan>> = Vec::new();
-    // Parents of the DIEs being read; the unit DIE is NONE.
-    let mut stack: Vec<u32> = vec![NONE];
-    while !r.is_empty() {
-        let offset = r.pos();
-        let code = r.uleb()?;
-        if code == 0 {
-            stack.pop();
-            if stack.is_empty() {
-                break;
-            }
-            continue;
-        }
-        let slot = usize::try_from(code).ok().filter(|&c| c < 1 << 16);
-        let compiled;
-        let plan = match slot {
-            Some(slot) => {
-                if plans.len() <= slot {
-                    plans.resize_with(slot.saturating_add(1), || None);
-                }
-                let entry = plans
-                    .get_mut(slot)
-                    .ok_or_else(|| r.error("abbreviation code"))?;
-                if entry.is_none() {
-                    let abbrev = abbrevs
-                        .get(code)
-                        .ok_or_else(|| r.error("abbreviation code (not found)"))?;
-                    *entry = Some(plan(abbrev, unit));
-                }
-                entry.as_ref().ok_or_else(|| r.error("abbreviation code"))?
-            }
-            None => {
-                let abbrev = abbrevs
-                    .get(code)
-                    .ok_or_else(|| r.error("abbreviation code (not found)"))?;
-                compiled = plan(abbrev, unit);
-                &compiled
-            }
-        };
-        let mut die = Die {
-            offset,
-            parent: stack.last().copied().unwrap_or(NONE),
-            tag: plan.tag,
-            name: None,
-            spec: None,
-            signature: None,
-            abstract_origin: plan.abstract_origin,
-            declaration: plan.declaration,
-            external: plan.external,
-            static_location: false,
-        };
-        for &step in &plan.steps {
-            match step {
-                Step::Skip(n) => r.skip(n)?,
-                Step::Skip1(form) => unit::skip_value(&mut r, form, unit)?,
-                Step::Signature => signatures.push(r.uint(8)?),
-                Step::Read(at, form, implicit) => {
-                    let value = unit::read_value(obj, info, &mut r, form, implicit, unit)?;
-                    match (at, value) {
-                        (DW_AT_NAME, _) => die.name = Some(value),
-                        (DW_AT_SPECIFICATION, Value::Ref(o)) => {
-                            die.spec = usize::try_from(o)
-                                .ok()
-                                .and_then(|o| unit.offset.checked_add(o));
-                        }
-                        (DW_AT_SPECIFICATION, Value::RefAddr(o)) => {
-                            die.spec = usize::try_from(o).ok();
-                        }
-                        (DW_AT_SIGNATURE, Value::Signature(s)) => {
-                            die.signature = Some(s);
-                            signatures.push(s);
-                        }
-                        (DW_AT_LOCATION, Value::Block(block)) => {
-                            die.static_location = matches!(
-                                block.first(),
-                                Some(
-                                    &(DW_OP_ADDR
-                                        | DW_OP_ADDRX
-                                        | DW_OP_GNU_ADDR_INDEX
-                                        | DW_OP_CONST4U
-                                        | DW_OP_CONST8U)
-                                )
-                            );
-                        }
-                        (DW_AT_DECLARATION, _) => {
-                            die.declaration = value.unsigned().is_some_and(|v| v != 0);
-                        }
-                        (DW_AT_EXTERNAL, _) => {
-                            die.external = value.unsigned().is_some_and(|v| v != 0);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        let index = u32::try_from(dies.len()).map_err(|_| r.error("too many DIEs"))?;
-        let children = plan.children;
-        dies.push(die);
-        if children {
-            stack.push(index);
-        }
-    }
-    Ok(Dies {
-        list: dies,
-        signatures,
-    })
 }
 
 struct Scan<'s, 'o, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le> {

@@ -32,6 +32,7 @@
 //! `.debug_gnu_pubnames` and `.debug_gnu_pubtypes` sections from the
 //! output ([`is_consumed`]).
 
+pub mod dies;
 pub mod elf;
 pub mod input;
 pub mod names;

@@ -255,7 +255,8 @@ impl<'o, 'a, F: crate::elf::read::ElfFormat> DebugObject<'o, 'a, F> {
         <F::Endian as Endian>::ENDIANNESS == Endianness::Big
     }
 
-    fn load(&self, index: u32) -> Result<Section<'a, F>> {
+    /// Loads section `index` with its relocations.
+    pub(crate) fn load(&self, index: u32) -> Result<Section<'a, F>> {
         Self::load_from(self.object, index)
     }
 
@@ -348,6 +349,31 @@ impl<'o, 'a, F: crate::elf::read::ElfFormat> DebugObject<'o, 'a, F> {
             // with no section, which callers then skip).
             _ => (addend, None),
         }
+    }
+}
+
+impl<F: crate::elf::read::ElfFormat> DebugObject<'_, '_, F> {
+    /// The symbol and addend of the relocation at `offset` of `section`,
+    /// for references to other objects (link-time optimization makes
+    /// them); `raw` is the field's contents.
+    #[must_use]
+    pub(crate) fn relocation_symbol(
+        &self,
+        section: &Section<'_, F>,
+        offset: usize,
+        raw: u64,
+    ) -> Option<(u32, u64)> {
+        let offset = u64::try_from(offset).ok()?;
+        let reloc = section
+            .relocs
+            .get(section.find(offset))
+            .filter(|r| r.offset == offset)?;
+        let addend = if section.relocs.is_rela() {
+            reloc.addend as u64
+        } else {
+            raw
+        };
+        Some((reloc.symbol, addend))
     }
 }
 

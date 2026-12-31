@@ -57,14 +57,19 @@ const DW_FORM_GNU_STRP_ALT: u64 = 0x1f21;
 
 // Attributes.
 pub(crate) const DW_AT_NAME: u64 = 0x03;
-const DW_AT_LOW_PC: u64 = 0x11;
-const DW_AT_HIGH_PC: u64 = 0x12;
+pub(crate) const DW_AT_LOW_PC: u64 = 0x11;
+pub(crate) const DW_AT_HIGH_PC: u64 = 0x12;
 pub(crate) const DW_AT_LANGUAGE: u64 = 0x13;
-const DW_AT_ENTRY_PC: u64 = 0x52;
-const DW_AT_RANGES: u64 = 0x55;
+pub(crate) const DW_AT_CONST_VALUE: u64 = 0x1c;
+pub(crate) const DW_AT_ENTRY_PC: u64 = 0x52;
+pub(crate) const DW_AT_RANGES: u64 = 0x55;
 const DW_AT_STR_OFFSETS_BASE: u64 = 0x72;
 const DW_AT_ADDR_BASE: u64 = 0x73;
 const DW_AT_RNGLISTS_BASE: u64 = 0x74;
+const DW_AT_DWO_NAME: u64 = 0x76;
+const DW_AT_LOCLISTS_BASE: u64 = 0x8c;
+const DW_AT_GNU_DWO_NAME: u64 = 0x2130;
+const DW_AT_GNU_DWO_ID: u64 = 0x2131;
 const DW_AT_GNU_ADDR_BASE: u64 = 0x2133;
 
 // Unit types (DWARF 5).
@@ -114,6 +119,15 @@ impl UnitHeader {
     /// Whether this is a type unit (not listed as a compilation unit).
     pub(crate) fn is_type_unit(&self) -> bool {
         matches!(self.unit_type, DW_UT_TYPE | DW_UT_SPLIT_TYPE)
+    }
+
+    /// Whether this is a unit of split DWARF: a skeleton, whose DIEs are in
+    /// a `.dwo` file, or a unit of such a file.
+    pub(crate) fn is_split(&self) -> bool {
+        matches!(
+            self.unit_type,
+            DW_UT_SKELETON | DW_UT_SPLIT_COMPILE | DW_UT_SPLIT_TYPE
+        )
     }
 }
 
@@ -339,10 +353,12 @@ pub(crate) enum Value<'a> {
     Addrx(u64),
     /// An index into the range list offsets.
     Rnglistx(u64),
+    /// An index into the location list offsets.
+    Loclistx(u64),
     /// A unit-relative reference.
     Ref(u64),
-    /// A `.debug_info`-relative reference.
-    RefAddr(u64),
+    /// A `.debug_info`-relative reference, with its relocation's section.
+    RefAddr(u64, Option<u32>),
     /// A block or expression.
     Block(&'a [u8]),
     /// A type signature (`DW_FORM_ref_sig8`).
@@ -442,7 +458,8 @@ pub(crate) fn read_value<'a, F: crate::elf::read::ElfFormat>(
             Value::Block(r.bytes(len)?)
         }
         DW_FORM_SDATA => Value::Signed(r.sleb()?),
-        DW_FORM_UDATA | DW_FORM_LOCLISTX => Value::Unsigned(r.uleb()?, None),
+        DW_FORM_UDATA => Value::Unsigned(r.uleb()?, None),
+        DW_FORM_LOCLISTX => Value::Loclistx(r.uleb()?),
         DW_FORM_REF_UDATA => Value::Ref(r.uleb()?),
         DW_FORM_ADDRX | DW_FORM_GNU_ADDR_INDEX => Value::Addrx(r.uleb()?),
         DW_FORM_RNGLISTX => Value::Rnglistx(r.uleb()?),
@@ -465,8 +482,8 @@ pub(crate) fn read_value<'a, F: crate::elf::read::ElfFormat>(
             } else {
                 unit.offset_size
             };
-            let (v, _) = relocated(r, size)?;
-            Value::RefAddr(v)
+            let (v, t) = relocated(r, size)?;
+            Value::RefAddr(v, t)
         }
         DW_FORM_STRP_SUP | DW_FORM_GNU_REF_ALT | DW_FORM_GNU_STRP_ALT => {
             r.skip(unit.offset_size as u64)?;
@@ -564,6 +581,8 @@ pub(crate) struct Bases {
     pub addr: Option<(u64, Option<u32>)>,
     /// `DW_AT_rnglists_base`.
     pub rnglists: Option<(u64, Option<u32>)>,
+    /// `DW_AT_loclists_base`.
+    pub loclists: Option<(u64, Option<u32>)>,
 }
 
 /// Resolves a string attribute value to its bytes.
@@ -684,6 +703,9 @@ pub(crate) struct UnitInfo {
     pub children_at: usize,
     /// Whether the unit DIE has children.
     pub children: bool,
+    /// Whether the unit DIE names a `.dwo` file: a skeleton, also in
+    /// DWARF 4, which has no unit type for it.
+    pub dwo: bool,
 }
 
 /// Reads the unit DIE of `unit`: its address ranges (lld's
@@ -694,6 +716,29 @@ pub(crate) fn unit_info<'a, F: crate::elf::read::ElfFormat>(
     unit: &UnitHeader,
     abbrevs: &AbbrevTable,
 ) -> Parsed<Option<UnitInfo>> {
+    let Some((mut info, die)) = unit_die(obj, section, unit, abbrevs)? else {
+        return Ok(None);
+    };
+    info.ranges = address_ranges(obj, unit, &die);
+    Ok(Some(info))
+}
+
+/// [`unit_info`] without the address ranges.
+pub(crate) fn unit_bases<'a, F: crate::elf::read::ElfFormat>(
+    obj: &DebugObject<'_, 'a, F>,
+    section: &Section<'a, F>,
+    unit: &UnitHeader,
+    abbrevs: &AbbrevTable,
+) -> Parsed<Option<UnitInfo>> {
+    Ok(unit_die(obj, section, unit, abbrevs)?.map(|(info, _)| info))
+}
+
+fn unit_die<'a, F: crate::elf::read::ElfFormat>(
+    obj: &DebugObject<'_, 'a, F>,
+    section: &Section<'a, F>,
+    unit: &UnitHeader,
+    abbrevs: &AbbrevTable,
+) -> Parsed<Option<(UnitInfo, UnitDie<'a>)>> {
     let mut r = section.reader_over(
         section.data.get(..unit.end).unwrap_or_default(),
         unit.first_die,
@@ -707,37 +752,33 @@ pub(crate) fn unit_info<'a, F: crate::elf::read::ElfFormat>(
         .ok_or_else(|| r.error("abbreviation code (not found)"))?;
     let mut die = UnitDie::default();
     let mut language = None;
+    let mut dwo = false;
+    let base = |value: Value<'_>| match value {
+        Value::Unsigned(v, t) => Some((v, t)),
+        _ => None,
+    };
     read_attrs(obj, section, &mut r, abbrev, unit, |at, value| match at {
         DW_AT_LOW_PC => die.low_pc = Some(value),
         DW_AT_HIGH_PC => die.high_pc = Some(value),
         DW_AT_ENTRY_PC => die.entry_pc = Some(value),
         DW_AT_RANGES => die.ranges = Some(value),
         DW_AT_LANGUAGE => language = value.unsigned(),
-        DW_AT_STR_OFFSETS_BASE => {
-            if let Value::Unsigned(v, t) = value {
-                die.bases.str_offsets = Some((v, t));
-            }
-        }
-        DW_AT_ADDR_BASE | DW_AT_GNU_ADDR_BASE => {
-            if let Value::Unsigned(v, t) = value {
-                die.bases.addr = Some((v, t));
-            }
-        }
-        DW_AT_RNGLISTS_BASE => {
-            if let Value::Unsigned(v, t) = value {
-                die.bases.rnglists = Some((v, t));
-            }
-        }
+        DW_AT_STR_OFFSETS_BASE => die.bases.str_offsets = base(value).or(die.bases.str_offsets),
+        DW_AT_ADDR_BASE | DW_AT_GNU_ADDR_BASE => die.bases.addr = base(value).or(die.bases.addr),
+        DW_AT_RNGLISTS_BASE => die.bases.rnglists = base(value).or(die.bases.rnglists),
+        DW_AT_LOCLISTS_BASE => die.bases.loclists = base(value).or(die.bases.loclists),
+        DW_AT_DWO_NAME | DW_AT_GNU_DWO_NAME | DW_AT_GNU_DWO_ID => dwo = true,
         _ => {}
     })?;
-    let ranges = address_ranges(obj, unit, &die);
-    Ok(Some(UnitInfo {
-        ranges,
+    let info = UnitInfo {
+        ranges: Vec::new(),
         bases: die.bases,
         language,
         children_at: r.pos(),
         children: abbrev.children,
-    }))
+        dwo,
+    };
+    Ok(Some((info, die)))
 }
 
 /// An address attribute as (address, section).
