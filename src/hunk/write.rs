@@ -182,7 +182,7 @@ fn first_input<F: crate::elf::read::ElfFormat>(
         .filter_map(|placed| match placed.member {
             Member::Input(id) => Some(id.index()),
             Member::Merge(group) => merged.group_first.get(group as usize).map(|id| id.index()),
-            Member::Synthetic(_) => None,
+            Member::Synthetic(_) | Member::TocGot(_) => None,
         })
         .min()
         .unwrap_or(usize::MAX)
