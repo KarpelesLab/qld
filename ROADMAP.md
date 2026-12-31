@@ -54,8 +54,6 @@ for every benchmark.
 ## PE/COFF leftovers
 
 - ARM64EC/ARM64X are refused.
-- Linker scripts: the PE driver refuses a `-T` script that holds more than
-  `OUTPUT_FORMAT`/`OUTPUT_ARCH` (`src/coff/inputs.rs`).
 
 ## M9: Library API stabilization and 1.0
 

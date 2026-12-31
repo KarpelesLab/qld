@@ -117,9 +117,7 @@ pub fn layout(input: &LayoutInput<'_, '_>, context: &ScriptInput<'_, '_>) -> Res
         positions: input
             .files
             .iter()
-            .map(|file| {
-                vec![(NONE, 0); file.object().map_or(0, |parsed| parsed.sections.len())]
-            })
+            .map(|file| vec![(NONE, 0); file.object().map_or(0, |parsed| parsed.sections.len())])
             .collect(),
         commons: vec![(NONE, 0); input.commons.len()],
         markers: Vec::new(),
@@ -351,7 +349,11 @@ impl<'e> Engine<'e, '_, '_> {
                         }
                     };
                     let width = usize::try_from(size.bytes()).unwrap_or(8).min(8);
-                    let bytes = value.to_le_bytes().get(..width).unwrap_or_default().to_vec();
+                    let bytes = value
+                        .to_le_bytes()
+                        .get(..width)
+                        .unwrap_or_default()
+                        .to_vec();
                     self.bytes(&mut out, bytes);
                 }
                 Item::Asciz(text) => {
@@ -574,9 +576,11 @@ impl<'e> Engine<'e, '_, '_> {
             .collect();
         let vma = |index: u32| self.outs.get(index as usize).map_or(0, |out| out.vma);
         order.sort_by_key(|&index| vma(index));
-        let header_size =
-            u64::try_from(crate::coff::write::header_size(order.len(), options.target()))
-                .map_err(|_| Error::Limit("too many output sections".into()))?;
+        let header_size = u64::try_from(crate::coff::write::header_size(
+            order.len(),
+            options.target(),
+        ))
+        .map_err(|_| Error::Limit("too many output sections".into()))?;
         let size_of_headers = to_u32(align_up64(header_size, file_alignment))?;
 
         let mut remap = vec![NONE; self.outs.len()];
@@ -632,7 +636,7 @@ impl<'e> Engine<'e, '_, '_> {
                 .checked_add(virtual_size)
                 .and_then(|end| {
                     let up = align_up32(end, section_alignment);
-                    (up >= end && up % section_alignment.max(1) == 0).then_some(up)
+                    (up >= end && up.is_multiple_of(section_alignment.max(1))).then_some(up)
                 })
                 .ok_or_else(|| Error::Limit("image larger than 4 GiB".into()))?;
             let flags = self.placed.flags.get(index as usize).copied().unwrap_or(0);
@@ -767,7 +771,10 @@ fn containing(sections: &[OutSection], rva: u32) -> u32 {
 
 /// The bounds of the import address table: the `.idata$5` contributions,
 /// when they are in one output section.
-fn import_address_table(files: &[CoffInput<'_>], sections: &[OutSection]) -> Vec<(Marker, u32, u32)> {
+fn import_address_table(
+    files: &[CoffInput<'_>],
+    sections: &[OutSection],
+) -> Vec<(Marker, u32, u32)> {
     let mut found: Option<(u32, u32, u32)> = None;
     for (index, section) in sections.iter().enumerate() {
         let index = u32::try_from(index).unwrap_or(NONE);
@@ -790,7 +797,10 @@ fn import_address_table(files: &[CoffInput<'_>], sections: &[OutSection]) -> Vec
 /// Fills `out` from address `from` to `to` with a pattern, if there is one.
 /// Without, the padding is what the image writer puts between sections.
 fn pad(out: &mut Out, from: u64, to: u64, pattern: Option<&[u8]>) {
-    let Some(size) = to.checked_sub(from).and_then(|size| u32::try_from(size).ok()) else {
+    let Some(size) = to
+        .checked_sub(from)
+        .and_then(|size| u32::try_from(size).ok())
+    else {
         return;
     };
     let (Some(pattern), Ok(offset)) = (pattern, u32::try_from(from.wrapping_sub(out.vma))) else {

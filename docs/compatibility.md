@@ -40,8 +40,8 @@ PE format and neither `-m` nor `--oformat` chose the output. The command
 line parser reads the `-T` scripts for this (through the file reader of
 `parse_gnu_with`; a script it cannot find, read or parse is left for the
 link to report). A script that holds only `OUTPUT_FORMAT` and
-`OUTPUT_ARCH` is then dropped from the inputs; any other script reaches
-the PE driver, which refuses linker scripts.
+`OUTPUT_ARCH` is then dropped from the inputs; any other script is read by
+the PE driver (see [PE linker scripts](#pe-linker-scripts)).
 
 An input whose machine type conflicts with the selected target is an error.
 
@@ -714,6 +714,36 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   not on `-g`: MSYS2's runtime has debugging information, so its images keep
   long section names even without `-g`, while a runtime built without it
   truncates them.
+
+## PE linker scripts
+
+`-T`, `--default-script`, `INSERT` and scripts named as inputs work for PE as
+in GNU ld, whose own `i386pep` and `i386pe` scripts (`ld --verbose`, binutils
+2.44) give exactly the built-in layout. `-Ttext`, `-Tdata`, `-Tbss` and
+`--section-start` place sections of the built-in layout. Addresses include
+the image base, as in GNU ld. Differences:
+
+- An output section without an address starts at a multiple of the section
+  alignment. GNU ld puts it right after the previous one, which gives an
+  image Windows refuses.
+- An address that is not a multiple of the section alignment, or that is
+  inside the headers, is an error. A gap between sections gets a warning,
+  since Windows does not load such an image.
+- A relocation against a section the script discards keeps its addend, as in
+  GNU ld, but gets a warning unless it is in `.pdata`, `.xdata`, `.eh_frame`
+  or debugging information.
+- `.edata`, `.reloc`, the import directory and the import address table are
+  found by their contents, so they may be merged into other sections; GNU ld
+  looks for output sections of those names. The exception and resource
+  directories do need `.pdata` and `.rsrc`.
+- An output section holding only the script's own data is marked as
+  initialized data; GNU ld sets no contents flag.
+- `KEEP` is accepted and has no effect, as there is no `--gc-sections`.
+- The i386 SafeSEH table is an input section named `.rdata$zzz_safeseh`.
+- Refused, by name: `MEMORY`, `PHDRS`, `OVERLAY`, `VERSION`, `NOCROSSREFS`,
+  `AT`, `>REGION`, `:PHDR`, `ALIGN_WITH_INPUT`, `ONLY_IF_RO`/`ONLY_IF_RW`,
+  `TYPE=` and `INPUT_SECTION_FLAGS`. GNU ld supports `MEMORY`, and ignores
+  load addresses in an image.
 
 ## PE/COFF: i386 and ARM64
 

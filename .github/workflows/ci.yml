@@ -513,6 +513,7 @@ jobs:
             @{ exe = Find-Image "cxx-exceptions" "qld.exe";              expect = "caught boom" },
             @{ exe = Find-Image "thread-local-storage" "qld.exe";        expect = "8" },
             @{ exe = Find-Image "auto-import" "auto.exe";                expect = "hello from the dll" },
+            @{ exe = Find-Image "default-script" "scripted.exe";         expect = "hello from qld" },
             @{ exe = Find-Image "i386-hello" "qld.exe";                  expect = "hello from qld" },
             @{ exe = Find-Image "i386-dll" "client.exe";                 expect = "7 10 5 3 99" },
             @{ exe = Find-Image "i386-tls" "qld.exe";                    expect = "8" },

@@ -388,7 +388,12 @@ pub fn apply(
                         "reference to section `{name}' of {}, which the linker script discards",
                         target.map_or_else(String::new, CoffInput::display)
                     ))
-                    .at(location(addresses, file, &input.name, u64::from(offset))),
+                    .at(location(
+                        addresses,
+                        file,
+                        &input.name,
+                        u64::from(offset),
+                    )),
                 );
             }
             return;

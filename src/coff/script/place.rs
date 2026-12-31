@@ -456,7 +456,17 @@ impl<'n> Placer<'_, 'n> {
         }
         let output = match self.by_name.get(name) {
             Some(&output) => output,
-            None => self.create(name, candidate.flags),
+            None => {
+                // GNU ld makes `.edata` and `.reloc` without a read-only
+                // flag, so as orphans they follow the data.
+                let writable = match candidate.member {
+                    Member::Generated(_) if !candidate.name.starts_with(b".rdata") => {
+                        IMAGE_SCN_MEM_WRITE
+                    }
+                    _ => 0,
+                };
+                self.create(name, candidate.flags | writable)
+            }
         };
         self.assign(output, APPENDED, candidate);
     }
@@ -525,7 +535,7 @@ impl<'n> Placer<'_, 'n> {
             .or_else(|| self.by_flags(kind));
         match after.and_then(|after| self.position_of(after)) {
             Some(at) => self.after(at),
-            None => 0,
+            None => end,
         }
     }
 

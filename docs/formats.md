@@ -128,6 +128,7 @@ every output format:
 | MinGW specifics | auto-import with runtime pseudo relocations, `__CTOR_LIST__`/`__DTOR_LIST__` |
 | Headers | subsystem, OS/image versions, `--dynamicbase`, `--nxcompat`, `--high-entropy-va`, `--no-seh`, `--image-base`, `--enable-auto-image-base` |
 | Determinism | fixed timestamp unless `--insert-timestamp` is given |
+| Linker scripts | `SECTIONS` and the rest of GNU ld's language, except what has no meaning in an image ([compatibility.md](compatibility.md#pe-linker-scripts)) |
 | Resources | `.rsrc` from GNU windres objects, `.rsrc$01`/`.rsrc$02` from `cvtres`/`llvm-windres` |
 
 ## AmigaOS Hunk (`--oformat amigahunk`)

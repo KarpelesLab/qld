@@ -661,7 +661,7 @@ fn oformat_selects_pe_output() {
 
 /// `OUTPUT_FORMAT` with a PE BFD name in a `-T` script selects PE output
 /// as `--oformat` does, and a script that says nothing else is not handed
-/// to the PE driver, which takes no linker script.
+/// to the PE driver.
 #[test]
 fn output_format_in_a_script_selects_pe_output() {
     let dir = scratch("script-format-pe");
@@ -2826,4 +2826,588 @@ fn i386_target_checks() {
         error.contains("i386:x86-64 architecture of input file `"),
         "{error}"
     );
+}
+
+// ---- linker scripts ----
+
+/// One section header: name, RVA, virtual size, raw size, flags.
+type SectionHeader = (String, u32, u32, u32, u32);
+
+/// The section table of an image, read directly.
+fn section_table(path: &Path) -> Vec<SectionHeader> {
+    let image = std::fs::read(path).unwrap();
+    let u16_at = |at: usize| u16::from_le_bytes(image[at..at + 2].try_into().unwrap());
+    let u32_at = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
+    let pe = u32_at(0x3c) as usize;
+    let count = usize::from(u16_at(pe + 6));
+    let first = pe + 24 + usize::from(u16_at(pe + 20));
+    (0..count)
+        .map(|index| {
+            let at = first + index * 40;
+            let name = String::from_utf8_lossy(&image[at..at + 8]);
+            (
+                name.trim_end_matches('\0').to_owned(),
+                u32_at(at + 12),
+                u32_at(at + 8),
+                u32_at(at + 16),
+                u32_at(at + 36),
+            )
+        })
+        .collect()
+}
+
+/// The bytes of section `name` of an image.
+fn section_bytes(path: &Path, name: &str) -> Vec<u8> {
+    let image = std::fs::read(path).unwrap();
+    let u32_at = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) as usize;
+    let pe = u32_at(0x3c);
+    let first = pe + 24 + usize::from(u16::from_le_bytes([image[pe + 20], image[pe + 21]]));
+    let index = section_table(path)
+        .iter()
+        .position(|section| section.0 == name)
+        .unwrap_or_else(|| panic!("no {name} in {}", path.display()));
+    let at = first + index * 40;
+    let (size, offset) = (u32_at(at + 8), u32_at(at + 20));
+    image[offset..offset + size].to_vec()
+}
+
+/// Links `objects` with the script `text` and the given extra arguments.
+fn script_link(
+    dir: &Path,
+    name: &str,
+    text: &str,
+    args: &[&str],
+) -> (PathBuf, Result<String, String>) {
+    let script = dir.join(format!("{name}.ld"));
+    std::fs::write(&script, text).unwrap();
+    let output = dir.join(format!("{name}.exe"));
+    let mut argv = vec!["-T".to_owned(), script.to_str().unwrap().to_owned()];
+    argv.extend(args.iter().map(|&arg| arg.to_owned()));
+    let options = options_from(&argv, &output);
+    let result = qld_link(&options, &PeOptions::from_link_options(&options));
+    (output, result)
+}
+
+/// The same link with GNU `ld`; `None` when it is not there. The outer
+/// result is whether GNU `ld` accepted it.
+fn gnu_script_link(dir: &Path, name: &str, args: &[&str]) -> Option<Result<PathBuf, String>> {
+    let ld = mingw("ld");
+    tool(&ld)?;
+    let output = format!("{name}-gnu.exe");
+    let script = format!("{name}.ld");
+    let mut full = vec!["-m", "i386pep", "-T", &script, "-o", &output];
+    full.extend_from_slice(args);
+    let result = Command::new(&ld)
+        .args(&full)
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    Some(if result.status.success() {
+        Ok(dir.join(output))
+    } else {
+        Err(String::from_utf8_lossy(&result.stderr).into_owned())
+    })
+}
+
+/// GNU `ld`'s own script, as `ld --verbose` prints it.
+fn gnu_default_script(emulation: &str) -> Option<String> {
+    let ld = mingw("ld");
+    if tool(&ld).is_none() {
+        skip(&format!("{ld} not found"));
+        return None;
+    }
+    let output = run(&ld, &["-m", emulation, "--verbose"], &std::env::temp_dir())?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut parts = text.split("==================================================\n");
+    parts.nth(1).map(str::to_owned)
+}
+
+/// Whether the script GNU `ld` prints is the one the built-in layout
+/// reproduces, binutils 2.44's.
+fn gnu_script_is_ours() -> bool {
+    tool(&mingw("ld"))
+        .and_then(|ld| common::fixture::binutils_version(&ld))
+        .is_some_and(|version| version == (2, 44))
+}
+
+/// Linking with GNU `ld`'s printed script gives the image the built-in
+/// layout gives, and the section table GNU `ld` gives with that script.
+///
+/// RUN ON WINDOWS: `scripted.exe` should print `hello from qld`.
+#[test]
+fn gnu_default_script_gives_the_built_in_layout() {
+    if tool(&mingw("gcc")).is_none() {
+        skip(&format!("{} not found", mingw("gcc")));
+        return;
+    }
+    let Some(script) = gnu_default_script("i386pep") else {
+        return;
+    };
+    let dir = scratch("default-script");
+    let source = format!(
+        "{HELLO}\n{}",
+        r#"
+static __thread int local = 3;
+int *local_address(void) { return &local; }
+__attribute__((constructor)) static void before(void) { global_counter = 0; }
+int __attribute__((section(".worph"))) writable = 1;
+"#
+    );
+    let Some(object) = compile(&dir, "hello", &source, &[]) else {
+        return;
+    };
+    let Some(argv) = link_argv(&dir, &[object.as_str(), "-o", "gnu.exe", "-fno-lto"]) else {
+        return;
+    };
+    std::fs::write(dir.join("default.ld"), &script).unwrap();
+    // INSERT adds to the built-in layout, which is then a script too.
+    std::fs::write(
+        dir.join("insert.ld"),
+        "SECTIONS { .absent ALIGN(__section_alignment__) : { *(.absent) } } INSERT AFTER .data;",
+    )
+    .unwrap();
+    let link = |name: &str, script: Option<&str>| -> PathBuf {
+        let mut argv = argv.clone();
+        if let Some(script) = script {
+            argv.push("-T".into());
+            argv.push(dir.join(script).to_str().unwrap().to_owned());
+        }
+        // The symbol tables differ: a script defines its symbols whether or
+        // not something refers to them.
+        argv.push("-s".into());
+        let output = dir.join(name);
+        let options = options_from(&argv, &output);
+        if let Err(error) = qld_link(&options, &PeOptions::from_link_options(&options)) {
+            panic!("qld failed to link {name}:\n{error}");
+        }
+        output
+    };
+    let built_in = link("plain.exe", None);
+    let scripted = link("scripted.exe", Some("default.ld"));
+    let inserted = link("inserted.exe", Some("insert.ld"));
+    let table = section_table(&built_in);
+    let shape = |table: &[SectionHeader]| -> Vec<(String, u32)> {
+        table.iter().map(|s| (s.0.clone(), s.4)).collect()
+    };
+    assert_eq!(section_table(&inserted), table);
+    assert_eq!(shape(&section_table(&scripted)), shape(&table));
+    // Not only the table: the images are the same. The built-in layout is
+    // binutils 2.44's script; another version may pad differently.
+    let reference = std::fs::read(&built_in).unwrap();
+    assert!(std::fs::read(&inserted).unwrap() == reference, "INSERT");
+    if gnu_script_is_ours() {
+        assert_eq!(section_table(&scripted), table);
+        assert!(std::fs::read(&scripted).unwrap() == reference, "-T");
+    }
+
+    // GNU ld with the same script: same sections, in the same order, with
+    // the same flags. Sizes differ by what each linker pads.
+    let mut gnu: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut position = None;
+    for (index, word) in gnu.iter().enumerate() {
+        if *word == "-o" {
+            position = Some(index);
+        }
+    }
+    if let Some(at) = position {
+        gnu.drain(at..at + 2);
+    }
+    gnu.push("-s");
+    let Some(Ok(image)) = gnu_script_link(&dir, "default", &gnu) else {
+        skip("GNU ld cannot link with its own script");
+        return;
+    };
+    assert_eq!(
+        shape(&section_table(&scripted)),
+        shape(&section_table(&image))
+    );
+}
+
+const SCRIPT_SOURCE: &str = r#"
+int d = 1;
+const int r = 2;
+int b;
+int __attribute__((section(".orph"))) o = 5;
+int __attribute__((section(".grp$b"))) gb = 6;
+int __attribute__((section(".grp$a"))) ga = 7;
+int __attribute__((section(".junk"))) junk = 8;
+extern char text_end[], provided[];
+void *use(void) { return text_end + (long long)provided; }
+int start(void) { return d + r + b + o + gb + ga; }
+"#;
+
+/// A script of one's own: symbols, `PROVIDE`, `KEEP`, sorting, data,
+/// fills, `/DISCARD/`, `NOLOAD`, orphans and `ENTRY`, against GNU `ld`.
+#[test]
+fn custom_script_matches_gnu_ld() {
+    let dir = scratch("custom-script");
+    let Some(object) = compile(&dir, "a", SCRIPT_SOURCE, &["-O1", "-fno-ident"]) else {
+        return;
+    };
+    let text = r#"
+ENTRY(start)
+number = 0x1234;
+SECTIONS {
+  .text __image_base__ + __section_alignment__ : {
+    KEEP(*(.text)) text_end = .; PROVIDE(provided = .); PROVIDE(unused = 5);
+  }
+  .rdata ALIGN(__section_alignment__) : {
+    *(SORT(.rdata*)) *(.xdata) *(.grp$b) table = .;
+    LONG(d) QUAD(SIZEOF(.data)) SHORT(DEFINED(absent) ? absent : 7) ASCIZ "hi"
+    BYTE(__subsystem__)
+  }
+  .pdata ALIGN(__section_alignment__) : { *(.pdata) }
+  .data ALIGN(__section_alignment__) : SUBALIGN(32) {
+    *(.orph) *(.data) *(.bss COMMON) . = ALIGN(64);
+  } =0x9091
+  .late ALIGN(__section_alignment__) (NOLOAD) : { LONG(1) *(.none) }
+  /DISCARD/ : { *(.junk) }
+  distance = ADDR(.late) - ADDR(.text);
+  ASSERT(SIZEOF(.data) > 0, "no data")
+}
+"#;
+    let (ours, result) = script_link(&dir, "custom", text, &[&object]);
+    if let Err(error) = result {
+        panic!("qld failed to link:\n{error}");
+    }
+    let table = section_table(&ours);
+    let names: Vec<&str> = table.iter().map(|section| section.0.as_str()).collect();
+    // The orphans `.grp$a` and `.reloc` go after `.data`.
+    let expected = [
+        ".text", ".rdata", ".pdata", ".data", ".grp", ".reloc", ".late",
+    ];
+    assert_eq!(names, expected);
+    let image = std::fs::read(&ours).unwrap();
+    assert_eq!(&image[..2], b"MZ");
+    let Some(symbols) = run("llvm-nm", &["custom.exe"], &dir) else {
+        return;
+    };
+    let symbols = String::from_utf8_lossy(&symbols.stdout).into_owned();
+    let has = |name: &str| {
+        symbols
+            .lines()
+            .any(|line| line.ends_with(&format!(" {name}")))
+    };
+    assert!(has("number") && has("table") && has("distance") && has("provided"));
+    assert!(!has("unused"), "{symbols}");
+
+    let Some(gnu) = gnu_script_link(&dir, "custom", &[&object]) else {
+        skip("GNU ld for PE not found");
+        return;
+    };
+    let gnu = gnu.unwrap_or_else(|error| panic!("GNU ld refused the script:\n{error}"));
+    let gnu_table = section_table(&gnu);
+    // GNU ld gives a section holding only the script's data no contents
+    // flag (`.late`); qld says it is initialized data.
+    let shape = |table: &[SectionHeader]| -> Vec<SectionHeader> {
+        table
+            .iter()
+            .cloned()
+            .map(|mut section| {
+                if section.0 == ".late" {
+                    section.4 &= !0x40;
+                }
+                section
+            })
+            .collect()
+    };
+    assert_eq!(shape(&table), shape(&gnu_table));
+    for name in &names {
+        assert_eq!(
+            section_bytes(&ours, name),
+            section_bytes(&gnu, name),
+            "{name}"
+        );
+    }
+}
+
+/// `INPUT`, `GROUP` and `SEARCH_DIR`, in a `-T` script and in a text file
+/// named as an input.
+#[test]
+fn scripts_name_inputs() {
+    let dir = scratch("script-inputs");
+    let main = "int f(void); int start(void) { return f(); }";
+    if compile(&dir, "main", main, &[]).is_none()
+        || compile(&dir, "f", "int g(void); int f(void) { return g(); }", &[]).is_none()
+        || compile(&dir, "g", "int g(void) { return 3; }", &[]).is_none()
+        || run(&mingw("ar"), &["rcs", "libf.a", "f.o"], &dir).is_none()
+        || run(&mingw("ar"), &["rcs", "libg.a", "g.o"], &dir).is_none()
+    {
+        return;
+    }
+    let search = format!("SEARCH_DIR(\"{}\")", dir.display()).replace('\\', "/");
+    // Beside the script, and in the search path.
+    let text = format!("ENTRY(start)\n{search}\nINPUT(main.o)\nGROUP(-lf libg.a)\n");
+    let (output, result) = script_link(&dir, "inputs", &text, &[]);
+    // No SECTIONS: as in GNU ld, every section is then an orphan, at 0.
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.contains("outside the image")),
+        "{result:?}"
+    );
+    drop(output);
+    let layout = "SECTIONS { . = __image_base__ + __section_alignment__; }\n";
+    let (output, result) = script_link(&dir, "inputs", &format!("{text}{layout}"), &[]);
+    result.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(section_table(&output)[0].0, ".text");
+
+    // An implicit script adds to the built-in layout.
+    let list = dir.join("list.ld");
+    std::fs::write(&list, format!("GROUP(-lf -lg)\n{search}\n")).unwrap();
+    let argv: Vec<String> = [
+        "-e",
+        "start",
+        dir.join("main.o").to_str().unwrap(),
+        "-L",
+        dir.to_str().unwrap(),
+        list.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|&word| word.to_owned())
+    .collect();
+    let options = options_from(&argv, &dir.join("implicit.exe"));
+    if let Err(error) = qld_link(&options, &PeOptions::from_link_options(&options)) {
+        panic!("{error}");
+    }
+    // A list that names itself ends in an error.
+    std::fs::write(&list, format!("INPUT({})\n", list.display())).unwrap();
+    let options = options_from(&argv, &dir.join("loop.exe"));
+    let error = qld_link(&options, &PeOptions::from_link_options(&options)).unwrap_err();
+    assert!(error.contains("nested too deeply"), "{error}");
+}
+
+/// What a script gets wrong is reported with its place, and what PE output
+/// does not support is refused by name.
+#[test]
+fn script_errors_and_refusals() {
+    let dir = scratch("script-errors");
+    let source = "int d = 1; extern int other; int start(void) { return d; }";
+    let Some(object) = compile(&dir, "a", source, &[]) else {
+        return;
+    };
+    let text_section = ".text __image_base__ + 0x1000 : { *(.text) }";
+    for (name, script, message) in [
+        (
+            "assert",
+            format!("SECTIONS {{ {text_section} ASSERT(0, \"no good\") }}"),
+            "assert.ld:1:",
+        ),
+        (
+            "undefined",
+            format!("SECTIONS {{ {text_section} x = nowhere; }}"),
+            "undefined symbol `nowhere' referenced in expression",
+        ),
+        (
+            "below",
+            "SECTIONS { .text : { *(.text) } }".to_owned(),
+            "outside the image",
+        ),
+        (
+            "unaligned",
+            "SECTIONS { .text __image_base__ + 0x1010 : { *(.text) } }".to_owned(),
+            "not a multiple of the section alignment",
+        ),
+        (
+            "headers",
+            "SECTIONS { .text __image_base__ : { *(.text) } }".to_owned(),
+            "overlaps the headers",
+        ),
+        (
+            "overlap",
+            format!("SECTIONS {{ {text_section} .data ADDR(.text) : {{ *(.data) }} }}"),
+            "overlaps section `.text'",
+        ),
+        (
+            "backwards",
+            "SECTIONS { .text __image_base__ + 0x1000 : { *(.text) . = 1; } }".to_owned(),
+            "cannot move location counter backwards",
+        ),
+        (
+            "unsettled",
+            format!(
+                "SECTIONS {{ {text_section} .data ALIGN(0x1000) : \
+                 {{ *(.data) . = . + (SIZEOF(.data) < 0x100000 ? SIZEOF(.data) : 0) + 1; }} }}"
+            ),
+            "do not settle",
+        ),
+        (
+            "memory",
+            format!("MEMORY {{ r : ORIGIN = 0, LENGTH = 1 }} SECTIONS {{ {text_section} }}"),
+            "memory.ld:1: MEMORY in a linker script for PE/COFF",
+        ),
+        (
+            "phdrs",
+            format!("PHDRS {{ t PT_LOAD; }} SECTIONS {{ {text_section} }}"),
+            "PHDRS in a linker script for PE/COFF",
+        ),
+        (
+            "at",
+            "SECTIONS { .text __image_base__ + 0x1000 : AT(0) { *(.text) } }".to_owned(),
+            "AT (a load address)",
+        ),
+        (
+            "overlay",
+            format!("SECTIONS {{ {text_section} OVERLAY : {{ .a {{ *(.a) }} }} }}"),
+            "OVERLAY",
+        ),
+        (
+            "version",
+            format!("VERSION {{ V {{ global: *; }}; }} SECTIONS {{ {text_section} }}"),
+            "VERSION",
+        ),
+        (
+            "nocrossrefs",
+            format!("NOCROSSREFS(.text .data) SECTIONS {{ {text_section} }}"),
+            "NOCROSSREFS",
+        ),
+    ] {
+        let (_, result) = script_link(&dir, name, &script, &["-e", "start", &object]);
+        let error = result.expect_err(name);
+        assert!(error.contains(message), "{name}: {error}");
+        assert!(!dir.join(format!("{name}.exe")).exists(), "{name}");
+    }
+}
+
+/// References into discarded sections are 0, with a warning except from
+/// unwind and debugging information; sections with a gap between them,
+/// which GNU `ld` writes too, get a warning.
+#[test]
+fn script_warnings() {
+    let dir = scratch("script-warnings");
+    let source = "static int __attribute__((section(\".gone\"))) gone = 1;\n\
+                  int *start(void) { return &gone; }";
+    let Some(object) = compile(&dir, "a", source, &[]) else {
+        return;
+    };
+    let (_, result) = script_link(
+        &dir,
+        "gap",
+        "SECTIONS { .text __image_base__ + 0x1000 : { *(.text) }\n\
+         .xdata __image_base__ + 0x9000 : { *(.xdata) } /DISCARD/ : { *(.gone) } }",
+        &["-e", "start", &object],
+    );
+    let warnings = result.unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        warnings.contains("reference to section `.gone' of"),
+        "{warnings}"
+    );
+    assert!(warnings.contains("gap of 0x7000 bytes"), "{warnings}");
+}
+
+/// `-Ttext` and `--section-start` place the sections of the built-in
+/// layout, and the rest follows.
+#[test]
+fn section_start_options() {
+    let dir = scratch("section-start");
+    let source = "int d = 1; int start(void) { return d; }";
+    let Some(object) = compile(&dir, "a", source, &[]) else {
+        return;
+    };
+    let argv: Vec<String> = ["-e", "start", "-Ttext", "0x140003000", &object]
+        .iter()
+        .map(|&word| word.to_owned())
+        .collect();
+    let output = dir.join("ttext.exe");
+    let options = options_from(&argv, &output);
+    let warnings = qld_link(&options, &PeOptions::from_link_options(&options))
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(warnings.contains("gap of 0x2000 bytes"), "{warnings}");
+    let table = section_table(&output);
+    assert_eq!((table[0].0.as_str(), table[0].1), (".text", 0x3000));
+    assert_eq!((table[1].0.as_str(), table[1].1), (".data", 0x4000));
+}
+
+/// A DLL whose script merges the generated and import sections into
+/// `.rdata`: the data directories follow them.
+#[test]
+fn script_merges_generated_sections() {
+    let dir = scratch("script-merge");
+    let source = r#"
+__declspec(dllimport) void __stdcall Sleep(unsigned long);
+int value = 4;
+int *address = &value;
+__declspec(dllexport) int exported(void) { Sleep(1); return *address; }
+"#;
+    let Some(object) = compile(&dir, "a", source, &[]) else {
+        return;
+    };
+    let Some(library) = run(&mingw("gcc"), &["-print-file-name=libkernel32.a"], &dir) else {
+        return;
+    };
+    let library = String::from_utf8_lossy(&library.stdout).trim().to_owned();
+    let script = "SECTIONS {\n\
+        .text __image_base__ + 0x1000 : { *(.text*) }\n\
+        .rdata ALIGN(0x1000) : { *(.rdata*) *(.xdata) *(.edata)\n\
+          SORT(*)(.idata$2) SORT(*)(.idata$3) LONG(0) LONG(0) LONG(0) LONG(0) LONG(0)\n\
+          . = ALIGN(8); SORT(*)(.idata$4) SORT(*)(.idata$5) SORT(*)(.idata$6)\n\
+          SORT(*)(.idata$7) . = ALIGN(4); *(.reloc) }\n\
+        .data ALIGN(0x1000) : { *(.data*) *(.bss*) } }";
+    let (output, result) = script_link(
+        &dir,
+        "merge",
+        script,
+        &["--shared", "-e", "exported", &object, &library],
+    );
+    if let Err(error) = result {
+        panic!("{error}");
+    }
+    let names: Vec<String> = section_table(&output).into_iter().map(|s| s.0).collect();
+    assert_eq!(names, [".text", ".rdata", ".pdata", ".data"]);
+    let read = |args: &[&str]| readobj(&dir, "merge.exe", args);
+    let (Some(imports), Some(exports), Some(relocs)) = (
+        read(&["--coff-imports"]),
+        read(&["--coff-exports"]),
+        read(&["--coff-basereloc"]),
+    ) else {
+        return;
+    };
+    assert!(imports.contains("Sleep"), "{imports}");
+    assert!(exports.contains("exported"), "{exports}");
+    assert!(relocs.contains("DIR64"), "{relocs}");
+}
+
+/// GNU `ld`'s `i386pe` script gives the built-in PE32 layout.
+#[test]
+fn i386_default_script_gives_the_built_in_layout() {
+    let Some(gcc) = i386_gcc() else {
+        return;
+    };
+    let Some(script) = gnu_default_script("i386pe") else {
+        return;
+    };
+    let dir = scratch("i386-default-script");
+    let Some(object) = compile_via(&gcc, &dir, "hello", HELLO, &[]) else {
+        return;
+    };
+    let args = [object.as_str(), "-o", "gnu.exe", "-fno-lto"];
+    let Some(mut argv) = link_argv_via(&gcc, &dir, &args) else {
+        return;
+    };
+    argv.push("-s".into());
+    let path = dir.join("default.ld");
+    std::fs::write(&path, script).unwrap();
+    let mut images = Vec::new();
+    for name in ["plain.exe", "scripted.exe"] {
+        if name == "scripted.exe" {
+            argv.push("-T".into());
+            argv.push(path.to_str().unwrap().to_owned());
+        }
+        let options = options_for(&argv, &dir.join(name), i386_target());
+        if let Err(error) = qld_link(&options, &PeOptions::from_link_options(&options)) {
+            panic!("qld failed to link {name}:\n{error}");
+        }
+        images.push(std::fs::read(dir.join(name)).unwrap());
+    }
+    let names = |name: &str| -> Vec<String> {
+        section_table(&dir.join(name))
+            .into_iter()
+            .map(|section| section.0)
+            .collect()
+    };
+    assert_eq!(names("plain.exe"), names("scripted.exe"));
+    if gnu_script_is_ours() {
+        assert!(images[0] == images[1]);
+    }
 }

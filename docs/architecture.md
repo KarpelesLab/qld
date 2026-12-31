@@ -320,7 +320,7 @@ qld/
 │   ├── script/             # GNU linker script lexer, parser, evaluator
 │   ├── output/             # output file writer, build-id, post-write steps
 │   ├── elf/                # ELF backend (read, layout, synth, arch/)
-│   ├── coff/               # PE/COFF backend
+│   ├── coff/               # PE/COFF backend (shares elf/script_layout's script loader)
 │   ├── hunk/              # AmigaOS Hunk: load files and objects rendered from
 │   │                      # ELF output, Hunk inputs converted to ELF
 │   ├── macho/              # Mach-O backend, .tbd, fat binaries, code signing

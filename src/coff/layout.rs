@@ -461,9 +461,10 @@ impl Layout {
             .iter()
             .enumerate()
             .find_map(|(index, section)| {
-                let chunk = section.chunks.iter().find(
-                    |chunk| matches!(&chunk.piece, Piece::Generated(made) if made == name),
-                )?;
+                let chunk = section
+                    .chunks
+                    .iter()
+                    .find(|chunk| matches!(&chunk.piece, Piece::Generated(made) if made == name))?;
                 Some((
                     u32::try_from(index).ok()?,
                     section.rva.wrapping_add(chunk.offset),
@@ -996,7 +997,10 @@ pub fn default_script(machine: Machine) -> String {
         let name = text(name);
         let _ = writeln!(out, "  {name} {PAGE} (NOLOAD) : {{ *({name}) }}");
         if let Some(rest) = name.strip_prefix(".debug") {
-            let _ = writeln!(out, "  .zdebug{rest} {PAGE} (NOLOAD) : {{ *(.zdebug{rest}) }}");
+            let _ = writeln!(
+                out,
+                "  .zdebug{rest} {PAGE} (NOLOAD) : {{ *(.zdebug{rest}) }}"
+            );
         }
     }
     out.push_str("}\n");
