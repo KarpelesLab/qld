@@ -242,6 +242,22 @@ fn relax_weak_zero(context: &Context, target: &Target, classify: &mut ClassifyCo
     }
 }
 
+/// Whether `rel` is an x86-64 `R_X86_64_PC32` or `R_X86_64_PLT32` against
+/// an ordinary definition of this output: most relocations of a link are.
+/// [`decide`] then says [`Kind::Pc`] of 32 bits whatever the output mode,
+/// with no dynamic relocation, no needs and no problem, so the scan and the
+/// writer do not ask it.
+#[inline(always)]
+#[must_use]
+pub fn is_plain_pc32(arch: Arch, rel: &Relocation, target: &Target, flags: SymbolFlags) -> bool {
+    use crate::elf::read::consts::x86_64::{R_X86_64_PC32, R_X86_64_PLT32};
+    arch == Arch::X86_64
+        && matches!(rel.r_type, R_X86_64_PC32 | R_X86_64_PLT32)
+        && matches!(target.def, Def::Section { .. })
+        && !flags.intersects(PREEMPTIBLE | UNBOUND_PLT)
+        && !target.is_ifunc()
+}
+
 /// Decides how relocation `rel` of a section with flags `section_flags`
 /// (contents `data`) against `target` is linked. `flags` are the global
 /// symbol's flags (empty for locals).

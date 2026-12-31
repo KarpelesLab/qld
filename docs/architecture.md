@@ -419,38 +419,42 @@ never forks.
 
 The `qld` binary has its own global allocator (`src/bin_alloc.rs`, a
 module of the binary only: the library allocates with whatever allocator
-its caller's process has), **off by default** and turned on with
-`QLD_ALLOC=qld` in the environment. It takes memory from the system through
-`oscall` in large steps and never gives it back before exit, which is
-what a linker's burst of allocations from every thread wants and what
-glibc's defaults are not made for (each thread's arena growing 128 KiB at
-a time, one `mprotect` per step, and freed memory returned to the
-kernel):
+its caller's process has). It takes memory from the system through `oscall`
+in large steps, which is what a linker's burst of allocations from every
+thread wants and what glibc's defaults are not made for (each thread's
+arena growing 128 KiB at a time, one `mprotect` per step):
 
 - one reservation of address space (64 GiB on 64-bit targets, smaller if
   refused), committed 64 MiB at a time; more reservations when it is
   full, kept in a fixed table so that a pointer's owner is known by its
   address;
-- blocks above 256 KiB are whole pages of it; freed, they become free
-  ranges merged with their neighbours and reused by best fit, and a
-  growing block extends into the free range after it where it can;
-- smaller blocks come from 96 size classes in 64 sharded free lists, a
-  thread picking its shard by a hash of its stack address (no
-  thread-local storage, which may allocate on some targets).
+- large blocks, above 256 KiB, are whole pages of it; freed, they become
+  free ranges merged with their neighbours and reused by best fit, and a
+  growing block extends into the free range after it where it can. Free
+  ranges keep up to 2 MiB of memory plus 1 MiB per thread (16 MiB at most);
+  beyond that, what was freed first goes back to the system;
+- medium blocks, above 1 KiB, are cut from 4 MiB segments in steps of 64
+  bytes, with free neighbours merged: a linker's per-object vectors have
+  every size, and rounding them to size classes cost 5–11 % of peak RSS;
+- small blocks come from slabs, 64 KiB of blocks of one size class
+  (multiples of 16 bytes); an empty slab goes back to a pool for any class.
+
+Segments and slabs belong to one of 64 shards. A thread finds its shard in
+a table by its stack address (no thread-local storage, which may allocate
+on some targets). A block is freed into the shard it came from, or, if that
+is locked, pushed on its lock-free inbox.
 
 Blocks need no header: class and length come from the `Layout`. When the
 system refuses memory, or on a target `oscall` cannot reserve memory on,
 the request goes to `std::alloc::System`, and blocks go back to whichever
-allocator made them, so the choice can change at any time. Output does
-not depend on the allocator (allocation addresses never reach it).
+allocator made them. Output does not depend on the allocator (allocation
+addresses never reach it). `QLD_ALLOC=system` in the environment turns it
+off, to compare; the numbers are in
+[bench.md](../tests/projects/bench.md).
 
-Why it is off: on a link of 3,000 objects at 16 threads it takes system
-time from 326 ms (glibc with the `M_TOP_PAD`/`M_TRIM_THRESHOLD` settings
-the binary used to set with `mallopt`) or 612 ms (glibc's defaults) to
-285, and wall time from 266 to 254 ms, but its peak RSS is 5–11 % above
-glibc's (small blocks of one class cannot serve another), and on a link
-of a few large objects it is no faster. Turning it on by default is a
-one-line change (`ON_BY_DEFAULT`) once that is settled.
+Linux is told not to back the arena with huge pages: on a machine whose
+memory is fragmented, asking for them made
+the kernel compact memory for longer than the link takes.
 
 ## Concurrency toolkit
 

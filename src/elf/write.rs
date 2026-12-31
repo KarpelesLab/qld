@@ -2048,6 +2048,15 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
         let flags = target
             .global
             .map_or(SymbolFlags::EMPTY, |id| refs.symbols.flags(id));
+        if reloc::is_plain_pc32(arch, &rel, &target, flags)
+            && let Some((s, a)) = addresses.symbol_address(&target, rel.addend)
+        {
+            let value = s.wrapping_add_signed(a).wrapping_sub(base.wrapping_add(at));
+            if arch::write_value_as::<F::Endian>(out, at, Width::I32, value).is_ok() {
+                continue;
+            }
+            // The rest of the loop reports what is wrong.
+        }
         let Ok(decision) = reloc::decide::<F>(
             &input.context,
             &rel,

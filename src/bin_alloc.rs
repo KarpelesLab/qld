@@ -19,8 +19,7 @@
 //!
 //! # How
 //!
-//! Memory comes from the system through `oscall` alone, in large steps,
-//! and is never given back while the process runs:
+//! Memory comes from the system through `oscall` alone, in large steps:
 //!
 //! - **Arena.** One large reservation of address space (64 GiB on 64-bit
 //!   targets, smaller ones if that is refused), committed 64 MiB at a time
@@ -30,43 +29,43 @@
 //!   system allocator's.
 //! - **Large blocks** (above 256 KiB) are whole pages of the arena. Freed,
 //!   they become free ranges, kept by address and merged with their
-//!   neighbours, that later blocks are cut from by best fit before fresh
-//!   memory is used. A large block shrinks where it is, and grows where it
-//!   is into a free range right after it, or into fresh memory if it is the
-//!   last block carved, so a growing vector is rarely copied.
-//! - **Small blocks** (up to 256 KiB) are sorted into 96 size classes:
-//!   multiples of 16 bytes up to 128, then eight classes per power of two.
-//!   Each of 64 shards has a free list per class and a 2 MiB piece of the
-//!   arena (taken as a large block) to cut new blocks from. A thread uses
-//!   the shard its stack address hashes to (no thread-local storage, which
-//!   could allocate on some targets), or the next free one if that is
-//!   busy, so threads rarely meet on a lock. A block of a class is aligned
-//!   to the largest power of two dividing the class size (at most 4 KiB): a
-//!   request with a larger alignment takes a larger class. A small block
-//!   that grows within its class stays where it is.
+//!   neighbours, that later blocks are cut from by best fit, in memory that
+//!   was used before if there is any. A large block shrinks where it is, and
+//!   grows where it is into a free range right after it, or into fresh
+//!   memory if it is the last block carved, so a growing vector is rarely
+//!   copied. Free ranges keep a few megabytes of memory; beyond that, what
+//!   was freed first goes back to the system.
+//! - **Medium blocks** (above 1 KiB) are multiples of 64 bytes, cut from
+//!   4 MiB segments. A free run of them is merged with the free runs next
+//!   to it, and found again by length. A medium block shrinks and grows
+//!   where it is, as a large one.
+//! - **Small blocks** come in 64 size classes, the multiples of 16 bytes,
+//!   from slabs: 64 KiB of blocks of one class. A slab whose blocks are all
+//!   free goes back to a pool, for any class to use.
 //!
-//! A block's class or length is computed from its `Layout` alone, so a
-//! block needs no header. Nothing here depends on addresses in a way the
-//! link could observe: the output does not change with the allocator.
+//! Medium segments and slabs belong to one of 64 shards, and a thread
+//! allocates from the shard that a small table gives for its stack address
+//! (no thread-local storage, which could allocate on some targets), or from
+//! the next free one if that is busy, so threads rarely meet on a lock. A
+//! block goes back to the shard it came from: at once if that can be locked,
+//! else through a lock-free list that the shard empties when it needs
+//! memory.
+//!
+//! How a block is served is computed from its `Layout` alone, so a block
+//! needs no header. Nothing here depends on addresses in a way the link
+//! could observe: the output does not change with the allocator.
 //!
 //! When the system refuses memory (no reservation can be made, the table
 //! is full, a commit fails), the request goes to [`System`] instead, and
 //! that block is freed there too. On targets `oscall` cannot reserve
 //! memory on, everything goes to [`System`].
 //!
-//! # Off by default
+//! # Turning it off
 //!
-//! `QLD_ALLOC=qld` in the environment turns the allocator on for every
-//! allocation made after `main` starts, `QLD_ALLOC=system` turns it off;
-//! blocks keep going back to the allocator that made them, so either can
-//! be chosen at any time. It is off by default (`ON_BY_DEFAULT`): on a
-//! link of 3,000 objects it takes system time at 16 threads from 326 ms
-//! (glibc with the old `mallopt` settings) or 612 ms (glibc's defaults)
-//! down to 285, and wall time from 266 to 254 ms, with no fewer page
-//! faults than glibc's defaults; but its peak RSS is 5 to 11 % higher than
-//! glibc's, and on a link of a few large objects (qld itself) it is no
-//! faster. Small blocks of one class cannot serve another, which glibc's
-//! coalescing allows.
+//! `QLD_ALLOC=system` in the environment sends every allocation made after
+//! `main` starts to the system allocator; blocks keep going back to the
+//! allocator that made them. It is there to compare the two: the numbers
+//! are in `tests/projects/bench.md`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -731,7 +730,7 @@ mod pool {
     /// it just freed again.
     fn keep() -> usize {
         let threads = THREAD_COUNT.load(Ordering::Relaxed);
-        (4 + threads).min(16) << 20
+        (2 + threads).min(16) << 20
     }
 
     /// Frees whole pages of the arena. What was freed last is kept for the
@@ -743,7 +742,7 @@ mod pool {
     /// They are (the end of) a live large block.
     unsafe fn free_large(start: *mut u8, len: usize) {
         let keep = keep();
-        if len > keep / 2 {
+        if len > keep {
             // SAFETY: the caller's contract.
             unsafe { give_back(start, len) };
             return;

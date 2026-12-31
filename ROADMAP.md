@@ -24,12 +24,10 @@ its linker.
   publishing are missing ([bench.md](tests/projects/bench.md)).
 - Thread scaling: qld stops scaling at 12–16 threads. Not met against mold
   at 8 threads or on one thread; wild leads on every large link. What is
-  left, in order: kernel time (page faults and `mprotect` calls; glibc's
-  `malloc` defaults are back since the binary stopped calling `mallopt`,
-  and the binary's own allocator, `QLD_ALLOC=qld` in `src/bin_alloc.rs`,
-  removes the `mprotect` calls but is off until its peak RSS, 5–11 % above
-  glibc's, comes down), the write at its backing's floor, slimmer `ObjectInput`/`InputSection`,
-  single-threaded relocation work.
+  left, in order: page faults, the write at its backing's floor,
+  the instructions of parsing an object and of `--gc-sections`.
+- The changes since W47 (allocator, `InputSection`, relocation loops) were
+  measured on synthetic links only: run the benchmark suite again.
 
 **Exit criteria:** On the benchmark suite, qld's wall-clock time is at or
 below mold's and wild's on x86-64, on both 8-core and 64-core machines, with

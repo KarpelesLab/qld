@@ -362,6 +362,18 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
             {
                 refs.symbols.set_flags(id, REF_LIVE);
             }
+            if reloc::is_plain_pc32(context.arch, &rel, &target, flags) {
+                // What the rest of the loop comes to for one of these.
+                if let Some(id) = target.global {
+                    result.uses_got_base |= got_symbol == Some(id);
+                    if !flags.contains(SymbolFlags::ADDRESS_TAKEN)
+                        && !context.arch.is_branch(rel.r_type)
+                    {
+                        refs.symbols.set_flags(id, SymbolFlags::ADDRESS_TAKEN);
+                    }
+                }
+                continue;
+            }
             let decision = match reloc::decide::<F>(
                 context,
                 &rel,

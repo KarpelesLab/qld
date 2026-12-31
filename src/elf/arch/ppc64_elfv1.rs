@@ -622,7 +622,10 @@ impl DeadDescriptors {
     /// a dead descriptor: the `R_PPC64_ADDR64` of an entry point whose
     /// section is not in the output, or the `R_PPC64_TOC` after it; or
     /// whether it fills a `.toc` entry with the address of one.
-    #[inline]
+    ///
+    /// Always inlined: it is asked for every relocation, and answers with
+    /// two flags for every other architecture.
+    #[inline(always)]
     pub fn skips<F: ElfFormat>(
         &mut self,
         refs: &Refs<'_, '_, F>,
