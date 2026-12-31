@@ -537,6 +537,51 @@ fn executable_calls_a_library_through_the_plt() {
     );
 }
 
+/// crtbegin.o of an m68k GCC tests `_ITM_deregisterTMCloneTable` with an
+/// absolute address in its text. GNU ld makes that 0 in a
+/// position-dependent executable; a dynamic relocation there is
+/// `DT_TEXTREL`.
+#[test]
+fn undefined_weak_symbols_are_zero_in_an_executable() {
+    let dir = scratch("undefined-weak");
+    library_object(&dir);
+    // move.l #weak,%d0; bsr.l foo@PLTPC; rts
+    write_object(
+        &dir,
+        "main.o",
+        &[
+            elf::text(
+                "203c 00000000  61ff 00000000  4e75",
+                vec![
+                    (2, elf::R_68K_32, "weak", 0),
+                    (8, elf::R_68K_PLT32, "foo", 0),
+                ],
+            ),
+            elf::data(".data", "00000000", vec![(0, elf::R_68K_32, "weak", 4)]),
+        ],
+        &[
+            elf::global("_start", ".text", 0, 14, STT_FUNC),
+            elf::weak_undefined("weak"),
+            elf::undefined("foo"),
+        ],
+    );
+    link(&dir, "libfoo.so", &["-shared", "lib.o"]);
+    let image = link(&dir, "main", &["main.o", "libfoo.so"]);
+    assert_eq!(image.long(image.section(".text").addr + 2), 0);
+    assert_eq!(image.long(image.section(".data").addr), 4);
+    assert!(image.dynamic_tag(elf::DT_TEXTREL).is_none(), "DT_TEXTREL");
+    assert!(image.symbols(".dynsym").iter().all(|s| s.name != "weak"));
+
+    // In a PIE the dynamic linker still looks for it, as with GNU ld.
+    let image = link(&dir, "pie", &["-pie", "main.o", "libfoo.so"]);
+    let data = image.section(".data").addr;
+    let reloc = image.reloc_at(data).expect("dynamic relocation");
+    assert_eq!(
+        (reloc.r_type, reloc.symbol.as_str()),
+        (elf::R_68K_32, "weak")
+    );
+}
+
 #[test]
 fn position_independent_executable_relocates_its_got() {
     let dir = scratch("pie");

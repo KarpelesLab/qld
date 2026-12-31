@@ -116,8 +116,8 @@ pub struct Context {
     pub copy_relocs: bool,
     /// The architecture, chosen once per link.
     pub arch: Arch,
-    /// Undefined weak symbols are 0 in an x86 executable (GNU ld's
-    /// backends): absolute references to them need no dynamic relocation,
+    /// Undefined weak symbols are 0 in an x86 executable, and in a
+    /// position-dependent m68k one (GNU ld's backends): absolute references to them need no dynamic relocation,
     /// and in a static position-dependent executable GOT loads of them
     /// relax to the constant.
     pub weak_zero: bool,
@@ -132,10 +132,17 @@ impl Context {
     /// Whether an undefined weak symbol is 0 in a link of `arch` in
     /// `mode`, needing no dynamic relocation: every executable of the x86
     /// family, as in GNU ld's shared x86 backend
-    /// (`UNDEFINED_WEAK_RESOLVED_TO_ZERO`, which covers PIEs too).
+    /// (`UNDEFINED_WEAK_RESOLVED_TO_ZERO`, which covers PIEs too), and
+    /// position-dependent ones of m68k, whose backend makes no dynamic
+    /// relocation but copies in those.
     #[must_use]
     pub fn weak_zero(arch: Arch, mode: Mode) -> bool {
-        mode.executable() && matches!(arch, Arch::I386 | Arch::X32 | Arch::X86_64)
+        mode.executable()
+            && match arch {
+                Arch::I386 | Arch::X32 | Arch::X86_64 => true,
+                Arch::M68k => !mode.pic,
+                _ => false,
+            }
     }
 }
 
@@ -422,7 +429,7 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
                         decision.dynamic = Dynamic::Relative;
                     }
                 } else if context.weak_zero && p.undefined_weak {
-                    // GNU ld's x86 backends resolve an undefined weak
+                    // GNU ld's x86 and m68k backends resolve an undefined weak
                     // symbol to 0 in an executable, with no dynamic
                     // relocation (crtbegin.o's `_ITM_*`).
                 } else if mode.shared || writable || !p.shared {

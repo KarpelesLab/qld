@@ -49,6 +49,7 @@ pub const DT_PLTRELSZ: u32 = 2;
 pub const DT_PLTGOT: u32 = 3;
 pub const DT_RELAENT: u32 = 9;
 pub const DT_PLTREL: u32 = 20;
+pub const DT_TEXTREL: u32 = 22;
 pub const DT_JMPREL: u32 = 23;
 pub const DT_FLAGS: u32 = 30;
 pub const DF_STATIC_TLS: u32 = 0x10;
@@ -124,6 +125,7 @@ pub struct Symbol {
     pub value: u32,
     pub size: u32,
     pub global: bool,
+    pub weak: bool,
     pub kind: u8,
 }
 
@@ -141,6 +143,7 @@ pub fn global(
         value,
         size,
         global: true,
+        weak: false,
         kind,
     }
 }
@@ -161,7 +164,16 @@ pub fn undefined(name: &'static str) -> Symbol {
         value: 0,
         size: 0,
         global: true,
+        weak: false,
         kind: STT_NOTYPE,
+    }
+}
+
+/// An undefined weak symbol.
+pub fn weak_undefined(name: &'static str) -> Symbol {
+    Symbol {
+        weak: true,
+        ..undefined(name)
     }
 }
 
@@ -268,7 +280,7 @@ pub fn object(sections: &[Section], symbols: &[Symbol], e_flags: u32) -> Vec<u8>
             symtab.extend_from_slice(&add_name(&mut strtab, symbol.name).to_be_bytes());
             symtab.extend_from_slice(&symbol.value.to_be_bytes());
             symtab.extend_from_slice(&symbol.size.to_be_bytes());
-            symtab.push(u8::from(symbol.global) << 4 | symbol.kind);
+            symtab.push((u8::from(symbol.global) + u8::from(symbol.weak)) << 4 | symbol.kind);
             symtab.push(0);
             symtab.extend_from_slice(&shndx.to_be_bytes());
             symbol_index.insert(symbol.name, count);
