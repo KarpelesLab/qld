@@ -2,8 +2,8 @@
 
 qld against GNU ld, lld, mold and wild on real links, replayed from build
 trees that already exist. The drivers are in `benches/`; this file records
-the method, the corpus and the results. The memory round's results come
-first, on synthetic links, then W47's (single-thread speed) from
+the method, the corpus and the results. The current measurements precede
+the memory round on synthetic links and W47 (single-thread speed) from
 [Standing after W47](#standing-after-w47-single-thread-speed-stated-plainly),
 then W42's (pipeline overlap) from
 [Standing after W42](#standing-after-w42-pipeline-overlap-stated-plainly),
@@ -86,6 +86,39 @@ inserts orphans and materializes the full statements only once.
 These timings measure the synthetic `-r` workload on a shared host.
 At 66,000 sections the output uses extended ELF section indices.
 The two builds produced identical bytes for all three patterns.
+
+## Debug information and retained relocations
+
+Two changes reduce work per x86-64 relocation. The DWARF writer can
+apply absolute relocations to live targets directly. Overflow, invalid
+offsets and discarded targets still go through the general handler.
+For `--emit-relocs`, dense lists of at least 1,024 symbols get a
+direct index, capped at eight bytes per kept symbol. Large relocation
+arrays split into parallel tasks even for a single input such as
+`vmlinux.o`. The merge pass also counts string terminators a word at a
+time.
+
+Callgrind instruction counts in billions, using the same release build
+settings as the baseline (630db83) and the same inputs on x86-64 Linux.
+Both use `--no-fork --threads=1 --build-id=none` to isolate linker work
+from the hash implementation Valgrind selects.
+
+| Link | Before | After | Reduction |
+| --- | ---: | ---: | ---: |
+| gold 2.43 | 7.915 | 6.166 | 22.1% |
+| rust-qld-debug | 9.453 | 7.430 | 21.4% |
+| Linux 7.2 vmlinux | 2.613 | 2.518 | 3.6% |
+| librustc_driver 1.98.1 | 5.777 | 5.703 | 1.3% |
+| clang 22.1.8 | 4.103 | 4.056 | 1.1% |
+
+The five profiled outputs compared equal byte for byte. With the
+original build ID flags, all five plus libclang-cpp and small-count
+matched the baseline SHA-256 at 1, 2, 8, 16 and 32 threads. A fresh
+Linux 7.2 link matched GNU ld on all 238,849 symbol addresses and booted
+under QEMU. Wall times from seven interleaved runs on the shared host
+varied with load, including a 0.63–1.66 s gap between the minimum and
+median for the baseline single-thread clang link. The percentages above
+measure instructions only.
 
 ## Standing after the memory round (December 2026), stated plainly
 

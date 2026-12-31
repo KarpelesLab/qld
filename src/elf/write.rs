@@ -2080,6 +2080,27 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 "prohibited cross reference from {from} to `{name}' in {to}"
             ));
         }
+        // DWARF has many absolute references to live sections. On
+        // x86-64 these encodings always write S + A, and a non-allocated
+        // section never gets a dynamic relocation. Preserve the general
+        // path for tombstones, discarded code and overflow diagnostics.
+        if !alloc && arch == Arch::X86_64 {
+            use crate::elf::read::consts::x86_64::{R_X86_64_32, R_X86_64_32S, R_X86_64_64};
+            let width = match rel.r_type {
+                R_X86_64_64 => Some(Width::W64),
+                R_X86_64_32 => Some(Width::U32),
+                R_X86_64_32S => Some(Width::I32),
+                _ => None,
+            };
+            if let Some(width) = width
+                && dead_target(refs, &target).is_none()
+                && let Some((s, a)) = addresses.symbol_address(&target, rel.addend)
+                && arch::write_value_as::<F::Endian>(out, at, width, s.wrapping_add_signed(a))
+                    .is_ok()
+            {
+                continue;
+            }
+        }
         let flags = target
             .global
             .map_or(SymbolFlags::EMPTY, |id| refs.symbols.flags(id));
@@ -2087,7 +2108,7 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
             && let Some((s, a)) = addresses.symbol_address(&target, rel.addend)
         {
             let value = s.wrapping_add_signed(a).wrapping_sub(base.wrapping_add(at));
-            if arch::write_value_as::<F::Endian>(out, at, Width::I32, value).is_ok() {
+            if arch::x86_64::write_i32(out, at, value as i64).is_ok() {
                 continue;
             }
             // The rest of the loop reports what is wrong.

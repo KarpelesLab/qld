@@ -334,9 +334,8 @@ pub fn write<F: crate::elf::read::ElfFormat>(
             return;
         };
         let base = addresses.section_address(id).unwrap_or(0);
-        // Whole entries: the slice was sized above from the same count.
-        let mut entries = out.chunks_mut(size);
         if section.kind == SectionKind::EhFrame {
+            let mut entries = out.chunks_mut(size);
             let Some(eh) = addresses
                 .eh_frames
                 .find(id)
@@ -376,8 +375,8 @@ pub fn write<F: crate::elf::read::ElfFormat>(
             object.section_data(section).unwrap_or_default()
         };
         if let Some(relas) = relocations(object, index) {
-            let all = (0..relas.len()).filter_map(|i| relas.get(i));
-            for (index, (rel, entry)) in all.zip(entries).enumerate() {
+            let emit = |(index, entry): (usize, &mut [u8])| {
+                let Some(rel) = relas.get(index) else { return };
                 // Linker relaxation (RISC-V) moves offsets in code.
                 let relax = &addresses.layout.relax;
                 let place = base.wrapping_add(relax.map(id, rel.offset));
@@ -396,6 +395,17 @@ pub fn write<F: crate::elf::read::ElfFormat>(
                     ),
                     None => put::<F>(entry, use_rel, place, 0, R_X86_64_NONE, 0),
                 }
+            };
+            // A partial link such as vmlinux.o can put most relocations
+            // in a single member. Each output record has a fixed slot.
+            const BLOCK: usize = 4096;
+            if relas.len() >= 2 * BLOCK && rayon::current_num_threads() > 1 {
+                out.par_chunks_mut(size)
+                    .enumerate()
+                    .with_min_len(BLOCK)
+                    .for_each(emit);
+            } else {
+                out.chunks_mut(size).enumerate().for_each(emit);
             }
         }
     });

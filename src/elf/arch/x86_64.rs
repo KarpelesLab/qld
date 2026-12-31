@@ -313,7 +313,8 @@ pub fn write_nops(out: &mut [u8]) {
     }
 }
 
-fn write_i32(out: &mut [u8], at: u64, value: i64) -> Result<(), ApplyError> {
+#[inline]
+pub(crate) fn write_i32(out: &mut [u8], at: u64, value: i64) -> Result<(), ApplyError> {
     let v = i32::try_from(value).map_err(|_| ApplyError::Overflow)?;
     *slot::<4>(out, at)? = v.to_le_bytes();
     Ok(())

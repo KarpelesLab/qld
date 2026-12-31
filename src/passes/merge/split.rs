@@ -386,6 +386,29 @@ pub fn split_section(
     })
 }
 
+/// Count single-byte terminators eight bytes at a time. Adding 0x7f to
+/// each low seven bits sets the high bit for every nonzero low part,
+/// without carrying into a neighbour. The original high bit accounts
+/// for the other nonzero bytes. Accumulate up to 255 words in eight
+/// independent byte counters, then widen to pairs before summing.
+fn count_nuls(data: &[u8]) -> usize {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const PAIRS: u64 = 0x00ff_00ff_00ff_00ff;
+    let (words, rest) = data.as_chunks::<8>();
+    let mut total = rest.iter().filter(|&&b| b == 0).count();
+    for block in words.chunks(255) {
+        let mut counts = 0u64;
+        for word in block {
+            let w = u64::from_ne_bytes(*word);
+            let nonzero = (w & LOW).wrapping_add(LOW) | w;
+            counts = counts.wrapping_add((!nonzero & !LOW) >> 7);
+        }
+        let pairs = (counts & PAIRS).wrapping_add((counts >> 8) & PAIRS);
+        total = total.wrapping_add((pairs.wrapping_mul(0x0001_0001_0001_0001) >> 48) as usize);
+    }
+    total
+}
+
 /// Counts the pieces of one section, validating its size and terminator.
 /// The kind is already validated.
 fn count_pieces(kind: MergeKind, data: &[u8]) -> Result<usize, (u64, MergeProblem)> {
@@ -405,7 +428,7 @@ fn count_pieces(kind: MergeKind, data: &[u8]) -> Result<usize, (u64, MergeProble
                     let start = data.iter().rposition(|&b| b == 0).map_or(0, |p| p + 1);
                     return Err((start as u64, MergeProblem::UnterminatedString));
                 }
-                return Ok(data.iter().filter(|&&b| b == 0).count());
+                return Ok(count_nuls(data));
             }
             let is_nul = |c: &[u8]| c.iter().all(|&b| b == 0);
             if data
@@ -490,6 +513,25 @@ fn split_strings(data: &[u8], unit: usize, starts: &mut [u32], hashes: &mut [u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminator_count_handles_byte_values_and_counter_boundaries() {
+        for bytes in [
+            vec![0; 8192],
+            vec![0xff; 8192],
+            (0..=255).cycle().take(8192).collect(),
+            [0, 1, 0, 0x80, 0, 0xff, 0x7f, 0, 1]
+                .into_iter()
+                .cycle()
+                .take(8192)
+                .collect(),
+        ] {
+            for len in (0..80).chain(2032..2050).chain(4072..4090).chain([8192]) {
+                let slice = &bytes[..len];
+                assert_eq!(count_nuls(slice), slice.iter().filter(|&&b| b == 0).count());
+            }
+        }
+    }
 
     const STRINGS: MergeKind = MergeKind::Strings { char_size: 1 };
 

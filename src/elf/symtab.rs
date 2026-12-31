@@ -37,11 +37,61 @@ use super::export::{Mode, PREEMPTIBLE};
 use super::refs::{Def, Refs};
 use super::values::Addresses;
 
+/// For large, reasonably dense lists, a relocation can look up its
+/// symbol's position without a binary search. Keep offsets relative to
+/// each list, since layout can still insert section and mapping symbols.
+#[derive(Debug, Default)]
+struct Positions {
+    first: u32,
+    slots: Box<[u32]>,
+}
+
+impl Positions {
+    const MIN: usize = 1024;
+
+    fn build<T: Copy>(sorted: &[T], key: impl Fn(T) -> u32) -> Self {
+        if sorted.len() < Self::MIN {
+            return Self::default();
+        }
+        let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
+            return Self::default();
+        };
+        let first = key(first);
+        let span = key(last).saturating_sub(first) as usize;
+        // Bound extra storage by eight bytes per kept symbol, regardless
+        // of the number of discarded or lazy symbols in the inputs.
+        if span >= sorted.len().saturating_mul(2) {
+            return Self::default();
+        }
+        let mut slots = vec![u32::MAX; span.saturating_add(1)].into_boxed_slice();
+        for (index, &symbol) in sorted.iter().enumerate() {
+            if let Some(slot) = slots.get_mut(key(symbol).wrapping_sub(first) as usize) {
+                *slot = index as u32;
+            }
+        }
+        Self { first, slots }
+    }
+
+    #[inline]
+    fn find<T: Ord>(&self, sorted: &[T], symbol: T, key: impl Fn(T) -> u32) -> Option<usize> {
+        if self.slots.is_empty() {
+            return sorted.binary_search(&symbol).ok();
+        }
+        let slot = *self
+            .slots
+            .get(key(symbol).wrapping_sub(self.first) as usize)?;
+        (slot != u32::MAX).then_some(slot as usize)
+    }
+}
+
 /// Which symbols the output table holds.
 #[derive(Debug, Default)]
 pub struct SymtabPlan {
     /// Per file: local symbol indices kept.
     pub locals: Vec<Vec<u32>>,
+    local_positions: Vec<Positions>,
+    hidden_positions: Positions,
+    global_positions: Positions,
     /// Per file: the name of the `STT_FILE` symbol written before its
     /// locals because the input has none (GNU ld's `elf_link_input_bfd`).
     file_names: Vec<Option<Vec<u8>>>,
@@ -429,6 +479,21 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     plan.versions = versions;
     plan.count = index;
     plan.strtab_size = offset;
+    if options.emit_relocs {
+        if plan
+            .locals
+            .iter()
+            .any(|locals| locals.len() >= Positions::MIN)
+        {
+            plan.local_positions = plan
+                .locals
+                .iter()
+                .map(|locals| Positions::build(locals, |n| n))
+                .collect();
+        }
+        plan.hidden_positions = Positions::build(&plan.hidden, SymbolId::as_u32);
+        plan.global_positions = Positions::build(&plan.globals, SymbolId::as_u32);
+    }
     plan
 }
 
@@ -472,7 +537,10 @@ impl SymtabPlan {
     #[must_use]
     pub fn local_index(&self, file: usize, symbol: u32) -> Option<usize> {
         let kept = self.locals.get(file)?;
-        let at = kept.binary_search(&symbol).ok()?;
+        let at = match self.local_positions.get(file) {
+            Some(positions) => positions.find(kept, symbol, |n| n)?,
+            None => kept.binary_search(&symbol).ok()?,
+        };
         let file_symbol = usize::from(self.file_names.get(file).is_some_and(Option::is_some));
         self.local_base
             .get(file)?
@@ -483,13 +551,18 @@ impl SymtabPlan {
     /// The table index of global symbol `id`, if it is in the table.
     #[must_use]
     pub fn global_index(&self, id: SymbolId) -> Option<usize> {
-        if let Ok(at) = self.hidden.binary_search(&id) {
+        if let Some(at) = self
+            .hidden_positions
+            .find(&self.hidden, id, SymbolId::as_u32)
+        {
             return self
                 .hidden_base
                 .checked_add(usize::from(self.hidden_file))?
                 .checked_add(at);
         }
-        let at = self.globals.binary_search(&id).ok()?;
+        let at = self
+            .global_positions
+            .find(&self.globals, id, SymbolId::as_u32)?;
         self.first_global.checked_add(at)
     }
 
@@ -1018,4 +1091,29 @@ fn put_name(out: &mut [u8], at: usize, name: &[u8]) -> usize {
         dest.copy_from_slice(name);
     }
     end.saturating_add(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Positions;
+
+    #[test]
+    fn symbol_positions_preserve_binary_search_results() {
+        for (length, step) in [(32, 1), (8192, 1), (2048, 2), (4096, 5)] {
+            let sorted: Vec<_> = (0..length)
+                .map(|i: u32| 51u32.saturating_add(i.saturating_mul(step)))
+                .collect();
+            let positions = Positions::build(&sorted, |n| n);
+            assert_eq!(
+                !positions.slots.is_empty(),
+                length >= Positions::MIN as u32 && step <= 2
+            );
+            for value in (0..21_000).chain([u32::MAX]) {
+                assert_eq!(
+                    positions.find(&sorted, value, |n| n),
+                    sorted.binary_search(&value).ok()
+                );
+            }
+        }
+    }
 }
