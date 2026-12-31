@@ -648,6 +648,15 @@ Diagnostics, map files and `--print-*` output demangle names unless
   (`_head_libfoo_dll_a`), where GNU ld names them after the DLL; hints and
   the `__nm_` symbols of data exports are GNU's. `--output-def` writes the
   entries without GNU's indentation.
+- `-e` takes an address as GNU ld does, and 0 for no entry point. A symbol
+  that is not defined is an error, as for lld; GNU ld warns.
+- `--wrap` follows GNU ld: references an object cannot resolve itself are
+  redirected, and explicit imports (`__imp_sym`) are not. lld redirects
+  those too. `--wrap` and `--defsym` are refused for ARM64EC and ARM64X.
+- `--guard-cf`, `--pdb`, `--delayload`, `--dependent-load-flag`,
+  `--functionpadmin`, `--Xlink`, `--dll-search-prefix`, `--compat-implib`,
+  `--[no-]leading-underscore`, `--base-file` and `--force-exe-suffix` are
+  refused, and so are `-r`, `--icf` and `--just-symbols` for PE.
 - The import library and the `.def` file are written only once the link
   can no longer fail on its inputs.
 - Orphan sections go where GNU ld's `place_orphan` puts them. A section with
@@ -800,12 +809,44 @@ the image base, as in GNU ld. Differences:
   directories do need `.pdata` and `.rsrc`.
 - An output section holding only the script's own data is marked as
   initialized data; GNU ld sets no contents flag.
-- `KEEP` is accepted and has no effect, as there is no `--gc-sections`.
+- With `--gc-sections`, `KEEP` makes roots, except of unwind data
+  ([below](#pe-section-garbage-collection)).
+- `--defsym` works with a script and without one. As in GNU ld, only
+  `--defsym=a=b` with a plain symbol follows the image when it is loaded
+  elsewhere: `--defsym=a=b+4` is a constant.
 - The i386 SafeSEH table is an input section named `.rdata$zzz_safeseh`.
 - Refused, by name: `MEMORY`, `PHDRS`, `OVERLAY`, `VERSION`, `NOCROSSREFS`,
   `AT`, `>REGION`, `:PHDR`, `ALIGN_WITH_INPUT`, `ONLY_IF_RO`/`ONLY_IF_RW`,
   `TYPE=` and `INPUT_SECTION_FLAGS`. GNU ld supports `MEMORY`, and ignores
   load addresses in an image.
+
+## PE section garbage collection
+
+`--gc-sections` starts from the entry point, the exports, `-u` and
+`--require-defined` names, `.drectve` `-include:` symbols, the TLS directory
+and the load configuration, and from every section that something finds by
+its place and not by a reference. Differences from GNU ld:
+
+- **Unwind data follows its code**, whatever the layout says. GNU ld's
+  scripts have `KEEP` around `.pdata`, which refers to every function, so on
+  x86-64 GNU ld drops hardly any code that has unwind data. qld drops the
+  function with its `.pdata`, `.xdata` and `.gcc_except_table`. In
+  `.eh_frame`, the entry of a dropped function gets the address 0, which
+  unwinders skip; the section does not shrink.
+- **Sections with names of their own are kept.** qld drops only `.text`,
+  `.data`, `.rdata`, `.rodata` and `.bss` (with any `$suffix`),
+  `.gnu.linkonce.*` sections, and COMDAT sections of any name. GNU ld drops
+  any section nothing refers to, which breaks a list that a program collects
+  in a section of its own.
+- An executable whose entry point is not defined, or is a number, keeps
+  everything.
+- Common symbols, and the import tables of every DLL named, are kept.
+- With a `-T` script, sections it places without `KEEP` can go, of whatever
+  name; orphans follow the rules above. What `/DISCARD/` takes keeps nothing
+  alive.
+- For ARM64EC, a function keeps its entry thunk, and an import its exit
+  thunk. For ARM64X, each half has roots of its own.
+- `--print-gc-sections` has the wording it has for ELF.
 
 ## PE/COFF: i386 and ARM64
 
@@ -860,6 +901,9 @@ the command line.
   therefore refused, intentionally. No such library is known for ARM64EC:
   GNU `dlltool` does not have the machine, and the `dlltool` of llvm-mingw's
   `arm64ec` toolchain is `llvm-dlltool`, which writes short import objects.
+  A function whose exported name has no ARM64EC form (`?func`, which starts
+  like a C++ name and is none) is an error there, as for `lld-link`. The
+  image alone may have such an export.
 - **Linker scripts** (`-T`, or as an input) are refused for ARM64EC and
   ARM64X images, intentionally. The loader needs a map of the image in which
   each kind of code has whole pages, the entries of the two import address
