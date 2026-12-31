@@ -52,6 +52,48 @@ Checks are substring matches today. FileCheck-style patterns against
 `readelf`/`llvm-readobj` output are planned, so that test ideas can be adapted
 from existing linker test suites.
 
+### Cross-target differential comparisons
+
+Use the same compiler and QEMU setup as the fixtures. Each job compiles
+the inputs once, then links a separate copy with each linker. The default
+differential run stays on the host. These commands include cross targets.
+
+```sh
+QLD_DIFF_CROSS=runtime cargo test --test differential -- --nocapture
+QLD_DIFF_CROSS=1 cargo test --test differential -- --nocapture
+QLD_DIFF_CROSS=1 cargo test --test differential -- --ignored --nocapture
+```
+
+The first checks each executable against the fixture's exit status and
+expected stdout and compares stdout byte for byte, including line order
+and the final newline. The second also compares normalized ELF properties,
+including outputs with no run command. It reports differences even when
+both programs work. The third uses GNU ld on both sides to check the
+comparison itself. Use `QLD_FIXTURE=ppc64le-` to isolate a family.
+
+A Linux run with cross GCC 13, 15 and 16, GNU binutils 2.42 and 2.46, and
+QEMU user mode 8.2 and 10.2 passed all 135 fixture jobs for each linker.
+The runtime comparison passed 126 jobs. Seven fixtures opt out of
+differential testing or intentionally fail with GNU ld, and two have
+no run command. The GNU ld self-comparison matched all 128 comparable
+jobs. The strict comparison against qld matched 76 and found these 52
+differences. They remain visible for investigation.
+
+| Target | Jobs differing | Examples |
+| --- | ---: | --- |
+| AArch64 | 10 | GNU ld emits `.ARM.attributes` and can retain an unused TLS PLT slot |
+| Arm | 7 | `.iplt` vs `.plt`, unwind sections, location of `IRELATIVE` records |
+| LoongArch64 | 3 | IFUNC relocation sections, `STATIC_TLS` flag |
+| PowerPC64 BE | 8 | PLT storage, relative relocation counts, TLS resolver version |
+| PowerPC64 LE | 11 | PLT storage, `.branch_lt`, TLS resolver version |
+| RISC-V 64 | 9 | linker-defined dynamic symbols and padding relocations |
+| s390x | 4 | GNU ld exports `main` in additional cases |
+
+Repeated i386 TLS runs intermittently received signal 11 under both QEMU
+versions with both linkers. Running the same four executables directly
+with the target's 32-bit glibc loader on the x86-64 host succeeded in
+all 128 iterations per executable per round. The cause is unresolved.
+
 ### Corruption testing instead of `cargo fuzz`
 
 `cargo fuzz` needs a second crate, and qld is one crate

@@ -4,6 +4,9 @@
 //! dynamic relocation types, section presence and flags, and program behavior
 //! (exit code and stdout).
 //!
+//! Set `QLD_DIFF_CROSS=1` to compare each declared target using the
+//! same cross compiler, GNU ld and QEMU selection as the fixture suite.
+//! `QLD_DIFF_CROSS=runtime` compares execution only, including the host.
 //! Fixtures are skipped while qld reports "not implemented yet", and when GNU
 //! ld or `readelf` is missing. `diff.ignore` in a fixture filters property
 //! lines that legitimately differ; `diff.skip` opts a fixture out.
@@ -25,20 +28,37 @@ use common::process;
 use common::readelf;
 use common::tools::{Triple, tools};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Host,
+    All,
+    Runtime,
+}
+
 fn diff_job(
+    mode: Mode,
     fixture: &Fixture,
+    job: &fixture::Job,
     reference: &Linker,
     candidate: &Linker,
     scratch: &Path,
 ) -> JobResult {
     let start = Instant::now();
-    let dir = scratch.join(fixture::job_slug(&fixture.name));
+    let dir = scratch.join(fixture::job_slug(&job.name));
     let mut log = Log::default();
-    let status = match diff_inner(fixture, reference, candidate, &dir, &mut log) {
+    let status = match diff_inner(
+        mode,
+        fixture,
+        job.target.as_deref(),
+        reference,
+        candidate,
+        &dir,
+        &mut log,
+    ) {
         Ok(status) | Err(status) => status,
     };
     JobResult {
-        name: fixture.name.clone(),
+        name: job.name.clone(),
         status,
         log,
         dir,
@@ -68,14 +88,9 @@ fn link_into(
     }
 }
 
-/// Property lines of every output, plus the program's behavior.
-fn observe(
-    fixture: &Fixture,
-    env: &TargetEnv,
-    dir: &Path,
-    readelf_path: &Path,
-    log: &mut Log,
-) -> Result<Vec<String>, Status> {
+/// Property lines of every output. Keep program output separate. Normalizing
+/// ELF properties sorts lines, which would lose the order of stdout.
+fn observe(fixture: &Fixture, dir: &Path, readelf_path: &Path) -> Result<Vec<String>, Status> {
     let mut outputs = fixture.link_outputs();
     outputs.dedup();
     let mut lines = Vec::new();
@@ -84,17 +99,42 @@ fn observe(
             readelf::properties(readelf_path, &dir.join(output)).map_err(Status::Fail)?;
         lines.extend(properties.into_iter().map(|p| format!("[{output}] {p}")));
     }
-    if let Some(run) = fixture::run_program(fixture, env, dir, log)? {
-        lines.push(format!("run: {}", run.describe_status()));
-        for line in run.stdout_text().lines() {
-            lines.push(format!("run: stdout: {line}"));
-        }
-    }
     Ok(lines)
 }
 
-fn diff_inner(
+fn compare_runs(
     fixture: &Fixture,
+    env: &TargetEnv,
+    reference: &Path,
+    candidate: &Path,
+    log: &mut Log,
+) -> Result<(), Status> {
+    let mut expected = None;
+    for (name, dir) in [("reference", reference), ("candidate", candidate)] {
+        let Some(run) = fixture::run_program(fixture, env, dir, log)? else {
+            return Ok(());
+        };
+        let mut problems = Vec::new();
+        fixture::check_run(fixture, &run, &mut problems);
+        if !problems.is_empty() {
+            return Err(Status::Fail(format!("{name}: {}", problems.join("\n"))));
+        }
+        if let Some(bytes) = &expected
+            && *bytes != run.stdout
+        {
+            return Err(Status::Fail(
+                "program stdout differs between linkers".to_owned(),
+            ));
+        }
+        expected = Some(run.stdout);
+    }
+    Ok(())
+}
+
+fn diff_inner(
+    mode: Mode,
+    fixture: &Fixture,
+    target: Option<&str>,
     reference: &Linker,
     candidate: &Linker,
     dir: &Path,
@@ -106,6 +146,9 @@ fn diff_inner(
     if let Some(reason) = &fixture.diff_skip {
         return Err(Status::skip(format!("diff.skip: {reason}")));
     }
+    if mode == Mode::Runtime && fixture.run.is_none() {
+        return Err(Status::skip("fixture has no run command"));
+    }
     fixture::check_required_files(fixture)?;
     if fixture.gnu_ld == fixture::GnuLdExpectation::Fail
         && (*reference == Linker::GnuLd || *candidate == Linker::GnuLd)
@@ -114,7 +157,7 @@ fn diff_inner(
             "GNU ld rejects this fixture (gnu_ld = \"fail\")",
         ));
     }
-    let env = TargetEnv::resolve(None)?;
+    let env = TargetEnv::resolve(target)?;
     for linker in [reference, candidate] {
         if *linker == Linker::GnuLd {
             fixture::check_gnu_ld_version(fixture, &linker.binary(&env)?)?;
@@ -131,10 +174,6 @@ fn diff_inner(
             env.triple
         )));
     }
-    let readelf_path = tools()
-        .readelf
-        .clone()
-        .ok_or_else(|| Status::missing("readelf"))?;
     // Fail fast on missing linkers before compiling anything.
     reference.binary(&env)?;
     candidate.binary(&env)?;
@@ -149,8 +188,18 @@ fn diff_inner(
     let reference_dir = dir.join(reference.slug() + "-reference");
     link_into(fixture, &env, reference, &compiled, &reference_dir, log)?;
 
-    let expected = observe(fixture, &env, &reference_dir, &readelf_path, log)?;
-    let actual = observe(fixture, &env, &candidate_dir, &readelf_path, log)?;
+    compare_runs(fixture, &env, &reference_dir, &candidate_dir, log)?;
+    if mode == Mode::Runtime {
+        return Ok(Status::Pass(Some(
+            "exit status and stdout match".to_owned(),
+        )));
+    }
+    let readelf_path = tools()
+        .readelf
+        .as_deref()
+        .ok_or_else(|| Status::missing("readelf"))?;
+    let expected = observe(fixture, &reference_dir, readelf_path)?;
+    let actual = observe(fixture, &candidate_dir, readelf_path)?;
     let (only_reference, only_candidate) =
         readelf::compare(&expected, &actual, &fixture.diff_ignores(&env.triple.arch));
     if only_reference.is_empty() && only_candidate.is_empty() {
@@ -181,19 +230,45 @@ fn diff_inner(
 fn run_differential(suite: &str, reference: Linker, candidate: Linker) {
     let fixtures = Fixture::load_all(&fixture::fixtures_root()).unwrap_or_else(|e| panic!("{e}"));
     let fixtures = fixture::filter_from_env(fixtures);
+    let mode = match std::env::var("QLD_DIFF_CROSS").as_deref() {
+        Ok("runtime") => Mode::Runtime,
+        Ok("1") => Mode::All,
+        Ok("0" | "") | Err(_) => Mode::Host,
+        Ok(value) => panic!("expected QLD_DIFF_CROSS=0, 1 or runtime, got {value:?}"),
+    };
+    let jobs = if mode != Mode::Host {
+        fixture::jobs(&fixtures)
+    } else {
+        fixtures
+            .iter()
+            .enumerate()
+            .map(|(index, fixture)| fixture::Job {
+                fixture: index,
+                name: fixture.name.clone(),
+                target: None,
+            })
+            .collect()
+    };
     let scratch = fixture::scratch_root(&format!(
-        "{suite}-{}-vs-{}",
+        "{suite}-{mode:?}-{}-vs-{}",
         reference.slug(),
         candidate.slug()
     ));
     println!(
         "comparing {} fixtures: {} against {}",
-        fixtures.len(),
+        jobs.len(),
         candidate.name(),
         reference.name()
     );
-    let results = process::parallel_map(&fixtures, process::job_count(), |fixture| {
-        diff_job(fixture, &reference, &candidate, &scratch)
+    let results = process::parallel_map(&jobs, process::job_count(), |job| {
+        diff_job(
+            mode,
+            &fixtures[job.fixture],
+            job,
+            &reference,
+            &candidate,
+            &scratch,
+        )
     });
     if let Some(failures) = fixture::report(suite, &results) {
         panic!("{failures}");

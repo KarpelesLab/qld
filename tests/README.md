@@ -42,6 +42,7 @@ the summary; without it, output is shown only when the suite fails.
 | --- | --- |
 | `QLD_FIXTURE` | Comma-separated substrings; only fixtures whose name contains one of them run (fixtures and differential) |
 | `QLD_FIXTURE_LINKER` | Linker for `fixtures`: `qld` (default), `ld`/`bfd`, `lld`, `mold`, `gold`, or a path |
+| `QLD_DIFF_CROSS` | `1` compares all declared targets, including ELF properties. `runtime` compares exit status and exact stdout on runnable targets. Default `0` compares the host only. |
 | `QLD_DIFF_CANDIDATE` | Linker compared against GNU ld by `differential` (default `qld`) |
 | `QLD_REQUIRE_TOOLS` | When set to a non-empty value other than `0`, a missing tool fails instead of skipping (for CI jobs that install the toolchain) |
 | `QLD_REQUIRE_COFF_TOOLS` | Same, for the PE/COFF reader tests (MinGW, `llvm-dlltool`, `llvm-readobj`); separate because CI jobs with a C toolchain may lack MinGW |
