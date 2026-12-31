@@ -341,6 +341,10 @@ pub(crate) enum PeAction {
     ExcludeModulesForImplib,
     Export,
     DelayLoad,
+    DllSearchPrefix,
+    BaseFile,
+    DependentLoadFlag,
+    FunctionPadMin,
     /// `--enable-auto-image-base[=ADDRESS]` (`true`) or
     /// `--disable-auto-image-base`.
     AutoImageBase(bool),
@@ -365,6 +369,9 @@ pub(crate) enum PeFlag {
     ExportAllSymbols,
     ExcludeAllSymbols,
     KillAt,
+    CompatImplib,
+    LeadingUnderscore,
+    ForceExeSuffix,
     AddStdcallAlias,
     StdcallFixup,
     LongSectionNames,
@@ -485,17 +492,10 @@ const fn uns(name: &'static str, arg: ArgKind, why: &'static str) -> OptionDef {
 
 const LTO: &str = "qld does LTO through a -plugin only";
 const PE_V1: &str = "qld emits version 2 runtime pseudo-relocations only";
-const PE_BASE_FILE: &str = "writing a base file for dlltool is not supported";
-const PE_SEARCH_PREFIX: &str = "qld does not search for DLLs by name prefix";
-const PE_COMPAT_IMPLIB: &str = "import libraries with undecorated aliases are not supported";
-const PE_UNDERSCORE: &str = "the symbol prefix follows the target, and x86-64 PE has none";
 const PE_DEFAULT_BASE: &str = "use --image-base to choose the image base";
 const PE_PDB: &str = "PDB debug information is not supported";
 const PE_XLINK: &str = "passing options through to link.exe is not supported";
 const PE_GUARD: &str = "Control Flow Guard is not supported";
-const PE_LOAD_FLAG: &str = "the dependent load flag is not supported";
-const PE_FUNCTIONPADMIN: &str = "hot-patchable prologue padding is not supported";
-const PE_EXE_SUFFIX: &str = "qld writes the output file it was given, with no added suffix";
 const INCREMENTAL: &str = "incremental linking is not supported";
 const NOT_PLANNED: &str = "not supported by qld";
 const BB_SECTIONS: &str = "it edits the jumps between the basic block sections of \
@@ -2749,11 +2749,41 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     ign("no-guard-cf", F),
     ign("no-guard-longjmp", F),
     ign("full-shutdown", F),
-    uns("base-file", V, PE_BASE_FILE),
-    uns("dll-search-prefix", V, PE_SEARCH_PREFIX),
-    uns("compat-implib", F, PE_COMPAT_IMPLIB),
-    uns("leading-underscore", F, PE_UNDERSCORE),
-    uns("no-leading-underscore", F, PE_UNDERSCORE),
+    imp(
+        "base-file",
+        V,
+        A::Pe(P::BaseFile),
+        "FILE",
+        "Write the addresses to rebase to FILE, for dlltool",
+    ),
+    imp(
+        "dll-search-prefix",
+        V,
+        A::Pe(P::DllSearchPrefix),
+        "PREFIX",
+        "Look for PREFIX<name>.dll before lib<name>.dll",
+    ),
+    imp(
+        "compat-implib",
+        F,
+        A::Pe(P::Flag(PeFlag::CompatImplib, true)),
+        "",
+        "Define ___imp_<symbol> in the import library as well",
+    ),
+    imp(
+        "leading-underscore",
+        F,
+        A::Pe(P::Flag(PeFlag::LeadingUnderscore, true)),
+        "",
+        "C names start with an underscore",
+    ),
+    imp(
+        "no-leading-underscore",
+        F,
+        A::Pe(P::Flag(PeFlag::LeadingUnderscore, false)),
+        "",
+        "C names have no leading underscore",
+    ),
     uns("default-image-base-low", F, PE_DEFAULT_BASE),
     uns("default-image-base-high", F, PE_DEFAULT_BASE),
     uns("pdb", V, PE_PDB),
@@ -2767,9 +2797,27 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     uns("Xlink", V, PE_XLINK),
     uns("guard-cf", F, PE_GUARD),
     uns("guard-longjmp", F, PE_GUARD),
-    uns("dependent-load-flag", V, PE_LOAD_FLAG),
-    uns("functionpadmin", OV, PE_FUNCTIONPADMIN),
-    uns("force-exe-suffix", F, PE_EXE_SUFFIX),
+    imp(
+        "dependent-load-flag",
+        V,
+        A::Pe(P::DependentLoadFlag),
+        "FLAGS",
+        "Set the flags the DLLs of the image are loaded with",
+    ),
+    imp(
+        "functionpadmin",
+        OV,
+        A::Pe(P::FunctionPadMin),
+        "N",
+        "Leave N bytes free before each function that can be patched",
+    ),
+    imp(
+        "force-exe-suffix",
+        F,
+        A::Pe(P::Flag(PeFlag::ForceExeSuffix, true)),
+        "",
+        "Also write the image to a file with the suffix .exe",
+    ),
 ];
 
 const ZF: ZArg = ZArg::Flag;

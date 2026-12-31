@@ -116,6 +116,8 @@ fn sample(name: &str) -> &'static str {
         "heap" => "0x200000,0x2000",
         "section-alignment" => "0x2000",
         "file-alignment" => "0x400",
+        "dependent-load-flag" => "0x800",
+        "functionpadmin" => "16",
         "major-image-version"
         | "minor-image-version"
         | "major-os-version"

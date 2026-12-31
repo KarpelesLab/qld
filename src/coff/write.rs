@@ -29,7 +29,7 @@ use super::read::consts::{
     IMAGE_FILE_LOCAL_SYMS_STRIPPED, IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
     IMAGE_NT_SIGNATURE,
 };
-use super::reloc::{self, Addresses, Applied};
+use super::reloc::{self, Addresses, Applied, Value};
 
 /// The MS-DOS stub GNU `ld` and `link.exe` write: a 64-byte header followed
 /// by the program that prints "This program cannot be run in DOS mode".
@@ -685,7 +685,7 @@ pub fn section_directories(
 /// symbols of an ARM64X image's native half.
 pub fn symbol_directories(
     addresses: &Addresses<'_, '_>,
-    machine: Machine,
+    options: &PeOptions,
     native: bool,
     directories: &mut [Directory; DATA_DIRECTORIES],
 ) {
@@ -702,14 +702,14 @@ pub fn symbol_directories(
     // decorates. IMAGE_TLS_DIRECTORY is six fields of pointer size.
     set(
         IMAGE_DIRECTORY_ENTRY_TLS,
-        &machine.decorate(b"_tls_used"),
-        machine.tls_directory_size(),
+        &options.names().decorate(b"_tls_used"),
+        options.target().tls_directory_size(),
     );
     // The load configuration's size is its first field; `load_config_size`
     // fills it in once the contents are known.
     set(
         IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
-        &machine.decorate(b"_load_config_used"),
+        &options.names().decorate(b"_load_config_used"),
         0,
     );
     // The import address table is `.idata$5`, whose bounds the layout
@@ -725,6 +725,42 @@ pub fn symbol_directories(
             rva: start,
             size: end.wrapping_sub(start),
         };
+    }
+}
+
+/// Puts `--dependent-load-flag` into the load configuration. `false` if there
+/// is none, or it is of a time before the field.
+#[must_use]
+pub fn set_dependent_load_flags(
+    addresses: &Addresses<'_, '_>,
+    options: &PeOptions,
+    contents: &mut [Vec<u8>],
+) -> bool {
+    let name = options.names().decorate(b"_load_config_used");
+    let Some(rva) = addresses.by_name(&name).and_then(Value::rva) else {
+        return false;
+    };
+    let sections = addresses.layout.sections.iter().zip(contents);
+    let Some(structure) = sections
+        .filter(|(section, _)| rva >= section.rva)
+        .find_map(|(section, bytes)| bytes.get_mut(rva.wrapping_sub(section.rva) as usize..))
+    else {
+        return false;
+    };
+    let at = if options.target().is_pe32() {
+        0x36
+    } else {
+        0x4e
+    };
+    let size = structure
+        .first_chunk::<4>()
+        .map_or(0, |bytes| u32::from_le_bytes(*bytes));
+    match structure.get_mut(at..).and_then(<[u8]>::first_chunk_mut) {
+        Some(field) if size as usize >= at.saturating_add(field.len()) => {
+            *field = options.dependent_load_flags.to_le_bytes();
+            true
+        }
+        _ => false,
     }
 }
 

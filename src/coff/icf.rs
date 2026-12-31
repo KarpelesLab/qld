@@ -46,7 +46,7 @@ use super::edata::Exports;
 use super::gc::{self, Edit};
 use super::inputs::CoffInput;
 use super::layout::{self, Layout};
-use super::machine::Machine;
+use super::machine::{Machine, Names};
 use super::object::{GlobalKind, InputSection, ParsedObject, RecordTarget};
 use super::read::consts::{
     IMAGE_COMDAT_SELECT_ASSOCIATIVE, IMAGE_SCN_ALIGN_MASK, IMAGE_SCN_LNK_COMDAT,
@@ -80,8 +80,8 @@ pub struct Request<'r, 'a> {
     /// The output section a linker script puts each input section it
     /// matches in, and whether that is in `KEEP`.
     pub places: &'r HashMap<(u32, u32), (u32, bool)>,
-    /// The machine of the image.
-    pub machine: Machine,
+    /// How C names are written.
+    pub names: Names,
     /// Which sections may fold.
     pub mode: IcfMode,
 }
@@ -138,14 +138,10 @@ impl Kind {
 
 /// Whether the COMDAT group of a section is a vtable: of the Itanium C++
 /// ABI, or of Microsoft's.
-fn is_vtable(section: &InputSection<'_>, machine: Machine) -> bool {
+fn is_vtable(section: &InputSection<'_>, names: Names) -> bool {
     section.comdat.is_some_and(|comdat| {
         let name = comdat.key.bytes();
-        let plain = match name.strip_prefix(b"_") {
-            Some(rest) if machine.underscores() => rest,
-            _ => name,
-        };
-        plain.starts_with(b"_ZTV") || name.starts_with(b"??_7")
+        names.undecorate(name).starts_with(b"_ZTV") || name.starts_with(b"??_7")
     })
 }
 
@@ -479,7 +475,7 @@ fn find(index: &Index<'_, '_>, print: bool) -> Result<Found> {
                 Kind::Code => !keep && !extra.is_some_and(|extra| extra.unknown),
                 Kind::Data => {
                     !keep
-                        && (is_vtable(section, request.machine)
+                        && (is_vtable(section, request.names)
                             || (Index::has_table(parsed) && !is_significant(id)))
                 }
             };

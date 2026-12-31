@@ -24,12 +24,15 @@
 
 use hashbrown::HashMap;
 
-use crate::args::{LinkOptions, OutputKind, StripMode};
+use crate::args::{FunctionPad, LinkOptions, OutputKind, StripMode};
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::error::{Error, Result};
 use crate::ids::{FileId, SymbolId};
 use crate::input::FileTable;
-use crate::symbols::{DefinitionKind, SymbolFlags, SymbolName, SymbolTable, resolve_symbols_with};
+use crate::symbols::{
+    DefinitionKind, ResolveFile, SymbolFlags, SymbolName, SymbolTable, SymbolUse,
+    resolve_symbols_with,
+};
 
 use super::arm64::Thunks;
 use super::defined;
@@ -152,7 +155,7 @@ pub fn link_with(
     let named;
     let options = match prescan.entry.as_deref().map(std::str::from_utf8) {
         Some(Ok(entry)) if options.entry.is_none() => {
-            let symbol = pe.target().decorate(entry.as_bytes());
+            let symbol = pe.names().decorate(entry.as_bytes());
             named = LinkOptions {
                 entry: Some(String::from_utf8_lossy(&symbol).into_owned()),
                 ..options.clone()
@@ -170,7 +173,7 @@ pub fn link_with(
     // An entry point that is a number needs no symbol.
     let entry_reference = entry_address(options).is_none().then_some(&*entry_root);
     let mut internal = InternalNames::new(options, entry_reference);
-    internal.wrap = wrap_names(&options.wrap, pe.target());
+    internal.wrap = wrap_names(&options.wrap, pe.names());
     let ec = pe.target().is_ec();
     if ec && let Some(mangled) = entry_reference.and_then(ec::mangle::mangle) {
         internal.push(&mangled);
@@ -206,7 +209,16 @@ pub fn link_with(
     let attempts = if ec { MAX_EC_ATTEMPTS } else { 2 };
     for attempt in 0..attempts {
         let table = FileTable::for_link(options);
-        let extra = link_once(options, pe, diagnostics, &table, &internal, &prepared)?;
+        let trace = options.trace && attempt == 0;
+        let extra = link_once(
+            options,
+            pe,
+            diagnostics,
+            &table,
+            &internal,
+            &prepared,
+            trace,
+        )?;
         if extra.is_empty() {
             return Ok(());
         }
@@ -285,8 +297,12 @@ fn link_once<'a>(
     table: &'a FileTable,
     internal: &'a InternalNames,
     prepared: &Prepared,
+    trace: bool,
 ) -> Result<ec::Extras> {
     let mut inputs = inputs::collect(options, table, internal, pe, diagnostics)?;
+    if trace {
+        trace_files(table, options);
+    }
     let files = &mut inputs.files;
 
     let rules = CoffRules {
@@ -480,6 +496,7 @@ fn link_once<'a>(
     }
 
     warn_delayed(pe, files, &resolution, diagnostics);
+    trace_symbols(files, &resolution, options, diagnostics);
     let commons = allocate_commons(
         &symbols,
         files,
@@ -558,7 +575,7 @@ fn link_once<'a>(
                     .map(|name| (name.clone(), native)),
             );
         }
-        for name in gc::structures(pe.target()) {
+        for name in gc::structures(pe.names()) {
             roots.push((name.clone(), false));
             roots.push((name, true));
         }
@@ -612,7 +629,7 @@ fn link_once<'a>(
                 Some(script) => script::place::places(&inputs.files, script),
                 None => HashMap::default(),
             },
-            machine: pe.target(),
+            names: pe.names(),
             mode,
         };
         icf::fold(
@@ -666,6 +683,7 @@ fn link_once<'a>(
     let mut native_pseudo_size = 0u32;
     let mut fixup_size = 0u32;
     let mut thunks = Thunks::default();
+    let function_pad = layout::FunctionPadding::new(pe, files)?;
     let mut attempt = 0u32;
     loop {
         options.check_cancelled()?;
@@ -690,6 +708,7 @@ fn link_once<'a>(
             native_pseudo_reloc_size: native_pseudo_size,
             thunks: &thunks,
             safe_seh_size: seh.reserved_size(),
+            function_pad: function_pad.as_ref(),
             ec: reservation.as_ref(),
         };
         let mut plan = match prepared.script() {
@@ -825,7 +844,7 @@ fn link_once<'a>(
                     directories = other;
                 }
             }
-            write::symbol_directories(&addresses, pe.target(), native, &mut directories);
+            write::symbol_directories(&addresses, pe, native, &mut directories);
             write::load_config_size(&plan, pe, subsystem, contents, &mut directories);
             ec::hybrid::Half { entry, directories }
         };
@@ -847,21 +866,21 @@ fn link_once<'a>(
             ))
         };
         let mut fixups = finish(&mut contents, &mut applied);
-        let mut encoded = if emit_relocs {
-            // The loader never maps the debugging sections, so their
-            // addresses are not rebased (GNU ld writes none for them).
-            let loaded: Vec<reloc::BaseReloc> = applied
-                .base_relocs
-                .iter()
-                .copied()
-                .filter(|site| {
-                    !plan.sections.iter().any(|section| {
-                        layout::is_debug_section(&section.name)
-                            && site.rva >= section.rva
-                            && site.rva.wrapping_sub(section.rva) < section.virtual_size
-                    })
+        // The loader never maps the debugging sections, so their addresses
+        // are not rebased (GNU ld writes none for them).
+        let loaded: Vec<reloc::BaseReloc> = applied
+            .base_relocs
+            .iter()
+            .copied()
+            .filter(|site| {
+                !plan.sections.iter().any(|section| {
+                    layout::is_debug_section(&section.name)
+                        && site.rva >= section.rva
+                        && site.rva.wrapping_sub(section.rva) < section.virtual_size
                 })
-                .collect();
+            })
+            .collect();
+        let mut encoded = if emit_relocs {
             reloc::encode_base_relocs(&loaded)
         } else {
             Vec::new()
@@ -958,6 +977,15 @@ fn link_once<'a>(
             }
         }
 
+        if pe.dependent_load_flags != 0
+            && !write::set_dependent_load_flags(&addresses, pe, &mut contents)
+        {
+            diagnostics.emit(Diagnostic::warning(
+                "--dependent-load-flag has no effect: there is no _load_config_used with room \
+                 for the flags",
+            ));
+        }
+
         let symbols = if options.strip >= StripMode::All {
             super::symtab::SymbolTable::default()
         } else {
@@ -984,9 +1012,16 @@ fn link_once<'a>(
                 path,
                 &exports,
                 native_exports.as_ref(),
-                pe.machine,
+                pe,
                 &side_output(&pe.implib_buffer),
             )?;
+        }
+        if let Some(path) = &pe.base_file {
+            let sites = loaded.iter();
+            let bytes: Vec<u8> = sites
+                .flat_map(|site| u64::from(site.rva).to_le_bytes())
+                .collect();
+            implib::write_side_output(path, &bytes, &side_output(&None))?;
         }
         if let Some(path) = &pe.output_def {
             implib::write_def(path, &exports, &side_output(&pe.def_buffer))?;
@@ -1006,7 +1041,67 @@ fn link_once<'a>(
             },
             &contents,
         )?;
+        if pe.force_exe_suffix && options.output_buffer.is_none() {
+            add_exe_suffix(&output_path)?;
+        }
         return Ok(ec::Extras::default());
+    }
+}
+
+/// `--force-exe-suffix`: copies an image whose name does not end in `.exe` or
+/// `.dll` to one that does.
+fn add_exe_suffix(path: &std::path::Path) -> Result<()> {
+    let has_suffix = path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("dll")
+    });
+    if has_suffix {
+        return Ok(());
+    }
+    let mut copy = path.as_os_str().to_os_string();
+    copy.push(".exe");
+    std::fs::copy(path, &copy).map_err(|error| Error::io(&copy, error))?;
+    Ok(())
+}
+
+/// `-t`: names each input file and library, as GNU `ld` does.
+fn trace_files(table: &FileTable, options: &LinkOptions) {
+    let mut text = String::new();
+    for (_, file) in table.iter().filter(|(_, file)| file.member().is_none()) {
+        text.push_str(&file.path().display().to_string());
+        text.push('\n');
+    }
+    options.print_text(&text);
+}
+
+/// `-y`: names each input that defines or refers to a symbol.
+fn trace_symbols(
+    files: &[CoffInput<'_>],
+    resolution: &crate::symbols::Resolution<'_>,
+    options: &LinkOptions,
+    diagnostics: &dyn DiagnosticSink,
+) {
+    if options.trace_symbols.is_empty() {
+        return;
+    }
+    for (index, file) in files.iter().enumerate() {
+        if file.role == inputs::InputRole::Internal || !resolution.is_live(FileId::new(index)) {
+            continue;
+        }
+        for (local, name) in file.symbol_names().iter().enumerate() {
+            let traced = |wanted: &String| wanted.as_bytes() == name.bytes();
+            if !options.trace_symbols.iter().any(traced) {
+                continue;
+            }
+            let what = match file.symbol_use(local) {
+                SymbolUse::Reference { .. } => "reference to",
+                SymbolUse::Definition { .. } => "definition of",
+                _ => continue,
+            };
+            let text = format!("{}: {what} {}", file.display(), name.display());
+            diagnostics.emit(
+                Diagnostic::new(crate::diag::Severity::Note, text).order(file.position.raw()),
+            );
+        }
     }
 }
 
@@ -1099,11 +1194,18 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
             }
         )));
     }
-    if !pe.delay_load.is_empty() && machine.is_ec() {
-        return unimplemented("--delayload for ARM64EC and ARM64X");
-    }
-    if options.icf != crate::args::IcfMode::None && machine.is_ec() {
-        return unimplemented("--icf for ARM64EC and ARM64X");
+    for (given, name) in [
+        (!pe.delay_load.is_empty(), "--delayload"),
+        (options.icf != crate::args::IcfMode::None, "--icf"),
+        (pe.dependent_load_flags != 0, "--dependent-load-flag"),
+        (pe.compat_implib, "--compat-implib"),
+        (pe.leading_underscore == Some(true), "--leading-underscore"),
+        (pe.base_file.is_some(), "--base-file"),
+        (pe.function_pad != FunctionPad::None, "--functionpadmin"),
+    ] {
+        if given && machine.is_ec() {
+            return unimplemented(&format!("{name} for ARM64EC and ARM64X"));
+        }
     }
     if !options.wrap.is_empty() && machine.is_ec() {
         // Each function has two names there, which refer to one another.
@@ -1162,15 +1264,15 @@ fn with_libraries(options: &LinkOptions, libraries: &[Vec<u8>]) -> LinkOptions {
 }
 
 /// What `--wrap` makes of references: `sym` is `__wrap_sym`, and
-/// `__real_sym` is `sym`, each decorated for `machine`.
-fn wrap_names(names: &[String], machine: super::machine::Machine) -> HashMap<Vec<u8>, Vec<u8>> {
+/// `__real_sym` is `sym`, each written as `style` says.
+fn wrap_names(names: &[String], style: super::machine::Names) -> HashMap<Vec<u8>, Vec<u8>> {
     let mut table = HashMap::default();
     for name in names {
         let name = name.as_bytes();
-        let plain = machine.decorate(name);
-        let real = machine.decorate(&[b"__real_", name].concat());
+        let plain = style.decorate(name);
+        let real = style.decorate(&[b"__real_", name].concat());
         table.insert(real, plain.clone());
-        table.insert(plain, machine.decorate(&[b"__wrap_", name].concat()));
+        table.insert(plain, style.decorate(&[b"__wrap_", name].concat()));
     }
     table
 }
@@ -1184,7 +1286,7 @@ fn entry_symbol(options: &LinkOptions, pe: &PeOptions) -> Vec<u8> {
         return entry.as_bytes().to_vec();
     }
     let gui = pe.subsystem == Some(IMAGE_SUBSYSTEM_WINDOWS_GUI);
-    pe.target().default_entry(pe.dll, gui)
+    pe.target().default_entry(pe.names(), pe.dll, gui)
 }
 
 /// The address `-e` gives in place of a symbol, which starts with a digit.
@@ -1208,8 +1310,8 @@ fn subsystem(addresses: &Addresses<'_, '_>, pe: &PeOptions) -> u16 {
     if let Some(subsystem) = pe.subsystem {
         return subsystem;
     }
-    let machine = pe.target();
-    let defined = |name: &[u8]| addresses.by_name(&machine.decorate(name)).is_some();
+    let names = pe.names();
+    let defined = |name: &[u8]| addresses.by_name(&names.decorate(name)).is_some();
     // `WinMain` is `__stdcall`: `_WinMain@16` on i386.
     let gui = defined(b"WinMain")
         || defined(b"wWinMain")
@@ -1226,19 +1328,18 @@ fn subsystem(addresses: &Addresses<'_, '_>, pe: &PeOptions) -> u16 {
 /// The names the entry point may have, the first defined one being it, in an
 /// image for `subsystem`, or for either one when that is not known.
 fn entry_names(options: &LinkOptions, pe: &PeOptions, subsystem: Option<u16>) -> Vec<Vec<u8>> {
-    let machine = pe.target();
+    let default = |dll: bool, gui: bool| pe.target().default_entry(pe.names(), dll, gui);
     if let Some(entry) = &options.entry {
         return vec![entry.as_bytes().to_vec()];
     }
     if pe.dll {
-        return vec![machine.default_entry(true, false)];
+        return vec![default(true, false)];
     }
     match subsystem {
-        None | Some(IMAGE_SUBSYSTEM_WINDOWS_GUI) => vec![
-            machine.default_entry(false, true),
-            machine.default_entry(false, false),
-        ],
-        Some(_) => vec![machine.default_entry(false, false)],
+        None | Some(IMAGE_SUBSYSTEM_WINDOWS_GUI) => {
+            vec![default(false, true), default(false, false)]
+        }
+        Some(_) => vec![default(false, false)],
     }
 }
 

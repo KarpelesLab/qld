@@ -807,8 +807,8 @@ pub(super) fn section_mut<'s, 'a>(
 
 /// The names of the structures the image's header points at.
 #[must_use]
-pub fn structures(machine: super::machine::Machine) -> [Vec<u8>; 2] {
-    [&b"_tls_used"[..], b"_load_config_used"].map(|name| machine.decorate(name))
+pub fn structures(names: super::machine::Names) -> [Vec<u8>; 2] {
+    [&b"_tls_used"[..], b"_load_config_used"].map(|name| names.decorate(name))
 }
 
 /// Whether any of `names` has a definition.

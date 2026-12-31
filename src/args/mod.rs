@@ -78,12 +78,12 @@ pub use darwin::{
 pub use options::{
     Aarch64Features, ArmOptions, ArmTarget2, AutoImageBase, BuildId, CallGraphSort, CancelToken,
     ColorChoice, CompressSections, DebugCompression, DiscardMode, DynamicFlags, ExecStack,
-    FeatureMark, Flavor, GotType, HashStyle, IcfMode, InputAttrs, InputFormat, InputKind,
-    InputSpec, LandingPads, LinkOptions, MagicMode, OrphanHandling, OutputBacking, OutputBuffer,
-    OutputCompleteHook, OutputFormat, OutputKind, PeArgs, PeExplicit, PeHybrid, Ppc64PltOptions,
-    ReportLevel, RiscvFeatures, SectionGroup, SectionOrder, SeparateCode, SortSection,
-    Stm32l4xxFix, StripMode, SymbolicMode, TextOutput, UnresolvedSymbols, V4bxFix, Vfp11Fix,
-    Visibility, X86Features,
+    FeatureMark, Flavor, FunctionPad, GotType, HashStyle, IcfMode, InputAttrs, InputFormat,
+    InputKind, InputSpec, LandingPads, LinkOptions, MagicMode, OrphanHandling, OutputBacking,
+    OutputBuffer, OutputCompleteHook, OutputFormat, OutputKind, PeArgs, PeExplicit, PeHybrid,
+    Ppc64PltOptions, ReportLevel, RiscvFeatures, SectionGroup, SectionOrder, SeparateCode,
+    SortSection, Stm32l4xxFix, StripMode, SymbolicMode, TextOutput, UnresolvedSymbols, V4bxFix,
+    Vfp11Fix, Visibility, X86Features,
 };
 pub use parse::{
     ParseOutcome, Parsed, parse_darwin, parse_darwin_with, parse_gnu, parse_gnu_with,

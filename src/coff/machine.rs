@@ -160,14 +160,7 @@ impl Machine {
     /// symbol, which carry no underscore.
     #[must_use]
     pub fn decorate(self, name: &[u8]) -> Vec<u8> {
-        if self.underscores() && !matches!(name.first(), Some(b'@' | b'?')) {
-            let mut out = Vec::with_capacity(name.len().saturating_add(1));
-            out.push(b'_');
-            out.extend_from_slice(name);
-            out
-        } else {
-            name.to_vec()
-        }
+        self.names().decorate(name)
     }
 
     /// The C name of the COFF symbol `name`: the inverse of
@@ -175,11 +168,7 @@ impl Machine {
     /// i386. A name without one (fastcall, C++) comes back unchanged.
     #[must_use]
     pub fn undecorate(self, name: &[u8]) -> &[u8] {
-        if self.underscores() {
-            name.strip_prefix(b"_").unwrap_or(name)
-        } else {
-            name
-        }
+        self.names().undecorate(name)
     }
 
     /// Size of the optional header with its sixteen data directories.
@@ -241,16 +230,24 @@ impl Machine {
         if self.is_pe32() { 24 } else { 40 }
     }
 
+    /// How C names are written as COFF symbols on this machine.
+    #[must_use]
+    pub const fn names(self) -> Names {
+        Names {
+            underscores: self.underscores(),
+        }
+    }
+
     /// The entry point GNU `ld` looks for when none is given, by output
     /// kind, as a COFF symbol.
     #[must_use]
-    pub fn default_entry(self, dll: bool, gui: bool) -> Vec<u8> {
+    pub fn default_entry(self, names: Names, dll: bool, gui: bool) -> Vec<u8> {
         match (dll, gui) {
             // `DllMainCRTStartup` is `__stdcall` with three arguments.
-            (true, _) if self.underscores() => b"_DllMainCRTStartup@12".to_vec(),
-            (true, _) => b"DllMainCRTStartup".to_vec(),
-            (false, true) => self.decorate(b"WinMainCRTStartup"),
-            (false, false) => self.decorate(b"mainCRTStartup"),
+            (true, _) if self.is_pe32() => names.decorate(b"DllMainCRTStartup@12"),
+            (true, _) => names.decorate(b"DllMainCRTStartup"),
+            (false, true) => names.decorate(b"WinMainCRTStartup"),
+            (false, false) => names.decorate(b"mainCRTStartup"),
         }
     }
 
@@ -302,6 +299,36 @@ pub fn kill_at(name: &[u8]) -> &[u8] {
     match split_stdcall(name) {
         (body, Some(_)) => body.strip_prefix(b"@").unwrap_or(body),
         (_, None) => name,
+    }
+}
+
+/// How C names are written as COFF symbols: the machine's convention, or what
+/// `--[no-]leading-underscore` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Names {
+    /// Whether C names get a leading underscore.
+    pub underscores: bool,
+}
+
+impl Names {
+    /// The COFF symbol for the C name `name`; see [`Machine::decorate`].
+    #[must_use]
+    pub fn decorate(self, name: &[u8]) -> Vec<u8> {
+        if self.underscores && !matches!(name.first(), Some(b'@' | b'?')) {
+            [b"_", name].concat()
+        } else {
+            name.to_vec()
+        }
+    }
+
+    /// The C name of the COFF symbol `name`; see [`Machine::undecorate`].
+    #[must_use]
+    pub fn undecorate(self, name: &[u8]) -> &[u8] {
+        if self.underscores {
+            name.strip_prefix(b"_").unwrap_or(name)
+        } else {
+            name
+        }
     }
 }
 
@@ -360,11 +387,11 @@ mod tests {
         assert!(Machine::from_coff(0x1c4).is_err());
         assert_eq!(Machine::I386.default_image_base(false), 0x40_0000);
         assert_eq!(
-            Machine::I386.default_entry(true, false),
+            Machine::I386.default_entry(Machine::I386.names(), true, false),
             b"_DllMainCRTStartup@12"
         );
         assert_eq!(
-            Machine::Arm64.default_entry(false, false),
+            Machine::Arm64.default_entry(Machine::Arm64.names(), false, false),
             b"mainCRTStartup"
         );
         assert_eq!(Machine::I386.optional_header_size(), 224);

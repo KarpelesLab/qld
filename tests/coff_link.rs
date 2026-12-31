@@ -18,6 +18,8 @@ mod common;
 mod delay;
 #[path = "coff_link/icf.rs"]
 mod icf;
+#[path = "coff_link/small.rs"]
+mod small;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

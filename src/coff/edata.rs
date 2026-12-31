@@ -242,7 +242,7 @@ pub fn plan(
     let mut fixups = Fixups::default();
     for request in requests {
         let symbol = request.forwarder.is_none().then(|| {
-            let wanted = machine.decorate(request.symbol());
+            let wanted = pe.names().decorate(request.symbol());
             fixups.resolve(symbols, pe, wanted, diagnostics)
         });
         let mut name = maybe_kill_at(&request.name, pe.kill_at);
@@ -322,7 +322,7 @@ pub fn plan(
             let ec_name = is_ec.then(|| super::ec::mangle::plain(symbol));
             let name = match &ec_name {
                 Some(name) => name.as_slice(),
-                None => machine.undecorate(symbol),
+                None => pe.names().undecorate(symbol),
             };
             if is_filtered(name) || pe.exclude_symbols.iter().any(|entry| entry == name) {
                 continue;

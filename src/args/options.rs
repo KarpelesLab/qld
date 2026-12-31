@@ -944,6 +944,27 @@ pub struct PeArgs {
     /// `--delayload DLL`: DLLs to load only when one of their functions is
     /// first called.
     pub delay_load: Vec<String>,
+    /// `--dll-search-prefix PREFIX`: `-lNAME` takes `PREFIXNAME.dll` before
+    /// `libNAME.dll`.
+    pub dll_search_prefix: Option<String>,
+    /// `--compat-implib`: the import library also defines `___imp_NAME`.
+    pub compat_implib: bool,
+    /// `--leading-underscore` (`Some(true)`) / `--no-leading-underscore`
+    /// (`Some(false)`): whether C names have a leading underscore. `None`
+    /// is the machine's convention.
+    pub leading_underscore: Option<bool>,
+    /// `--force-exe-suffix`: also write the image to a file whose name ends
+    /// in `.exe`, unless its own ends in that or in `.dll`.
+    pub force_exe_suffix: bool,
+    /// `--base-file FILE`: write the addresses of the base relocations, for
+    /// `dlltool --base-file`.
+    pub base_file: Option<PathBuf>,
+    /// `--dependent-load-flag FLAGS`: the load configuration's
+    /// `DependentLoadFlags`.
+    pub dependent_load_flags: u16,
+    /// `--functionpadmin[=N]`: room before each function that can be
+    /// patched.
+    pub function_pad: FunctionPad,
     /// `--enable-auto-image-base[=ADDRESS]` / `--disable-auto-image-base`
     /// (default).
     pub auto_image_base: AutoImageBase,
@@ -969,6 +990,20 @@ pub enum AutoImageBase {
     Enabled,
     /// `--enable-auto-image-base=ADDRESS`: bases start at `ADDRESS`.
     From(u64),
+}
+
+/// How many bytes are free before each function that can be patched while the
+/// program runs (`--functionpadmin`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FunctionPad {
+    /// None, the default.
+    #[default]
+    None,
+    /// `--functionpadmin`: 5 on i386 and 6 on x86-64.
+    Machine,
+    /// `--functionpadmin=N`.
+    Bytes(u32),
 }
 
 /// The PE options whose default depends on the emulation, and whether the
@@ -1033,6 +1068,13 @@ impl Default for PeArgs {
             exports: Vec::new(),
             warn_duplicate_exports: false,
             delay_load: Vec::new(),
+            dll_search_prefix: None,
+            compat_implib: false,
+            leading_underscore: None,
+            force_exe_suffix: false,
+            base_file: None,
+            dependent_load_flags: 0,
+            function_pad: FunctionPad::None,
             auto_image_base: AutoImageBase::Disabled,
             explicit: PeExplicit::default(),
         }

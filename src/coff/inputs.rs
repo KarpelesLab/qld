@@ -34,7 +34,7 @@ use crate::symbols::{InputPosition, ResolveFile, SymbolName, SymbolUse};
 use super::delay;
 use super::ec;
 use super::imports::{self, Groups, Uses};
-use super::machine::Machine;
+use super::machine::{Machine, Names};
 use super::object::{ParsedObject, SectionKind};
 use super::options::PeOptions;
 use super::read::consts::IMAGE_FILE_MACHINE_ARM64;
@@ -304,7 +304,10 @@ pub fn collect<'a>(
     let search = SearchContext {
         search_paths: &options.search_paths,
         sysroot: options.sysroot.as_deref(),
-        naming: LibraryNaming::MinGw,
+        naming: match &pe.dll_search_prefix {
+            Some(prefix) => LibraryNaming::MinGwPrefixed(prefix),
+            None => LibraryNaming::MinGw,
+        },
         fs: &fs,
     };
 
@@ -352,6 +355,7 @@ pub fn collect<'a>(
         groups: Groups::new(),
         machine,
         delay_load: &pe.delay_load,
+        names: pe.names(),
         files: vec![CoffInput {
             position: InputPosition::new(0, 0),
             role: InputRole::Internal,
@@ -416,6 +420,8 @@ struct Walker<'a, 's> {
     machine: u16,
     /// The DLLs to delay-load.
     delay_load: &'s [Vec<u8>],
+    /// How the DLLs' C names are written.
+    names: Names,
     /// How many input scripts are open, each named by the one before.
     depth: u32,
 }
@@ -585,17 +591,17 @@ impl<'a> Walker<'a, '_> {
                     .path()
                     .file_name()
                     .map_or(b"".as_slice(), |name| name.as_encoded_bytes());
-                let machine = Machine::or_default(self.machine);
+                let names = self.names;
                 if self.compatible(ident.machine) {
                     let image = PeImage::parse(file.data(), source_of(file))?;
                     let native = self.is_native(ident.machine);
                     self.groups
-                        .add_dll(&image, number, fallback, machine, native)?;
+                        .add_dll(&image, number, fallback, names, native)?;
                 }
                 if let Some(view) = view {
                     let image = PeImage::parse(&view, source_of(file))?;
                     self.groups
-                        .add_dll(&image, number, fallback, machine, false)?;
+                        .add_dll(&image, number, fallback, names, false)?;
                 }
                 Ok(())
             }

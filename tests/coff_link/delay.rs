@@ -3,18 +3,19 @@
 use super::*;
 
 /// The DLL. `mix` takes arguments in vector and integer registers, which
-/// the code that loads the DLL must not lose; `last` is by ordinal.
+/// the code that loads the DLL must not lose; `last` is by ordinal. What it
+/// exports is in a `.def` file.
 const LIBRARY: &str = r#"
 #ifdef _WIN64
 #define CALL
 #else
 #define CALL __stdcall
 #endif
-__declspec(dllexport) double CALL mix(double a, int b, double c, int d) {
+double CALL mix(double a, int b, double c, int d) {
     return a + 10 * b + 100 * c + 1000 * d;
 }
-__declspec(dllexport) int add_one(int value) { return value + 1; }
-__declspec(dllexport) int last(void) { return 99; }
+int add_one(int value) { return value + 1; }
+int last(void) { return 99; }
 "#;
 
 /// Uses the DLL through a jump thunk and through `__imp_`. The DLL is not

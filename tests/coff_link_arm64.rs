@@ -395,12 +395,12 @@ fn arm64_delayload() {
     };
     let tail = unwind
         .split("RuntimeFunction {")
-        .find(|entry| entry.contains("__tailMerge_kernel32_dll"))
+        .find(|entry| entry.contains("FunctionLength: 100"))
         .unwrap_or_else(|| panic!("{unwind}"));
     for expected in [
         "stp x29, x30, [sp, #-208]!",
         "mov fp, sp",
-        "FunctionLength: 100",
+        "StartOffset: 23",
     ] {
         assert!(tail.contains(expected), "{expected}: {tail}");
     }

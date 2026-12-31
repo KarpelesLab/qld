@@ -1,0 +1,439 @@
+//! The options that change little: `--compat-implib`,
+//! `--dll-search-prefix`, `--[no-]leading-underscore`, `--base-file`,
+//! `--force-exe-suffix`, `--dependent-load-flag`, `--functionpadmin`, `-t`
+//! and `-y`.
+
+use super::*;
+
+use std::sync::{Arc, Mutex};
+
+const EXPORTS: &str = "\
+__declspec(dllexport) int f(int x) { return x + 1; }\n\
+__declspec(dllexport) int value = 3;\n\
+__declspec(dllexport) int *pointer = &value;\n";
+
+fn words(args: &[&str]) -> Vec<String> {
+    args.iter().map(|word| (*word).to_owned()).collect()
+}
+
+/// The MinGW GCC to make objects with, unless there is none.
+fn gcc() -> Option<String> {
+    let gcc = mingw("gcc");
+    if tool(&gcc).is_none() {
+        skip(&format!("{gcc} not found"));
+        return None;
+    }
+    Some(gcc)
+}
+
+fn link(args: &[&str], output: &Path, target: Target) -> String {
+    let options = options_for(&words(args), output, target);
+    let pe = PeOptions::from_link_options(&options);
+    qld_link(&options, &pe).unwrap_or_else(|error| panic!("{args:?}: {error}"))
+}
+
+/// The symbols of an archive's index whose names have `part`.
+fn index(path: &Path, part: &str) -> Vec<String> {
+    let bytes = std::fs::read(path).unwrap();
+    let archive = qld::input::Archive::parse(path, &bytes).unwrap();
+    let mut names: Vec<String> = archive
+        .symbol_index()
+        .unwrap()
+        .iter()
+        .map(|symbol| String::from_utf8_lossy(symbol.unwrap().name).into_owned())
+        .filter(|name| name.contains(part))
+        .collect();
+    names.sort();
+    names
+}
+
+/// `--compat-implib` against GNU ld's, for both machines.
+#[test]
+fn compat_implib() {
+    let Some(gcc) = gcc() else {
+        return;
+    };
+    let dir = scratch("compat-implib");
+    let mut kits = vec![(gcc, "i386pep", pe_target())];
+    kits.extend(i386_gcc().map(|gcc| (gcc, "i386pe", i386_target())));
+    for (gcc, emulation, target) in kits {
+        let Some(object) = compile_via(&gcc, &dir, emulation, EXPORTS, &[]) else {
+            return;
+        };
+        let ours = dir.join("ours.dll.a");
+        let common = ["-m", emulation, "-shared", "-e", "0", object.as_str()];
+        let implib = format!("--out-implib={}", ours.display());
+        let args = [&common[..], &["--compat-implib", implib.as_str()]].concat();
+        link(&args, &dir.join("compat.dll"), target);
+        let names = index(&ours, "imp_");
+        assert!(names.contains(&"___imp_f".to_owned()), "{names:?}");
+        assert_eq!(names.len(), 6, "{names:?}");
+        let args = [
+            &common[..],
+            &["--compat-implib", "--out-implib=gnu.dll.a"],
+            &["-o", "gnu.dll"],
+        ]
+        .concat();
+        if tool(&mingw("ld")).is_none() || run(&mingw("ld"), &args, &dir).is_none() {
+            return;
+        }
+        assert_eq!(names, index(&dir.join("gnu.dll.a"), "imp_"));
+        // The other name is one of the same address table entry.
+        let user = "extern int (*___imp_f)(int);\n\
+                    int start(void) { return ___imp_f(1); }\n";
+        let user = if target == i386_target() {
+            user.replace("___imp_f", "__imp_f")
+        } else {
+            user.to_owned()
+        };
+        let Some(user) = compile_via(&gcc, &dir, "user", &user, &["-O1"]) else {
+            return;
+        };
+        let start = if target == i386_target() {
+            "_start"
+        } else {
+            "start"
+        };
+        let library = ours.to_str().unwrap();
+        let args = ["-m", emulation, "-e", start, user.as_str(), library];
+        link(&args, &dir.join("user.exe"), target);
+        let Some(imports) = readobj(&dir, "user.exe", &["--coff-imports"]) else {
+            continue;
+        };
+        assert!(imports.contains("Symbol: f ("), "{imports}");
+    }
+}
+
+/// `-lf` takes `cygf.dll` before `libf.dll`, but after `libf.a`.
+#[test]
+fn dll_search_prefix() {
+    let Some(gcc) = gcc() else {
+        return;
+    };
+    let dir = scratch("dll-search-prefix");
+    let Some(library) = compile_via(&gcc, &dir, "library", EXPORTS, &[]) else {
+        return;
+    };
+    let user = "int f(int); int start(void) { return f(1); }";
+    let Some(user) = compile_via(&gcc, &dir, "user", user, &[]) else {
+        return;
+    };
+    for name in ["cygf.dll", "libf.dll"] {
+        let args = ["-m", "i386pep", "-shared", "-e", "0", library.as_str()];
+        link(&args, &dir.join(name), pe_target());
+    }
+    let search = dir.to_str().unwrap();
+    let common = ["-m", "i386pep", "-e", "start", user.as_str(), "-L", search];
+    let imported = |more: &[&str], expected: &str| {
+        let args = [&common[..], &["-lf"], more].concat();
+        link(&args, &dir.join("user.exe"), pe_target());
+        if let Some(imports) = readobj(&dir, "user.exe", &["--coff-imports"]) {
+            assert!(imports.contains(&format!("Name: {expected}")), "{imports}");
+        }
+    };
+    imported(&[], "libf.dll");
+    imported(&["--dll-search-prefix=cyg"], "cygf.dll");
+    if run(&mingw("ar"), &["rc", "libf.a", "library.o"], &dir).is_some() {
+        let args = [&common[..], &["-lf", "--dll-search-prefix", "cyg"]].concat();
+        link(&args, &dir.join("user.exe"), pe_target());
+        let imports = readobj(&dir, "user.exe", &["--coff-imports"]).unwrap_or_default();
+        assert!(!imports.contains("Name: "), "{imports}");
+    }
+}
+
+/// i386 objects made with `-fno-leading-underscore`: the entry point, the
+/// exports and the names an import library gives.
+#[test]
+fn no_leading_underscore() {
+    let Some(gcc) = i386_gcc() else {
+        return;
+    };
+    let dir = scratch("no-leading-underscore");
+    let flags = ["-fno-leading-underscore", "-O1"];
+    let Some(library) = compile_via(&gcc, &dir, "library", EXPORTS, &flags) else {
+        return;
+    };
+    let implib = dir.join("libplain.dll.a");
+    let out_implib = format!("--out-implib={}", implib.display());
+    let common = [
+        "-m",
+        "i386pe",
+        "--no-leading-underscore",
+        "-shared",
+        "-e",
+        "0",
+        library.as_str(),
+    ];
+    let args = [&common[..], &[out_implib.as_str(), "--export-all-symbols"]].concat();
+    link(&args, &dir.join("plain.dll"), i386_target());
+    assert_eq!(
+        index(&implib, "imp_"),
+        ["__imp_f", "__imp_pointer", "__imp_value"]
+    );
+    let user = "int f(int);\n\
+                int mainCRTStartup(void) { return f(1); }\n";
+    let Some(user) = compile_via(&gcc, &dir, "user", user, &flags) else {
+        return;
+    };
+    let dll = dir.join("plain.dll");
+    for library in [implib.to_str().unwrap(), dll.to_str().unwrap()] {
+        let args = [
+            "-m",
+            "i386pe",
+            "--no-leading-underscore",
+            user.as_str(),
+            library,
+        ];
+        let messages = link(&args, &dir.join("user.exe"), i386_target());
+        assert!(messages.is_empty(), "{messages}");
+        let headers = readobj(&dir, "user.exe", &["--file-headers"]).unwrap_or_default();
+        assert!(!headers.contains("AddressOfEntryPoint: 0x0\n"), "{headers}");
+    }
+}
+
+/// `--base-file` holds the addresses GNU ld puts in it.
+#[test]
+fn base_file() {
+    let Some(gcc) = gcc() else {
+        return;
+    };
+    let dir = scratch("base-file");
+    let mut kits = vec![(gcc, "i386pep", pe_target())];
+    kits.extend(i386_gcc().map(|gcc| (gcc, "i386pe", i386_target())));
+    let read = |name: &str| {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let mut sites: Vec<u64> = bytes
+            .chunks_exact(8)
+            .map(|site| u64::from_le_bytes(site.try_into().unwrap()))
+            .collect();
+        sites.sort_unstable();
+        sites
+    };
+    let source = "int a; int *p = &a; int *q[2] = {&a, &a + 1}; int f(void) { return *p; }";
+    for (gcc, emulation, target) in kits {
+        let Some(object) = compile_via(&gcc, &dir, emulation, source, &["-O1"]) else {
+            return;
+        };
+        let common = ["-m", emulation, "-shared", "-e", "0", object.as_str()];
+        let ours = format!("--base-file={}", dir.join("ours.base").display());
+        let args = [&common[..], &[ours.as_str()]].concat();
+        link(&args, &dir.join("base.dll"), target);
+        let sites = read("ours.base");
+        assert!(sites.len() >= 3, "{sites:x?}");
+        let args = [&common[..], &["--base-file=gnu.base", "-o", "gnu.dll"]].concat();
+        // A 32-bit ld writes 4 bytes for each.
+        if cfg!(windows) || tool(&mingw("ld")).is_none() {
+            skip("GNU ld for this host's base file not found");
+            return;
+        }
+        if run(&mingw("ld"), &args, &dir).is_none() {
+            return;
+        }
+        // The data is the same distance apart, wherever each puts it.
+        let gnu = read("gnu.base");
+        let gaps = |sites: &[u64]| -> Vec<u64> {
+            let data = sites.iter().rev().take(3).copied().collect::<Vec<_>>();
+            data.windows(2).map(|pair| pair[0] - pair[1]).collect()
+        };
+        assert_eq!(sites.len(), gnu.len(), "{sites:x?} {gnu:x?}");
+        assert_eq!(gaps(&sites), gaps(&gnu), "{sites:x?} {gnu:x?}");
+    }
+}
+
+/// `--force-exe-suffix` makes a copy, but not of a `.exe` or `.dll` file.
+#[test]
+fn force_exe_suffix() {
+    let Some(gcc) = gcc() else {
+        return;
+    };
+    let dir = scratch("force-exe-suffix");
+    let source = "int start(void) { return 0; }";
+    let Some(object) = compile_via(&gcc, &dir, "start", source, &[]) else {
+        return;
+    };
+    for (name, copied) in [
+        ("a", true),
+        ("b.bin", true),
+        ("c.EXE", false),
+        ("d.dll", false),
+    ] {
+        let copy = dir.join(format!("{name}.exe"));
+        let _ = std::fs::remove_file(&copy);
+        let args = [
+            "-m",
+            "i386pep",
+            "-e",
+            "start",
+            object.as_str(),
+            "--force-exe-suffix",
+        ];
+        link(&args, &dir.join(name), pe_target());
+        assert_eq!(copy.is_file(), copied, "{name}");
+        if copied {
+            assert!(std::fs::read(&copy).unwrap() == std::fs::read(dir.join(name)).unwrap());
+        }
+    }
+}
+
+/// `--dependent-load-flag` is written where the loader looks for it, if
+/// there is such a place.
+#[test]
+fn dependent_load_flag() {
+    let Some(gcc) = gcc() else {
+        return;
+    };
+    let dir = scratch("dependent-load-flag");
+    let mut kits = vec![(gcc, "i386pep", pe_target(), "start")];
+    kits.extend(i386_gcc().map(|gcc| (gcc, "i386pe", i386_target(), "_start")));
+    for (gcc, emulation, target, start) in kits {
+        for (size, fits) in [("0x70", true), ("0x30", false), ("", false)] {
+            let mut source = "int start(void) { return 0; }\n".to_owned();
+            if !size.is_empty() {
+                source += &format!("const unsigned _load_config_used[0x70 / 4] = {{{size}}};\n");
+            }
+            let Some(object) = compile_via(&gcc, &dir, "config", &source, &[]) else {
+                return;
+            };
+            let args = [
+                "-m",
+                emulation,
+                "-e",
+                start,
+                object.as_str(),
+                "--dependent-load-flag=0x800",
+            ];
+            let messages = link(&args, &dir.join("config.exe"), target);
+            assert_eq!(messages.is_empty(), fits, "{messages}");
+            if !fits {
+                assert!(
+                    messages.starts_with("warning: --dependent-load-flag has no effect"),
+                    "{messages}"
+                );
+                continue;
+            }
+            let config = readobj(&dir, "config.exe", &["--coff-load-config"]).unwrap_or_default();
+            if !config.is_empty() {
+                assert!(config.contains("DependentLoadFlags: 0x800"), "{config}");
+            }
+        }
+    }
+}
+
+/// `--functionpadmin` leaves room before the functions of an object that
+/// says its code can be patched, where lld does.
+#[test]
+fn functionpadmin() {
+    if tool("clang").is_none() || tool("ld.lld").is_none() {
+        skip("clang or ld.lld not found");
+        return;
+    }
+    let dir = scratch("functionpadmin");
+    let source = "\
+int __attribute__((noinline)) one(void) { return 1; }\n\
+int __attribute__((noinline)) two(void) { return 2; }\n\
+int start(void) { return one() + two(); }\n";
+    std::fs::write(dir.join("pad.c"), source).unwrap();
+    let arm64 = Target::new(
+        BinaryFormat::Pe,
+        Architecture::Aarch64,
+        Endianness::Little,
+        PointerWidth::Bits64,
+        OperatingSystem::Windows,
+    );
+    for (triple, emulation, target, patchable, option) in [
+        ("x86_64", "i386pep", pe_target(), true, "--functionpadmin"),
+        (
+            "x86_64",
+            "i386pep",
+            pe_target(),
+            true,
+            "--functionpadmin=40",
+        ),
+        (
+            "x86_64",
+            "i386pep",
+            pe_target(),
+            false,
+            "--functionpadmin=40",
+        ),
+        ("i686", "i386pe", i386_target(), true, "--functionpadmin"),
+        ("aarch64", "arm64pe", arm64, false, "--functionpadmin=16"),
+    ] {
+        let triple = format!("--target={triple}-w64-windows-gnu");
+        let mut args = vec![
+            triple.as_str(),
+            "-O1",
+            "-ffreestanding",
+            "-ffunction-sections",
+            "-c",
+            "pad.c",
+            "-o",
+            "pad.o",
+        ];
+        if patchable {
+            args.extend(["-fms-hotpatch", "-gcodeview"]);
+        }
+        if run("clang", &args, &dir).is_none() {
+            return;
+        }
+        let object = dir.join("pad.o");
+        let common = ["-m", emulation, "-e", "start", option];
+        let args = [&common[..], &[object.to_str().unwrap()]].concat();
+        link(&args, &dir.join("qld.exe"), target);
+        let args = [&common[..], &["pad.o", "-o", "lld.exe"]].concat();
+        if run("ld.lld", &args, &dir).is_none() {
+            return;
+        }
+        // The distances between the functions.
+        let gaps = |file: &str| -> Option<Vec<u64>> {
+            let text = readobj(&dir, file, &["--symbols"])?;
+            let value = |name: &str| -> u64 {
+                let at = [format!("Name: {name}\n"), format!("Name: _{name}\n")]
+                    .iter()
+                    .find_map(|line| text.find(line.as_str()))
+                    .unwrap_or_else(|| panic!("{name}: {text}"));
+                let (_, rest) = text[at..].split_once("Value: ").unwrap();
+                rest.lines().next().unwrap().parse().unwrap()
+            };
+            let places = ["one", "two", "start"].map(value);
+            Some(places.windows(2).map(|pair| pair[1] - pair[0]).collect())
+        };
+        let Some(ours) = gaps("qld.exe") else {
+            return;
+        };
+        assert_eq!(Some(ours), gaps("lld.exe"), "{triple} {option}");
+    }
+}
+
+/// `-t` names the inputs, `-y` those with a symbol, in GNU ld's words.
+#[test]
+fn trace() {
+    let Some(gcc) = gcc() else {
+        return;
+    };
+    let dir = scratch("trace");
+    let user = "int f(int); int start(void) { return f(1); }";
+    let Some(user) = compile_via(&gcc, &dir, "user", user, &[]) else {
+        return;
+    };
+    if compile_via(&gcc, &dir, "library", EXPORTS, &[]).is_none()
+        || run(&mingw("ar"), &["rc", "libf.a", "library.o"], &dir).is_none()
+    {
+        return;
+    }
+    let library = dir.join("libf.a").to_str().unwrap().to_owned();
+    let args = ["-m", "i386pep", "-e", "start", &user, &library, "-t", "-yf"];
+    let mut options = options_for(&words(&args), &dir.join("trace.exe"), pe_target());
+    let text = Arc::new(Mutex::new(String::new()));
+    let collected = Arc::clone(&text);
+    options.map_output = Some(qld::args::TextOutput::new(move |line| {
+        collected.lock().unwrap().push_str(line);
+    }));
+    let pe = PeOptions::from_link_options(&options);
+    let messages = qld_link(&options, &pe).unwrap();
+    assert_eq!(*text.lock().unwrap(), format!("{user}\n{library}\n"));
+    assert_eq!(
+        messages,
+        format!("note: {user}: reference to f\nnote: {library}(library.o): definition of f")
+    );
+}

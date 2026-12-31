@@ -408,9 +408,21 @@ impl<'e> Engine<'e, '_, '_> {
     ) {
         let align = subalign.unwrap_or(entry.align).max(1);
         let from = self.dot;
+        if let (Some(padding), Member::Input { file, section }) =
+            (self.input.function_pad, entry.member)
+            && let Some(section) = self
+                .input
+                .files
+                .get(file as usize)
+                .and_then(CoffInput::object)
+                .and_then(|parsed| parsed.section(section))
+        {
+            let padding = padding.before(file, section);
+            self.dot = self.dot.wrapping_add(u64::from(padding));
+        }
         // The section starts at a page, so aligning the address aligns the
         // offset.
-        self.dot = crate::script::align_up(from, u64::from(align));
+        self.dot = crate::script::align_up(self.dot, u64::from(align));
         pad(out, from, self.dot, fill);
         out.align = out.align.max(u64::from(align));
         let offset = self.offset(out.vma);

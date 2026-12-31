@@ -33,6 +33,7 @@ use crate::output::{FileMode, OutputFile, OutputOptions};
 
 use super::edata::Exports;
 use super::machine::Machine;
+use super::options::PeOptions;
 use super::read::consts::{
     IMAGE_SCN_ALIGN_4BYTES, IMAGE_SCN_ALIGN_8BYTES, IMAGE_SCN_ALIGN_16BYTES, IMAGE_SCN_CNT_CODE,
     IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE,
@@ -101,10 +102,10 @@ pub fn write(
     path: &Path,
     exports: &Exports,
     native: Option<&Exports>,
-    machine: u16,
+    pe: &PeOptions,
     output: &OutputOptions,
 ) -> Result<()> {
-    let bytes = build(path, exports, native, machine)?;
+    let bytes = build(path, exports, native, pe)?;
     write_side_output(path, &bytes, output)
 }
 
@@ -140,8 +141,9 @@ pub fn build(
     path: &Path,
     exports: &Exports,
     native: Option<&Exports>,
-    machine: u16,
+    pe: &PeOptions,
 ) -> Result<Vec<u8>> {
+    let machine = pe.machine;
     if Machine::or_default(machine).is_ec() {
         return super::ec::implib::build(exports, native);
     }
@@ -169,7 +171,7 @@ pub fn build(
         // The import library knows the exported name only: GNU `ld` makes
         // the member's symbols from it, decorated for the machine.
         let import = Import {
-            symbol: Machine::or_default(machine).decorate(&export.name),
+            symbol: pe.names().decorate(&export.name),
             name: if export.noname {
                 ImportName::Ordinal(export.ordinal)
             } else {
@@ -183,9 +185,13 @@ pub fn build(
         };
         let mut defines = import.defines();
         defines.extend(import.name_symbol());
+        let compat = pe
+            .compat_implib
+            .then(|| [b"___imp_", export.name.as_slice()].concat());
+        defines.extend(compat.clone());
         members.push(Member {
             name: format!("{}s{index:05}.o", String::from_utf8_lossy(&id)),
-            data: member(machine, &import, &head_symbol, true)?,
+            data: member(machine, &import, &head_symbol, true, compat.as_deref())?,
             defines,
         });
     }
@@ -526,14 +532,21 @@ impl Import {
 ///
 /// Returns [`Error::Limit`] if the member does not fit the COFF format.
 pub fn import_member(machine: u16, import: &Import, head_symbol: &[u8]) -> Result<Vec<u8>> {
-    member(machine, import, head_symbol, false)
+    member(machine, import, head_symbol, false, None)
 }
 
 /// [`import_member`], with the `__nm_<symbol>` symbol of a data import
 /// (symbol 4, after the ones relocations refer to) when `name_symbol` is
 /// set: an import library member has it, an import synthesized for a DLL
-/// or a short import library does not.
-fn member(machine: u16, import: &Import, head_symbol: &[u8], name_symbol: bool) -> Result<Vec<u8>> {
+/// or a short import library does not. `compat` is another name for the
+/// address table entry (`--compat-implib`).
+fn member(
+    machine: u16,
+    import: &Import,
+    head_symbol: &[u8],
+    name_symbol: bool,
+    compat: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let symbol = &import.symbol;
     let imp = [b"__imp_".as_slice(), symbol].concat();
     let mut sections = boilerplate();
@@ -587,6 +600,7 @@ fn member(machine: u16, import: &Import, head_symbol: &[u8], name_symbol: bool) 
     if name_symbol && let Some(name) = import.name_symbol() {
         symbols.push(external(&name, idata6_section));
     }
+    symbols.extend(compat.map(|name| external(name, 5)));
     object(machine, &sections, &symbols)
 }
 
@@ -1136,7 +1150,7 @@ mod tests {
             Path::new("libsample.dll.a"),
             &sample(),
             None,
-            IMAGE_FILE_MACHINE_AMD64,
+            &PeOptions::for_machine(IMAGE_FILE_MACHINE_AMD64),
         )
         .unwrap();
         let path = Path::new("libsample.dll.a");
@@ -1206,7 +1220,7 @@ mod tests {
             export.ordinal = u16::try_from(index + 1).unwrap();
         }
         let path = Path::new("libh.a");
-        let bytes = build(path, &exports, None, IMAGE_FILE_MACHINE_AMD64).unwrap();
+        let bytes = build(path, &exports, None, &PeOptions::default()).unwrap();
         let archive = Archive::parse(path, &bytes).unwrap();
         let mut hints = Vec::new();
         for member in archive.members().map(Result::unwrap) {
@@ -1234,10 +1248,10 @@ mod tests {
             capture: Some(buffer.clone()),
             ..OutputOptions::default()
         };
-        write(path, &sample(), None, IMAGE_FILE_MACHINE_AMD64, &output).unwrap();
+        write(path, &sample(), None, &PeOptions::default(), &output).unwrap();
         assert_eq!(
             buffer.take(),
-            Some(build(path, &sample(), None, IMAGE_FILE_MACHINE_AMD64).unwrap())
+            Some(build(path, &sample(), None, &PeOptions::default()).unwrap())
         );
         write_def(
             Path::new("/nonexistent-directory/s.def"),
@@ -1265,7 +1279,7 @@ mod tests {
             Path::new("libs.a"),
             &sample(),
             None,
-            IMAGE_FILE_MACHINE_AMD64,
+            &PeOptions::for_machine(IMAGE_FILE_MACHINE_AMD64),
         )
         .unwrap();
         let archive = Archive::parse(Path::new("libs.a"), &bytes).unwrap();

@@ -40,7 +40,7 @@ use crate::input::FileTable;
 
 use super::delay;
 use super::implib::{self, EcImport, Import, ImportName, NativeImport};
-use super::machine::Machine;
+use super::machine::{Machine, Names};
 use super::read::consts::IMAGE_FILE_MACHINE_ARM64;
 use super::read::{ExportTarget, PeImage, ShortImport};
 
@@ -195,14 +195,14 @@ impl Groups {
     /// directory cannot be read.
     ///
     /// The DLL's export names are C names; the symbols the image refers to
-    /// are decorated for `machine`. `native` says that they are for the
+    /// are decorated as `names` says. `native` says that they are for the
     /// native half of an ARM64X image.
     pub fn add_dll(
         &mut self,
         image: &PeImage<'_>,
         position: u32,
         fallback: &[u8],
-        machine: Machine,
+        names: Names,
         native: bool,
     ) -> Result<()> {
         let Some(directory) = image.exports()? else {
@@ -234,7 +234,7 @@ impl Groups {
                 dll,
                 position,
                 Import {
-                    symbol: machine.decorate(name),
+                    symbol: names.decorate(name),
                     // The hint is the name's place in the DLL's own name
                     // table, as GNU ld takes it.
                     name: ImportName::Name {

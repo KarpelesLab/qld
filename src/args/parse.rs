@@ -18,10 +18,10 @@ use crate::args::options::{
     Vfp11Fix,
 };
 use crate::args::options::{
-    AutoImageBase, BuildId, ColorChoice, CompressSections, DebugCompression, FeatureMark, GotType,
-    HashStyle, IcfMode, InputAttrs, InputFormat, InputKind, LandingPads, LinkOptions,
-    OrphanHandling, OutputFormat, OutputKind, ReportLevel, SortSection, UnresolvedSymbols,
-    Visibility,
+    AutoImageBase, BuildId, ColorChoice, CompressSections, DebugCompression, FeatureMark,
+    FunctionPad, GotType, HashStyle, IcfMode, InputAttrs, InputFormat, InputKind, LandingPads,
+    LinkOptions, OrphanHandling, OutputFormat, OutputKind, ReportLevel, SortSection,
+    UnresolvedSymbols, Visibility,
 };
 use crate::args::print::{self, PrintRequest};
 use crate::args::response::{self, FileReader, FsReader};
@@ -1332,6 +1332,9 @@ impl GnuParser {
                 PeFlag::ExportAllSymbols => pe.export_all_symbols = on,
                 PeFlag::ExcludeAllSymbols => pe.exclude_all_symbols = on,
                 PeFlag::KillAt => pe.kill_at = on,
+                PeFlag::CompatImplib => pe.compat_implib = on,
+                PeFlag::LeadingUnderscore => pe.leading_underscore = Some(on),
+                PeFlag::ForceExeSuffix => pe.force_exe_suffix = on,
                 PeFlag::AddStdcallAlias => pe.add_stdcall_alias = on,
                 PeFlag::StdcallFixup => pe.stdcall_fixup = Some(on),
                 PeFlag::LongSectionNames => pe.long_section_names = Some(on),
@@ -1368,6 +1371,15 @@ impl GnuParser {
             }
             PeAction::Export => pe.exports.push(text(m)?),
             PeAction::DelayLoad => pe.delay_load.push(text(m)?),
+            PeAction::DllSearchPrefix => pe.dll_search_prefix = Some(text(m)?),
+            PeAction::BaseFile => pe.base_file = Some(path(m)?),
+            PeAction::DependentLoadFlag => pe.dependent_load_flags = version_field(m)?,
+            PeAction::FunctionPadMin => {
+                pe.function_pad = match m.value.as_deref() {
+                    None | Some([]) => FunctionPad::Machine,
+                    Some(_) => FunctionPad::Bytes(alignment(m)?),
+                };
+            }
             PeAction::AutoImageBase(false) => pe.auto_image_base = AutoImageBase::Disabled,
             PeAction::AutoImageBase(true) => {
                 // GNU ld reads the address with `strtoul`: no value, or an

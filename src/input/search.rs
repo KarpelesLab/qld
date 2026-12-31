@@ -46,23 +46,26 @@ impl FileSystem for RealFileSystem {
 /// How library names map to file names.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LibraryNaming {
+pub enum LibraryNaming<'a> {
     /// ELF: `libfoo.so`, `libfoo.a`.
     #[default]
     Elf,
     /// MinGW: import libraries, static libraries, then DLLs.
     MinGw,
+    /// [`MinGw`](Self::MinGw), with DLLs of this prefix before the others
+    /// (`--dll-search-prefix`).
+    MinGwPrefixed(&'a str),
     /// Darwin: `.tbd` stubs, dylibs, then static libraries.
     Darwin,
 }
 
-impl LibraryNaming {
+impl LibraryNaming<'_> {
     /// The candidate file names for `-l<name>`, in search order.
     #[must_use]
     pub fn candidates(self, name: &str, static_only: bool) -> Vec<String> {
         let templates: &[(&str, &str, bool)] = match self {
             Self::Elf => &[("lib", ".so", true), ("lib", ".a", false)],
-            Self::MinGw => &[
+            Self::MinGw | Self::MinGwPrefixed(_) => &[
                 ("lib", ".dll.a", true),
                 ("", ".dll.a", true),
                 ("lib", ".a", false),
@@ -77,11 +80,18 @@ impl LibraryNaming {
                 ("lib", ".a", false),
             ],
         };
-        templates
+        let mut names: Vec<String> = templates
             .iter()
             .filter(|(_, _, dynamic)| !(static_only && *dynamic))
             .map(|(prefix, suffix, _)| format!("{prefix}{name}{suffix}"))
-            .collect()
+            .collect();
+        if let Self::MinGwPrefixed(prefix) = self
+            && !static_only
+        {
+            // Before `lib<name>.dll` and `<name>.dll`.
+            names.insert(names.len().saturating_sub(2), format!("{prefix}{name}.dll"));
+        }
+        names
     }
 }
 
@@ -157,7 +167,7 @@ pub struct SearchContext<'a> {
     /// The sysroot (`--sysroot`), if any.
     pub sysroot: Option<&'a Path>,
     /// How library names map to file names.
-    pub naming: LibraryNaming,
+    pub naming: LibraryNaming<'a>,
     /// The file system to query.
     pub fs: &'a dyn FileSystem,
 }
@@ -493,6 +503,10 @@ mod tests {
                 "libfoo.dll",
                 "foo.dll"
             ]
+        );
+        assert_eq!(
+            LibraryNaming::MinGwPrefixed("cyg").candidates("foo", false)[4..],
+            ["cygfoo.dll", "libfoo.dll", "foo.dll"]
         );
         assert_eq!(
             LibraryNaming::MinGw.candidates("foo", true),

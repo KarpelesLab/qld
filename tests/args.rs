@@ -243,7 +243,7 @@ fn unsupported_options_name_themselves() {
         message,
         "unsupported option: --incremental (incremental linking is not supported)"
     );
-    assert!(error(&["-base-file", "x.base", "a.o"]).starts_with("unsupported option: -base-file"));
+    assert!(error(&["-reproduce", "x.tar", "a.o"]).starts_with("unsupported option: -reproduce"));
     assert!(
         error(&["-z", "retpolineplt", "a.o"]).starts_with("unsupported option: -z retpolineplt")
     );

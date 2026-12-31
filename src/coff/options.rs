@@ -10,10 +10,10 @@
 
 use std::path::PathBuf;
 
-use crate::args::{AutoImageBase, LinkOptions, OutputKind, PeHybrid, StripMode};
+use crate::args::{AutoImageBase, FunctionPad, LinkOptions, OutputKind, PeHybrid, StripMode};
 use crate::error::{Error, Result};
 
-use super::machine::Machine;
+use super::machine::{Machine, Names};
 use super::read::consts::{
     IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_ARM64EC,
     IMAGE_FILE_MACHINE_ARM64X, IMAGE_SUBSYSTEM_NATIVE, IMAGE_SUBSYSTEM_WINDOWS_CUI,
@@ -186,6 +186,20 @@ pub struct PeOptions {
     /// `--delayload`: DLLs to load at the first call of one of their
     /// functions, by name without regard to case. See [`super::delay`].
     pub delay_load: Vec<Vec<u8>>,
+    /// `--dll-search-prefix`.
+    pub dll_search_prefix: Option<String>,
+    /// `--compat-implib`: define `___imp_NAME` in the import library too.
+    pub compat_implib: bool,
+    /// `--[no-]leading-underscore`; `None` is the machine's convention.
+    pub leading_underscore: Option<bool>,
+    /// `--force-exe-suffix`.
+    pub force_exe_suffix: bool,
+    /// `--base-file`.
+    pub base_file: Option<PathBuf>,
+    /// `--dependent-load-flag`.
+    pub dependent_load_flags: u16,
+    /// `--functionpadmin`.
+    pub function_pad: FunctionPad,
     /// SafeSEH on i386: the table of registered exception handlers the
     /// load configuration points at.
     ///
@@ -270,6 +284,13 @@ impl PeOptions {
             exports: Vec::new(),
             warn_duplicate_exports: false,
             delay_load: Vec::new(),
+            dll_search_prefix: None,
+            compat_implib: false,
+            leading_underscore: None,
+            force_exe_suffix: false,
+            base_file: None,
+            dependent_load_flags: 0,
+            function_pad: FunctionPad::None,
             safe_seh: None,
         }
     }
@@ -280,6 +301,16 @@ impl PeOptions {
     #[must_use]
     pub fn target(&self) -> Machine {
         Machine::or_default(self.machine)
+    }
+
+    /// How C names are written as COFF symbols.
+    #[must_use]
+    pub fn names(&self) -> Names {
+        Names {
+            underscores: self
+                .leading_underscore
+                .unwrap_or_else(|| self.target().underscores()),
+        }
     }
 
     /// The PE options a command line asks for.
@@ -388,6 +419,13 @@ impl PeOptions {
             exports: names(&pe.exports),
             warn_duplicate_exports: pe.warn_duplicate_exports,
             delay_load: names(&pe.delay_load),
+            dll_search_prefix: pe.dll_search_prefix.clone(),
+            compat_implib: pe.compat_implib,
+            leading_underscore: pe.leading_underscore,
+            force_exe_suffix: pe.force_exe_suffix,
+            base_file: pe.base_file.clone(),
+            dependent_load_flags: pe.dependent_load_flags,
+            function_pad: pe.function_pad,
             safe_seh: None,
         }
     }

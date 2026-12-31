@@ -795,8 +795,104 @@ pub struct LayoutInput<'i, 'a> {
     pub thunks: &'i Thunks,
     /// Bytes to reserve for the i386 SafeSEH handler table.
     pub safe_seh_size: u32,
+    /// Room to leave before functions (`--functionpadmin`).
+    pub function_pad: Option<&'i FunctionPadding>,
     /// What an ARM64EC image needs besides; `None` for any other.
     pub ec: Option<&'i super::ec::Reservation>,
+}
+
+/// `--functionpadmin`: how many bytes to leave before a section of code, for
+/// an object whose code can be patched.
+#[derive(Clone, Debug)]
+pub struct FunctionPadding {
+    bytes: u32,
+    /// Whether that is so of each file.
+    files: Vec<bool>,
+}
+
+impl FunctionPadding {
+    /// Finds the objects that say in their CodeView information that their
+    /// code can be patched (`cl /hotpatch`, `clang -fms-hotpatch
+    /// -gcodeview`, and any ARM64 object of clang's).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Option`] if the option needs a number for this
+    /// machine.
+    pub fn new(options: &PeOptions, files: &[CoffInput<'_>]) -> Result<Option<Self>> {
+        use super::machine::Machine;
+        let bytes = match (options.function_pad, options.target()) {
+            (crate::args::FunctionPad::Bytes(bytes), _) => bytes,
+            (crate::args::FunctionPad::Machine, Machine::I386) => 5,
+            (crate::args::FunctionPad::Machine, Machine::Amd64) => 6,
+            (crate::args::FunctionPad::Machine, _) => {
+                return Err(Error::Option(
+                    "--functionpadmin needs a number for this machine".into(),
+                ));
+            }
+            _ => return Ok(None),
+        };
+        let is_patchable = |file: &CoffInput<'_>| {
+            let sections = file
+                .object()
+                .into_iter()
+                .flat_map(|parsed| &parsed.sections);
+            sections
+                .filter(|section| &*section.name == b".debug$S")
+                .any(|section| is_hotpatchable(&section.data))
+        };
+        Ok(Some(Self {
+            bytes,
+            files: files.iter().map(is_patchable).collect(),
+        }))
+    }
+
+    /// The room to leave before `section` of `file`.
+    pub(super) fn before(&self, file: u32, section: &super::object::InputSection<'_>) -> u32 {
+        let patchable = self.files.get(file as usize) == Some(&true);
+        if patchable && section.header.is_code() {
+            self.bytes
+        } else {
+            0
+        }
+    }
+}
+
+/// Whether the `S_COMPILE3` record of a `.debug$S` section says that the code
+/// can be patched.
+fn is_hotpatchable(data: &[u8]) -> bool {
+    const SIGNATURE_C13: u32 = 4;
+    const SUBSECTION_SYMBOLS: u32 = 0xf1;
+    const S_COMPILE3: u16 = 0x113c;
+    const HOT_PATCH: u32 = 0x4000;
+    let word = |at: usize| {
+        let bytes = data.get(at..)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*bytes))
+    };
+    let half = |at: usize| {
+        let bytes = data.get(at..)?.first_chunk::<2>()?;
+        Some(u16::from_le_bytes(*bytes))
+    };
+    if word(0) != Some(SIGNATURE_C13) {
+        return false;
+    }
+    let mut at = 4usize;
+    while let (Some(kind), Some(size)) = (word(at), word(at.saturating_add(4))) {
+        let start = at.saturating_add(8);
+        let end = start.saturating_add(size as usize);
+        let mut record = start;
+        while kind == SUBSECTION_SYMBOLS && record < end {
+            let (Some(size), Some(kind)) = (half(record), half(record.saturating_add(2))) else {
+                break;
+            };
+            if kind == S_COMPILE3 {
+                return word(record.saturating_add(4)).is_some_and(|flags| flags & HOT_PATCH != 0);
+            }
+            record = record.saturating_add(2).saturating_add(size as usize);
+        }
+        at = end.saturating_add(3) & !3;
+    }
+    false
 }
 
 /// Assigns every live input section to an output section and gives each one
@@ -1507,6 +1603,10 @@ fn push_input(
     else {
         return offset;
     };
+    let padding = input
+        .function_pad
+        .map_or(0, |pad| pad.before(placed.file, section));
+    let offset = offset.saturating_add(padding);
     let entry_thunk = input
         .ec
         .is_some_and(|ec| ec.entry_thunks.contains(&(placed.file, placed.section)));

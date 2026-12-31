@@ -723,10 +723,22 @@ Diagnostics, map files and `--print-*` output demangle names unless
 - `--wrap` follows GNU ld: references an object cannot resolve itself are
   redirected, and explicit imports (`__imp_sym`) are not. lld redirects
   those too. `--wrap` and `--defsym` are refused for ARM64EC and ARM64X.
-- `--guard-cf`, `--pdb`, `--dependent-load-flag`,
-  `--functionpadmin`, `--Xlink`, `--dll-search-prefix`, `--compat-implib`,
-  `--[no-]leading-underscore`, `--base-file` and `--force-exe-suffix` are
-  refused, and so are `-r` and `--just-symbols` for PE.
+- `--guard-cf`, `--guard-longjmp`, `--pdb` and `--Xlink` are refused, and so
+  are `-r` and `--just-symbols` for PE.
+- `--force-exe-suffix` writes a second file, `NAME.exe`, as GNU ld does.
+- `--base-file` has 8 bytes for each address, as the GNU ld of a 64-bit host
+  writes, in the order of the addresses. Those in debugging sections, which
+  no image is rebased for, are left out.
+- `--dependent-load-flag` and `--functionpadmin` are lld's. The first needs a
+  `_load_config_used` in the inputs with room for the flags, and warns
+  without one; lld fails if there is one without room. The second leaves
+  room only in objects that say in their CodeView information that their
+  code can be patched, which GCC's never do.
+- `-t` names each file and library once, as GNU ld does; `-t -t`, which
+  adds the archive members, is the same as `-t`.
+- `--compat-implib`, `--base-file`, `--dependent-load-flag`,
+  `--functionpadmin` and `--leading-underscore` are refused for ARM64EC and
+  ARM64X.
 - `--delayload=DLL` is lld's; GNU ld has no such option, and has
   `dlltool --output-delaylib` make a delay import library instead. Both
   work. qld writes the tables with the sections and the symbols
