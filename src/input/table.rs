@@ -53,6 +53,7 @@ pub struct InputFile {
     start: usize,
     end: usize,
     format: FileFormat,
+    converted: bool,
 }
 
 impl InputFile {
@@ -88,6 +89,13 @@ impl InputFile {
     #[must_use]
     pub fn format(&self) -> FileFormat {
         self.format
+    }
+
+    /// Whether the contents were converted from an AmigaOS Hunk file, so
+    /// that they are not the bytes on disk.
+    #[must_use]
+    pub fn is_converted(&self) -> bool {
+        self.converted
     }
 
     /// Whether the contents are backed by a file mapping (as opposed to a
@@ -221,10 +229,15 @@ impl FileTable {
         }
     }
 
-    fn whole(&self, path: PathBuf, backing: Backing) -> InputFile {
+    fn whole(&self, path: PathBuf, backing: Backing) -> Result<InputFile> {
+        let mut backing = backing;
+        let mut format = identify_with(backing.bytes(), self.gcc_lto_probe);
+        let converted = format == FileFormat::Hunk;
+        if converted {
+            (backing, format) = self.convert_hunk(backing.bytes(), &path)?;
+        }
         let end = backing.bytes().len();
-        let format = identify_with(backing.bytes(), self.gcc_lto_probe);
-        InputFile {
+        Ok(InputFile {
             path,
             member: None,
             parent: None,
@@ -232,7 +245,17 @@ impl FileTable {
             start: 0,
             end,
             format,
-        }
+            converted,
+        })
+    }
+
+    /// An AmigaOS Hunk object or library as the ELF object or `ar` archive
+    /// that the ELF backend links in its place
+    /// ([`crate::hunk::object::convert`]).
+    fn convert_hunk(&self, data: &[u8], path: &Path) -> Result<(Backing, FileFormat)> {
+        let data = Backing::Shared(Arc::from(crate::hunk::object::convert(data, path)?));
+        let format = identify_with(data.bytes(), self.gcc_lto_probe);
+        Ok((data, format))
     }
 
     /// Maps or reads the file at `path` and adds it.
@@ -242,7 +265,7 @@ impl FileTable {
     /// Returns [`Error::Io`] if the file cannot be opened or read.
     pub fn load_path(&self, path: &Path) -> Result<FileId> {
         let backing = self.open(path)?;
-        self.push(self.whole(path.to_path_buf(), backing))
+        self.push(self.whole(path.to_path_buf(), backing)?)
     }
 
     /// Adds in-memory contents under `name`.
@@ -252,7 +275,7 @@ impl FileTable {
     /// Fails only when the table is full (more than `u32::MAX` entries).
     pub fn add_bytes(&self, name: impl Into<PathBuf>, data: Arc<[u8]>) -> Result<FileId> {
         self.check_cancelled()?;
-        self.push(self.whole(name.into(), Backing::Shared(data)))
+        self.push(self.whole(name.into(), Backing::Shared(data))?)
     }
 
     /// Adds a [`Source`].
@@ -300,10 +323,10 @@ impl FileTable {
                 repeat.is_none().then(|| match source {
                     Source::Path(path) => self
                         .open(path)
-                        .map(|backing| self.whole(path.clone(), backing)),
+                        .and_then(|backing| self.whole(path.clone(), backing)),
                     Source::Bytes { name, data } => self
                         .check_cancelled()
-                        .map(|()| self.whole(name.clone(), Backing::Shared(Arc::clone(data)))),
+                        .and_then(|()| self.whole(name.clone(), Backing::Shared(Arc::clone(data)))),
                 })
             })
             .collect();
@@ -315,6 +338,7 @@ impl FileTable {
             start: file.start,
             end: file.end,
             format: file.format,
+            converted: file.converted,
         };
         let copies: Vec<Option<Result<InputFile>>> = repeat_of
             .iter()
@@ -326,7 +350,7 @@ impl FileTable {
                     // Loading again reports the same problem.
                     (Err(_), Source::Path(path)) => self
                         .open(path)
-                        .map(|backing| self.whole(path.clone(), backing)),
+                        .and_then(|backing| self.whole(path.clone(), backing)),
                     (Err(_), Source::Bytes { .. }) => {
                         Err(Error::Internal("repeated in-memory input".into()))
                     }
@@ -404,6 +428,20 @@ impl FileTable {
                     // The member was read from some other buffer.
                     return Err(bad());
                 }
+                let format = identify_with(data, self.gcc_lto_probe);
+                if format == FileFormat::Hunk {
+                    let (backing, format) = self.convert_hunk(data, &parent.path)?;
+                    return Ok(MemberEntry(InputFile {
+                        path: parent.path.clone(),
+                        member: Some(name),
+                        parent: Some(archive),
+                        end: backing.bytes().len(),
+                        backing: Arc::new(backing),
+                        start: 0,
+                        format,
+                        converted: true,
+                    }));
+                }
                 InputFile {
                     path: parent.path.clone(),
                     member: Some(name),
@@ -411,13 +449,14 @@ impl FileTable {
                     backing: Arc::clone(&parent.backing),
                     start,
                     end,
-                    format: identify_with(data, self.gcc_lto_probe),
+                    format,
+                    converted: parent.converted,
                 }
             }
             MemberData::External { .. } => {
                 let path = member.external_path().unwrap_or_default();
                 let backing = self.open(&path)?;
-                let mut file = self.whole(path, backing);
+                let mut file = self.whole(path, backing)?;
                 file.member = Some(name);
                 file.parent = Some(archive);
                 file

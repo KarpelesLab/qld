@@ -19,20 +19,31 @@
 //! reaches the ELF pipeline; the one hook is in
 //! [`crate::elf::write::write`].
 //!
+//! `-r` goes the other way around: the ELF backend writes a relocatable
+//! object in memory, and [`unit::render`] turns it into a Hunk object file.
+//! Hunk object files and libraries are inputs too: the file table converts
+//! them to ELF as it loads them ([`object::convert`]).
+//!
+//! # Hunks
+//!
+//! Without a linker script every input section name gets a hunk of its own,
+//! as with vlink ([`crate::elf::rules::RuleSet::by_name`]); with one, every
+//! output section does. [`memory`] says which memory a hunk asks for.
+//!
 //! # Scope
 //!
-//! Executables, with absolute (`R_68K_32`) and PC-relative relocations,
-//! `HUNK_CODE`/`HUNK_DATA`/`HUNK_BSS`, `HUNK_RELOC32` (and the short form
-//! on request) and `HUNK_SYMBOL`. Not yet: Hunk object output
-//! (`HUNK_UNIT`/`HUNK_EXT`), overlays, reading Hunk files as input, and the
-//! chip/fast memory attributes, which have no ELF section flag to come
-//! from and so are always `MEMF_PUBLIC` ([`format::MemFlags`]).
+//! Executables and object files with absolute and PC-relative relocations.
+//! Not supported: base-relative ("small data") relocations, which a load
+//! file cannot hold and which are refused where they are linked, and
+//! overlays, for which there is no option or script syntax to follow.
 
 pub mod format;
 pub mod memory;
+pub mod object;
+pub mod unit;
 pub mod write;
 
-use crate::args::{LinkOptions, OutputKind};
+use crate::args::{LinkOptions, OutputBuffer, OutputKind};
 use crate::diag::DiagnosticSink;
 use crate::error::{Error, Result};
 use crate::target::{Architecture, BinaryFormat, Endianness, PointerWidth};
@@ -63,7 +74,7 @@ pub fn wanted(options: &LinkOptions) -> bool {
 /// # Errors
 ///
 /// [`Error::Unimplemented`] for output kinds a load file cannot hold
-/// (shared objects, PIEs, Hunk object output), and anything
+/// (shared objects and PIEs), and anything
 /// the ELF driver (`elf::link`) returns.
 pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     let mut options = options.clone();
@@ -71,12 +82,7 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
         OutputKind::Executable | OutputKind::StaticExecutable => {
             options.kind = OutputKind::StaticExecutable;
         }
-        OutputKind::Relocatable => {
-            return Err(Error::Unimplemented(
-                "relocatable AmigaOS Hunk output (-r): HUNK_UNIT objects are not written yet"
-                    .into(),
-            ));
-        }
+        OutputKind::Relocatable => {}
         kind => {
             return Err(Error::Unimplemented(format!(
                 "{kind:?} output in the AmigaOS Hunk format, which has no dynamic linking"
@@ -105,4 +111,72 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
     // never written. `-n`/`-N` are left alone, because they also change
     // how much space `.bss` takes.
     crate::elf::link(&options, diagnostics)
+}
+
+/// The options of the ELF `-r` link that a Hunk object file is made from,
+/// which writes to `elf`.
+#[must_use]
+pub(crate) fn object_options(options: &LinkOptions, elf: &OutputBuffer) -> LinkOptions {
+    let mut out = options.clone();
+    out.output_buffer = Some(elf.clone());
+    // The link is complete when the Hunk file is.
+    out.on_output_complete = None;
+    out
+}
+
+/// Writes the Hunk object file `options` describe from the ELF object in
+/// `elf`.
+pub(crate) fn write_object(options: &LinkOptions, elf: &OutputBuffer) -> Result<()> {
+    let elf = elf
+        .take()
+        .ok_or_else(|| Error::Internal("no ELF object to write as a Hunk one".into()))?;
+    if crate::input::identify(&elf).architecture() != Some(Architecture::M68k) {
+        return Err(Error::Unimplemented(
+            "AmigaOS Hunk output for another architecture than m68k".into(),
+        ));
+    }
+    let path = options.output_path();
+    let bytes = unit::render(&elf, &path, &options.hunk_attributes)?;
+    let size = u64::try_from(bytes.len())
+        .map_err(|_| Error::Limit("Hunk output larger than the address space".into()))?;
+    let mut output = crate::output::OutputOptions::for_link(options);
+    output.mode = crate::output::FileMode::Regular;
+    let mut out = crate::output::OutputFile::create(&path, size, &output)?;
+    out.write_at(0, &bytes)?;
+    out.finish()?;
+    options.output_complete();
+    Ok(())
+}
+
+/// Refuses an ELF `-r` output with base-relative fields of a Hunk object:
+/// their relocations have no ELF number.
+pub(crate) fn check_elf_output<F: crate::elf::read::ElfFormat>(
+    options: &LinkOptions,
+    files: &[crate::elf::inputs::ElfInput<'_, F>],
+) -> Result<()> {
+    use crate::elf::arch::m68k::{R_HUNK_DREL8, R_HUNK_DREL16, R_HUNK_DREL32};
+    if wanted(options) {
+        return Ok(());
+    }
+    for file in files {
+        let (Some(input), Some(object)) = (file.file, &file.object) else {
+            continue;
+        };
+        if !input.is_converted() {
+            continue;
+        }
+        for section in object.elf.relocation_sections() {
+            let section = section?;
+            let base_relative = (0..section.relocations.len())
+                .filter_map(|i| section.relocations.get(i))
+                .any(|r| matches!(r.r_type, R_HUNK_DREL32 | R_HUNK_DREL16 | R_HUNK_DREL8));
+            if base_relative {
+                return Err(Error::Unimplemented(format!(
+                    "{}: base-relative relocations of a Hunk object in an ELF output",
+                    file.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }

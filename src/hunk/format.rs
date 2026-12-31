@@ -167,7 +167,7 @@ pub enum RelocForm {
 }
 
 /// Appends a big-endian longword.
-fn put(out: &mut Vec<u8>, value: u32) {
+pub(super) fn put(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
@@ -175,7 +175,7 @@ fn put(out: &mut Vec<u8>, value: u32) {
 /// A name longer than `u32::MAX` longwords cannot be encoded, and one that
 /// is empty is written as a zero count, which readers take for a
 /// terminator; callers must not pass one.
-fn put_name(out: &mut Vec<u8>, name: &[u8]) -> Result<()> {
+pub(super) fn put_name(out: &mut Vec<u8>, name: &[u8]) -> Result<()> {
     let longs = name.len().div_ceil(4);
     let count =
         u32::try_from(longs).map_err(|_| Error::Limit("a Hunk symbol name is too long".into()))?;
@@ -427,15 +427,17 @@ pub struct LoadFile {
 
 /// Reads big-endian longwords out of a buffer, never panicking and never
 /// reading past the end.
-struct Reader<'b> {
-    data: &'b [u8],
-    at: usize,
+pub(super) struct Reader<'b> {
+    /// The bytes; [`Reader::sub`] ends them early.
+    pub(super) data: &'b [u8],
+    /// The offset of the next byte.
+    pub(super) at: usize,
     /// The file being read, for diagnostics.
-    file: &'b Path,
+    pub(super) file: &'b Path,
 }
 
 impl<'b> Reader<'b> {
-    fn long(&mut self) -> Result<u32> {
+    pub(super) fn long(&mut self) -> Result<u32> {
         let end = self
             .at
             .checked_add(4)
@@ -450,7 +452,7 @@ impl<'b> Reader<'b> {
         Ok(u32::from_be_bytes(word))
     }
 
-    fn word(&mut self) -> Result<u16> {
+    pub(super) fn word(&mut self) -> Result<u16> {
         let end = self
             .at
             .checked_add(2)
@@ -465,7 +467,7 @@ impl<'b> Reader<'b> {
         Ok(u16::from_be_bytes(half))
     }
 
-    fn bytes(&mut self, len: usize) -> Result<&'b [u8]> {
+    pub(super) fn bytes(&mut self, len: usize) -> Result<&'b [u8]> {
         let end = self
             .at
             .checked_add(len)
@@ -489,7 +491,7 @@ impl<'b> Reader<'b> {
 
     /// A name: a longword count of longwords, then the padded characters.
     /// `None` at a zero count, which ends a list.
-    fn name(&mut self) -> Result<Option<&'b [u8]>> {
+    pub(super) fn name(&mut self) -> Result<Option<&'b [u8]>> {
         let longs = self.long()?;
         if longs == 0 {
             return Ok(None);
@@ -502,6 +504,43 @@ impl<'b> Reader<'b> {
         Ok(Some(bytes.get(..end).unwrap_or(bytes)))
     }
 
+    /// The next longword, left in place.
+    pub(super) fn peek(&self) -> Option<u32> {
+        let bytes = self.data.get(self.at..)?.first_chunk::<4>()?;
+        Some(u32::from_be_bytes(*bytes))
+    }
+
+    /// A reader of the next `longs` longwords, which are skipped here. Its
+    /// offsets are the file's.
+    pub(super) fn sub(&mut self, longs: u32) -> Result<Self> {
+        let start = self.at;
+        let len = (longs as usize)
+            .checked_mul(4)
+            .ok_or_else(|| self.truncated("a block's contents"))?;
+        self.bytes(len)?;
+        Ok(Self {
+            data: self.data.get(..self.at).unwrap_or_default(),
+            at: start,
+            file: self.file,
+        })
+    }
+
+    /// The bytes that are left.
+    pub(super) fn data_from_here(&self) -> &'b [u8] {
+        self.data.get(self.at..).unwrap_or_default()
+    }
+
+    /// How many bytes are left.
+    pub(super) fn remaining(&self) -> usize {
+        self.data_from_here().len()
+    }
+
+    /// Whether no block follows: fewer bytes are left than a longword
+    /// takes (some tools pad files).
+    pub(super) fn at_end(&self) -> bool {
+        self.remaining() < 4
+    }
+
     fn done(&self) -> bool {
         self.at >= self.data.len()
     }
@@ -510,7 +549,7 @@ impl<'b> Reader<'b> {
         self.bad(format!("{what}, which the file ends in the middle of"))
     }
 
-    fn bad(&self, what: String) -> Error {
+    pub(super) fn bad(&self, what: String) -> Error {
         Error::Malformed {
             file: self.file.to_path_buf(),
             member: None,

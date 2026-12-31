@@ -5,12 +5,13 @@
 //! memory, exactly as `--oformat binary` does
 //! ([`crate::elf::rawout`]). This module then cuts that image into hunks.
 //!
-//! - **One hunk per allocated output section.** Executable sections become
-//!   [`HUNK_CODE`](super::format::HUNK_CODE), `SHT_NOBITS` ones
-//!   [`HUNK_BSS`](super::format::HUNK_BSS) and the rest
+//! - **One hunk per allocated output section**, which without a linker
+//!   script is one per input section name ([`super`]). Executable
+//!   sections become [`HUNK_CODE`](super::format::HUNK_CODE), `SHT_NOBITS`
+//!   ones [`HUNK_BSS`](super::format::HUNK_BSS) and the rest
 //!   [`HUNK_DATA`](super::format::HUNK_DATA). The hunks are ordered code,
-//!   data, then bss, keeping layout order inside each group, because
-//!   AmigaDOS enters the image at offset 0 of the first hunk, and because
+//!   data, then bss, and inside each group by first appearance in the
+//!   inputs (or in the script's order), because AmigaDOS enters the image at offset 0 of the first hunk, and because
 //!   that is the order vlink's `amigahunk` target writes.
 //! - **Every hunk is based at 0.** The image was laid out at real
 //!   addresses, so each 32-bit absolute field holds an address; the hunk it
@@ -26,9 +27,9 @@
 //!   independently at load time. One that crosses hunks is an error, as it
 //!   is in vlink.
 //!
-//! What is deliberately not supported yet: a GOT or PLT (Amiga code is not
-//! position-independent in the ELF sense), TLS, overlays, and Hunk object
-//! output (`HUNK_UNIT`). Each is rejected rather than written wrongly.
+//! What is deliberately not supported: a GOT or PLT (Amiga code is not
+//! position-independent in the ELF sense) and TLS. Each is rejected rather
+//! than written wrongly.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -117,6 +118,14 @@ pub fn render<F: crate::elf::read::ElfFormat>(
         return Err(Error::Internal(
             "an AmigaOS Hunk load file needs at least one hunk".into(),
         ));
+    }
+    if let Some(name) = &input.options.entry
+        && plans.first().is_some_and(|first| first.addr != input.entry)
+    {
+        input.diagnostics.emit(Diagnostic::warning(format!(
+            "entry point {name} is not at the start of the first hunk, which is where \
+             AmigaDOS starts the program"
+        )));
     }
     let mut hunks: Vec<format::Hunk> = Vec::with_capacity(plans.len());
     for plan in &plans {

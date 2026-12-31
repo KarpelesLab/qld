@@ -4,7 +4,7 @@
 //! so this stands in for the M0 fuzzing item. It takes the binary fixtures
 //! under `tests/data/` — ELF objects and shared objects, `ar` archives,
 //! PE/COFF objects, import libraries and a DLL, Mach-O objects, dylibs and
-//! fat files, `.tbd` stubs, and linker scripts — mutates them with a seeded
+//! fat files, `.tbd` stubs, AmigaOS Hunk files, and linker scripts — mutates them with a seeded
 //! generator, and runs the mutated bytes through the readers and the link
 //! drivers.
 //!
@@ -211,6 +211,8 @@ enum Kind {
     Coff,
     MachO,
     Archive,
+    /// An AmigaOS Hunk object, library or load file.
+    Hunk,
     /// A linker script, a version script, a module-definition file or a
     /// `.tbd` stub: text that several front ends will try to read.
     Text,
@@ -225,6 +227,12 @@ fn classify(data: &[u8], path: &Path) -> Option<Kind> {
     }
     if head.starts_with(b"!<arch>\n") || head.starts_with(b"!<thin>\n") {
         return Some(Kind::Archive);
+    }
+    if matches!(
+        u32::from_be_bytes([head[0], head[1], head[2], head[3]]),
+        999 | 1011 | 1018
+    ) {
+        return Some(Kind::Hunk);
     }
     let magic = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
     // Mach-O thin (32- and 64-bit, both byte orders) and fat.
@@ -382,6 +390,20 @@ fn feed(kind: Kind, name: &str, data: &[u8]) {
             if kind == Kind::Archive {
                 let _ = qld::input::archive::Archive::parse(Path::new(name), data);
             }
+        }
+        Kind::Hunk => {
+            let _ = qld::hunk::format::read(data, Path::new(name));
+            let mut hunk = target(
+                Architecture::M68k,
+                BinaryFormat::Hunk,
+                OperatingSystem::None,
+            );
+            hunk.endian = Endianness::Big;
+            hunk.pointer_width = PointerWidth::Bits32;
+            for kind in [OutputKind::StaticExecutable, OutputKind::Relocatable] {
+                link(vec![(name, data.to_vec())], Some(hunk), kind);
+            }
+            link(vec![(name, data.to_vec())], None, OutputKind::Relocatable);
         }
         Kind::Coff => {
             for arch in [
@@ -575,6 +597,7 @@ fn corpus_covers_every_format() {
         Kind::Coff,
         Kind::MachO,
         Kind::Archive,
+        Kind::Hunk,
         Kind::Text,
     ] {
         let count = corpus.iter().filter(|f| f.kind == kind).count();
@@ -620,6 +643,7 @@ fn every_truncation_of_a_fixture_never_panics() {
         Kind::Coff,
         Kind::MachO,
         Kind::Archive,
+        Kind::Hunk,
         Kind::Text,
     ] {
         let Some(fixture) = corpus

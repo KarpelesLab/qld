@@ -32,6 +32,9 @@
 //! `vlink` in `PATH`, then `$CACHE`/`$TMPDIR`'s `qld-hunk-tools` build
 //! directory, which is where `generate.sh --build` puts them.
 //!
+//! Hunk object files, as input and as `-r` output, are in `hunk/input.rs`,
+//! with the hunk placement and memory attribute tests that need them.
+//!
 //! vasm and vlink have had no public source download since 2026-11, so
 //! CI checks the load files with amitools instead: [`hunktool_accepts`]
 //! has `hunktool` validate and relocate every load file qld links, and
@@ -41,6 +44,11 @@
 //! `QLD_REQUIRE_AMITOOLS` is set.
 
 mod common;
+
+#[path = "hunk/input.rs"]
+mod input;
+#[path = "hunk/objects.rs"]
+mod objects;
 
 use std::fs;
 use std::path::{Path, PathBuf};

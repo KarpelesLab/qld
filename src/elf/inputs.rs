@@ -1664,6 +1664,16 @@ fn read_symbol_index<'a, F: crate::elf::read::ElfFormat>(
             }
         }
     }
+    // `ar` knows no Hunk objects, so its index may not describe them.
+    for input in members.iter_mut() {
+        if let Some(member_file) = input.file
+            && member_file.is_converted()
+            && input.lazy_names.is_empty()
+            && matches!(member_file.format(), FileFormat::Elf(_))
+        {
+            input.lazy_names = defined_names::<F>(member_file)?.0;
+        }
+    }
     if lto == LtoMode::Claim {
         // IR members the index does not describe (an archive built
         // without the plugin lists at most GCC's marker symbol) are

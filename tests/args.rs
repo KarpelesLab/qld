@@ -1733,3 +1733,18 @@ fn m68k_got_models() {
         assert_eq!(link(&["--got", value, "a.o"]).got_type, expected);
     }
 }
+
+#[test]
+fn hunk_options() {
+    let options = link(&["-hunkattr", "DATA=2", "--hunkattr=.a=b=0x10", "a.o"]);
+    let expected = [("DATA".to_owned(), 2), (".a=b".to_owned(), 16)];
+    assert_eq!(options.hunk_attributes, expected);
+    assert!(!options.hunk_short_relocs);
+    assert!(link(&["--hunk-short-relocs", "a.o"]).hunk_short_relocs);
+    let off = ["--hunk-short-relocs", "--no-hunk-short-relocs", "a.o"];
+    assert!(!link(&off).hunk_short_relocs);
+    for bad in ["DATA", "DATA=", "DATA=chip", "DATA=0x100000000"] {
+        let args = ["--hunkattr", bad, "a.o"];
+        assert!(parse(&args).is_err());
+    }
+}

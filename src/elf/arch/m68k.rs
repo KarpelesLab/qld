@@ -117,6 +117,11 @@ m68k_relocations! {
     R_68K_TLS_DTPMOD32 = 40,
     R_68K_TLS_DTPREL32 = 41,
     R_68K_TLS_TPREL32 = 42,
+    // Not ELF: base-relative fields of AmigaOS Hunk objects, which
+    // [`crate::hunk::object`] reads and [`classify`] refuses.
+    R_HUNK_DREL32 = 240,
+    R_HUNK_DREL16 = 241,
+    R_HUNK_DREL8 = 242,
 }
 
 /// Alignment of `.plt`: GNU ld's default `plt_alignment` of 2².

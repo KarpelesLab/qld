@@ -38,6 +38,10 @@ pub enum FileFormat {
     ThinArchive,
     /// LLVM bitcode, raw (`BC\xC0\xDE`) or inside a bitcode wrapper.
     LlvmBitcode(BitcodeIdent),
+    /// An AmigaOS Hunk object, library or load file. The file table turns
+    /// the first two into ELF ([`crate::hunk::object`]), so no entry of it
+    /// has this format.
+    Hunk,
     /// Text: a linker script, a module-definition file or a `.tbd` stub.
     Text(TextKind),
     /// A zero-length file. GNU ld treats it as an empty linker script.
@@ -69,6 +73,7 @@ impl FileFormat {
             Self::CoffImport(ident) => coff_architecture(ident.machine),
             Self::Pe(ident) => coff_architecture(ident.machine),
             Self::MachO(ident) => ident.architecture(),
+            Self::Hunk => Some(Architecture::M68k),
             _ => None,
         }
     }
@@ -377,6 +382,14 @@ pub fn identify_with(data: &[u8], gcc_lto: Option<GccLtoProbe>) -> FileFormat {
         return FileFormat::LlvmBitcode(BitcodeIdent {
             wrapper: Some(wrapper),
         });
+    }
+    // HUNK_UNIT, HUNK_LIB or HUNK_HEADER: no other magic starts with two
+    // zero bytes and one of these.
+    if data
+        .first_chunk::<4>()
+        .is_some_and(|word| crate::hunk::object::is_hunk(u32::from_be_bytes(*word)))
+    {
+        return FileFormat::Hunk;
     }
     if let Some(format) = coff_import_or_anon(data) {
         return format;

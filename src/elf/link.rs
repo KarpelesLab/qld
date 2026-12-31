@@ -85,15 +85,31 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
     let mut prepared = super::script_layout::prepare(options)?;
     super::arch::Arch::apply_byte_order(&mut prepared.options);
     check_supported(&prepared.options)?;
+    if prepared.options.kind == OutputKind::Relocatable && crate::hunk::wanted(&prepared.options) {
+        // A Hunk object is the ELF one in another container.
+        let elf = crate::args::OutputBuffer::new();
+        let options = crate::hunk::object_options(&prepared.options, &elf);
+        let wanted = std::mem::replace(&mut prepared.options, options);
+        link_prepared(&prepared, diagnostics)?;
+        return crate::hunk::write_object(&wanted, &elf);
+    }
+    link_prepared(&prepared, diagnostics)
+}
+
+/// [`link`], with the scripts read and the options settled.
+fn link_prepared(
+    prepared: &super::script_layout::Prepared,
+    diagnostics: &dyn DiagnosticSink,
+) -> Result<()> {
     // The class and byte order are chosen once, here: everything below is
     // generic over them, so the pipeline is monomorphized and never checks
     // either at run time. Only the combinations some architecture uses are
     // instantiated.
     match input_kind(&prepared.options) {
-        ElfKind::Elf64Le => link_as::<Elf64Le>(&prepared, diagnostics),
-        ElfKind::Elf32Le => link_as::<Elf32Le>(&prepared, diagnostics),
-        ElfKind::Elf64Be => link_as::<Elf64Be>(&prepared, diagnostics),
-        ElfKind::Elf32Be => link_as::<Elf32Be>(&prepared, diagnostics),
+        ElfKind::Elf64Le => link_as::<Elf64Le>(prepared, diagnostics),
+        ElfKind::Elf32Le => link_as::<Elf32Le>(prepared, diagnostics),
+        ElfKind::Elf64Be => link_as::<Elf64Be>(prepared, diagnostics),
+        ElfKind::Elf32Be => link_as::<Elf32Be>(prepared, diagnostics),
     }
 }
 
@@ -128,6 +144,10 @@ pub(crate) fn input_kind(options: &LinkOptions) -> ElfKind {
 /// an archive.
 fn sniff_bytes(data: &[u8]) -> Option<ElfKind> {
     let one = |data: &[u8]| {
+        // AmigaOS Hunk objects are linked as ELF m68k ones.
+        if crate::input::identify(data) == crate::input::FileFormat::Hunk {
+            return Some(ElfKind::Elf32Be);
+        }
         // `EM_NONE` objects (`-b binary` inputs) name no target.
         let neutral = data.get(18..20) == Some(&[0, 0]);
         let elf = ElfKind::identify(data).filter(|_| !neutral);
@@ -155,6 +175,9 @@ fn sniff_file(path: &std::path::Path) -> Option<ElfKind> {
     file.read_exact(&mut head).ok()?;
     if let Some(kind) = ElfKind::identify(&head) {
         return Some(kind);
+    }
+    if crate::input::identify(&head) == crate::input::FileFormat::Hunk {
+        return Some(ElfKind::Elf32Be);
     }
     let bitcode =
         head.starts_with(b"BC\xc0\xde") || head.starts_with(&0x0b17_c0de_u32.to_le_bytes());
@@ -1218,6 +1241,7 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
     script: Option<&'a super::script_layout::LayoutScript>,
     lap: &(dyn Fn(&str) + Sync),
 ) -> Result<()> {
+    crate::hunk::check_elf_output(options, files)?;
     // A linker script places sections (`/DISCARD/` removes them) before
     // garbage collection, whose `KEEP` roots it gives.
     let script_placement =

@@ -132,6 +132,7 @@ fn prefix(name: &str) -> &'static [&'static str] {
 
 /// Implemented options whose sample use leaves `LinkOptions` at its default.
 const SETS_DEFAULT: &[&str] = &[
+    "no-hunk-short-relocs",
     "rsp-quoting",
     "no-whole-archive",
     "no-as-needed",
