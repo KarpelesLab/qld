@@ -751,7 +751,9 @@ Diagnostics, map files and `--print-*` output demangle names unless
     cannot be delay-loaded.
   - `__delayLoadHelper2` comes from `-ldelayimp`, as for lld.
   - The delay import libraries of `dlltool` before 2.45 have their
-    descriptor among the code. The image works, but its header does not
+    descriptor among the code and their address table in `.idata`. The
+    section is writable in an image that uses one, as it is in every image of
+    the GNU ld of that time, and the image works; but its header does not
     point at the descriptor, as with GNU ld.
   - `--delayload` is refused for ARM64EC and ARM64X.
 - `--icf` folds functions, unwind data and read-only COMDAT data, as lld

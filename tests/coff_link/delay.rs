@@ -286,6 +286,11 @@ fn check_dlltool(kit: &Kit, name: &str) {
         if didat {
             check_tables(&dir, "client.exe", kit);
         }
+        // An older `dlltool` has the address table there.
+        let bytes = std::fs::read(dir.join("client.exe")).unwrap();
+        let idata = bytes.windows(8).position(|name| name == b".idata\0\0");
+        let flags = &bytes[idata.unwrap() + 36..][..4];
+        assert_eq!(flags[3] & 0x80 != 0, !didat, "{flags:?}");
         check_output(&dir, "client.exe", kit.is_64, EXPECTED);
     }
 }

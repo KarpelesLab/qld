@@ -36,6 +36,7 @@ use crate::symbols::{
 
 use super::arm64::Thunks;
 use super::defined;
+use super::delay;
 use super::directives::{Directives, ExportRequest};
 use super::ec;
 use super::edata;
@@ -48,7 +49,8 @@ use super::object::GlobalKind;
 use super::options::AutoImport;
 use super::options::PeOptions;
 use super::read::consts::{
-    IMAGE_SUBSYSTEM_WINDOWS_CUI, IMAGE_SUBSYSTEM_WINDOWS_GUI, IMAGE_WEAK_EXTERN_ANTI_DEPENDENCY,
+    IMAGE_SCN_MEM_WRITE, IMAGE_SUBSYSTEM_WINDOWS_CUI, IMAGE_SUBSYSTEM_WINDOWS_GUI,
+    IMAGE_WEAK_EXTERN_ANTI_DEPENDENCY,
 };
 use super::reloc::{self, Addresses, Value};
 use super::resolve::{CoffRules, ComdatHook};
@@ -755,6 +757,12 @@ fn link_once<'a>(
         };
         if icf_mode.is_some() {
             icf::redirect(files, &mut plan);
+        }
+        if delay::writes_to_idata(files, &resolution) {
+            let idata = plan.sections.iter_mut();
+            for section in idata.filter(|section| section.name == b".idata") {
+                section.characteristics |= IMAGE_SCN_MEM_WRITE;
+            }
         }
         let mut linker = defined::option_values(pe, &symbols, false);
         linker.extend(match &plan.script {

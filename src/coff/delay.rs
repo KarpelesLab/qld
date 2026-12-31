@@ -28,12 +28,16 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::error::Result;
+use crate::ids::FileId;
+use crate::symbols::Resolution;
 
 use super::implib::{
     Import, ImportName, Section, Symbol, external, hint_name, jump_thunk, object, rva_reloc,
     static_symbol,
 };
+use super::inputs::CoffInput;
 use super::machine::Machine;
+use super::object::GlobalKind;
 use super::read::consts::{
     IMAGE_SCN_ALIGN_2BYTES, IMAGE_SCN_ALIGN_4BYTES, IMAGE_SCN_ALIGN_8BYTES,
     IMAGE_SCN_ALIGN_16BYTES, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA,
@@ -416,6 +420,33 @@ pub fn tail(machine: u16, iname_symbol: &[u8], dll_name: &[u8]) -> Result<Vec<u8
     object(machine, &sections, &[external(iname_symbol, 3)])
 }
 
+/// Whether a delay import library of `dlltool` before 2.45 is linked in.
+///
+/// It has its address table in `.idata$5`, which `__delayLoadHelper2` writes
+/// to; the section is read-only otherwise.
+#[must_use]
+pub fn writes_to_idata(files: &[CoffInput<'_>], resolution: &Resolution<'_>) -> bool {
+    files.iter().enumerate().any(|(index, file)| {
+        let Some(parsed) = file.object() else {
+            return false;
+        };
+        let mut sections = parsed.sections.iter();
+        resolution.is_live(FileId::new(index))
+            && sections.any(|section| *section.name == *b".idata$5")
+            && parsed.globals.iter().any(|global| {
+                let name = global.name.bytes();
+                let start = name.iter().position(|&byte| byte != b'_').unwrap_or(0);
+                matches!(global.kind, GlobalKind::Defined { .. })
+                    && name
+                        .get(start..)
+                        .is_some_and(|name| name.starts_with(b"DELAY_IMPORT_DESCRIPTOR_"))
+            })
+    })
+}
+
+/// A delay import library's DLL: the file, the name of the DLL, and the imports.
+type OldLibrary<'a> = (usize, &'a [u8], Vec<Import>);
+
 /// Reads the members of an archive that import a delay-loaded DLL the way
 /// GNU's import libraries do.
 ///
@@ -431,7 +462,7 @@ pub fn tail(machine: u16, iname_symbol: &[u8], dll_name: &[u8]) -> Result<Vec<u8
 pub fn library_imports<'a>(
     members: &[CoffObject<'a>],
     list: &[Vec<u8>],
-) -> Result<Vec<(usize, &'a [u8], Vec<Import>)>> {
+) -> Result<Vec<OldLibrary<'a>>> {
     let mut dlls = LongImportDlls::new();
     let mut found = Vec::new();
     for (index, member) in members.iter().enumerate() {
