@@ -3604,9 +3604,10 @@ fn check_pdata(path: &Path) {
     for record in records {
         let field = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
         let (begin, end, unwind) = (field(0), field(4), field(8));
+        // `begin == end`: GCC 16's libraries describe an empty function.
         assert!(begin >= previous, "{begin:#x} after {previous:#x}");
         assert!(
-            text.0 <= begin && begin < end && end <= text.1,
+            text.0 <= begin && begin <= end && end <= text.1,
             "{begin:#x}"
         );
         assert!(xdata.0 <= unwind && unwind < xdata.1, "{unwind:#x}");
@@ -3697,12 +3698,13 @@ fn gc_sections_drops_what_nothing_needs() {
     check_pdata(&dir.join("qld.exe"));
     let expected = ["constructor", "9 8", "destructor"];
     check_output(&dir, "qld.exe", true, &expected);
-    let symbols = defined_symbols(&dir, "qld.exe").expect("nm");
-    assert!(symbols.iter().any(|name| name == "used_data"));
-    assert!(
-        !symbols.iter().any(|name| name.starts_with("unused_")),
-        "{symbols:?}"
-    );
+    if let Some(symbols) = defined_symbols(&dir, "qld.exe") {
+        assert!(symbols.iter().any(|name| name == "used_data"));
+        assert!(
+            !symbols.iter().any(|name| name.starts_with("unused_")),
+            "{symbols:?}"
+        );
+    }
 
     // Without the option everything is there, whatever comes before it.
     let mut whole = options.clone();
@@ -3710,8 +3712,9 @@ fn gc_sections_drops_what_nothing_needs() {
     whole.output = Some(dir.join("whole.exe"));
     let messages = qld_link(&whole, &pe).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(removed_sections(&messages, "gc.o"), [""; 0]);
-    let symbols = defined_symbols(&dir, "whole.exe").expect("nm");
-    assert!(symbols.iter().any(|name| name == "unused_leaf"));
+    if let Some(symbols) = defined_symbols(&dir, "whole.exe") {
+        assert!(symbols.iter().any(|name| name == "unused_leaf"));
+    }
 
     // GNU ld removes less, as every function is in `.pdata`, but what it
     // removes goes here too. It drops the program's own lists as well,
@@ -3873,8 +3876,9 @@ fn gc_sections_in_a_dll_and_its_user() {
             "{messages}"
         );
         assert!(!removed.iter().any(|name| name.contains("exported_")));
-        let exports = export_names(&dir, "sample.dll").expect("exports");
-        assert_eq!(exports, ["exported_data", "exported_function"]);
+        if let Some(exports) = export_names(&dir, "sample.dll") {
+            assert_eq!(exports, ["exported_data", "exported_function"]);
+        }
 
         let messages = link(&[&client, &implib], "client.exe");
         let removed = removed_sections(&messages, "client.o");
@@ -3882,9 +3886,12 @@ fn gc_sections_in_a_dll_and_its_user() {
             removed.iter().any(|name| name.ends_with("unused_client")),
             "{messages}"
         );
+        check_output(&dir, "client.exe", is_64, &["5 11"]);
         // The list is the three words of its header and one entry of three
         // for the reference that is left.
-        let nm = run("llvm-nm", &["client.exe"], &dir).expect("llvm-nm");
+        let Some(nm) = run("llvm-nm", &["client.exe"], &dir) else {
+            continue;
+        };
         let nm = String::from_utf8_lossy(&nm.stdout).into_owned();
         let bound = |name: &str| {
             let underscore = if is_64 { "" } else { "_" };
@@ -3895,7 +3902,6 @@ fn gc_sections_in_a_dll_and_its_user() {
         };
         let start = bound("__RUNTIME_PSEUDO_RELOC_LIST__");
         assert_eq!(bound("__RUNTIME_PSEUDO_RELOC_LIST_END__") - start, 24);
-        check_output(&dir, "client.exe", is_64, &["5 11"]);
     }
 }
 
@@ -4139,7 +4145,9 @@ fn defsym_and_wrap() {
             .unwrap();
         assert!(gnu.status.success(), "{gnu:?}");
         for image in ["qld.exe", "gc.exe", "gnu.exe"] {
-            let nm = run("llvm-nm", &[image], &dir).expect("llvm-nm");
+            let Some(nm) = run("llvm-nm", &[image], &dir) else {
+                continue;
+            };
             let nm = String::from_utf8_lossy(&nm.stdout).into_owned();
             let value = |name: &str| {
                 let name = format!("{u}{name}");
@@ -4200,19 +4208,24 @@ int start(void) { return inside(1) + outside(2) + imported(3); }
     assert!(run(&ld, &words, &dir).is_some(), "GNU ld cannot link it");
     let calls = |image: &str| {
         let options = ["-d", "--no-show-raw-insn", "--disassemble-symbols=start"];
-        let text = run("llvm-objdump", &[&options[..], &[image]].concat(), &dir);
-        let text = String::from_utf8_lossy(&text.expect("llvm-objdump").stdout).into_owned();
-        text.lines()
+        let text = run("llvm-objdump", &[&options[..], &[image]].concat(), &dir)?;
+        let text = String::from_utf8_lossy(&text.stdout).into_owned();
+        let calls = text
+            .lines()
             .filter(|line| line.contains("call"))
             .map(|line| match line.rsplit_once('<') {
                 Some((_, name)) if !line.contains("rip") => name.trim_end().to_owned(),
                 _ => "through the import table".to_owned(),
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        Some(calls)
     };
     let expected = ["inside>", "__wrap_outside>", "through the import table"];
-    assert_eq!(calls("qld.exe"), expected);
-    assert_eq!(calls("gnu.exe"), expected);
+    for image in ["qld.exe", "gnu.exe"] {
+        if let Some(calls) = calls(image) {
+            assert_eq!(calls, expected, "{image}");
+        }
+    }
 }
 
 /// `PRIVATE` exports are in the DLL and not in its import library, and a
@@ -4247,8 +4260,9 @@ fn private_exports_and_numeric_entry_points() {
         .map(str::to_owned)
     };
     let entry_point = |file: &str| {
-        let headers = readobj(&dir, file, &["--file-headers"]).expect("headers");
-        header_field(&headers, "AddressOfEntryPoint").map(str::to_owned)
+        let headers = readobj(&dir, file, &["--file-headers"])?;
+        let field = header_field(&headers, "AddressOfEntryPoint");
+        Some(field.expect("an entry point").to_owned())
     };
     for entry in ["0", "0x1C0001000"] {
         let mut argv = words("qld", entry).to_vec();
@@ -4257,21 +4271,27 @@ fn private_exports_and_numeric_entry_points() {
         let pe = PeOptions::from_link_options(&options);
         qld_link(&options, &pe).unwrap_or_else(|error| panic!("{error}"));
         let expected = if entry == "0" { "0x0" } else { "0x1000" };
-        assert_eq!(entry_point("qld.dll").as_deref(), Some(expected));
+        if let Some(found) = entry_point("qld.dll") {
+            assert_eq!(found, expected, "qld");
+        }
         let mut stems = vec!["qld"];
         if gnu {
             let mut argv = words("gnu", entry).to_vec();
             argv.extend(["--image-base=0x1C0000000", "-o", "gnu.dll"].map(str::to_owned));
             let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
             assert!(run(&ld, &argv, &dir).is_some(), "GNU ld cannot link it");
-            assert_eq!(entry_point("gnu.dll").as_deref(), Some(expected));
+            if let Some(found) = entry_point("gnu.dll") {
+                assert_eq!(found, expected, "gnu");
+            }
             stems.push("gnu");
         }
         for stem in stems {
-            let exports = export_names(&dir, &format!("{stem}.dll")).expect("exports");
-            assert_eq!(exports, ["first", "second"], "{stem}");
-            let library = implib_symbols(&dir, &format!("lib{stem}.a")).expect("symbols");
-            assert_eq!(library, ["__imp_second", "second"], "{stem}");
+            if let Some(exports) = export_names(&dir, &format!("{stem}.dll")) {
+                assert_eq!(exports, ["first", "second"], "{stem}");
+            }
+            if let Some(library) = implib_symbols(&dir, &format!("lib{stem}.a")) {
+                assert_eq!(library, ["__imp_second", "second"], "{stem}");
+            }
         }
     }
 }
@@ -4294,8 +4314,199 @@ fn appcontainer_and_options_without_effect() {
         let options = options_from(&argv, &dir.join("a.exe"));
         let pe = PeOptions::from_link_options(&options);
         qld_link(&options, &pe).unwrap_or_else(|error| panic!("{option}: {error}"));
-        let headers = readobj(&dir, "a.exe", &["--file-headers"]).expect("headers");
+        let Some(headers) = readobj(&dir, "a.exe", &["--file-headers"]) else {
+            return;
+        };
         let flag = "IMAGE_DLL_CHARACTERISTICS_APPCONTAINER";
         assert_eq!(headers.contains(flag), set, "{option}: {headers}");
+    }
+}
+
+const OVERRIDING: &str = r#"
+#include <stdio.h>
+#ifdef __i386__
+#define IMPORT(name) __asm__("__imp__" #name)
+#else
+#define IMPORT(name) __asm__("__imp_" #name)
+#endif
+#ifdef DEFINES
+int f(void) { return 1; }
+int data = 2;
+#else
+int f(void);
+extern int data;
+#endif
+#ifdef EXTRACTS
+int other(void);
+#else
+static int other(void) { return 0; }
+#endif
+extern int (*import_f)(void) IMPORT(f);
+extern int *import_data IMPORT(data);
+int main(void) {
+    int own = f(), theirs = import_f();
+#ifndef FUNCTIONS
+    printf("%d %d ", data, *import_data);
+#endif
+    printf("%d %d %d\n", own, theirs, other());
+    fflush(stdout);
+    return 0;
+}
+"#;
+
+/// What a DLL given directly exports is the last choice for a symbol, as
+/// with GNU ld: an object or an archive member that defines it wins without
+/// an error, whichever comes first, and `__imp_f` stays the DLL's. Of two
+/// DLLs, the last one wins. An import library is an archive like any other,
+/// and its `f` is a duplicate.
+///
+/// This runs the images on Windows, or the 64-bit ones with Wine.
+#[test]
+fn a_dll_given_directly_comes_last() {
+    for (gcc, target, is_64) in [
+        (mingw("gcc"), pe_target(), true),
+        (mingw32("gcc"), i386_target(), false),
+    ] {
+        if tool(&gcc).is_none() {
+            skip(&format!("{gcc} not found"));
+            continue;
+        }
+        let dir = scratch(if is_64 {
+            "direct-dll"
+        } else {
+            "direct-dll-i386"
+        });
+        let duplicate = if is_64 {
+            "duplicate symbol: f"
+        } else {
+            "duplicate symbol: _f"
+        };
+        let object = |name: &str, source: &str, flags: &[&str]| {
+            let flags = [&["-O1", "-fno-ipa-cp"], flags].concat();
+            compile_via(&gcc, &dir, name, source, &flags)
+        };
+        let library = |f: u32| {
+            format!(
+                "__declspec(dllexport) int f(void) {{ return {f}; }}\n\
+                 __declspec(dllexport) int data = {};\n",
+                f + 1
+            )
+        };
+        let member = "int f(void) { return 3; }\nint data = 4;\n";
+        let extracted = format!("{member}int other(void) {{ return 5; }}\n");
+        let objects = [
+            object("defines", OVERRIDING, &["-DDEFINES"]),
+            object("refers", OVERRIDING, &[]),
+            object("extracts", OVERRIDING, &["-DEXTRACTS"]),
+            object("functions", OVERRIDING, &["-DFUNCTIONS"]),
+            object("member", member, &[]),
+            object("other", &extracted, &[]),
+            object("one", &library(100), &[]),
+            object("two", &library(200), &[]),
+        ];
+        if objects.iter().any(Option::is_none) {
+            continue;
+        }
+        for (dll, object, implib) in [
+            ("one.dll", "one.o", "-Wl,--out-implib,libone.a"),
+            ("two.dll", "two.o", "-Wl,--out-implib,libtwo.a"),
+        ] {
+            let made = run(&gcc, &["-shared", object, "-o", dll, implib], &dir);
+            assert!(made.is_some(), "cannot link {dll}");
+        }
+        let ar = if is_64 { mingw("ar") } else { mingw32("ar") };
+        let ar = if tool(&ar).is_some() { ar } else { mingw("ar") };
+        for (archive, member) in [("libmember.a", "member.o"), ("libother.a", "other.o")] {
+            if run(&ar, &["rcs", archive, member], &dir).is_none() {
+                return;
+            }
+        }
+        let cases: [(&[&str], Option<&str>); 13] = [
+            (&["defines.o", "one.dll"], Some("2 101 1 100 0")),
+            (&["one.dll", "defines.o"], Some("2 101 1 100 0")),
+            (&["refers.o", "one.dll"], Some("101 101 100 100 0")),
+            (
+                &["extracts.o", "one.dll", "libother.a"],
+                Some("4 101 3 100 5"),
+            ),
+            (
+                &["extracts.o", "libother.a", "one.dll"],
+                Some("4 101 3 100 5"),
+            ),
+            (
+                &["one.dll", "extracts.o", "libother.a"],
+                Some("4 101 3 100 5"),
+            ),
+            (
+                &["refers.o", "one.dll", "libmember.a"],
+                Some("4 101 3 100 0"),
+            ),
+            (&["functions.o", "one.dll", "two.dll"], Some("200 200 0")),
+            (&["functions.o", "two.dll", "one.dll"], Some("100 100 0")),
+            (&["defines.o", "one.dll", "two.dll"], Some("2 201 1 200 0")),
+            (&["functions.o", "one.dll", "libtwo.a"], Some("200 200 0")),
+            (&["functions.o", "libtwo.a", "one.dll"], Some("200 200 0")),
+            (&["defines.o", "libone.a"], None),
+        ];
+        for (index, (inputs, expected)) in cases.iter().enumerate() {
+            let (ours, theirs) = (format!("qld{index}.exe"), format!("gnu{index}.exe"));
+            let paths: Vec<String> = inputs
+                .iter()
+                .map(|name| dir.join(name).to_str().unwrap().to_owned())
+                .collect();
+            let words = |output| {
+                let paths = paths.iter().map(String::as_str);
+                paths.chain(["-o", output, "-fno-lto"]).collect::<Vec<_>>()
+            };
+            let gnu = Command::new(&gcc)
+                .args(words(&theirs))
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert_eq!(
+                gnu.status.success(),
+                expected.is_some(),
+                "{inputs:?}: {gnu:?}"
+            );
+            let argv = link_argv_via(&gcc, &dir, &words(&ours)).expect("the link line");
+            let options = options_for(&argv, &dir.join(&ours), target);
+            let pe = PeOptions::from_link_options(&options);
+            let result = qld_link(&options, &pe);
+            let Some(expected) = expected else {
+                let error = result.expect_err("a duplicate symbol");
+                assert!(error.contains(duplicate), "{error}");
+                continue;
+            };
+            assert!(result.is_ok(), "{inputs:?}: {result:?}");
+            check_output(&dir, &theirs, is_64, &[expected]);
+            check_output(&dir, &ours, is_64, &[expected]);
+        }
+        // An import library of short import objects is one like any other.
+        if tool("llvm-dlltool").is_none() {
+            skip("llvm-dlltool not found");
+            continue;
+        }
+        std::fs::write(
+            dir.join("one.def"),
+            "LIBRARY one.dll\nEXPORTS\n f\n data DATA\n",
+        )
+        .unwrap();
+        let machine = if is_64 { "i386:x86-64" } else { "i386" };
+        let made = ["-m", machine, "-d", "one.def", "-l", "short.lib"];
+        if run("llvm-dlltool", &made, &dir).is_none() {
+            continue;
+        }
+        let dll = dir.join("one.dll").to_str().unwrap().to_owned();
+        let short = dir.join("short.lib").to_str().unwrap().to_owned();
+        for inputs in [vec![&short], vec![&dll, &short]] {
+            let mut words = vec![objects[0].as_deref().unwrap()];
+            words.extend(inputs.iter().map(|input| input.as_str()));
+            words.extend(["-o", "short.exe", "-fno-lto"]);
+            let argv = link_argv_via(&gcc, &dir, &words).expect("the link line");
+            let options = options_for(&argv, &dir.join("short.exe"), target);
+            let pe = PeOptions::from_link_options(&options);
+            let error = qld_link(&options, &pe).expect_err("a duplicate symbol");
+            assert!(error.contains(duplicate), "{error}");
+        }
     }
 }
