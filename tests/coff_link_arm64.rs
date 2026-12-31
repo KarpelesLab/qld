@@ -1581,3 +1581,52 @@ fn arm64x_runtime_lists() {
     }
     assert_ne!(pseudo_lists[0], pseudo_lists[1]);
 }
+
+/// An import library names each function twice, plainly and as ARM64EC
+/// code, so a name that has no ARM64EC form is refused there, as by
+/// `lld-link`: `?twice` starts like a C++ name and is none.
+#[test]
+fn arm64ec_import_library_needs_function_names() {
+    let dir = scratch("arm64ec-function-names");
+    let inputs = [fixture("arm64ec-twice.o"), fixture("arm64ec-crt.o")];
+    for (export, valid) in [
+        ("?twice=#ec_twice", false),
+        ("?twice=ec_twice", true),
+        ("?twice@@YAXXZ=#ec_twice", true),
+        ("twice=#ec_twice", true),
+    ] {
+        let (mut options, _) = ec_options(&inputs, &dir.join("qld.dll"));
+        options.kind = OutputKind::Shared;
+        options.pe.exports.push(export.to_owned());
+        let mut pe = PeOptions::from_link_options(&options);
+        qld_link(&options, &pe).unwrap_or_else(|error| panic!("{export}: {error}"));
+        pe.out_implib = Some(dir.join("libqld.a"));
+        let result = qld_link(&options, &pe);
+        assert_eq!(result.is_ok(), valid, "{export}: {result:?}");
+        if let Err(error) = result {
+            let expected = "invalid ARM64EC function name '?twice'";
+            assert!(error.contains(expected), "{error}");
+        }
+        if tool("lld-link").is_none() {
+            skip("lld-link not found");
+            continue;
+        }
+        // It writes the import library unless told not to.
+        for (implib, accepted) in [("-implib:lld.lib", valid), ("-noimplib", true)] {
+            let export = format!("-export:{export}");
+            let mut args = vec!["-machine:arm64ec", "-dll", "-noentry", "-out:lld.dll"];
+            args.extend([implib, &export]);
+            args.extend(inputs.iter().map(|path| path.to_str().unwrap()));
+            let output = Command::new("lld-link")
+                .args(&args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert_eq!(output.status.success(), accepted, "{args:?}: {text}");
+            if !accepted {
+                assert!(text.contains("Invalid ARM64EC function name"), "{text}");
+            }
+        }
+    }
+}

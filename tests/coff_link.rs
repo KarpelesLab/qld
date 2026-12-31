@@ -4072,3 +4072,230 @@ _other:
         }
     }
 }
+
+const SYMBOL_OPTIONS: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+int plain(int x) { return x + 1; }
+int data[3] = { 7, 8, 9 };
+extern int alias(int);
+extern int data_alias[];
+int calls;
+void *__real_malloc(size_t);
+void *__wrap_malloc(size_t size) { calls++; return __real_malloc(size); }
+int __real_puts(const char *);
+int __wrap_puts(const char *text) { printf("[%s] ", text); return __real_puts(text); }
+int main(void) {
+    int before = calls;
+    void *volatile block = malloc(3);
+    printf("%d %d %d\n", alias(1), data_alias[0], calls - before);
+    puts("wrapped");
+    fflush(stdout);
+    return block == NULL;
+}
+"#;
+
+/// `--defsym` and `--wrap`, alone and with `--gc-sections`, as GNU ld does
+/// them.
+///
+/// This runs the images on Windows, or the 64-bit ones with Wine.
+#[test]
+fn defsym_and_wrap() {
+    for (gcc, target, is_64) in [
+        (mingw("gcc"), pe_target(), true),
+        (mingw32("gcc"), i386_target(), false),
+    ] {
+        if tool(&gcc).is_none() {
+            skip(&format!("{gcc} not found"));
+            continue;
+        }
+        let dir = scratch(if is_64 { "defsym" } else { "defsym-i386" });
+        let flags = ["-O1", "-fno-builtin", "-ffunction-sections"];
+        let Some(object) = compile_via(&gcc, &dir, "a", SYMBOL_OPTIONS, &flags) else {
+            continue;
+        };
+        let u = if is_64 { "" } else { "_" };
+        let symbols = format!(
+            "-Wl,--defsym={u}alias={u}plain,--defsym={u}data_alias={u}data,\
+             --defsym={u}number=0x1230+4,--wrap=malloc,--wrap=puts"
+        );
+        for gc in [false, true] {
+            let output = if gc { "gc.exe" } else { "qld.exe" };
+            let mut words = vec![&*object, "-o", output, "-fno-lto", "-static", &symbols];
+            if gc {
+                words.push("-Wl,--gc-sections");
+            }
+            let argv = link_argv_via(&gcc, &dir, &words).expect("the compiler's link line");
+            let options = options_for(&argv, &dir.join(output), target);
+            let pe = PeOptions::from_link_options(&options);
+            qld_link(&options, &pe).unwrap_or_else(|error| panic!("{output}: {error}"));
+            check_output(&dir, output, is_64, &["2 7 1", "[wrapped] wrapped"]);
+        }
+        let words = [&*object, "-o", "gnu.exe", "-fno-lto", "-static", &symbols];
+        let gnu = Command::new(&gcc)
+            .args(words)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(gnu.status.success(), "{gnu:?}");
+        for image in ["qld.exe", "gc.exe", "gnu.exe"] {
+            let nm = run("llvm-nm", &[image], &dir).expect("llvm-nm");
+            let nm = String::from_utf8_lossy(&nm.stdout).into_owned();
+            let value = |name: &str| {
+                let name = format!("{u}{name}");
+                nm.lines()
+                    .map(|line| line.split_whitespace().collect::<Vec<_>>())
+                    .find(|words| words.len() == 3 && words[2] == name)
+                    .map_or_else(
+                        || panic!("{image} has no {name}: {nm}"),
+                        |words| u64::from_str_radix(words[0], 16).unwrap(),
+                    )
+            };
+            assert_eq!(value("alias"), value("plain"), "{image}");
+            assert_eq!(value("data_alias"), value("data"), "{image}");
+            assert_eq!(value("number"), 0x1234, "{image}");
+        }
+    }
+}
+
+/// `--wrap` leaves alone what an object defines and uses itself, and
+/// explicit imports, as GNU ld does: the same functions are called.
+#[test]
+fn wrap_is_for_undefined_references() {
+    let dir = scratch("wrap-scope");
+    let source = r#"
+int outside(int);
+__declspec(dllimport) int imported(int);
+int inside(int x) { return x; }
+int __wrap_inside(int x) { return x + 10; }
+int __wrap_outside(int x) { return x + 20; }
+int __wrap_imported(int x) { return x + 30; }
+int start(void) { return inside(1) + outside(2) + imported(3); }
+"#;
+    let library = "__declspec(dllexport) int imported(int x) { return x; }\n";
+    let flags = ["-O1", "-fno-inline", "-fno-ipa-cp", "-fno-ipa-icf"];
+    let (Some(object), Some(other), Some(dll)) = (
+        compile(&dir, "a", source, &flags),
+        compile(&dir, "b", "int outside(int x) { return x; }\n", &flags),
+        compile(&dir, "c", library, &flags),
+    ) else {
+        return;
+    };
+    let ld = mingw("ld");
+    if tool(&ld).is_none() {
+        skip(&format!("{ld} not found"));
+        return;
+    }
+    let dll = ["-shared", "-e", "0", &dll, "-o", "c.dll"];
+    assert!(run(&ld, &dll, &dir).is_some(), "cannot link the DLL");
+    let dll = dir.join("c.dll").to_str().unwrap().to_owned();
+    let wraps = ["inside", "outside", "imported"].map(|name| format!("--wrap={name}"));
+    let mut words = vec!["-e", "start", &object, &other, &dll];
+    words.extend(wraps.iter().map(String::as_str));
+    let argv: Vec<String> = words.iter().map(|&word| word.to_owned()).collect();
+    let options = options_from(&argv, &dir.join("qld.exe"));
+    let pe = PeOptions::from_link_options(&options);
+    qld_link(&options, &pe).unwrap_or_else(|error| panic!("{error}"));
+    words.extend(["-o", "gnu.exe"]);
+    assert!(run(&ld, &words, &dir).is_some(), "GNU ld cannot link it");
+    let calls = |image: &str| {
+        let options = ["-d", "--no-show-raw-insn", "--disassemble-symbols=start"];
+        let text = run("llvm-objdump", &[&options[..], &[image]].concat(), &dir);
+        let text = String::from_utf8_lossy(&text.expect("llvm-objdump").stdout).into_owned();
+        text.lines()
+            .filter(|line| line.contains("call"))
+            .map(|line| match line.rsplit_once('<') {
+                Some((_, name)) if !line.contains("rip") => name.trim_end().to_owned(),
+                _ => "through the import table".to_owned(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = ["inside>", "__wrap_outside>", "through the import table"];
+    assert_eq!(calls("qld.exe"), expected);
+    assert_eq!(calls("gnu.exe"), expected);
+}
+
+/// `PRIVATE` exports are in the DLL and not in its import library, and a
+/// number is an entry point, 0 meaning none.
+#[test]
+fn private_exports_and_numeric_entry_points() {
+    let dir = scratch("private-exports");
+    let source = "int first(void) { return 1; }\nint second(void) { return 2; }\n";
+    let Some(object) = compile(&dir, "a", source, &["-O1"]) else {
+        return;
+    };
+    let def = dir.join("a.def");
+    std::fs::write(&def, "EXPORTS\n  first PRIVATE\n  second\n").unwrap();
+    let ld = mingw("ld");
+    let gnu = tool(&ld).is_some();
+    if !gnu {
+        skip(&format!("{ld} not found"));
+    }
+    let def = def.to_str().unwrap();
+    let words = |stem: &str, entry: &str| {
+        let implib = format!("lib{stem}.a");
+        let implib = dir.join(implib).to_str().unwrap().to_owned();
+        [
+            "-shared",
+            "-e",
+            entry,
+            def,
+            &object,
+            "--out-implib",
+            &implib,
+        ]
+        .map(str::to_owned)
+    };
+    let entry_point = |file: &str| {
+        let headers = readobj(&dir, file, &["--file-headers"]).expect("headers");
+        header_field(&headers, "AddressOfEntryPoint").map(str::to_owned)
+    };
+    for entry in ["0", "0x1C0001000"] {
+        let mut argv = words("qld", entry).to_vec();
+        argv.push("--image-base=0x1C0000000".to_owned());
+        let options = options_from(&argv, &dir.join("qld.dll"));
+        let pe = PeOptions::from_link_options(&options);
+        qld_link(&options, &pe).unwrap_or_else(|error| panic!("{error}"));
+        let expected = if entry == "0" { "0x0" } else { "0x1000" };
+        assert_eq!(entry_point("qld.dll").as_deref(), Some(expected));
+        let mut stems = vec!["qld"];
+        if gnu {
+            let mut argv = words("gnu", entry).to_vec();
+            argv.extend(["--image-base=0x1C0000000", "-o", "gnu.dll"].map(str::to_owned));
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            assert!(run(&ld, &argv, &dir).is_some(), "GNU ld cannot link it");
+            assert_eq!(entry_point("gnu.dll").as_deref(), Some(expected));
+            stems.push("gnu");
+        }
+        for stem in stems {
+            let exports = export_names(&dir, &format!("{stem}.dll")).expect("exports");
+            assert_eq!(exports, ["first", "second"], "{stem}");
+            let library = implib_symbols(&dir, &format!("lib{stem}.a")).expect("symbols");
+            assert_eq!(library, ["__imp_second", "second"], "{stem}");
+        }
+    }
+}
+
+/// `--appcontainer`, and the negative forms of what qld does not do.
+#[test]
+fn appcontainer_and_options_without_effect() {
+    let dir = scratch("appcontainer");
+    let Some(object) = compile(&dir, "a", "int start(void) { return 0; }\n", &["-O1"]) else {
+        return;
+    };
+    for (option, set) in [
+        ("--appcontainer", true),
+        ("--no-guard-cf", false),
+        ("--no-guard-longjmp", false),
+        ("--support-old-code", false),
+        ("--enable-extra-pep-debug", false),
+    ] {
+        let argv = [&object, "-e", "start", option].map(str::to_owned);
+        let options = options_from(&argv, &dir.join("a.exe"));
+        let pe = PeOptions::from_link_options(&options);
+        qld_link(&options, &pe).unwrap_or_else(|error| panic!("{option}: {error}"));
+        let headers = readobj(&dir, "a.exe", &["--file-headers"]).expect("headers");
+        let flag = "IMAGE_DLL_CHARACTERISTICS_APPCONTAINER";
+        assert_eq!(headers.contains(flag), set, "{option}: {headers}");
+    }
+}
