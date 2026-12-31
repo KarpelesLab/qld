@@ -197,6 +197,13 @@ pub fn write(request: &Request<'_, '_>) -> Result<()> {
     file.write_at(0, &bytes)?;
     crate::output::map::write(request.options, None, || object.render_map())?;
     file.finish()?;
+    if let Some(report) = &request.options.report {
+        report.sections(object.outs.iter().map(|s| {
+            crate::args::LinkSection::new(s.name.to_vec(), 0, u64::from(s.size), u64::from(s.align))
+        }));
+    }
+    request.options.report_output(size);
+    request.options.report_stage("write");
     Ok(())
 }
 

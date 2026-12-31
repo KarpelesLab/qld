@@ -17,18 +17,15 @@ struct Records {
 }
 
 /// One set per link, shared by all architectures and resolution attempts.
-/// Links without `-dependency_info` allocate no storage for records.
+/// Storage is only needed for `-dependency_info` or a link report.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Dependencies(Option<Arc<Mutex<Records>>>);
 
 impl Dependencies {
     pub(super) fn new(options: &LinkOptions) -> Self {
         Self(
-            options
-                .darwin
-                .dependency_info
-                .as_ref()
-                .map(|_| Arc::default()),
+            (options.darwin.dependency_info.is_some() || options.report.is_some())
+                .then(Arc::default),
         )
     }
 
@@ -55,10 +52,23 @@ impl Dependencies {
     }
 
     pub(super) fn write(&self, options: &LinkOptions) -> Result<()> {
-        let (Some(path), Some(records)) = (&options.darwin.dependency_info, &self.0) else {
+        let Some(records) = &self.0 else {
             return Ok(());
         };
         let records = records.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(report) = &options.report {
+            report.dependencies(
+                records.inputs.iter().cloned().collect(),
+                records
+                    .missing
+                    .difference(&records.inputs)
+                    .cloned()
+                    .collect(),
+            );
+        }
+        let Some(path) = &options.darwin.dependency_info else {
+            return Ok(());
+        };
         let mut bytes = Vec::new();
         let mut record = |tag, text: &[u8]| {
             bytes.push(tag);

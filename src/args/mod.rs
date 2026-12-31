@@ -68,6 +68,7 @@ pub(crate) mod emulation;
 pub mod options;
 pub mod parse;
 pub mod print;
+mod report;
 pub mod response;
 pub(crate) mod table;
 
@@ -90,4 +91,5 @@ pub use parse::{
     select_flavor, usage, usage_for,
 };
 pub use print::PrintRequest;
+pub use report::{LinkReport, LinkSection, StageTiming};
 pub use response::{FileReader, FsReader, NoFiles};

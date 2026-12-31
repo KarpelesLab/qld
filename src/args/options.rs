@@ -2050,6 +2050,7 @@ pub struct LinkOptions {
     /// in the child process of `--fork` to let its parent exit early.
     #[doc(hidden)]
     pub on_output_complete: Option<OutputCompleteHook>,
+    pub(crate) report: Option<super::report::Recorder>,
     /// Files that exist only in memory, looked up by path before the file
     /// system: inputs named by path, `-l` libraries found in the search
     /// directories, `INPUT`/`GROUP` entries of input scripts, and thin
@@ -2332,6 +2333,7 @@ impl LinkOptions {
             exit_on_plugin_fatal: Default::default(),
             fork: Default::default(),
             on_output_complete: Default::default(),
+            report: None,
             input_provider: Default::default(),
             output_buffer: Default::default(),
             cancel: Default::default(),

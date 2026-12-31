@@ -148,6 +148,7 @@ pub(crate) fn write_object(options: &LinkOptions, elf: &OutputBuffer) -> Result<
     let mut out = crate::output::OutputFile::create(&path, size, &output)?;
     out.write_at(0, &bytes)?;
     out.finish()?;
+    options.report_output(size);
     options.output_complete();
     Ok(())
 }

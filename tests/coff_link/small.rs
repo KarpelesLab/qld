@@ -562,6 +562,16 @@ fn pe_and_coff_maps_and_make_dependencies() {
         let start = text.lines().find(|l| l.ends_with(" start")).unwrap();
         let value = u64::from_str_radix(start.split_whitespace().next().unwrap(), 16).unwrap();
         assert_eq!(value == 0, mode == ["-r"], "{text}");
+        let object = dir.join("simple.o");
+        let mut args = words(&["-m", "i386pep", object.to_str().unwrap()]);
+        args.extend(words(mode));
+        let options = options_from(&args, &dir.join(output));
+        let (bytes, report) = options.link_to_memory_with_report(&Collect::new()).unwrap();
+        assert_eq!(report.output_size, bytes.len() as u64);
+        assert_eq!(report.dependencies, [object]);
+        let code = report.sections.iter().find(|s| s.name == b".text").unwrap();
+        assert_eq!(code.address, value);
+        assert!(code.size >= 2);
         let deps = std::fs::read_to_string(dir.join("deps")).unwrap();
         assert!(
             deps.starts_with(&format!("{output}:")) && deps.ends_with("\n\nsimple.o:\n"),

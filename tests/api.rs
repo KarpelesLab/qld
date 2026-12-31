@@ -583,6 +583,10 @@ const _: () = {
     const fn display<T: std::fmt::Display>() {}
     const fn error<T: std::error::Error + Send + Sync + 'static>() {}
 
+    const fn reported<T: Send + Sync + Unpin + 'static + Clone + std::fmt::Debug + Eq>() {}
+    reported::<qld::args::LinkReport>();
+    reported::<qld::args::LinkSection>();
+    reported::<qld::args::StageTiming>();
     // Every public type.
     send_sync::<qld::Architecture>();
     send_sync::<qld::BinaryFormat>();
@@ -1356,9 +1360,95 @@ fn dependency_paths_follow_the_source_of_the_bytes() {
     options.dependency_file = Some(deps.clone());
     qld::link_to_memory(&options, &Collect::new()).unwrap();
     let text = std::fs::read_to_string(deps).unwrap();
+    options.dependency_file = None;
+    let (image, report) = options.link_to_memory_with_report(&Collect::new()).unwrap();
+    assert_eq!(report.dependencies, [disk]);
+    assert_eq!(
+        report
+            .sections
+            .iter()
+            .find(|s| s.name == b".text")
+            .unwrap()
+            .address,
+        objects::entry_point(&image).unwrap()
+    );
     assert!(text.contains("misc.ld"), "{text}");
     assert!(
         !text.contains("image.ld") && !text.contains("object.o"),
         "{text}"
     );
+}
+
+#[test]
+fn report_tracks_each_link_and_preserves_the_output_contract() {
+    use std::time::Duration;
+    let dir = scratch("link-report");
+    let output = dir.join("hello");
+    let mut options = in_memory_options(11);
+    options.output = Some(output.clone());
+    let sink = Collect::new();
+    let expected = qld::link_to_memory(&options, &sink).unwrap();
+    let (bytes, report) = options.link_to_memory_with_report(&sink).unwrap();
+    assert_eq!(bytes, expected);
+    assert_eq!(report.output_size, bytes.len() as u64);
+    assert_eq!(report.output, output);
+    assert!(!output.exists());
+    assert_eq!(
+        report.stages.iter().map(|s| s.elapsed).sum::<Duration>(),
+        report.elapsed
+    );
+    assert!(report.stages.iter().any(|s| s.name == "layout"));
+    assert!(report.stages.iter().any(|s| s.name == "write"));
+    assert!(report.dependencies.is_empty());
+    assert!(report.missing.is_empty());
+    let text = report.sections.iter().find(|s| s.name == b".text").unwrap();
+    assert_ne!(text.address, 0);
+    assert!(text.size > 0);
+    assert_eq!(text.address % text.alignment, 0);
+    assert_eq!(text.segment, None);
+    assert_eq!(text.arch, None);
+
+    let disk = options.link_with_report(&sink).unwrap();
+    assert_eq!(disk.output, output);
+    assert_eq!(disk.output_size, report.output_size);
+    assert_eq!(disk.sections, report.sections);
+    assert_eq!(std::fs::read(output).unwrap(), expected);
+
+    let buffer = OutputBuffer::new();
+    options.output_buffer = Some(buffer.clone());
+    options.kind = OutputKind::Relocatable;
+    let partial = options.link_with_report(&sink).unwrap();
+    assert_eq!(partial.output_size, buffer.take().unwrap().len() as u64);
+    assert!(
+        partial
+            .sections
+            .iter()
+            .any(|s| s.name == b".text" && s.size != 0)
+    );
+    assert!(partial.sections.iter().all(|s| s.address == 0));
+    assert!(partial.stages.iter().any(|s| s.name == "script placement"));
+}
+
+#[test]
+fn reports_are_local_to_concurrent_links_and_cancelled_calls() {
+    let mut options = in_memory_options(12);
+    let sink = Collect::new();
+    let link = || options.link_to_memory_with_report(&sink).unwrap();
+    let ((a, first), (b, second)) = qld::rayon::join(link, link);
+    assert_eq!(a, b);
+    assert_eq!(first.sections, second.sections);
+    assert_eq!(
+        first.stages.iter().map(|s| &s.name).collect::<Vec<_>>(),
+        second.stages.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    assert_eq!(first.stages.iter().filter(|s| s.name == "write").count(), 1);
+    let token = CancelToken::new();
+    token.cancel();
+    options.cancel = Some(token);
+    assert!(matches!(
+        options.link_with_report(&sink),
+        Err(qld::Error::Cancelled)
+    ));
+    options.cancel = None;
+    assert_eq!(link_to_memory(&mut options).unwrap(), a);
 }

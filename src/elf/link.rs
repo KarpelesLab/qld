@@ -168,6 +168,7 @@ fn link_as<F: crate::elf::read::ElfFormat>(
         .as_ref()
         .map(|options| TimeTrace::new(options, start));
     let lap = |what: &str| {
+        options.report_stage(what);
         if let Some(trace) = &trace {
             trace.stage(what);
         }
@@ -566,7 +567,8 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         if let Some(debug) = debug {
             debug.finish()?;
         }
-        output.finish()?;
+        let finished = output.finish()?;
+        options.report_output(finished.stats().bytes);
         options.output_complete();
         Ok(())
     };

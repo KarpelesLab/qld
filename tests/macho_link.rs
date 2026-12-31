@@ -1367,6 +1367,37 @@ fn universal_binary() {
         map.to_str().unwrap(),
     ]));
     let (bytes, _) = link_bytes(&fat_args).unwrap();
+    let mut argv = os(&["ld64.qld"]);
+    argv.extend_from_slice(&args);
+    let ParseOutcome::Link(parsed) = parse_darwin(&argv).unwrap() else {
+        panic!("expected universal link");
+    };
+    let (image, report) = parsed
+        .options()
+        .link_to_memory_with_report(&Collect::new())
+        .unwrap();
+    assert_eq!(bytes, image);
+    assert_eq!(report.output_size, bytes.len() as u64);
+    assert_eq!(
+        report
+            .dependencies
+            .iter()
+            .filter(|p| **p == fat_object)
+            .count(),
+        1
+    );
+    let code = report
+        .sections
+        .iter()
+        .filter(|s| s.name == b"__text")
+        .collect::<Vec<_>>();
+    assert_eq!(code.len(), 2);
+    assert_eq!(code[0].arch, Some(qld::args::Arch::ARM64));
+    assert_eq!(code[1].arch, Some(qld::args::Arch::X86_64));
+    assert!(
+        code.iter()
+            .all(|s| s.segment.as_deref() == Some(&b"__TEXT"[..]) && s.alignment.is_power_of_two())
+    );
     let map = std::fs::read_to_string(map).unwrap();
     let arches = map
         .lines()
@@ -2951,7 +2982,22 @@ fn dependency_info_records_files_and_failed_probes() {
         );
     };
     check(0x10, &archive);
+    let mut argv = os(&["ld64.qld"]);
+    argv.extend_from_slice(&args);
+    let ParseOutcome::Link(parsed) = parse_darwin(&argv).unwrap() else {
+        panic!("expected link");
+    };
+    let (_, report) = parsed
+        .options()
+        .link_to_memory_with_report(&Collect::new())
+        .unwrap();
+    assert!(report.dependencies.contains(&archive));
     for ext in ["dylib", "tbd", "so"] {
+        assert!(
+            report
+                .missing
+                .contains(&dir.join(format!("libextra.{ext}")))
+        );
         check(0x11, &dir.join(format!("libextra.{ext}")));
     }
     assert!(!String::from_utf8_lossy(&records).contains("hello-x86_64.o"));

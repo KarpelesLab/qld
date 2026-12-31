@@ -311,6 +311,7 @@ fn link_once<'a>(
     trace: bool,
 ) -> Result<ec::Extras> {
     let mut inputs = inputs::collect(options, table, internal, pe, diagnostics)?;
+    options.report_stage("inputs");
     if trace {
         crate::output::depfile::trace(options, table);
     }
@@ -339,6 +340,7 @@ fn link_once<'a>(
     let mut symbols = SymbolTable::new();
     let mut hook = ComdatHook::new(options.timing.clone());
     let resolution = resolve_symbols_with(&mut symbols, &rules, files, &mut hook)?;
+    options.report_stage("resolution");
     if options.strip >= StripMode::Debug {
         for file in files.iter_mut() {
             file.drop_debug_sections();
@@ -751,6 +753,7 @@ fn link_once<'a>(
         }
     }
 
+    options.report_stage("scan");
     // Lay out, relocate, then lay out again with the real `.reloc` and
     // pseudo-relocation sizes, and with the ARM64 range-extension thunks the
     // relocation pass asked for. The two sizes only grow the end of a
@@ -1116,6 +1119,18 @@ fn link_once<'a>(
             let _ = half(&contents, false, diagnostics);
         }
         dependencies()?;
+        options.report_stage("layout and relocation");
+        if let Some(report) = &options.report {
+            report.sections(addresses.layout.sections.iter().map(|s| {
+                let base = addresses.image_base.wrapping_add(u64::from(s.rva));
+                crate::args::LinkSection::new(
+                    s.name.to_vec(),
+                    base,
+                    u64::from(s.virtual_size),
+                    u64::from(s.align),
+                )
+            }));
+        }
         crate::output::map::write(options, None, || super::map::render(&addresses, options))?;
         // The import library and the `.def` file are written once the
         // link can no longer fail on its inputs, through the same output
@@ -1145,7 +1160,7 @@ fn link_once<'a>(
         if let Some(path) = &pe.output_def {
             implib::write_def(path, &exports, &side_output(&pe.def_buffer))?;
         }
-        write::write(
+        let size = write::write(
             &WriteInput {
                 addresses: &addresses,
                 options: pe,
@@ -1160,6 +1175,8 @@ fn link_once<'a>(
             },
             &contents,
         )?;
+        options.report_output(size);
+        options.report_stage("write");
         if pe.force_exe_suffix && options.output_buffer.is_none() {
             add_exe_suffix(&output_path)?;
         }

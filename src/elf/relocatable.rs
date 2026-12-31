@@ -968,6 +968,11 @@ pub fn write<F: crate::elf::read::ElfFormat>(
 ) -> Result<OutputFile> {
     let plan = plan(input)?;
     let output = write_file(input, &plan)?;
+    if let Some(report) = &input.options.report {
+        report.sections(plan.outs.iter().map(|s| {
+            crate::args::LinkSection::new([s.name_prefix, s.name].concat(), 0, s.size, s.align)
+        }));
+    }
     crate::output::map::write(input.options, input.cref, || map::render(input, &plan))?;
     Ok(output)
 }

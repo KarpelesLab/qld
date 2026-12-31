@@ -23,6 +23,7 @@ doctests.
 - **Room to grow:** every struct and enum that will gain fields or variants
   is `#[non_exhaustive]`: `LinkOptions`, `InputSpec`, `InputAttrs`,
   `PeArgs`, `DarwinArgs`, `Diagnostic`, `Location`, `SourceLocation`,
+  `LinkReport`, `LinkSection`, `StageTiming`,
   `Target`, `Error` and its struct variants (`Malformed`, `Io`,
   `Reported`), `ScriptError`, `ParseOutcome`, `Parsed` and the option
   enums. They are built with a constructor (`LinkOptions::new`,
@@ -120,8 +121,8 @@ doctests.
 
 ## Sketch
 
-The types below are in `src/args/options.rs`, `src/diag.rs` and
-`src/input/source.rs`; the part marked *planned* does not exist.
+The types below are defined in `src/args/`, `src/diag.rs` and
+`src/input/source.rs`.
 
 ```rust
 use qld::{InputAttrs, InputKind, LinkOptions, OutputKind};
@@ -171,7 +172,40 @@ for diagnostic in diagnostics.take_sorted() {
 | `TextOutput` | Receives the link map, stage timings and notices, which are otherwise dropped |
 | `DiagnosticSink` | Trait receiving each `Diagnostic` (severity, message, `Location`s, details, notes, order); `Collect` and `Stderr` implement it |
 | `Error` | Non-exhaustive enum. Fatal errors only; warnings go to the sink |
-| `LinkReport` *(planned)* | Per-stage timing, statistics and map data as values rather than text |
+| `args::LinkReport` | Output name and byte count, wall time, stage timings, dependencies and section map |
+| `args::StageTiming` | Stage name and elapsed wall time |
+| `args::LinkSection` | Section name, address, size, byte alignment and Mach-O slice and segment where applicable |
+
+### Structured link reports
+
+```rust
+let (image, report) = options.link_to_memory_with_report(&diagnostics)?;
+assert_eq!(report.output_size, image.len() as u64);
+for section in &report.sections {
+    println!("{:#x} {} {}", section.address, section.size,
+             String::from_utf8_lossy(&section.name));
+}
+```
+
+Use `options.link_with_report(&diagnostics)?` to write the configured
+file or buffer. Both methods collect the report only for that call.
+Concurrent calls may share options. A failed call returns the usual
+error, and diagnostics still go to the supplied sink. An ordinary
+`qld::link` or `qld::link_to_memory` allocates no recorder.
+
+Section names retain their original bytes. The sections follow the link
+map, including zero-fill sections, before splitting ELF debug information
+or converting to a raw or Hunk image. The byte count covers the main
+output only. In universal Mach-O links, sections follow the requested
+architecture order. The slice work runs in parallel and is timed as one
+interval. Stage names and boundaries vary by link and release.
+
+Dependencies follow the backend's dependency writer even when no
+dependency file was requested. They are paths without make escaping.
+In-memory inputs are excluded. Darwin also records missing library
+search candidates. Explicit map, dependency and debug file requests
+still apply. See [in_memory.rs](../examples/in_memory.rs) for a runnable
+example.
 
 ### Extension points (post-1.0 candidates)
 

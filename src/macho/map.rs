@@ -151,6 +151,16 @@ pub(super) fn render(
     layout: &Layout,
     synthetic: Option<&Synthetic>,
 ) {
+    if let Some(report) = &options.report {
+        report.sections(layout.sections.iter().map(|s| crate::args::LinkSection {
+            name: s.sectname.clone(),
+            address: s.addr,
+            size: s.size,
+            alignment: 1u64.checked_shl(s.align).unwrap_or(1),
+            segment: Some(s.segname.clone()),
+            arch: Some(link.config.arch),
+        }));
+    }
     if options.map_file.is_none() && !options.print_map {
         return;
     }

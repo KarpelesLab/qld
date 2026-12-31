@@ -81,6 +81,8 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
     let search = inputs::SearchPaths::new(options);
     let mut map = String::new();
     let bytes = link_to_bytes(options, diagnostics, &search, &mut map)?;
+    options.report_stage("link slices");
+    options.report_output(to_u64(bytes.len()));
     crate::diag::check_errors(options, diagnostics)?;
     options.check_cancelled()?;
     search.dependencies.write(options)?;

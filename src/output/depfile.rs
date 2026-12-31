@@ -92,11 +92,22 @@ impl DependencyFile {
         named: impl Iterator<Item = &'a PathBuf>,
         table: &FileTable,
     ) -> Option<Self> {
-        let path = options.dependency_file.clone()?;
-        let files: Vec<Vec<u8>> = read_files(named, table)
-            .iter()
-            .map(|file| escaped(file))
-            .collect();
+        if options.dependency_file.is_none() && options.report.is_none() {
+            return None;
+        }
+        let paths = read_files(named, table);
+        let rendered = options
+            .dependency_file
+            .as_ref()
+            .map(|path| Self::render(options, path, &paths));
+        if let Some(report) = &options.report {
+            report.dependencies(paths, Vec::new());
+        }
+        rendered
+    }
+
+    fn render(options: &LinkOptions, path: &Path, paths: &[PathBuf]) -> Self {
+        let files: Vec<Vec<u8>> = paths.iter().map(|file| escaped(file)).collect();
         let mut text = escaped(&options.output_path());
         text.push(b':');
         for file in &files {
@@ -109,7 +120,10 @@ impl DependencyFile {
             text.extend_from_slice(file);
             text.extend_from_slice(b":\n");
         }
-        Some(Self { path, text })
+        Self {
+            path: path.to_owned(),
+            text,
+        }
     }
 
     /// Writes the file.

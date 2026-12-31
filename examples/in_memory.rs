@@ -57,10 +57,19 @@ fn main() -> qld::Result<()> {
     };
     let mut options = parsed.into_options();
     options.input_provider = Some(Arc::new(files));
-    let buffer = OutputBuffer::new();
-    options.output_buffer = Some(buffer.clone());
-    qld::link(&options, &diagnostics)?;
-    let second = buffer.take().expect("a successful link fills the buffer");
+    // Ask for the image and structured link data in the same call.
+    let (second, details) = options.link_to_memory_with_report(&diagnostics)?;
+    for section in &details.sections {
+        println!(
+            "{:#x}  {:8} bytes  {}",
+            section.address,
+            section.size,
+            String::from_utf8_lossy(&section.name)
+        );
+    }
+    for stage in &details.stages {
+        println!("{} took {:?}", stage.name, stage.elapsed);
+    }
     report("memory files", &second);
     assert_eq!(first, second, "same program either way");
 

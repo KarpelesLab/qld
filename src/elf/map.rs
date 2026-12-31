@@ -178,13 +178,23 @@ fn describe<F: crate::elf::read::ElfFormat>(refs: &Refs<'_, '_, F>, id: SectionI
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] if the map file cannot be written.
+/// Returns [`crate::Error::Io`] if the map file cannot be written.
 pub fn write<F: crate::elf::read::ElfFormat>(
     options: &LinkOptions,
     addresses: &Addresses<'_, '_, F>,
     plan: &SymtabPlan,
     cref: Option<&str>,
 ) -> Result<()> {
+    if let Some(report) = &options.report {
+        report.sections(
+            addresses
+                .layout
+                .sections
+                .iter()
+                .filter(|s| matches!(s.trailer, Trailer::None | Trailer::Shstrtab))
+                .map(|s| crate::args::LinkSection::new(s.name.to_vec(), s.addr, s.size, s.align)),
+        );
+    }
     crate::output::map::write(options, cref, || render(addresses, plan, options))
 }
 
