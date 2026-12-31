@@ -195,11 +195,57 @@ pub fn write(request: &Request<'_, '_>) -> Result<()> {
     let size = u64::try_from(bytes.len()).map_err(|_| too_large("size"))?;
     let mut file = OutputFile::create(&request.options.output_path(), size, &options)?;
     file.write_at(0, &bytes)?;
+    crate::output::map::write(request.options, None, || object.render_map())?;
     file.finish()?;
     Ok(())
 }
 
 impl<'a> Object<'_, 'a> {
+    fn render_map(&self) -> String {
+        let mut map = crate::output::map::Map::new();
+        let mut symbols = Vec::new();
+        for symbol in &self.symbols {
+            if matches!(symbol.aux, Some(Aux::Section(_))) {
+                continue;
+            }
+            let local = symbol.class != IMAGE_SYM_CLASS_EXTERNAL;
+            if (!local || self.request.options.print_map_locals)
+                && let Ok(section) = usize::try_from(symbol.section)
+                && let Some(index) = section.checked_sub(1)
+            {
+                symbols.push((index, u64::from(symbol.value), symbol.name, local));
+            }
+        }
+        symbols.sort_unstable();
+        for (index, out) in self.outs.iter().enumerate() {
+            map.section(
+                0,
+                u64::from(out.size),
+                u64::from(out.align),
+                String::from_utf8_lossy(out.name),
+            );
+            for &(section, offset) in &out.parts {
+                super::map::member(
+                    &mut map,
+                    self.request.files,
+                    section,
+                    u64::from(offset),
+                    None,
+                );
+            }
+            super::map::print_symbols(&mut map, &symbols, index);
+        }
+        if self.request.options.print_map_discarded {
+            super::map::discarded(
+                &mut map,
+                self.request.files,
+                self.request.resolution,
+                |f, s| !self.places.contains_key(&(f, s)),
+            );
+        }
+        map.finish()
+    }
+
     /// The live objects, in the order of the command line.
     fn objects<'r>(
         request: &'r Request<'r, 'a>,

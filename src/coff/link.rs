@@ -87,10 +87,9 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
 
 /// Links with explicit PE options.
 ///
-/// [`LinkOptions::pe`] carries most of the MinGW PE options, from which
-/// [`crate::link`] derives the [`PeOptions`]; the rest (the import library
-/// and `.def` buffers, SafeSEH, the import library's DLL name) are set
-/// here, which qld's own tests do.
+/// [`crate::link`] derives the [`PeOptions`] from [`LinkOptions::pe`].
+/// This entry point also takes backend settings such as the import
+/// library's DLL name.
 ///
 /// # Errors
 ///
@@ -313,8 +312,25 @@ fn link_once<'a>(
 ) -> Result<ec::Extras> {
     let mut inputs = inputs::collect(options, table, internal, pe, diagnostics)?;
     if trace {
-        trace_files(table, options);
+        crate::output::depfile::trace(options, table);
     }
+    // Delay dependencies until resolution and generation have settled.
+    // A retry may use a different set of inputs.
+    let dependencies = || -> Result<()> {
+        crate::diag::check_errors(options, diagnostics)?;
+        let definitions = pe
+            .def_file
+            .iter()
+            .chain(&pe.native_def)
+            .filter(|_| options.kind != OutputKind::Relocatable);
+        let named = prepared.files().iter().chain(definitions);
+        if let Some(deps) =
+            crate::output::depfile::DependencyFile::from_paths(options, named, table)
+        {
+            deps.write()?;
+        }
+        Ok(())
+    };
     let files = &mut inputs.files;
 
     let rules = CoffRules {
@@ -367,6 +383,7 @@ fn link_once<'a>(
         } else {
             Vec::new()
         };
+        dependencies()?;
         super::relocatable::write(&super::relocatable::Request {
             files,
             symbols: &symbols,
@@ -1098,6 +1115,8 @@ fn link_once<'a>(
         if is_hybrid {
             let _ = half(&contents, false, diagnostics);
         }
+        dependencies()?;
+        crate::output::map::write(options, None, || super::map::render(&addresses, options))?;
         // The import library and the `.def` file are written once the
         // link can no longer fail on its inputs, through the same output
         // machinery as the image: a cancelled link leaves neither, and a
@@ -1161,16 +1180,6 @@ fn add_exe_suffix(path: &std::path::Path) -> Result<()> {
     copy.push(".exe");
     std::fs::copy(path, &copy).map_err(|error| Error::io(&copy, error))?;
     Ok(())
-}
-
-/// `-t`: names each input file and library, as GNU `ld` does.
-fn trace_files(table: &FileTable, options: &LinkOptions) {
-    let mut text = String::new();
-    for (_, file) in table.iter().filter(|(_, file)| file.member().is_none()) {
-        text.push_str(&file.path().display().to_string());
-        text.push('\n');
-    }
-    options.print_text(&text);
 }
 
 /// `-y`: names each input that defines or refers to a symbol.

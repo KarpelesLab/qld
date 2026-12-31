@@ -26,19 +26,9 @@ use crate::args::LinkOptions;
 use crate::error::{Error, Result};
 use crate::input::{FileFormat, FileTable};
 
-/// The files named by options that are not inputs, and those `scripts`
-/// (already read) came from, then the inputs in `table`: each once, in that
-/// order. In-memory contents are left out: they are not files.
-fn read_files(options: &LinkOptions, scripts: &[PathBuf], table: &FileTable) -> Vec<PathBuf> {
-    let named = options
-        .version_scripts
-        .iter()
-        .chain(&options.dynamic_lists)
-        .chain(&options.export_dynamic_symbol_lists)
-        .chain(&options.retain_symbols_file)
-        .chain(&options.symbol_ordering_file)
-        .chain(&options.call_graph_ordering_file)
-        .chain(scripts)
+/// Option files, then disk-backed inputs, in first-read order.
+fn read_files<'a>(named: impl Iterator<Item = &'a PathBuf>, table: &FileTable) -> Vec<PathBuf> {
+    let named = named
         .filter(|path| !table.provider().is_some_and(|p| p.contains(path)) && path.exists())
         .cloned();
     let inputs = table
@@ -84,8 +74,26 @@ impl DependencyFile {
     /// The `--dependency-file` of the link, if one was asked for.
     #[must_use]
     pub fn new(options: &LinkOptions, scripts: &[PathBuf], table: &FileTable) -> Option<Self> {
+        let named = options
+            .version_scripts
+            .iter()
+            .chain(&options.dynamic_lists)
+            .chain(&options.export_dynamic_symbol_lists)
+            .chain(&options.retain_symbols_file)
+            .chain(&options.symbol_ordering_file)
+            .chain(&options.call_graph_ordering_file)
+            .chain(scripts);
+        Self::from_paths(options, named, table)
+    }
+
+    /// Backend-specific auxiliary files followed by the main input table.
+    pub(crate) fn from_paths<'a>(
+        options: &LinkOptions,
+        named: impl Iterator<Item = &'a PathBuf>,
+        table: &FileTable,
+    ) -> Option<Self> {
         let path = options.dependency_file.clone()?;
-        let files: Vec<Vec<u8>> = read_files(options, scripts, table)
+        let files: Vec<Vec<u8>> = read_files(named, table)
             .iter()
             .map(|file| escaped(file))
             .collect();

@@ -38,6 +38,7 @@
 
 pub mod build_id;
 mod chunks;
+pub mod depfile;
 mod file;
 pub mod hash;
 pub(crate) mod map;

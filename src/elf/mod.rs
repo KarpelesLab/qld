@@ -77,7 +77,7 @@ pub mod binary_input;
 pub mod common;
 pub mod default_script;
 pub mod defined;
-pub mod depfile;
+pub use crate::output::depfile;
 pub mod dso;
 pub mod dynsym;
 pub mod ehframe;

@@ -53,6 +53,7 @@ pub mod inputs;
 pub mod layout;
 pub mod link;
 pub mod machine;
+mod map;
 pub mod object;
 pub mod options;
 pub mod read;

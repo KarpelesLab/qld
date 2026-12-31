@@ -64,6 +64,11 @@ impl Prepared {
         &self.inner.options
     }
 
+    /// Scripts and their INCLUDEs in dependency order.
+    pub(crate) fn files(&self) -> &[std::path::PathBuf] {
+        &self.inner.files
+    }
+
     /// The layout script, if the link has one.
     #[must_use]
     pub fn script(&self) -> Option<&LayoutScript> {

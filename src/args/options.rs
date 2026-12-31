@@ -980,6 +980,11 @@ pub struct PeArgs {
     pub out_implib: Option<PathBuf>,
     /// `--output-def FILE`: write a module-definition file for the exports.
     pub output_def: Option<PathBuf>,
+    /// Capture the import library in memory. Set [`out_implib`](Self::out_implib)
+    /// as well to request it and give the archive its logical filename.
+    pub implib_buffer: Option<OutputBuffer>,
+    /// Capture the module definition requested by [`output_def`](Self::output_def).
+    pub def_buffer: Option<OutputBuffer>,
     /// A module-definition file named as a positional input, as GNU ld's PE
     /// emulations accept it.
     pub def_file: Option<PathBuf>,
@@ -1138,6 +1143,8 @@ impl Default for PeArgs {
             insert_timestamp: false,
             out_implib: None,
             output_def: None,
+            implib_buffer: None,
+            def_buffer: None,
             def_file: None,
             native_def: None,
             export_all_symbols: false,

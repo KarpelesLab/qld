@@ -784,6 +784,13 @@ Diagnostics, map files and `--print-*` output demangle names unless
 
 ### PE/COFF output (MinGW flavor)
 
+- `-Map` and `-M` use the same columns as ELF. PE images report virtual
+  addresses with the image base included. COFF partial links report
+  offsets in each output section. Input contributions precede the symbols
+  in that section. `--print-map-locals` adds local symbols, and
+  `--print-map-discarded` lists omitted input sections.
+- `--dependency-file` writes a make rule for objects, archives, scripts,
+  included scripts and module definitions read during the link.
 - Input sections are ordered inside an output section by archive-member
   position; GNU ld uses extraction order. Addresses stay self-consistent.
 - `IMAGE_COMDAT_SELECT_LARGEST` picks the largest copy within one resolution

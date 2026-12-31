@@ -507,3 +507,122 @@ fn optional_archive_requests_and_required_definitions() {
         }
     }
 }
+
+fn map_input(dir: &Path) -> Option<PathBuf> {
+    let Some(compiler) = tool("clang") else {
+        skip("clang not found");
+        return None;
+    };
+    std::fs::write(
+        dir.join("simple.s"),
+        ".text\n.globl start\nstart: nop\ninner: ret\n",
+    )
+    .unwrap();
+    let result = Command::new(compiler)
+        .current_dir(dir)
+        .args([
+            "--target=x86_64-windows-gnu",
+            "-c",
+            "simple.s",
+            "-o",
+            "simple.o",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    Some(dir.join("simple.o"))
+}
+
+#[test]
+fn pe_and_coff_maps_and_make_dependencies() {
+    let dir = scratch("coff-map");
+    let Some(_) = map_input(&dir) else { return };
+    for (output, mode) in [("image.exe", &["-e", "start"][..]), ("partial.o", &["-r"])] {
+        let invoke = |extra: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_qld"))
+                .current_dir(&dir)
+                .args(["-m", "i386pep", "-o", output, "simple.o"])
+                .args(mode)
+                .args(extra)
+                .output()
+                .unwrap()
+        };
+        let result = invoke(&[
+            "-M",
+            "-Map=map",
+            "--print-map-locals",
+            "--dependency-file=deps",
+        ]);
+        assert!(result.status.success(), "{result:?}");
+        let text = std::fs::read_to_string(dir.join("map")).unwrap();
+        assert_eq!(result.stdout, text.as_bytes());
+        for expected in ["simple.o:(.text)", " start", "(local) inner"] {
+            assert!(text.contains(expected), "missing {expected} in {text}");
+        }
+        let start = text.lines().find(|l| l.ends_with(" start")).unwrap();
+        let value = u64::from_str_radix(start.split_whitespace().next().unwrap(), 16).unwrap();
+        assert_eq!(value == 0, mode == ["-r"], "{text}");
+        let deps = std::fs::read_to_string(dir.join("deps")).unwrap();
+        assert!(
+            deps.starts_with(&format!("{output}:")) && deps.ends_with("\n\nsimple.o:\n"),
+            "{deps}"
+        );
+        for broken in ["-Map=missing/map", "--dependency-file=missing/out.d"] {
+            std::fs::write(dir.join(output), b"old").unwrap();
+            let result = invoke(&[broken]);
+            assert!(!result.status.success(), "{broken}: {result:?}");
+            assert_eq!(std::fs::read(dir.join(output)).unwrap(), b"old");
+        }
+    }
+}
+
+#[test]
+fn pe_control_and_side_files_can_stay_in_memory() {
+    let dir = scratch("coff-memory-output");
+    let Some(object) = map_input(&dir) else {
+        return;
+    };
+    let mut options = options_from(
+        &words(&[
+            "-m",
+            "i386pep",
+            "-shared",
+            "-e",
+            "start",
+            object.to_str().unwrap(),
+        ]),
+        &dir.join("test.dll"),
+    );
+    let def = dir.join("input.def");
+    std::fs::write(&def, "invalid file").unwrap();
+    options.input_provider = Some(Arc::new(
+        qld::MemoryFiles::new().with(def.clone(), &b"EXPORTS\n start\n"[..]),
+    ));
+    options.pe.def_file = Some(def);
+    options.pe.out_implib = Some(dir.join("imports.lib"));
+    options.pe.output_def = Some(dir.join("output.def"));
+    options.pe.implib_buffer = Some(qld::OutputBuffer::new());
+    options.pe.def_buffer = Some(qld::OutputBuffer::new());
+    options.dependency_file = Some(dir.join("deps"));
+    let bytes = qld::link_to_memory(&options, &Collect::new()).unwrap();
+    assert!(bytes.starts_with(b"MZ"));
+    assert!(
+        options
+            .pe
+            .implib_buffer
+            .unwrap()
+            .take()
+            .unwrap()
+            .starts_with(b"!<arch>\n")
+    );
+    let def = options.pe.def_buffer.unwrap().take().unwrap();
+    assert!(String::from_utf8_lossy(&def).contains("start"));
+    let deps = std::fs::read_to_string(dir.join("deps")).unwrap();
+    assert!(
+        deps.contains("simple.o") && !deps.contains("input.def"),
+        "{deps}"
+    );
+    for file in ["test.dll", "imports.lib", "output.def"] {
+        assert!(!dir.join(file).exists(), "{file}");
+    }
+}

@@ -85,8 +85,10 @@ doctests.
     `LinkOptions::separate_debug_buffer` to another `OutputBuffer` to
     capture the companion too. Otherwise the companion is written to its
     named path. Its basename goes into `.gnu_debuglink` in either case.
-    PE import library and `.def` buffers currently belong to the hidden
-    backend API (`PeOptions::implib_buffer` and `PeOptions::def_buffer`).
+    On PE, set `options.pe.implib_buffer` and `options.pe.def_buffer` to
+    capture an import library and a module definition. Request each with
+    `options.pe.out_implib` or `options.pe.output_def` as usual. The logical
+    filenames are used for archive members and symbols.
   - A `CancelToken` (`LinkOptions::cancel`) makes the link return
     `Error::Cancelled`, leaving no output behind.
   - One input list serves every format: the ld64 front end fills
