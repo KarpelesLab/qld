@@ -1417,3 +1417,76 @@ v:      .byte 0x80, 0
         }
     }
 }
+
+#[test]
+fn an_unconditional_mention_keeps_a_repeated_soname() {
+    require!("as", "readelf");
+    let dir = scratch("repeated-soname");
+    assemble(&dir, "start", &function("_start", &[]));
+    assemble(&dir, "init", &function("init", &[]));
+    run_ok(
+        &dir,
+        QLD,
+        &[
+            "-shared",
+            "-soname",
+            "libinit.so",
+            "-o",
+            "init.so",
+            "init.o",
+        ],
+    );
+    fs::copy(dir.join("init.so"), dir.join("other.so")).unwrap();
+    for linker in linkers("ld.bfd") {
+        for (first, second, keep) in [
+            ("--as-needed", "--no-as-needed", true),
+            ("--no-as-needed", "--as-needed", true),
+            ("--as-needed", "--as-needed", false),
+        ] {
+            run_ok(
+                &dir,
+                linker,
+                &["-o", "out", "start.o", first, "init.so", second, "other.so"],
+            );
+            let libraries = needed(&dir, "out");
+            let expected: &[&str] = if keep { &["libinit.so"] } else { &[] };
+            assert_eq!(libraries, expected, "{linker} {first} {second}");
+        }
+    }
+}
+
+#[test]
+fn dynamic_export_files_use_dynamic_list_syntax() {
+    require!("as", "readelf");
+    let dir = scratch("dynamic-export-files");
+    assemble(
+        &dir,
+        "start",
+        &["_start", "foo", "bar", "baz"]
+            .map(|n| function(n, &[]))
+            .join(""),
+    );
+    for linker in linkers("ld.bfd") {
+        let args = [
+            "-pie",
+            "-o",
+            "out",
+            "start.o",
+            "--export-dynamic-symbol-list=exports",
+        ];
+        fs::write(dir.join("exports"), "{ foo; ba[r]; };\n").unwrap();
+        run_ok(&dir, linker, &args);
+        let dynsym = run_ok(&dir, "readelf", &["--dyn-syms", "-W", "out"]);
+        for (name, exported) in [("foo", true), ("bar", true), ("baz", false)] {
+            assert_eq!(
+                dynsym
+                    .lines()
+                    .any(|l| l.split_whitespace().last() == Some(name)),
+                exported,
+                "{linker} {name}: {dynsym}"
+            );
+        }
+        fs::write(dir.join("exports"), "foo\n").unwrap();
+        assert!(!run(&dir, linker, &args).status.success(), "{linker}");
+    }
+}

@@ -1325,6 +1325,9 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
                 if known.is_indirect() {
                     known.needed_by.clear();
                     known.as_needed = shared.as_needed;
+                } else {
+                    // Any unconditional direct mention retains this SONAME.
+                    known.as_needed &= shared.as_needed;
                 }
             }
             return Ok(());

@@ -404,7 +404,13 @@ pub fn read_scripts(options: &LinkOptions) -> Result<(Option<VersionScript>, Dyn
             .iter()
             .map(|p| Pattern::file(p.as_bytes())),
     );
-    for path in &options.dynamic_lists {
+    // The two options use the same grammar. Only --dynamic-list changes
+    // binding of symbols outside the list (see has_dynamic_list).
+    for path in options
+        .dynamic_lists
+        .iter()
+        .chain(&options.export_dynamic_symbol_lists)
+    {
         let data = std::fs::read(path).map_err(|e| Error::io(path, e))?;
         for node in crate::script::parse_version_script(&data, path)
             .map_err(|e| Error::Script(Box::new(e)))?
@@ -416,15 +422,6 @@ pub fn read_scripts(options: &LinkOptions) -> Result<(Option<VersionScript>, Dyn
                 } else {
                     list.plain.push(compiled);
                 }
-            }
-        }
-    }
-    for path in &options.export_dynamic_symbol_lists {
-        let data = std::fs::read(path).map_err(|e| Error::io(path, e))?;
-        for line in data.split(|&b| b == b'\n') {
-            let line = line.trim_ascii();
-            if !line.is_empty() && !line.starts_with(b"#") {
-                list.plain.push(Pattern::file(line));
             }
         }
     }
