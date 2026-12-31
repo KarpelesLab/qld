@@ -29,22 +29,11 @@ log="$SCRATCH/build/kernel-links.log"
 shim="$SCRATCH/bin/ld-kernel"
 status=0
 
-# The kernel calls the linker for more than the x86-64 vmlinux link. The
-# shim sends to GNU ld what qld cannot do yet, and everything else to qld:
-#
-#   -m elf_i386     32-bit output (realmode.elf, vdso32, setup.elf): ELF32
-#                   is roadmap M4, qld links only elf_x86_64 today;
-#   -v/-V/--version the kernel's scripts/ld-version.sh parses GNU ld's
-#                   version string to gate features;
-#   -r              qld's relocatable output (vmlinux.o) makes objtool fail
-#                   with "can't find starting instruction"; that is the
-#                   relocatable writer, not script layout. Set KERNEL_QLD_R=1
-#                   to send -r links to qld anyway and see it fail.
-#
-# Everything else is linked by qld: the vmlinux.lds links (.tmp_vmlinux1,
-# .tmp_vmlinux2, vmlinux.unstripped), vdso64.so.dbg, and the compressed boot
-# stub with its own script. Every call is logged with the linker that ran
-# it, and the arguments of the .tmp_vmlinux1 link are kept for step 3.
+# scripts/ld-version.sh requires the GNU ld version to gate features.
+# Use qld for all output links by default. The two switches allow
+# comparisons with older linkers, which lack ELF32 or fail objtool on -r.
+export KERNEL_QLD_32=${KERNEL_QLD_32:-1}
+export KERNEL_QLD_R=${KERNEL_QLD_R:-1}
 put_script "$shim" <<EOF
 #!/bin/sh
 use_gnu=0
@@ -53,8 +42,9 @@ next_is_out=0
 for arg in "\$@"; do
   if [ "\$next_is_out" = 1 ]; then out=\$arg; next_is_out=0; fi
   case "\$arg" in
-    elf_i386|-v|--version|-V) use_gnu=1 ;;
-    -r) [ -n "\${KERNEL_QLD_R:-}" ] || use_gnu=1 ;;
+    -v|--version|-V) use_gnu=1 ;;
+    elf_i386) [ "\$KERNEL_QLD_32" = 1 ] || use_gnu=1 ;;
+    -r) [ "\$KERNEL_QLD_R" = 1 ] || use_gnu=1 ;;
     -o) next_is_out=1 ;;
   esac
 done
@@ -88,11 +78,14 @@ t1=$(now)
 # 2. Build the bzImage with qld. The link outputs are removed first, so that
 #    a rerun with a different qld relinks them instead of reusing what make
 #    still considers up to date (make does not track the linker binary).
-rm -f "$build/vmlinux" "$build/vmlinux.unstripped" "$build/.tmp_vmlinux"* \
+rm -f "$build/arch/x86/boot/setup.elf" "$build/vmlinux.o" \
+      "$build/arch/x86/realmode/rm/realmode.elf" \
+      "$build/arch/x86/entry/vdso/vdso32/vdso32.so.dbg" \
+      "$build/vmlinux" "$build/vmlinux.unstripped" "$build/.tmp_vmlinux"* \
       "$build/arch/x86/boot/bzImage" "$build/arch/x86/boot/voffset.h" \
       "$build/arch/x86/boot/compressed/vmlinux" \
       "$build/arch/x86/entry/vdso/vdso64/vdso64.so.dbg"
-if (cd "$src" && make O="$build" -j"$(nproc)" LD="$shim" bzImage \
+if (cd "$src" && make O="$build" -j"${JOBS:-$(nproc)}" LD="$shim" bzImage \
       > "$build/build.log" 2>&1); then
   echo "PASS: bzImage built with qld"
 else
@@ -108,11 +101,17 @@ failed=$(grep -c '^QLD FAILED ' "$log" || true)
 echo "links: $qld_links by qld, $gnu_links by GNU ld, $failed qld failures"
 grep '^QLD ' "$log" | sed -e 's/.* -o //' -e 's/ .*//' | sort | uniq -c
 [ "$failed" -eq 0 ] || status=1
-# The outputs qld must have linked. A full build also links vdso32,
-# realmode.elf and setup.elf, which are ELF32 and go to GNU ld.
-for out in .tmp_vmlinux1 .tmp_vmlinux2 vmlinux.unstripped \
-           arch/x86/boot/compressed/vmlinux \
-           arch/x86/entry/vdso/vdso64/vdso64.so.dbg; do
+# Require evidence of each link, including on incremental rebuilds.
+outputs=".tmp_vmlinux1 .tmp_vmlinux2 vmlinux.unstripped
+    arch/x86/boot/compressed/vmlinux arch/x86/entry/vdso/vdso64/vdso64.so.dbg"
+if [ "$KERNEL_QLD_R" = 1 ]; then
+  outputs="$outputs vmlinux.o"
+fi
+if [ "$KERNEL_QLD_32" = 1 ]; then
+  outputs="$outputs arch/x86/boot/setup.elf arch/x86/realmode/rm/realmode.elf
+    arch/x86/entry/vdso/vdso32/vdso32.so.dbg"
+fi
+for out in $outputs; do
   if grep '^QLD ' "$log" | awk -v want="$out" \
        '{ for (i = 2; i < NF; i++) if ($i == "-o" && $(i + 1) == want) found = 1 }
         END { exit !found }'; then

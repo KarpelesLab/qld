@@ -52,9 +52,8 @@ and need it installed (`GNU_LD=` to name it); `kernel.sh` also wants
   executables and shared objects it built (`check_linked_by_qld`).
 
 `kernel.sh` is the exception: the kernel is built with `LD=` pointing at its
-own shim (`$SCRATCH/bin/ld-kernel`), which routes the 32-bit links, the
-version probes and `ld -r` to GNU ld and everything else to qld, and logs
-which linker ran each call. See [kernel.md](kernel.md).
+own shim (`$SCRATCH/bin/ld-kernel`), which logs each call, sends version
+probes to GNU ld and uses qld for all output links by default. See [kernel.md](kernel.md).
 
 The `ld` wrapper also:
 

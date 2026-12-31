@@ -30,31 +30,29 @@ relocation must survive with output addresses). The boot stub
 
 ## The linker shim
 
-`kernel.sh` writes `$SCRATCH/bin/ld-kernel` and builds with `LD=` pointing
-at it. The shim sends three kinds of call to GNU ld and everything else to
-qld:
+`kernel.sh` builds with `LD=$SCRATCH/bin/ld-kernel`. The shim sends
+`-v`, `-V` and `--version` to GNU ld because `scripts/ld-version.sh` parses
+its version to gate features. All output links use qld by default.
+The script records the calls in `$SCRATCH/build/kernel-links.log` and
+forces a fresh link of the following outputs even on incremental builds.
 
-| Sent to GNU ld | Why |
+| Output | Purpose |
 | --- | --- |
-| `-m elf_i386` links (`realmode.elf`, `vdso32.so.dbg`, `setup.elf`) | ELF32 output is roadmap M4; qld links `elf_x86_64` only |
-| `-v`, `-V`, `--version` | `scripts/ld-version.sh` parses GNU ld's version string to gate features |
-| `-r` (`vmlinux.o`) | qld's relocatable output makes objtool fail with "can't find starting instruction" — the relocatable writer, not script layout. `KERNEL_QLD_R=1` sends these to qld to reproduce it |
+| `vmlinux.o` | Relocatable link, checked by objtool |
+| `.tmp_vmlinux1`, `.tmp_vmlinux2`, `vmlinux.unstripped` | Three kallsyms passes using `vmlinux.lds`, `--emit-relocs` and `--orphan-handling=error` |
+| `arch/x86/boot/compressed/vmlinux` | Compressed boot stub, `-pie` |
+| `vdso64.so.dbg`, `vdso32.so.dbg` | Shared objects for both ELF classes |
+| `realmode.elf`, `setup.elf` | ELF32 boot images |
 
-Everything else is qld. A build from clean logs **6 qld links and 18 GNU ld
-calls, 0 qld failures** (the shim logs each call with the linker that ran
-it, to `$SCRATCH/build/kernel-links.log`; 14 of the GNU calls are `-v`
-version probes, the other 4 are the ELF32 links and `vmlinux.o -r`):
+To compare with older linkers, set `KERNEL_QLD_R=0` to send relocatable
+links to GNU ld or `KERNEL_QLD_32=0` to send ELF32 links there.
+`JOBS` controls make parallelism.
 
-| Output | Script |
-| --- | --- |
-| `.tmp_vmlinux1`, `.tmp_vmlinux2`, `vmlinux.unstripped` (3 passes: kallsyms feeds the next) | `arch/x86/kernel/vmlinux.lds`, `--emit-relocs`, `--orphan-handling=error` |
-| `arch/x86/boot/compressed/vmlinux` | `arch/x86/boot/compressed/vmlinux.lds`, `-pie` |
-| `arch/x86/entry/vdso/vdso64/vdso64.so.dbg` | `vdso64.lds`, `-shared`, `--hash-style=both`, `-Bsymbolic` |
-| a temporary `-shared --pack-dyn-relocs=relr` probe in `/tmp` | `scripts/tools-support-relr.sh` |
-
-An incremental rerun relinks only those five outputs; the script removes
-them first (make does not track the linker binary) and then checks that each
-one was linked by qld.
+A run with `KERNEL_VERSION=7.2 JOBS=8` and GCC 15.3 linked all nine
+outputs with qld, passed objtool and booted to the initramfs marker in
+QEMU. A replay with `qld -O2` and GNU ld 2.46.1 matched all 43 allocated
+sections and 238,849 symbol addresses, with no binding differences in
+`nm`. The earlier 7.2.5 results below used GNU ld for ELF32 and `-r`.
 
 ## Layout comparison
 
@@ -74,7 +72,7 @@ sections by default while qld only does it at `-O2`; without it `.rodata`
 and everything after it are a few hundred bytes larger and every later
 address shifts. That is a string-merge default, not a layout difference.
 
-### Remaining differences
+### Differences observed in the earlier 7.2.5 build
 
 Both are symbol table details, not layout, and the script reports them
 without failing:
@@ -127,6 +125,8 @@ Fixed during W19:
   address.
 - `.bss` load addresses needed GNU's `lang_propagate_lma_regions`.
 
-Still open, and reported with the W19 results: the `-r` objtool failure
-(`src/elf/relocatable.rs`) and the `__pi_*` binding above
-(`src/elf/symtab.rs`).
+The 7.2 run also exposed a boot failure in the ELF32 setup image.
+An orphan `.comment` inserted before the last alignment in `setup.ld`
+changed `_end` from `0x59c0` to `0x20`. Orphan placement now looks past
+`/DISCARD/` when associating dot assignments with the next output section.
+`tests/script_link.rs` covers the reduced case.
