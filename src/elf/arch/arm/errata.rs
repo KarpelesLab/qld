@@ -4,7 +4,7 @@
 //!
 //! - **VFP11 denormals:** a VFP11 may use the wrong value of a register
 //!   that an instruction soon after a multiply-accumulate overwrites. The
-//!   first instruction of such a pair ([`vfp11_sites`], GNU ld's scan)
+//!   first instruction of such a pair (`vfp11_sites`, GNU ld's scan)
 //!   goes to a veneer, whose branches keep the two apart.
 //! - **STM32L4xx 629360:** a multiple load of more than eight words may
 //!   return wrong data. The veneer loads the registers in groups of up to
@@ -15,7 +15,7 @@
 //!
 //! The veneers are thunks ([`super::special_key`]). The key of one that
 //! replaces an instruction holds the address after the instruction and its
-//! operands ([`pack`]), none of which a relocation changes, so planning
+//! operands (`pack`), none of which a relocation changes, so planning
 //! and the writer agree by finding the same instructions in the input's
 //! code. Mapping symbols tell that code from data.
 
@@ -711,6 +711,7 @@ mod tests {
 
     /// Runs loads, `mov` and `sub` from registers holding 0x1000 times
     /// their number, with every word of memory holding its own address.
+    #[allow(clippy::arithmetic_side_effects)]
     fn run(code: &[u32]) -> ([u32; 16], [u32; 32]) {
         let mut core: [u32; 16] = std::array::from_fn(|i| 0x1000 * (i as u32 + 1));
         let mut vfp = [0u32; 32];
