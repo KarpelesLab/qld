@@ -2387,3 +2387,244 @@ fn the_first_output_format_of_the_scripts_counts() {
         }
     }
 }
+
+/// Assembles without the property note of GNU as, whose zero values GNU ld
+/// keeps and qld leaves out.
+fn assemble_bare(dir: &Path, name: &str, source: &str) {
+    fs::write(dir.join(format!("{name}.s")), source).unwrap();
+    let (object, source) = (format!("{name}.o"), format!("{name}.s"));
+    let args = ["--64", "-mx86-used-note=no", "-o", &object, &source];
+    stdout_ok(dir, "as", &args);
+}
+
+/// Runs GNU ld 2.44 or newer and qld with `args`, and compares success and,
+/// for links that work, sections, segments and symbols. Returns qld's
+/// diagnostics.
+fn compare_outcome(dir: &Path, args: &[&str]) -> (bool, String) {
+    let mut full = args.to_vec();
+    full.extend(["-o", "qld.out"]);
+    let (ok, stderr) = qld_only(dir, &full);
+    if ok {
+        compare(dir, args);
+    } else if let Some(ld) = comparable_gnu_ld() {
+        let mut full = args.to_vec();
+        full.extend(["-o", "gnu.out"]);
+        let gnu = run(dir, &ld, &full);
+        assert!(!gnu.status.success(), "GNU ld accepts {}", args.join(" "));
+    }
+    (ok, stderr)
+}
+
+/// `--section-ordering-file` (GNU ld 2.43 and newer): the statements for an
+/// output section go before its first input section description, wherever
+/// the output section comes from.
+#[test]
+fn section_ordering_file_like_gnu_ld() {
+    require_tools!();
+    let dir = scratch("section-ordering");
+    let mut source = "\t.text\n\t.globl _start\n_start:\n\t.byte 5\n".to_string();
+    for (index, name) in [".text.a", ".text.b", ".text.hot", ".text.z"]
+        .iter()
+        .enumerate()
+    {
+        source += &format!("\t.section {name},\"ax\"\ns{index}:\n\t.byte {index}\n");
+    }
+    source += "\t.section .data.a,\"aw\"\nda:\n\t.byte 1\n\t.section .data.b,\"aw\"\ndb:\n\t.byte 2\n\
+               \t.section .foo,\"aw\"\nfoo:\n\t.byte 9\n";
+    assemble_bare(&dir, "a", &source);
+    fs::write(
+        dir.join("t.ld"),
+        "SECTIONS {\n  . = 0x10000;\n\
+         .text : { first = .; . = . + 8; BYTE(1) *(.text.hot) *(.text .text.*) last = .; }\n\
+         . = 0x20000;\n  .data : { *(.data .data.*) }\n\
+         .none : { BYTE(3) none = .; }\n  .foo : { *(.foo) }\n}\n",
+    )
+    .unwrap();
+    let link = |order: &str, extra: &[&str]| {
+        fs::write(dir.join("order.txt"), order).unwrap();
+        let mut args = vec!["a.o", "--section-ordering-file=order.txt"];
+        args.extend_from_slice(extra);
+        compare_outcome(&dir, &args)
+    };
+    let script = &["-T", "t.ld"][..];
+    for order in [
+        ".text : { *(.text.b) *(.text.a) } .data : { *(.data.b) }",
+        ".text : { q = .; *(.text.z) BYTE(7) w = .; . = . + 4; *(.text.b) }",
+        // Outside output sections: after every output section.
+        "x = .; .text : { *(.text.z) } y = 5;",
+        // Twice the same output section: in that order.
+        ".text : { *(.text.z) } .text : { *(.text.b) }",
+        // An output section with no input section description.
+        ".none : { *(.foo) }",
+        // The first output section to match keeps a section.
+        ".data : { *(.text.z) }",
+        ".text : { *(.foo) KEEP(*(SORT(.text.*))) }",
+        ".text : { *(.nothing) a.o(.text.z) }, .data : { *(.data.b) }",
+        "",
+    ] {
+        let (ok, stderr) = link(order, script);
+        assert!(ok, "{order}: {stderr}");
+    }
+    // The built-in layout, whose other sections differ (GNU ld keeps an
+    // empty `.eh_frame`): the order of the input sections counts.
+    let symbols_in_order = |file: &str| -> Vec<String> {
+        stdout_ok(&dir, "nm", &["-n", file])
+            .lines()
+            .filter_map(|line| line.split_whitespace().last())
+            .filter(|name| ["_start", "s0", "s1", "s2", "s3", "da", "db"].contains(name))
+            .map(str::to_owned)
+            .collect()
+    };
+    for extra in [&[][..], &["-shared"], &["-N"]] {
+        let order = ".text : { *(.text.z) *(.text.b) } .data : { *(.data.b) }";
+        fs::write(dir.join("order.txt"), order).unwrap();
+        let mut args = vec!["a.o", "--section-ordering-file=order.txt", "-o", "qld.out"];
+        args.extend_from_slice(extra);
+        let (ok, stderr) = qld_only(&dir, &args);
+        assert!(ok, "{stderr}");
+        let symbols = symbols_in_order("qld.out");
+        assert_eq!(symbols[..2], ["s3", "s1"], "{extra:?}");
+        assert_eq!(symbols[5..], ["db", "da"], "{extra:?}");
+        if let Some(ld) = comparable_gnu_ld() {
+            args[3] = "gnu.out";
+            let gnu = run(&dir, &ld, &args);
+            assert!(gnu.status.success(), "{gnu:?}");
+            assert_eq!(symbols, symbols_in_order("gnu.out"), "{extra:?}");
+        }
+    }
+    for (order, message) in [
+        (
+            ".bar : { *(.text.z) }",
+            "output section '.bar' must already exist",
+        ),
+        ("/DISCARD/ : { *(.text.z) }", "must already exist"),
+        (".text 0x40000 : { *(.text.z) }", "no attributes"),
+        (".text : ALIGN(256) { *(.text.z) }", "no attributes"),
+        (".text (NOLOAD) : { *(.text.z) }", "no attributes"),
+        (".text : { *(.text.z) } =0x90", "no attributes"),
+        ("MEMORY { m : ORIGIN = 0, LENGTH = 1 }", "syntax error"),
+        (".text : { *(.text.z)", "syntax error"),
+    ] {
+        let (ok, stderr) = link(order, script);
+        assert!(!ok && stderr.contains(message), "{order}: {stderr}");
+    }
+    // The last file counts.
+    fs::write(dir.join("other.txt"), ".text : { *(.text.a) }").unwrap();
+    let (ok, stderr) = link(
+        ".text : { *(.text.z) }",
+        &["-T", "t.ld", "--section-ordering-file", "other.txt"],
+    );
+    assert!(
+        ok && stderr.contains("Ignoring earlier definition"),
+        "{stderr}"
+    );
+    let (ok, stderr) = qld_only(&dir, &["a.o", "--section-ordering-file=absent"]);
+    assert!(!ok && stderr.contains("absent"), "{stderr}");
+
+    // Relocatable output: `.text` takes what the file names, and its own.
+    fs::write(dir.join("order.txt"), ".text : { *(.text.z) }").unwrap();
+    let (ok, stderr) = qld_only(
+        &dir,
+        &[
+            "-r",
+            "a.o",
+            "--section-ordering-file=order.txt",
+            "-o",
+            "r.o",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let symbols = stdout_ok(&dir, "nm", &["r.o"]);
+    assert!(symbols.contains("0000000000000001 T _start"), "{symbols}");
+}
+
+/// The script and input of the `--enable-non-contiguous-regions` tests:
+/// `.data.1` to `.data.4` match three output sections in regions of 0x14,
+/// `second` and `third` bytes.
+fn non_contiguous(dir: &Path, second: &str, third: &str) {
+    let mut source = "\t.text\n\t.globl _start\n_start:\n\t.quad d1, d2, d3, d4\n".to_string();
+    for (index, size) in [(1, 8), (2, 0x10), (3, 4), (4, 0x18)] {
+        source += &format!(
+            "\t.section .data.{index},\"aw\"\n\t.globl d{index}\nd{index}:\n\t.fill {size},1,{index}\n"
+        );
+    }
+    assemble_bare(dir, "a", &source);
+    let output = |n: u32| format!("  mem{n} : {{ s{n} = .; *(.data.*) e{n} = .; }} > MEM{n}\n");
+    fs::write(
+        dir.join("t.ld"),
+        format!(
+            "MEMORY {{\n  MEM0 (rwx) : ORIGIN = 0x400, LENGTH = 0x100\n\
+             MEM1 (rwx) : ORIGIN = 0x1000, LENGTH = 0x14\n\
+             MEM2 (rwx) : ORIGIN = 0x2000, LENGTH = {second}\n\
+             MEM3 (rwx) : ORIGIN = 0x3000, LENGTH = {third}\n}}\n\
+             SECTIONS {{\n  .text : {{ *(.text) }} > MEM0\n{}{}{}}}\n",
+            output(1),
+            output(2),
+            output(3)
+        ),
+    )
+    .unwrap();
+}
+
+/// `--enable-non-contiguous-regions`: a section that does not fit its
+/// region, and every later one, goes to the next output section it matches.
+#[test]
+fn non_contiguous_regions_like_gnu_ld() {
+    require_tools!();
+    const ENABLE: &str = "--enable-non-contiguous-regions";
+    const WARN: &str = "--enable-non-contiguous-regions-warnings";
+    let dir = scratch("non-contiguous");
+    let link = |extra: &[&str]| {
+        let mut args = vec!["-T", "t.ld", "a.o"];
+        args.extend_from_slice(extra);
+        compare_outcome(&dir, &args)
+    };
+    let sizes = || {
+        let sections = stdout_ok(&dir, "readelf", &["-SW", "qld.out"]);
+        ["mem1", "mem2", "mem3"].map(|name| {
+            let line = sections.lines().find(|l| l.contains(&format!(" {name} ")));
+            line.map_or(0, |line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let at = fields.iter().position(|f| *f == "PROGBITS").unwrap();
+                u64::from_str_radix(fields[at + 3], 16).unwrap()
+            })
+        })
+    };
+    non_contiguous(&dir, "0x40", "0x40");
+    let (ok, stderr) = link(&[]);
+    assert!(!ok && stderr.contains("overflowed by 32 bytes"), "{stderr}");
+    let (ok, stderr) = link(&[WARN]);
+    assert!(!ok && stderr.contains("overflowed by 32 bytes"), "{stderr}");
+    // `.data.3` would fit after `.data.1`, but GNU ld calls the region full.
+    let (ok, stderr) = link(&[ENABLE]);
+    assert!(ok && stderr.is_empty(), "{stderr}");
+    assert_eq!(sizes(), [8, 0x2c, 0]);
+    non_contiguous(&dir, "0x10", "0x40");
+    let (ok, stderr) = link(&[ENABLE, WARN]);
+    assert!(ok, "{stderr}");
+    assert_eq!(sizes(), [8, 0x10, 0x1c]);
+    assert_eq!(
+        stderr.matches("may change behaviour for section").count(),
+        8,
+        "each section matches two more output sections, reported once: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "--enable-non-contiguous-regions may change behaviour for section `.data.1' \
+             from `a.o' (assigned to mem1, but additional match: mem2)"
+        ),
+        "{stderr}"
+    );
+    // A section no region has room for is discarded, which the reference to
+    // it turns into an error.
+    non_contiguous(&dir, "0x10", "0x10");
+    let (ok, stderr) = link(&[ENABLE]);
+    assert!(!ok && stderr.contains("d4"), "{stderr}");
+    assert!(!stderr.contains("discards section"), "{stderr}");
+    let (ok, stderr) = link(&[ENABLE, WARN]);
+    assert!(
+        !ok && stderr
+            .contains("--enable-non-contiguous-regions discards section `.data.4' from `a.o'"),
+        "{stderr}"
+    );
+}

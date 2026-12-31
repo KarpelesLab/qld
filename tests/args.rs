@@ -1771,3 +1771,116 @@ fn hunk_options() {
         assert!(parse(&args).is_err());
     }
 }
+
+#[test]
+fn powerpc64_plt_options() {
+    let default = link(&["a.o"]).ppc64_plt;
+    assert_eq!(default.align, 0);
+    assert!(!default.localentry && !default.static_chain && !default.thread_unsafe);
+    for (option, expected) in [
+        ("--plt-align", 5),
+        ("--plt-align=0", 0),
+        ("--plt-align=4", 4),
+        ("--plt-align=8", 8),
+        ("--plt-align=-6", -6),
+    ] {
+        assert_eq!(link(&[option, "a.o"]).ppc64_plt.align, expected, "{option}");
+    }
+    let reset = ["--plt-align=6", "--no-plt-align", "a.o"];
+    assert_eq!(link(&reset).ppc64_plt.align, 0);
+    for bad in ["--plt-align=9", "--plt-align=-9", "--plt-align=x"] {
+        assert!(parse(&[bad, "a.o"]).is_err(), "{bad}");
+    }
+    assert!(link(&["--plt-localentry", "a.o"]).ppc64_plt.localentry);
+    let reset = ["--plt-localentry", "--no-plt-localentry", "a.o"];
+    assert!(!link(&reset).ppc64_plt.localentry);
+    assert!(link(&["--plt-static-chain", "a.o"]).ppc64_plt.static_chain);
+    let reset = ["--plt-static-chain", "--no-plt-static-chain", "a.o"];
+    assert!(!link(&reset).ppc64_plt.static_chain);
+    assert!(
+        link(&["--no-plt-thread-safe", "a.o"])
+            .ppc64_plt
+            .thread_unsafe
+    );
+    let reset = ["--no-plt-thread-safe", "--plt-thread-safe", "a.o"];
+    assert!(!link(&reset).ppc64_plt.thread_unsafe);
+}
+
+#[test]
+fn protection_marks() {
+    use qld::args::{FeatureMark, LandingPads};
+    let default = link(&["a.o"]);
+    assert_eq!(default.aarch64.gcs, FeatureMark::Implicit);
+    assert_eq!(default.riscv.zicfilp, LandingPads::Implicit);
+    assert!(!default.rewrite_endbr);
+    for (value, expected) in [
+        ("implicit", FeatureMark::Implicit),
+        ("never", FeatureMark::Never),
+        ("always", FeatureMark::Always),
+    ] {
+        let gcs = format!("gcs={value}");
+        assert_eq!(link(&["-z", &gcs, "a.o"]).aarch64.gcs, expected);
+        let zicfiss = format!("zicfiss={value}");
+        assert_eq!(link(&["-z", &zicfiss, "a.o"]).riscv.zicfiss, expected);
+    }
+    for (value, expected) in [
+        ("implicit", LandingPads::Implicit),
+        ("never", LandingPads::Never),
+        ("unlabeled", LandingPads::Unlabeled),
+        ("func-sig", LandingPads::FuncSig),
+    ] {
+        let zicfilp = format!("zicfilp={value}");
+        assert_eq!(link(&["-z", &zicfilp, "a.o"]).riscv.zicfilp, expected);
+    }
+    for bad in ["gcs=yes", "zicfiss=unlabeled", "zicfilp=always", "zicfilp="] {
+        assert!(parse(&["-z", bad, "a.o"]).is_err(), "{bad}");
+    }
+    assert!(link(&["-z", "rewrite-endbr", "a.o"]).rewrite_endbr);
+    let reset = ["-z", "rewrite-endbr", "-z", "norewrite-endbr", "a.o"];
+    assert!(!link(&reset).rewrite_endbr);
+}
+
+#[test]
+fn section_compression_and_placement() {
+    use qld::args::DebugCompression;
+    let options = link(&[
+        "--compress-sections=.foo*=zstd:3",
+        "--compress-sections",
+        "b=zlib",
+        "a.o",
+    ]);
+    let rules: Vec<_> = options
+        .compress_sections
+        .iter()
+        .map(|rule| (rule.glob.as_str(), rule.format, rule.level))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            (".foo*", DebugCompression::Zstd, Some(3)),
+            ("b", DebugCompression::Zlib, None),
+        ]
+    );
+    for bad in ["foo", "foo=", "foo=lzma", "foo=zlib:", "[=zlib"] {
+        assert!(
+            parse(&["--compress-sections", bad, "a.o"]).is_err(),
+            "{bad}"
+        );
+    }
+    let options = link(&[
+        "--section-ordering-file=x",
+        "--section-ordering-file",
+        "y",
+        "a.o",
+    ]);
+    assert_eq!(
+        options.section_ordering_files,
+        [Path::new("x"), Path::new("y")]
+    );
+    let options = link(&["--enable-non-contiguous-regions", "a.o"]);
+    assert!(options.non_contiguous_regions && !options.non_contiguous_regions_warnings);
+    let options = link(&["--enable-non-contiguous-regions-warnings", "a.o"]);
+    assert!(!options.non_contiguous_regions && options.non_contiguous_regions_warnings);
+    let error = parse(&["--optimize-bb-jumps", "a.o"]).err().unwrap();
+    assert!(error.to_string().contains("--optimize-bb-jumps"), "{error}");
+}

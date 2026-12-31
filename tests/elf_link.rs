@@ -2694,3 +2694,418 @@ fn execute_only() {
         }
     }
 }
+
+/// The major version of `ld.lld`, if there is one.
+fn lld_version(dir: &Path) -> Option<u32> {
+    tool("ld.lld")?;
+    let text = run(dir, "ld.lld", &["--version"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    let version = text.split_once("LLD ")?.1;
+    version.split('.').next()?.parse().ok()
+}
+
+/// `--compress-sections` compresses the sections a glob names, in linked
+/// and relocatable output, and leaves the others alone; allocated ones
+/// cannot be compressed.
+#[test]
+fn compress_sections_by_name() {
+    require!("as", "readelf", "objcopy");
+    let dir = scratch("compress-sections");
+    assemble(
+        &dir,
+        "a",
+        "\t.globl _start\n_start:\n\tret\n\
+         \t.section notes_a,\"\",@progbits\nna:\n\t.fill 4000,1,65\n\t.quad na\n\
+         \t.section notes_b,\"\",@progbits\n\t.fill 4000,1,66\n\
+         \t.section .debug_str,\"MS\",@progbits,1\n\t.fill 4000,1,67\n\t.byte 0\n\
+         \t.section loaded,\"a\",@progbits\n\t.fill 4000,1,68\n",
+    );
+    let compressed = |file: &str| -> Vec<String> {
+        readelf(&dir, &["-SW", file])
+            .lines()
+            .filter_map(|line| line.split_once(']'))
+            .map(|(_, rest)| rest.split_whitespace().collect::<Vec<_>>())
+            .filter(|fields| fields.len() == 10 && fields[6].contains('C'))
+            .map(|fields| fields[0].to_owned())
+            .collect()
+    };
+    let mut linkers = vec![env!("CARGO_BIN_EXE_qld")];
+    // lld takes `--compress-sections` since version 19, and with `-r` since
+    // version 20.
+    if lld_version(&dir).is_some_and(|version| version >= 20) {
+        linkers.push("ld.lld");
+    }
+    for linker in linkers {
+        for relocatable in [false, true] {
+            let link = |extra: &[&str]| {
+                let mut args = vec!["a.o", "-o", "out"];
+                if relocatable {
+                    args.push("-r");
+                }
+                args.extend_from_slice(extra);
+                run(&dir, linker, &args)
+            };
+            for (extra, expected) in [
+                (&["--compress-sections=notes_a=zlib"][..], &["notes_a"][..]),
+                (
+                    &["--compress-sections", "notes_*=zlib:9"],
+                    &["notes_a", "notes_b"],
+                ),
+                // The last rule that matches counts.
+                (
+                    &[
+                        "--compress-sections=notes_*=zlib",
+                        "--compress-sections=notes_a=none",
+                    ],
+                    &["notes_b"],
+                ),
+                (
+                    &[
+                        "--compress-debug-sections=zlib",
+                        "--compress-sections=.debug_*=none",
+                    ],
+                    &[],
+                ),
+                (&["--compress-sections=.debug_s*=zlib"], &[".debug_str"]),
+            ] {
+                let output = link(extra);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{linker} {extra:?}: {stderr}");
+                assert_eq!(compressed("out"), expected, "{linker} {extra:?}");
+                // The contents survive, relocations included.
+                link(&["-o", "plain"]);
+                for section in ["notes_a", "notes_b", ".debug_str"] {
+                    let contents = |file: &str| {
+                        let dump = format!("{section}=dump");
+                        run_ok(&dir, "objcopy", &["--dump-section", &dump, file, "copy"]);
+                        let data = fs::read(dir.join("dump")).unwrap();
+                        // `Elf64_Chdr`: ELFCOMPRESS_ZLIB, and the size.
+                        if data[..8] != [1, 0, 0, 0, 0, 0, 0, 0] {
+                            return data;
+                        }
+                        let size = u64::from_le_bytes(data[8..16].try_into().unwrap());
+                        let mut out = vec![0; usize::try_from(size).unwrap()];
+                        qld::debug::compress::Codec::Zlib
+                            .decompress_into(&data[24..], &mut out)
+                            .unwrap();
+                        out
+                    };
+                    assert!(contents("out") == contents("plain"), "{section} {extra:?}");
+                }
+            }
+            for bad in ["loaded=zlib", "notes_a", "notes_a=lz4", "notes_a=zlib:x"] {
+                let output = link(&["--compress-sections", bad]);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(!output.status.success(), "{linker} accepts {bad}");
+                assert!(!stderr.contains("panicked"), "{stderr}");
+            }
+        }
+    }
+    let output = qld(
+        &dir,
+        &["a.o", "-o", "out", "--compress-sections=loaded=zlib"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("loaded") && stderr.contains("SHF_ALLOC"),
+        "{stderr}"
+    );
+}
+
+/// `-z rewrite-endbr`, as in mold: an `endbr64` at the start of a function
+/// whose address nothing takes becomes a nop.
+#[test]
+fn rewrite_endbr_removes_unused_landing_pads() {
+    require!("as", "readelf", "objcopy");
+    let dir = scratch("rewrite-endbr");
+    let mut source = String::from(
+        "\t.text\n\t.globl _start\n\t.type _start,@function\n_start:\n\tendbr64\n\
+         \tcall called\n\tcall padded\n\tleaq taken(%rip), %rbx\n\tcall *%rbx\n\
+         \tcall *pointer(%rip)\n\tcall *got@GOTPCREL(%rip)\n\
+         \tmovl $60, %eax\n\txorl %edi, %edi\n\tsyscall\n",
+    );
+    // Each function ends in bytes that show where it is.
+    for (name, id) in [
+        ("called", 1),
+        ("taken", 2),
+        ("stored", 3),
+        ("got", 4),
+        ("hidden_unused", 5),
+        ("inside", 6),
+    ] {
+        source += &format!(
+            "\t.balign 16\n\t.globl {name}\n\t.type {name},@function\n{name}:\n\tendbr64\n\tret\n\t.byte 0xaa, {id}\n"
+        );
+    }
+    // Not at the start of a function: kept.
+    source += "\tnop\n\tendbr64\n\t.byte 0xaa, 7\n\t.hidden hidden_unused\n\
+               \t.section .text.padded,\"ax\"\n\t.balign 16\n\t.globl padded\n\
+               \t.type padded,@function\npadded:\n\tendbr64\n\tret\n\t.byte 0xaa, 8\n\
+               \t.data\npointer:\n\t.quad stored\n";
+    assemble(&dir, "a", &source);
+    // Nothing in a shared object may address `taken` directly.
+    assemble(
+        &dir,
+        "s",
+        &source.replace("leaq taken(%rip)", "leaq pointer(%rip)"),
+    );
+    // A second object, so that the padding of the first gets merged.
+    assemble(
+        &dir,
+        "b",
+        "\t.text\n\t.balign 64\n\t.globl other\n\t.type other,@function\nother:\n\tendbr64\n\tret\n\t.byte 0xaa, 9\n",
+    );
+    let pads = |file: &str| -> Vec<(u8, bool)> {
+        run_ok(
+            &dir,
+            "objcopy",
+            &["--dump-section", ".text=text", file, "copy"],
+        );
+        let text = fs::read(dir.join("text")).unwrap();
+        let mut found: Vec<(u8, bool)> = text
+            .windows(7)
+            .filter(|w| w[5] == 0xaa && w[4] == 0xc3 || w[4] == 0xaa && w[5] == 7)
+            .map(|w| {
+                let id = if w[4] == 0xaa { w[5] } else { w[6] };
+                let kept = w[..4] == [0xf3, 0x0f, 0x1e, 0xfa];
+                assert!(kept || w[..4] == [0x0f, 0x1f, 0x40, 0x00], "{w:x?}");
+                (id, kept)
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    let kept = |ids: &[u8]| {
+        (1..=9)
+            .map(|id| (id, ids.contains(&id)))
+            .collect::<Vec<_>>()
+    };
+    for (args, expected) in [
+        (&["a.o", "b.o"][..], &[1, 2, 3, 4, 5, 6, 7, 8, 9][..]),
+        (&["a.o", "b.o", "-z", "rewrite-endbr"], &[2, 3, 7]),
+        (&["-pie", "a.o", "b.o", "-z", "rewrite-endbr"], &[2, 3, 7]),
+        (
+            &[
+                "--gc-sections",
+                "a.o",
+                "b.o",
+                "-z",
+                "rewrite-endbr",
+                "-u",
+                "other",
+            ],
+            &[2, 3, 7],
+        ),
+        // Other modules may take the address of what is exported.
+        (
+            &["-shared", "s.o", "b.o", "-z", "rewrite-endbr"],
+            &[1, 2, 3, 4, 6, 7, 8, 9],
+        ),
+    ] {
+        let mut line = vec!["-o", "out"];
+        line.extend_from_slice(args);
+        let output = qld(&dir, &line);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let mut pads = pads("out");
+        // The address a relaxed GOT load forms counts, whether or not the
+        // linker relaxed it.
+        let got = pads.iter().position(|(id, _)| *id == 4).unwrap();
+        assert!(pads[got].1, "{args:?}: {pads:?}");
+        pads[got].1 = expected.contains(&4);
+        assert_eq!(pads, kept(expected), "{args:?}");
+        if args[0] != "-shared" {
+            assert_eq!(exit_code(&dir, "out"), 0);
+        }
+    }
+}
+
+/// `-z gcs=` (AArch64), `-z zicfilp=` and `-z zicfiss=` (RISC-V) mark the
+/// output with control-flow protection features, or take the mark away, as
+/// lld does.
+#[test]
+fn protection_features_by_option() {
+    require!("clang", "llvm-readelf");
+    let dir = scratch("protection-features");
+    let object = |name: &str, target: &str, kind: u32, features: Option<u32>, body: &str| {
+        let note = features.map_or(String::new(), |features| {
+            format!(
+                "\t.section .note.gnu.property,\"a\"\n\t.balign 8\n\t.long 4, 16, 5\n\
+                 \t.asciz \"GNU\"\n\t.long {kind:#x}, 4, {features}, 0\n"
+            )
+        });
+        fs::write(dir.join(format!("{name}.s")), format!("{body}{note}")).unwrap();
+        let output = run(
+            &dir,
+            "clang",
+            &[
+                &format!("--target={target}-linux-gnu"),
+                "-c",
+                &format!("{name}.s"),
+                "-o",
+                &format!("{name}.o"),
+            ],
+        );
+        output.status.success()
+    };
+    let start = "\t.text\n\t.globl _start\n_start:\n\tnop\n";
+    let call = "\t.text\n\t.globl _start\n_start:\n\tcall imported\n";
+    let library = "\t.text\n\t.globl imported\n\t.type imported,@function\nimported:\n\tnop\n";
+    const AARCH64: u32 = 0xc000_0000;
+    const RISCV: u32 = 0xc000_0000;
+    let mut assembled = true;
+    for (name, features) in [("arm", None), ("arm-gcs", Some(4)), ("arm-all", Some(7))] {
+        assembled &= object(name, "aarch64", AARCH64, features, start);
+    }
+    for (name, features, body) in [
+        ("rv", None, start),
+        ("rv-unlabeled", Some(1), start),
+        ("rv-ss", Some(2), start),
+        ("rv-func-sig", Some(4), start),
+        ("rv-call", Some(1), call),
+        ("rv-lib", None, library),
+    ] {
+        assembled &= object(name, "riscv64", RISCV, features, body);
+    }
+    if !assembled {
+        println!("SKIPPED: clang without the AArch64 or RISC-V target");
+        return;
+    }
+    // The feature word of the output, and the linker's warnings.
+    let features = |linker: &str, args: &[&str]| -> (Option<u32>, String) {
+        let mut line = vec!["-o", "out"];
+        line.extend_from_slice(args);
+        let output = run(&dir, linker, &line);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{linker} {args:?}: {stderr}");
+        let data = fs::read(dir.join("out")).unwrap();
+        let note = [4u32, 16, 5, 0x0055_4e47, 0xc000_0000, 4];
+        let note: Vec<u8> = note.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let at = data.windows(note.len()).position(|w| w == note);
+        let word = at.map(|at| {
+            let at = at + note.len();
+            u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+        });
+        (word, stderr)
+    };
+    // lld has `-z gcs=` since version 20, warns about unmarked objects
+    // since version 21 and has the RISC-V options still later; it skips
+    // what it does not know with a warning.
+    let lld = lld_version(&dir);
+    // One without the options does not merge the RISC-V properties either.
+    let lld_riscv = lld.is_some()
+        && !features("ld.lld", &["rv.o", "-z", "zicfilp=never"])
+            .1
+            .contains("unknown -z value");
+    let conflict = "file has conflicting property: GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_";
+    let unmarked = "file does not have GNU_PROPERTY_AARCH64_FEATURE_1_GCS property";
+    for (args, expected, warning) in [
+        (&["arm-gcs.o"][..], Some(4), None),
+        (&["arm-gcs.o", "-z", "gcs=implicit"], Some(4), None),
+        (&["arm-gcs.o", "-z", "gcs=never"], None, None),
+        (&["arm-all.o", "-z", "gcs=never"], Some(3), None),
+        (&["arm.o", "-z", "gcs=always"], Some(4), Some(unmarked)),
+        (&["arm-gcs.o", "-z", "gcs=always"], Some(4), None),
+        (&["rv-unlabeled.o"], Some(1), None),
+        (&["rv.o", "-z", "zicfiss=always"], Some(2), None),
+        (&["rv-ss.o", "-z", "zicfiss=never"], None, None),
+        (&["rv-ss.o", "-z", "zicfilp=unlabeled"], Some(3), None),
+        (&["rv-ss.o", "-z", "zicfilp=func-sig"], Some(6), None),
+        (&["rv-unlabeled.o", "-z", "zicfilp=never"], None, None),
+        (
+            &["rv-unlabeled.o", "-z", "zicfilp=func-sig"],
+            Some(4),
+            Some(conflict),
+        ),
+        (
+            &["rv-func-sig.o", "-z", "zicfilp=unlabeled"],
+            Some(1),
+            Some(conflict),
+        ),
+    ] {
+        let (word, stderr) = features(env!("CARGO_BIN_EXE_qld"), args);
+        assert_eq!(word, expected, "{args:?}");
+        match warning {
+            Some(text) => assert!(stderr.contains(text), "{args:?}: {stderr}"),
+            None => assert!(stderr.is_empty(), "{args:?}: {stderr}"),
+        }
+        if let Some(version) = lld
+            && (lld_riscv || args[0].starts_with("arm"))
+        {
+            let (word, theirs) = features("ld.lld", args);
+            if !theirs.contains("unknown -z value") {
+                assert_eq!(word, expected, "ld.lld {args:?}: {theirs}");
+                if version >= 21 {
+                    assert_eq!(
+                        theirs.contains("warning"),
+                        warning.is_some(),
+                        "ld.lld {args:?}: {theirs}"
+                    );
+                }
+            }
+        }
+    }
+    // PLT entries carry a landing pad when the output says so.
+    qld_ok(&dir, &["-shared", "-o", "lib.so", "rv-lib.o"]);
+    let plt = |args: &[&str]| -> Vec<u32> {
+        let mut line = vec!["-o", "out", "rv-call.o", "lib.so"];
+        line.extend_from_slice(args);
+        qld_ok(&dir, &line);
+        let sections = readelf_section(&fs::read(dir.join("out")).unwrap(), ".plt");
+        sections
+            .chunks(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect()
+    };
+    const LPAD: u32 = 0x17;
+    let with = plt(&[]);
+    let without = plt(&["-z", "zicfilp=never"]);
+    assert_eq!(with.iter().filter(|w| **w == LPAD).count(), 1, "{with:x?}");
+    assert!(!without.contains(&LPAD), "{without:x?}");
+    // A shared library without the mark keeps GCS off.
+    assert!(object("arm-lib", "aarch64", AARCH64, None, library));
+    qld_ok(&dir, &["-shared", "-o", "arm-lib.so", "arm-lib.o"]);
+    let output = qld(
+        &dir,
+        &["-o", "out", "arm-gcs.o", "arm-lib.so", "-z", "gcs=always"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("arm-lib.so: GCS is required by -z gcs"),
+        "{stderr}"
+    );
+    // The options of another architecture, and unknown values.
+    for (args, message) in [
+        (
+            &["rv.o", "-z", "gcs=always"][..],
+            "-z gcs only supported on AArch64",
+        ),
+        (
+            &["arm.o", "-z", "zicfilp=never"],
+            "-z zicfilp is only supported on RISC-V targets",
+        ),
+        (
+            &["arm.o", "-z", "zicfiss=always"],
+            "-z zicfiss is only supported on RISC-V targets",
+        ),
+        (&["arm.o", "-z", "gcs=maybe"], "gcs"),
+    ] {
+        let mut line = vec!["-o", "out"];
+        line.extend_from_slice(args);
+        let output = qld(&dir, &line);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
+}
+
+/// The contents of section `name` of a little-endian ELF64 file.
+fn readelf_section(data: &[u8], name: &str) -> Vec<u8> {
+    let elf = qld::elf::read::ElfFile::<qld::elf::read::Elf64Le>::parse(
+        data,
+        qld::elf::read::Source::new(Path::new("out")),
+    )
+    .unwrap();
+    let (_, header) = elf.section_by_name(name.as_bytes()).unwrap();
+    elf.section_data(&header).unwrap().to_vec()
+}
