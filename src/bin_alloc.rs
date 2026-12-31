@@ -355,6 +355,9 @@ mod pool {
         clean: bool,
         /// When the last of it was freed.
         freed: u64,
+        /// The shard of the thread that freed the last of it, whose caches
+        /// may hold it.
+        by: usize,
     }
 
     impl Range {
@@ -363,7 +366,10 @@ mod pool {
             self.len = self.len.saturating_add(other.len);
             self.used = self.used.saturating_add(other.used);
             self.clean &= other.clean;
-            self.freed = self.freed.max(other.freed);
+            if other.freed > self.freed {
+                self.freed = other.freed;
+                self.by = other.by;
+            }
         }
     }
 
@@ -373,6 +379,7 @@ mod pool {
         used: 0,
         clean: true,
         freed: 0,
+        by: 0,
     };
 
     /// The reservations blocks are carved from, and the large blocks freed.
@@ -435,8 +442,10 @@ mod pool {
     /// used in part would take 2 MiB at a time.
     fn no_huge_pages(start: *mut u8, len: usize) {
         #[cfg(any(target_os = "linux", target_os = "fullrust"))]
-        // A refusal changes nothing.
-        let _ = mem::linux::huge_pages(start, len, false);
+        if len >= 2 << 20 {
+            // A refusal changes nothing.
+            let _ = mem::linux::huge_pages(start, len, false);
+        }
         #[cfg(not(any(target_os = "linux", target_os = "fullrust")))]
         let _ = (start, len);
     }
@@ -467,11 +476,13 @@ mod pool {
         }
 
         /// The best-fitting free range for `len` bytes aligned to `align`,
-        /// one that takes memory already if there is one, and whether it
-        /// reads as zero.
+        /// and whether it reads as zero: one that takes memory already if
+        /// there is one, and then one this thread freed, unless it is far
+        /// too large.
         fn take_free(&mut self, len: usize, align: usize) -> Option<(*mut u8, bool)> {
             let full = self.count >= FREE_RANGES;
-            let mut best: Option<(usize, usize, (bool, usize))> = None;
+            let home = home_shard();
+            let mut best: Option<(usize, usize, (bool, bool, usize))> = None;
             for (index, range) in self.free.iter().take(self.count).enumerate() {
                 let pad = pad_to(range.start.addr(), align);
                 let Some(need) = pad.checked_add(len) else {
@@ -482,15 +493,17 @@ mod pool {
                 if need > range.len || (full && pad != 0 && need != range.len) {
                     continue;
                 }
-                let waste = (range.used < len, range.len - need);
+                let rest = range.len - need;
+                let far = range.by != home || rest > len;
+                let waste = (range.used < len, far, rest);
                 if best.is_none_or(|(_, _, least)| waste < least) {
                     best = Some((index, pad, waste));
-                    if waste == (false, 0) {
+                    if waste == (false, false, 0) {
                         break;
                     }
                 }
             }
-            let (index, pad, (_, rest)) = best?;
+            let (index, pad, (_, _, rest)) = best?;
             let range = *self.free.get(index)?;
             // SAFETY: `pad + len <= range.len`, within the range.
             let block = unsafe { range.start.add(pad) };
@@ -560,6 +573,7 @@ mod pool {
                 used: if clean { 0 } else { len },
                 clean,
                 freed: self.clock,
+                by: home_shard(),
             };
             let free = self.free.get(..self.count).unwrap_or(&[]);
             let mut index = free.partition_point(|range| range.start.addr() < start.addr());
@@ -730,7 +744,7 @@ mod pool {
     /// it just freed again.
     fn keep() -> usize {
         let threads = THREAD_COUNT.load(Ordering::Relaxed);
-        (2 + threads).min(16) << 20
+        (1 + 2 * threads).clamp(4, 48) << 20
     }
 
     /// Frees whole pages of the arena. What was freed last is kept for the
