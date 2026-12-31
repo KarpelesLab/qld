@@ -6,10 +6,12 @@ release tarballs, need a host toolchain and network access, and take
 minutes to an hour, so they are for manual and nightly runs only;
 `cargo test` never runs them.
 
-Every script takes the qld binary and a scratch directory:
+The project scripts take the qld binary and a scratch directory. Check
+each script's usage for additional arguments.
 
 ```sh
 cargo build --release
+mkdir -p ~/.cache/qld-projects
 cp target/release/qld ~/.cache/qld-projects/qld   # a copy a rebuild cannot change mid-build
 tests/projects/coreutils.sh ~/.cache/qld-projects/qld ~/.cache/qld-projects
 ```
@@ -23,6 +25,7 @@ tests/projects/coreutils.sh ~/.cache/qld-projects/qld ~/.cache/qld-projects
 | `llvm.sh` | LLVM, clang, lld; static and `BUILD_SHARED_LIBS` | [llvm.md](llvm.md) |
 | `rust.sh` | rustc stage 1 bootstrap, `tests/ui`, `library/std` | [rust.md](rust.md) |
 | `musl.sh` | musl `ld.so` loading qld's shared objects | [musl.md](musl.md) |
+| `sqlite-cross.sh` | SQLite amalgamation, linked directly and through a DSO | [Native and emulated SQLite checks](#native-and-emulated-sqlite-checks) |
 | `lto.sh` | M6: zlib, lua, curl, OpenSSL, coreutils or Python with `gcc -flto`, `clang -flto` or `-flto=thin` | [lto.md](lto.md) |
 | `rust-lto.sh` | M6: `-C linker-plugin-lto` (Rust and C, and qld's unit tests) through LLVMgold | [lto.md](lto.md) |
 | `kernel.sh` | M3: the Linux kernel, built with a shim, compared with GNU ld and booted in QEMU | [kernel.md](kernel.md) |
@@ -40,7 +43,8 @@ and need it installed (`GNU_LD=` to name it); `kernel.sh` also wants
 
 ## How qld is put in the build
 
-`common.sh` writes wrappers into `$SCRATCH/bin`:
+`sqlite-cross.sh` uses a private `-B` directory for the cross compiler.
+For the other builds, `common.sh` writes wrappers into `$SCRATCH/bin`:
 
 - `ld` runs qld; `ld.bfd`, `ld.gold`, `ld.lld`, `ld.mold` and `ld.qld` are
   links to it, so neither gcc's `-B` lookup nor clang's `-fuse-ld=` can fall
@@ -95,6 +99,66 @@ See each project's notes. Summary of the last full run (qld at the head of
 | LTO (M6, W18) | as above | zlib, lua, curl, OpenSSL: tests pass with gcc, clang and ThinLTO; coreutils and Python: same results as GNU ld; see [lto.md](lto.md) |
 | Linux kernel (M3) | 7.2.5 | defconfig `bzImage` links with qld and boots in QEMU; 43 allocated sections and all 238897 symbols have GNU ld's addresses; see [kernel.md](kernel.md) |
 | Bare metal (M3) | — | MEMORY/`AT>`/PHDRS images match GNU ld's addresses, and the binary, ihex and srec files are byte-identical; see [baremetal.md](baremetal.md) |
+
+### Additional Linux runs
+
+The following builds used the test scripts above during development of
+the unreleased changes. The version overrides allow rerunning the same
+sources independently of the scripts' defaults.
+
+| Project | ELF outputs checked | Result |
+| --- | ---: | --- |
+| `COREUTILS_VERSION=9.11` | 104 | 605 coreutils and 528 gnulib tests passed, 177 skipped |
+| `CURL_VERSION=8.21.0` | 7 | All 1,600 selected tests passed |
+| `OPENSSL_VERSION=3.5.7` | 355 | All 4,499 tests passed in 344 files |
+| `PYTHON_VERSION=3.14.7`, shared | 84 | 470 test files passed under Xvfb, 50,508 tests run and 1,818 skipped |
+| musl 1.2.5 | 17 programs and libraries, 7 zlib outputs | Static, static PIE, PIE, non-PIE and loader checks passed |
+| `KERNEL_VERSION=7.2` | 9 qld links | Booted in QEMU, 43 allocated section addresses and sizes and all 238,849 symbol addresses matched GNU ld |
+
+The first Python run had a Tk display grab failure and a timeout in
+`RDSTest.testPeek`. With a private Xvfb display the Tk tests passed.
+The socket case passed 12 repetitions with each linker before the
+successful full rerun. The [bare-metal checks](baremetal.md) also passed.
+See [LLVM 22.1.8](llvm.md#llvm-2218-rerun), [Rust](rust.md#additional-rust-1981-bootstrap)
+and [LTO](lto.md#additional-gcc-and-clang-runs) for the larger builds and
+their reruns.
+
+### Native and emulated SQLite checks
+
+Supply the SQLite amalgamation with its matching `sqlite3.h` in the same
+directory. Use a GCC driver with GNU ld.bfd available, host `readelf` and
+an optional runner command. The script keeps each build in a fresh
+directory below the scratch directory.
+
+```sh
+tests/projects/sqlite-cross.sh target/release/qld /tmp/qld-sqlite /path/to/sqlite3.c
+CC=powerpc64le-linux-gnu-gcc tests/projects/sqlite-cross.sh \
+  target/release/qld /tmp/qld-sqlite /path/to/sqlite3.c \
+  qemu-ppc64le -L /usr/powerpc64le-linux-gnu
+```
+
+The script compiles the sources once. Each linker builds a PIE containing
+SQLite and another PIE using a separate shared library. Each run checks
+signed 64-bit integer boundaries, a recursive query, rollback, integrity
+and the library source ID. The script checks the qld markers and compares
+the version output across all four runs. It enables `--fatal-warnings`
+to catch issues such as mismatched Arm optimization goals.
+
+SQLite 3.53.2 ran successfully on x86-64 and under QEMU on i386, Arm
+hard-float, AArch64, LoongArch64, m68k, PowerPC64 (both byte orders),
+RISC-V 64 and s390x. These are targeted execution checks. They do not
+run SQLite's upstream test suite.
+
+A separate PowerPC64 LE comparison of the shared object showed why
+the integer boundaries matter. GCC 13 emitted a TOC relocation for
+`.LC27 - 1` in `sqlite3Atoi64`. An `lbzu` increments the pointer before
+loading the first digit. The string started at the beginning of qld's
+`.rodata`, so the test's address classifier could not name the initial
+pointer. With an eight-byte constant before the string, the instruction
+comparison against lld passed. In that link GNU ld emitted 1,161
+`R_PPC64_RELATIVE` records and qld and lld emitted 1,214 each. The
+additional 53 records were in table slots. The strict GNU comparison
+still reports this difference.
 
 ## Performance
 
