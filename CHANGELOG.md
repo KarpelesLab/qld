@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/DISCARD/`, including the kernel's `_end`.
 - Required definitions, garbage collection roots, unreachable references
   and Darwin export lists are checked consistently across link modes.
+- Arm keeps the first object's optimization goals. Mixing optimization
+  levels no longer fails a final link under `--fatal-warnings`.
 
 ### Performance
 

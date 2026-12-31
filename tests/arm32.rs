@@ -2877,6 +2877,38 @@ const FLOAT_C: &str = "float scale_qld(float x) { return x; }\n";
 const FLOAT_MAIN_C: &str = "extern float scale_qld(float);\nfloat value_qld;\nvoid _start(void) { value_qld = scale_qld(value_qld); }\n";
 
 #[test]
+fn different_optimization_goals_are_compatible() {
+    let tools = require!();
+    let dir = scratch("optimization-goals");
+    for (name, goal) in [("speed", 1), ("size", 3)] {
+        compile(
+            tools,
+            &dir,
+            &format!("{name}.s"),
+            &format!(".eabi_attribute 30, {goal}\n.eabi_attribute 31, {goal}\n.text\nnop\n"),
+            &format!("{name}.o"),
+            &[],
+        );
+    }
+    run_ok(
+        &dir,
+        Path::new(env!("CARGO_BIN_EXE_qld")),
+        &[
+            "--fatal-warnings",
+            "-e",
+            "0",
+            "speed.o",
+            "size.o",
+            "-o",
+            "out",
+        ],
+    );
+    // Both tags and their values fit in a single ULEB128 byte each.
+    let attributes = section_bytes(tools, &dir, "out", ".ARM.attributes");
+    assert!(attributes.windows(4).any(|w| w == [30, 1, 31, 1]));
+}
+
+#[test]
 fn build_attributes_are_merged() {
     let tools = require!();
     let dir = scratch("attributes");

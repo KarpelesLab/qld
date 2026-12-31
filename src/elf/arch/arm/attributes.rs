@@ -14,6 +14,8 @@
 //!   `Tag_ABI_VFP_args` (the float ABI), where linking an object that
 //!   passes floating-point arguments in VFP registers with one that does
 //!   not is an error, as in GNU ld;
+//! - optimization goals describe compiler choices. GNU ld keeps the first
+//!   object's settings, including absent tags, without a mismatch warning;
 //! - tags whose value is zero ("unspecified") take the other object's.
 //!
 //! The merged `Tag_ABI_VFP_args` also chooses the `EF_ARM_ABI_FLOAT_HARD`
@@ -49,6 +51,9 @@ const VFP_ARGS_VFP: u64 = 1;
 /// `Tag_ABI_VFP_args` value for code that passes no floating-point
 /// arguments.
 const VFP_ARGS_COMPATIBLE: u64 = 3;
+/// `Tag_ABI_optimization_goals` and `Tag_ABI_FP_optimization_goals`.
+const OPTIMIZATION_GOALS: u64 = 30;
+const FP_OPTIMIZATION_GOALS: u64 = 31;
 /// `Tag_compatibility`: a ULEB and a string.
 const COMPATIBILITY: u64 = 32;
 /// `Tag_nodefaults`, whose value carries no information.
@@ -318,7 +323,10 @@ fn merge_into(out: &mut Attributes, attrs: &Attributes, name: &str, result: &mut
     let our_arch = int(out, CPU_ARCH);
     for (tag, value) in attrs {
         let tag = *tag;
-        if tag == ABI_VFP_ARGS || tag == NODEFAULTS {
+        if matches!(
+            tag,
+            ABI_VFP_ARGS | NODEFAULTS | OPTIMIZATION_GOALS | FP_OPTIMIZATION_GOALS
+        ) {
             continue;
         }
         let current = out.iter().find(|(key, _)| *key == tag).map(|(_, v)| v);
@@ -519,6 +527,17 @@ mod tests {
         assert_eq!(int(&merged, CPU_ARCH), 10);
         assert_eq!(int(&merged, 10), 3);
         assert!(result.problems.is_empty() && result.errors.is_empty());
+    }
+
+    #[test]
+    fn keeps_only_the_first_objects_optimization_goals() {
+        let speed = [(OPTIMIZATION_GOALS, 1), (FP_OPTIMIZATION_GOALS, 2)];
+        let size = [(OPTIMIZATION_GOALS, 3), (FP_OPTIMIZATION_GOALS, 4)];
+        for (first, second) in [(&speed[..], &size), (&size[..], &speed), (&[][..], &speed)] {
+            let (merged, result) = merge(first, second);
+            assert!(result.problems.is_empty() && result.errors.is_empty());
+            assert_eq!(merged, parse(&section(first), Order::Little).unwrap());
+        }
     }
 
     #[test]
