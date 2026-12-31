@@ -96,6 +96,13 @@ fn legacy_weak_binding() {
             BTreeSet::from(["_shared_value", "_weak_function"]),
             "{arch}: {binds:?}"
         );
+        assert!(
+            binds.contains(&("_weak_function".into(), "__la_symbol_ptr".into())),
+            "{arch}: {binds:?}"
+        );
+        // Nothing binds lazily, so nothing calls the stub binder.
+        let sections = super::section_names(&bytes);
+        assert!(!sections.iter().any(|s| s == "__stub_helper"), "{arch}");
         // No ordinary bind for them: they are rebased to this image.
         let bind = objdump(&["--macho", "--bind"], &ours).unwrap_or_default();
         assert!(!bind.contains("_weak_function"), "{arch}: {bind}");
@@ -110,9 +117,9 @@ fn legacy_weak_binding() {
                 .unwrap();
             assert!(status.success());
             let reference = weak_binds(&theirs).unwrap();
-            let reference_names: BTreeSet<&str> =
-                reference.iter().map(|(s, _)| s.as_str()).collect();
-            assert_eq!(names, reference_names, "{arch}: qld vs ld64.lld");
+            // Including the sections: the stub of `weak_function` loads
+            // `__la_symbol_ptr`, though it does not bind lazily.
+            assert_eq!(binds, reference, "{arch}: qld vs ld64.lld");
         }
     }
 }

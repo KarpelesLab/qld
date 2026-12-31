@@ -184,7 +184,7 @@ path carries no run-time checks.
 
 | Item | Scope |
 | --- | --- |
-| Architectures | arm64, arm64e, x86_64 (arm64_32 later) |
+| Architectures | arm64, arm64e, arm64_32, x86_64 |
 | Kinds | `MH_EXECUTE`, `MH_DYLIB`, `MH_BUNDLE`, `-r` |
 | Dynamic info | `LC_DYLD_CHAINED_FIXUPS` + `LC_DYLD_EXPORTS_TRIE` (default for new deployment targets), legacy `LC_DYLD_INFO_ONLY` |
 | Linking | two-level namespace, re-exports, `-undefined dynamic_lookup`, weak imports, `-exported_symbols_list` |
@@ -201,6 +201,12 @@ path carries no run-time checks.
   watchOS 8, as ld64 does; older targets get `LC_DYLD_INFO_ONLY`, with
   lazily bound stubs (`__la_symbol_ptr`, `__stub_helper`).
   `-fixup_chains` and `-no_fixup_chains` override the choice.
+- **arm64_32** has arm64's code and relocations with 4-byte pointers, so it
+  shares the arm64 paths; `Config::is64` selects the 32-bit forms of the
+  header, `LC_SEGMENT`, `LC_ROUTINES` and `nlist`, and the size of pointer
+  slots. Stubs load them with `ldr w16`. Its chained pointer format is
+  `DYLD_CHAINED_PTR_32`, whose `next` reaches 124 bytes: a page can have
+  several chains, listed after the page starts.
 - **arm64 thunks:** a code section larger than 120 MiB gets islands every
   100 MiB. A branch beyond `bl` range (±128 MiB) goes through an
   `adrp`/`add`/`br x16` thunk in the island nearest its caller, one thunk
@@ -210,7 +216,7 @@ path carries no run-time checks.
   deduplicated; the first occurrence in input order is kept.
 - **Local GOT slots:** `__got` entries are also created for local symbols
   (`POINTER_TO_GOT` in C++ exception tables for internal-linkage types).
-- **`-init`** writes `LC_ROUTINES_64`. **`-flat_namespace`** drops
+- **`-init`** writes `LC_ROUTINES_64` (`LC_ROUTINES` on arm64_32). **`-flat_namespace`** drops
   `MH_TWOLEVEL` and binds with flat lookup. **`-bundle_loader`** binds the
   host executable's symbols with the main-executable ordinal.
 - **`-r`** writes an `MH_OBJECT` with one segment, sections in input order,

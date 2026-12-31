@@ -73,21 +73,26 @@ pub fn write(
                 }
                 SectionKind::LazyPointers => write_lazy_pointers(addresses, section, out),
                 SectionKind::Got => {
-                    let mut fixups =
-                        write_pointers(addresses, section, &addresses.synthetic.got, None, out)?;
+                    let mut fixups = write_pointers(
+                        addresses,
+                        section.addr,
+                        &addresses.synthetic.got,
+                        None,
+                        out,
+                    )?;
                     fixups.extend(write_local_pointers(addresses, section, out)?);
                     Ok(fixups)
                 }
                 SectionKind::AuthGot => write_pointers(
                     addresses,
-                    section,
+                    section.addr,
                     &addresses.synthetic.auth_got,
                     Some(reloc::PtrAuth::AUTH_GOT),
                     out,
                 ),
                 SectionKind::ThreadPtrs => write_pointers(
                     addresses,
-                    section,
+                    section.addr,
                     &addresses.synthetic.thread_ptrs,
                     None,
                     out,
@@ -425,14 +430,15 @@ fn write_stub_helper(
     Ok(())
 }
 
-/// `__la_symbol_ptr`: each slot starts out pointing at its symbol's
-/// `__stub_helper` entry, and dyld replaces it on the first call.
+/// `__la_symbol_ptr`: each lazily bound slot starts out pointing at its
+/// symbol's `__stub_helper` entry, and dyld replaces it on the first call.
+/// The slots of weak definitions follow, bound like `__got`'s.
 fn write_lazy_pointers(
     addresses: &Addresses<'_, '_>,
     section: &OutSection,
     out: &mut [u8],
 ) -> Result<Vec<Fixup>> {
-    let count = addresses.synthetic.lazy.len();
+    let count = addresses.synthetic.lazily_bound;
     let mut fixups = Vec::with_capacity(count);
     for index in 0..count {
         let offset = to_usize(
@@ -453,6 +459,17 @@ fn write_lazy_pointers(
             auth: None,
         });
     }
+    let weak = addresses.synthetic.lazy.get(count..).unwrap_or_default();
+    let start = addresses
+        .link
+        .config
+        .word_size()
+        .saturating_mul(to_u64(count));
+    let rest = out
+        .get_mut(to_usize(start)..)
+        .ok_or_else(|| Error::Internal("pointer outside its section".into()))?;
+    let address = section.addr.saturating_add(start);
+    fixups.extend(write_pointers(addresses, address, weak, None, rest)?);
     Ok(fixups)
 }
 
@@ -497,9 +514,10 @@ fn write_local_pointers(
     Ok(fixups)
 }
 
+/// Writes a pointer to each of `symbols` into `out`, which is at `base`.
 fn write_pointers(
     addresses: &Addresses<'_, '_>,
-    section: &OutSection,
+    base: u64,
     symbols: &[crate::ids::SymbolId],
     auth: Option<reloc::PtrAuth>,
     out: &mut [u8],
@@ -513,7 +531,7 @@ fn write_pointers(
                 .word_size()
                 .saturating_mul(to_u64(index)),
         );
-        let address = section.addr.saturating_add(offset as u64);
+        let address = base.saturating_add(offset as u64);
         let value = addresses.symbol(id).ok_or_else(|| {
             Error::Internal(format!(
                 "pointer to undefined symbol {}",

@@ -53,9 +53,12 @@ pub struct Synthetic {
     pub auth_got: Vec<SymbolId>,
     /// `__auth_got` index of each symbol, or [`NONE`].
     pub auth_got_index: Vec<u32>,
-    /// Symbols whose stubs bind lazily, in `__la_symbol_ptr` (and
-    /// `__stub_helper`) order.
+    /// Symbols whose stubs load `__la_symbol_ptr`, in slot order: first
+    /// those that bind lazily, in `__stub_helper` order, then weak
+    /// definitions, which are bound at load time.
     pub lazy: Vec<SymbolId>,
+    /// How many of `lazy` bind lazily.
+    pub lazily_bound: usize,
     /// `__la_symbol_ptr` index of each symbol, or [`NONE`].
     pub lazy_index: Vec<u32>,
     /// `dyld_stub_binder`, when there are lazily bound stubs and it is
@@ -265,7 +268,8 @@ pub fn scan(
 
     // A stub binds lazily when dyld can look its symbol up in one dylib (or
     // by flat lookup). Weak definitions are bound at load time, since they
-    // also take part in weak binding.
+    // also take part in weak binding, though their stubs load
+    // `__la_symbol_ptr` as well, as in ld64 and lld.
     let lazy = |index: usize| {
         link.config.lazy_binding
             && wants.get(index).is_some_and(|w| w.stub)
@@ -282,6 +286,9 @@ pub fn scan(
         None
     };
     let lazy: Vec<bool> = (0..count).map(lazy).collect();
+    let weak_stub =
+        |index: usize| link.config.lazy_binding && !lazy.get(index).copied().unwrap_or(false);
+    let mut weak_stubs = Vec::new();
     if let Some(slot) = stub_binder.and_then(|id| wants.get_mut(id.index())) {
         slot.got = true;
         slot.used = true;
@@ -322,7 +329,11 @@ pub fn scan(
             synthetic.lazy_index[index] = to_u32(synthetic.lazy.len());
             synthetic.lazy.push(id);
         }
-        if want.got || (want.stub && !arm64e && !lazy) {
+        let weak_stub = want.stub && weak_stub(index);
+        if weak_stub {
+            weak_stubs.push(id);
+        }
+        if want.got || (want.stub && !arm64e && !lazy && !weak_stub) {
             synthetic.got_index[index] = to_u32(synthetic.got.len());
             synthetic.got.push(id);
         }
@@ -333,6 +344,14 @@ pub fn scan(
         if matches!(def, Some(SymbolDef::Common { .. })) {
             synthetic.commons.push(id);
         }
+    }
+
+    synthetic.lazily_bound = synthetic.lazy.len();
+    for id in weak_stubs {
+        if let Some(slot) = synthetic.lazy_index.get_mut(id.index()) {
+            *slot = to_u32(synthetic.lazy.len());
+        }
+        synthetic.lazy.push(id);
     }
 
     // Dylib ordinals: every dylib linked explicitly keeps its load command

@@ -1220,15 +1220,21 @@ fn universal_binary() {
 
 #[test]
 fn range_extension_thunks() {
-    let arch = "arm64";
-    if !clang_for(arch) {
-        skip(
-            "range_extension_thunks",
-            "clang cannot target arm64-apple-macos",
-        );
-        return;
+    for arch in ["arm64", "arm64_32"] {
+        if clang_for(arch) {
+            far_calls(arch);
+        } else {
+            skip(
+                "range_extension_thunks",
+                &format!("clang cannot target {arch}"),
+            );
+        }
     }
-    let dir = scratch("thunks");
+}
+
+/// Calls across 130 MiB of code for `arch`.
+fn far_calls(arch: &str) {
+    let dir = scratch(&format!("thunks-{arch}"));
     let main = compile("thunks", "far_main.c", arch, &[]);
     let far = compile("thunks", "far.c", arch, &[]);
     let filler_source = dir.join("filler.s");
@@ -1241,7 +1247,7 @@ fn range_extension_thunks() {
     assert!(tool_works(
         "clang",
         &[
-            "--target=arm64-apple-macos13",
+            &format!("--target={}", triple(arch)),
             "-c",
             filler_source.to_str().unwrap(),
             "-o",
@@ -1278,7 +1284,11 @@ fn range_extension_thunks() {
         let far_address = symbol_address(&bytes, "_far_function").unwrap();
         assert!(far_address - main_address > 128 << 20);
         // __TEXT starts at file offset 0.
-        let text = 0x1_0000_0000u64;
+        let text = if arch == "arm64_32" {
+            0x4000
+        } else {
+            0x1_0000_0000u64
+        };
         let word = |address: u64| u32_le(&bytes, (address - text) as usize);
         let mut branches = Vec::new();
         for offset in (0..0x30).step_by(4) {

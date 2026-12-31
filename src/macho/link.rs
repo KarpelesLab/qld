@@ -411,7 +411,7 @@ fn link_arch_once(
     }
     let filter = ExportFilter::new(options)?;
     let synthetic = scan::scan(&link, options, &filter)?;
-    if !synthetic.lazy.is_empty() && synthetic.stub_binder.is_none() {
+    if synthetic.lazily_bound > 0 && synthetic.stub_binder.is_none() {
         diagnostics.emit(
             Diagnostic::error("undefined symbol: dyld_stub_binder")
                 .detail("referenced by lazy binding (normally in libSystem.dylib)"),
@@ -440,6 +440,7 @@ fn link_arch_once(
     let sizes = SyntheticSizes {
         stubs: to_u64(synthetic.stubs.len()),
         lazy: to_u64(synthetic.lazy.len()),
+        lazily_bound: to_u64(synthetic.lazily_bound),
         got: to_u64(synthetic.got_slots()),
         auth_got: to_u64(synthetic.auth_got.len()),
         thread_ptrs: to_u64(synthetic.thread_ptrs.len()),
@@ -581,6 +582,7 @@ fn link_arch_once(
     let lazy_slots: Vec<(u64, &scan::Import)> = synthetic
         .lazy
         .iter()
+        .take(synthetic.lazily_bound)
         .filter_map(|&id| {
             let import = *synthetic.import_index.get(id.index())?;
             Some((
@@ -589,7 +591,7 @@ fn link_arch_once(
             ))
         })
         .collect();
-    if lazy_slots.len() != synthetic.lazy.len() {
+    if lazy_slots.len() != synthetic.lazily_bound {
         return Err(Error::Internal(
             "lazily bound stub without an import".into(),
         ));

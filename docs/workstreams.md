@@ -750,7 +750,7 @@ still compared byte for byte.
   symbols; the PLT has no `$x`. `src/elf/arch/aarch64_errata.rs`,
   `aarch64_mapping.rs` and `thunk.rs` belong to the AArch64 owner.
 - **W34 (Mach-O):** done: selector stubs and the selector references of
-  relative method lists are found in one link attempt. Open: arm64_32.
+  relative method lists are found in one link attempt; arm64_32.
 - **W30 (RISC-V):** reuse the previous layout between relaxation passes. Done: `.sbss`
   next to `.sdata` (`rules::RISCV_RULES`), `PT_RISCV_ATTRIBUTES` under
   scripts, `DT_RISCV_VARIANT_CC`, and end symbols (`__rela_iplt_end`,
@@ -777,8 +777,8 @@ still compared byte for byte.
   stays in the inputs, as with ld64) and carries data-in-code entries and
   LOHs; legacy dyld-info output binds stubs lazily; `-v` with inputs
   prints the version and the search paths on stderr. Open: `-v` alone
-  prints on stdout where ld64 uses stderr (`src/main.rs`); lazily bound
-  stubs for weak definitions; `tests/macho_link` expects an `ld64.lld`
+  prints on stdout where ld64 uses stderr (`src/main.rs`);
+  `tests/macho_link` expects an `ld64.lld`
   that places `N_COLD_FUNC` functions last (LLVM 20 does not, so three
   comparisons fail with it). The `src/output/hash/mod.rs` doc comment
   could mention SHA-256 (code signatures).

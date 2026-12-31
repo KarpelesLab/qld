@@ -1257,11 +1257,10 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   `arch:` and `object.o:` prefixes, `#` comments.
 - Known differences:
   - unused CIEs in `__eh_frame` are dropped;
-  - legacy (`LC_DYLD_INFO_ONLY`) output binds stubs lazily, as ld64 and
-    lld do (`__la_symbol_ptr`, `__stub_helper`, `dyld_stub_binder` and the
-    lazy binding stream), except the stubs of weak definitions: those load
-    from `__got` and are bound at load time, where ld64 and lld give them
-    a lazy pointer that is bound at load time;
+  - in legacy (`LC_DYLD_INFO_ONLY`) output, which binds stubs lazily as
+    ld64's and lld's does (`__la_symbol_ptr`, `__stub_helper`,
+    `dyld_stub_binder` and the lazy binding stream), the slots of weak
+    definitions, bound at load time, come after the lazily bound ones;
   - `-bind_at_load` makes every stub load from `__got`, bound at load
     time, with no lazy binding sections and no reference to
     `dyld_stub_binder`. ld64 only sets `MH_BINDATLOAD`, which dyld ignores,
@@ -1310,6 +1309,22 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   and `_USERLAND24` from macOS 12, as ld64 chooses; imports go through
   `__auth_stubs`/`__auth_got`; `-no_fixup_chains` is an error. arm64e
   selector stubs use a plain `br`.
+- arm64_32 (watchOS, 32-bit pointers):
+  - `__PAGEZERO` is one 16 KiB page, as in lld.
+  - The output is signed only with `-adhoc_codesign`, as in ld64 and lld;
+    Xcode signs watchOS code itself.
+  - Chained fixups (`DYLD_CHAINED_PTR_32`) are the default from watchOS 8,
+    as in ld64; ld64.lld always writes rebase and bind opcodes. The format
+    cannot reach pointer targets past 64 MiB: such a link is an error that
+    suggests `-no_fixup_chains`.
+  - A page whose pointers are more than 124 bytes apart gets several chains
+    (`DYLD_CHAINED_PTR_START_MULTI`); no other data is made part of a chain.
+  - ld64.lld (LLVM 20) drops the compact unwind entries of functions with a
+    frame, writes the last lazy pointer over the start of the next section
+    and has no selector stubs for this architecture. qld follows ld64
+    there.
+  - Without `-platform_version` or an object that names one, the platform
+    is watchOS 5.
 - Merged Objective-C categories keep the first category's slot in
   `__objc_catlist` (lld moves it first), and qld reuses existing selector
   references where lld makes new ones.

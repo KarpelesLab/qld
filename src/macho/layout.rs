@@ -188,8 +188,10 @@ pub struct Island {
 pub struct SyntheticSizes {
     /// `__stubs` entries.
     pub stubs: u64,
-    /// Lazily bound stubs: `__la_symbol_ptr` and `__stub_helper` entries.
+    /// `__la_symbol_ptr` entries.
     pub lazy: u64,
+    /// `__stub_helper` entries: the lazily bound ones of `lazy`.
+    pub lazily_bound: u64,
     /// `__got` entries.
     pub got: u64,
     /// `__auth_got` entries (arm64e).
@@ -689,7 +691,7 @@ pub fn plan(
         }
     }
     let mut dyld_private = None;
-    if synthetic.lazy > 0 {
+    if synthetic.lazily_bound > 0 {
         synthetic_section(
             &mut builder,
             input_sections,
@@ -699,11 +701,13 @@ pub fn plan(
             SectionKind::StubHelper,
             config.stub_helper_header_size().saturating_add(
                 synthetic
-                    .lazy
+                    .lazily_bound
                     .saturating_mul(config.stub_helper_entry_size()),
             ),
             2,
         );
+    }
+    if synthetic.lazy > 0 {
         synthetic_section(
             &mut builder,
             input_sections,
@@ -714,6 +718,8 @@ pub fn plan(
             synthetic.lazy.saturating_mul(word),
             word_align,
         );
+    }
+    if synthetic.lazily_bound > 0 {
         // `__dyld_private` ends `__DATA,__data`, as in ld64 and lld.
         let index = builder.get(b"__DATA", b"__data", S_REGULAR, SectionKind::Input);
         if let Some(section) = builder.sections.get_mut(index) {

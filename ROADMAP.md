@@ -55,10 +55,6 @@ for every benchmark.
 - Linker scripts: the PE driver refuses a `-T` script that holds more than
   `OUTPUT_FORMAT`/`OUTPUT_ARCH` (`src/coff/inputs.rs`).
 
-## Mach-O leftovers
-
-- arm64_32.
-
 ## Releases and fullrust
 
 - The Linux release binaries are fullrust builds (static, no libc). Open:

@@ -36,8 +36,8 @@
 //! loads a `__la_symbol_ptr` slot that first points (a rebase) at the
 //! symbol's `__stub_helper` entry, which has `dyld_stub_binder` run the
 //! symbol's record of the lazy binding stream ([`lazy_bind`]). Stubs of
-//! weak definitions, and every stub with `-bind_at_load`, load from `__got`
-//! and are bound at load time. A pointer to an exported weak definition (a
+//! weak definitions load a `__la_symbol_ptr` slot that is bound at load
+//! time; with `-bind_at_load`, every stub loads from `__got`. A pointer to an exported weak definition (a
 //! weak-lookup import) is rebased to the image's own definition and also
 //! listed, sorted by symbol name, in the weak binding stream, so that dyld
 //! can redirect it to the definition that wins across images.
