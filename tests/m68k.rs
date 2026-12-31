@@ -804,7 +804,7 @@ fn executable_reads_a_library_tls_variable() {
         )],
         &[
             elf::global("_start", ".text", 0, 24, STT_FUNC),
-            elf::undefined("tvar"),
+            elf::undefined_tls("tvar"),
             elf::undefined("__tls_get_addr"),
             elf::undefined("_GLOBAL_OFFSET_TABLE_"),
         ],

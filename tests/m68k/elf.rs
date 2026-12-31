@@ -165,6 +165,15 @@ pub fn undefined(name: &'static str) -> Symbol {
     }
 }
 
+/// An undefined thread-local symbol: `as` gives the symbols of TLS
+/// relocations this type.
+pub fn undefined_tls(name: &'static str) -> Symbol {
+    Symbol {
+        kind: STT_TLS,
+        ..undefined(name)
+    }
+}
+
 /// Bytes from hexadecimal digits; spaces are ignored.
 pub fn hex(text: &str) -> Vec<u8> {
     let digits: Vec<u8> = text
