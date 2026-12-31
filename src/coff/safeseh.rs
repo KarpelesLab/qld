@@ -104,7 +104,8 @@ pub fn plan(
         if !resolution.is_live(FileId::new(index)) {
             continue;
         }
-        if !parsed.safe_seh_compatible() {
+        // An import thunk qld wrote holds no handler.
+        if !file.generated && !parsed.safe_seh_compatible() {
             if pe.safe_seh == Some(true) {
                 return Err(Error::Option(format!(
                     "SafeSEH: {} is not compatible with SafeSEH (no `@feat.00` bit 0)",

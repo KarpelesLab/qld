@@ -686,6 +686,13 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   reads it as two more exports).
 - **Section alignment** with no `IMAGE_SCN_ALIGN_*` flag is left for the
   linker to choose (lld uses 1, MSVC and GNU ld use 16).
+- **A DLL linked directly is the last choice for a symbol**, as in GNU ld:
+  an object or archive member that defines `f` wins over the DLL's export
+  without an error, wherever it is on the command line, and `__imp_f` stays
+  the DLL's. Of several DLLs that export `f`, the last one is used. When code
+  reads such a variable without `__declspec(dllimport)`, GNU ld fails with
+  "multiple definition of `__imp_f`"; qld takes the last DLL there too. The
+  members of import libraries, long or short, are ordinary archive members.
 - **Data exports of a DLL linked directly** are recognized from the section's
   code/execute flags; GNU ld looks at the section name.
 

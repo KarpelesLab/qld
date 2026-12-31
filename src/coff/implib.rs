@@ -179,6 +179,7 @@ pub fn build(
                 }
             },
             data: export.data,
+            direct: false,
         };
         let mut defines = import.defines();
         defines.extend(import.name_symbol());
@@ -486,6 +487,9 @@ pub struct Import {
     /// Data imports define only `__imp_<symbol>`; code imports also define
     /// `<symbol>` as a jump thunk.
     pub data: bool,
+    /// Whether it is an export of a DLL that is an input itself, and not an
+    /// entry of an import library.
+    pub direct: bool,
 }
 
 impl Import {
@@ -757,6 +761,16 @@ fn ec_entry(name: &ImportName) -> (Vec<u8>, Vec<(u32, u32, u16)>, Vec<u8>) {
     }
 }
 
+/// The jump thunk of the function `import`, in an object of its own.
+///
+/// # Errors
+///
+/// Returns [`Error::Limit`] if it does not fit the COFF format.
+pub(super) fn import_thunk(machine: u16, import: &Import) -> Result<Vec<u8>> {
+    let pointer = [&b"__imp_"[..], &import.symbol].concat();
+    thunk(machine, &import.symbol, &pointer)
+}
+
 /// Code for `machine` named `name` that jumps to the address in `pointer`.
 fn thunk(machine: u16, name: &[u8], pointer: &[u8]) -> Result<Vec<u8>> {
     let (data, relocs) = jump_thunk(machine);
@@ -840,10 +854,9 @@ impl NativeImport {
     ///
     /// Returns [`Error::Limit`] if it does not fit the COFF format.
     pub fn thunk(import: &Import) -> Result<Option<Vec<u8>>> {
-        let pointer = [&b"__imp_"[..], &import.symbol].concat();
         let machine = super::read::consts::IMAGE_FILE_MACHINE_ARM64;
         (!import.data)
-            .then(|| thunk(machine, &import.symbol, &pointer))
+            .then(|| import_thunk(machine, import))
             .transpose()
     }
 }

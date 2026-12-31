@@ -23,6 +23,12 @@
 //! share one set of tables ([`Part`]), and `<id>z<NNNNN>.o` is the native
 //! jump thunk. All are lazy: nothing is linked in unless the image refers
 //! to one of the symbols.
+//!
+//! What a DLL given directly exports is the last choice for a symbol, after
+//! every object and archive, and of several DLLs the last one goes first.
+//! That is GNU `ld`'s order, which looks at the DLLs once all other inputs
+//! are loaded. Their jump thunks are in `<id>x<NNNNN>.o` for every machine,
+//! so that a program can define `f` and use `__imp_f`.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -45,6 +51,8 @@ pub struct DllGroup {
     /// The input number the group takes, so its symbols keep the command
     /// line's precedence order.
     pub position: u32,
+    /// The same for the imports of the DLL itself, if it is an input.
+    pub direct_position: u32,
     /// The imports, in the order they were seen, without duplicates.
     pub imports: Vec<Import>,
     /// Those of the native half of an ARM64X image.
@@ -117,6 +125,7 @@ impl Groups {
                 self.groups.push(DllGroup {
                     dll: dll.to_vec(),
                     position,
+                    direct_position: u32::MAX,
                     imports: Vec::new(),
                     native: Vec::new(),
                 });
@@ -131,11 +140,17 @@ impl Groups {
         } else {
             &mut group.imports
         };
-        if !imports
-            .iter()
-            .any(|existing| existing.symbol == import.symbol)
+        if import.direct && group.direct_position == u32::MAX {
+            group.direct_position = u32::MAX.saturating_sub(position);
+        }
+        match imports
+            .iter_mut()
+            .find(|existing| existing.symbol == import.symbol)
         {
-            imports.push(import);
+            // The import library's version goes before the DLL's own.
+            Some(existing) if existing.direct && !import.direct => *existing = import,
+            Some(_) => {}
+            None => imports.push(import),
         }
     }
 
@@ -165,6 +180,7 @@ impl Groups {
                 symbol: plain(import.symbol_name),
                 name,
                 data: !import.defines_symbol_name(),
+                direct: false,
             },
             native,
         );
@@ -207,6 +223,7 @@ impl Groups {
                         symbol: format!("ordinal{ordinal}").into_bytes(),
                         name: ImportName::Ordinal(ordinal),
                         data: true,
+                        direct: true,
                     },
                     native,
                 );
@@ -229,6 +246,7 @@ impl Groups {
                         ExportTarget::Rva(rva) => image.is_data_rva(rva),
                         ExportTarget::Forwarder(_) => false,
                     },
+                    direct: true,
                 },
                 native,
             );
@@ -366,6 +384,7 @@ pub fn generate(
                         bytes: Vec<u8>,
                         defines: Vec<Vec<u8>>,
                         part: Option<Part>,
+                        direct: bool,
                         out: &mut Vec<Generated>|
          -> Result<()> {
             let native =
@@ -375,7 +394,11 @@ pub fn generate(
                 name,
                 id: file,
                 defines,
-                position: group.position,
+                position: if direct {
+                    group.direct_position
+                } else {
+                    group.position
+                },
                 ordinal,
                 native,
                 part,
@@ -388,6 +411,7 @@ pub fn generate(
             implib::head(machine, &head_symbol, &iname_symbol)?,
             vec![head_symbol.clone()],
             part(None, None),
+            false,
             &mut out,
         )?;
         let entries = if hybrid {
@@ -402,13 +426,13 @@ pub fn generate(
                 if let Some(bytes) = NativeImport::thunk(native)? {
                     let defines = vec![native.symbol.clone()];
                     let name = format!("{text}z{index:05}.o");
-                    push(name, bytes, defines, None, &mut out)?;
+                    push(name, bytes, defines, None, native.direct, &mut out)?;
                 }
                 if import.is_none() {
                     let made = NativeImport::new(native, &head_symbol)?;
                     let defines = NativeImport::defines(native);
                     let name = format!("{text}s{index:05}.o");
-                    push(name, made.tables, defines, part, &mut out)?;
+                    push(name, made.tables, defines, part, native.direct, &mut out)?;
                     continue;
                 }
             }
@@ -422,26 +446,38 @@ pub fn generate(
                     made.tables,
                     EcImport::defines(import, native),
                     part,
+                    import.direct,
                     &mut out,
                 )?;
                 if let Some(bytes) = made.x64_thunk {
                     let defines = vec![import.symbol.clone()];
                     let name = format!("{text}x{index:05}.o");
-                    push(name, bytes, defines, None, &mut out)?;
+                    push(name, bytes, defines, None, import.direct, &mut out)?;
                 }
                 if let Some(bytes) = made.ec_thunk {
                     let defines = super::ec::mangle::mangle(&import.symbol);
                     let defines = defines.into_iter().collect();
                     let name = format!("{text}y{index:05}.o");
-                    push(name, bytes, defines, None, &mut out)?;
+                    push(name, bytes, defines, None, import.direct, &mut out)?;
                 }
                 continue;
             }
+            if import.direct && !import.data {
+                let bytes = implib::import_thunk(machine, import)?;
+                let defines = vec![import.symbol.clone()];
+                let name = format!("{text}x{index:05}.o");
+                push(name, bytes, defines, None, true, &mut out)?;
+            }
+            let tables = Import {
+                data: import.data || import.direct,
+                ..import.clone()
+            };
             push(
                 format!("{text}s{index:05}.o"),
-                implib::import_member(machine, import, &head_symbol)?,
-                import.defines(),
+                implib::import_member(machine, &tables, &head_symbol)?,
+                tables.defines(),
                 None,
+                import.direct,
                 &mut out,
             )?;
         }
@@ -450,6 +486,7 @@ pub fn generate(
             implib::tail(machine, &iname_symbol, &group.dll)?,
             vec![iname_symbol],
             None,
+            false,
             &mut out,
         )?;
     }
@@ -483,6 +520,7 @@ mod tests {
                 name: symbol.to_vec(),
             },
             data: false,
+            direct: false,
         }
     }
 
@@ -498,6 +536,34 @@ mod tests {
         assert_eq!(groups.groups()[0].position, 3, "the first sighting wins");
         assert_eq!(groups.groups()[0].imports.len(), 2, "duplicates are folded");
         assert_eq!(groups.groups()[0].id(), b"KERNEL32_dll");
+    }
+
+    #[test]
+    fn exports_of_a_dll_come_after_import_libraries() {
+        let direct = |symbol: &[u8]| Import {
+            direct: true,
+            ..import(symbol)
+        };
+        let mut groups = Groups::new();
+        groups.add(b"a.dll", 1, direct(b"one"));
+        groups.add(b"a.dll", 1, direct(b"two"));
+        groups.add(b"b.dll", 2, direct(b"one"));
+        groups.add(b"a.dll", 3, import(b"two"));
+        use super::super::read::consts::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64};
+        for machine in [IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64] {
+            let table = FileTable::new();
+            let generated = generate(&table, &groups, machine, &Uses::default()).unwrap();
+            let who = |symbol: &[u8]| {
+                generated
+                    .iter()
+                    .filter(|item| item.defines.iter().any(|name| name == symbol))
+                    .min_by_key(|item| (item.position, item.ordinal))
+                    .map(|item| (item.name.as_str(), item.defines.len()))
+            };
+            assert_eq!(who(b"one"), Some(("b_dllx00000.o", 1)));
+            assert_eq!(who(b"__imp_one"), Some(("b_dlls00000.o", 1)));
+            assert_eq!(who(b"two"), Some(("a_dlls00001.o", 2)));
+        }
     }
 
     #[test]
