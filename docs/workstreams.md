@@ -739,10 +739,9 @@ still compared byte for byte.
 - **W29 (debug indexes):** done: `.debug_names` is built from DIEs for units
   with no index (`src/debug/debug_names/scan.rs`). Section ordering with `-r`
   is settled: ignored, as lld does.
-- **W38 (scripts):** a built-in `-r`
-  layout for AArch64, RISC-V, PowerPC64, s390x and LoongArch (the x86
-  family and 32-bit Arm have theirs, `defaults::relocatable_script`). `-r` `.eh_frame` editing is done (`src/elf/relocatable.rs`,
-  `EhEdit`).
+- **W38 (scripts):** done: the built-in `-r` layouts
+  (`defaults::relocatable_script`; m68k has none) and `-r` `.eh_frame`
+  editing (`src/elf/relocatable.rs`, `EhEdit`).
 - **W37 (AArch64):** done: `$x` for thunks and erratum patches and the
   patches' names (`src/elf/arch/aarch64_mapping.rs`, through the hooks
   32-bit Arm's mapping symbols use), a thunk pool on both sides of an

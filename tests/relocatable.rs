@@ -1095,8 +1095,7 @@ Symbols:
 "#;
 
 /// Inputs that all use `SHT_RELA` on a `SHT_REL` architecture keep
-/// `SHT_RELA` (as lld does), with the member offsets in the addends; a
-/// mix of the two forms is refused, as lld refuses it.
+/// `SHT_RELA` (as lld does), with the member offsets in the addends.
 #[test]
 fn relocatable_output_keeps_rela_inputs_on_a_rel_architecture() {
     let Some(suite) = suite() else { return };
@@ -1124,26 +1123,168 @@ fn relocatable_output_keeps_rela_inputs_on_a_rel_architecture() {
     assert_eq!(ours, contents_and_relocs(&dir, &readelf, "l.o", &sections));
     assert!(ours.contains("== .rela.data\n"), "{ours}");
     assert!(ours.contains(".data + 18"), "{ours}");
+}
 
-    // With a `SHT_REL` object in the link, the forms are mixed.
-    if !assemble(
-        &dir,
-        &suite.cc,
-        "m",
-        "\t.text\n\t.globl f\nf:\tcall g\n\tret\n",
-        &["--target=i386-linux-gnu"],
-    ) {
+/// The source of the object [`RELA_I386_YAML`] describes, which an
+/// assembler writes with `SHT_REL` relocations.
+const RELA_I386_AS_REL_S: &str = r#"
+	.text
+	.globl g
+g:	movl $e+4, %eax
+	ret
+	.data
+	.long 2
+e:	.long g
+	.long .data+12
+"#;
+
+/// An output section whose members mix `SHT_REL` and `SHT_RELA` gets
+/// `SHT_REL`, with every addend in its field: what the link gives, byte for
+/// byte, when an assembler writes the same object with `SHT_REL` — and
+/// that link is GNU ld's. (Given the mix itself, GNU ld leaves the member
+/// offsets where nothing reads them, and lld refuses it.)
+#[test]
+fn relocatable_output_converts_mixed_relocation_forms() {
+    let Some(suite) = suite() else { return };
+    let Some(gnu) = gnu_suite() else { return };
+    let Some(yaml2obj) = find_program("yaml2obj") else {
+        skip("no yaml2obj");
+        return;
+    };
+    let dir = scratch("mixed-i386");
+    // Assemblers align `.text` to 4.
+    let rela = RELA_I386_YAML.replacen("AddressAlign:    0x1", "AddressAlign:    0x4", 1);
+    fs::write(dir.join("na.yaml"), &rela).unwrap();
+    run_ok(&dir, &yaml2obj, &["na.yaml", "-o", "rela.o"]);
+    let flags = ["--target=i386-linux-gnu"];
+    let first = "\t.text\n\t.globl f\nf:\tcall g\n\tret\n\
+                 \t.data\n\t.long g+4, .data+8\n";
+    let apart = "\t.section .other,\"ax\"\n\t.globl f\nf:\tcall g\n\tret\n";
+    if !assemble(&dir, &suite.cc, "m", first, &flags)
+        || !assemble(&dir, &suite.cc, "rel", RELA_I386_AS_REL_S, &flags)
+        || !assemble(&dir, &suite.cc, "apart", apart, &flags)
+    {
         skip("clang cannot assemble i386 sources");
         return;
     }
-    let mixed = run(
+    let sections = [".text", ".data"];
+    let shown = |path: &str| contents_and_relocs(&dir, &gnu.readelf, path, &sections);
+    let link = |out: &str, inputs: &[&str]| {
+        qld(
+            &dir,
+            &[&["-m", "elf_i386", "-r", "-o", out][..], inputs].concat(),
+        );
+    };
+    for (name, order) in [("mr", ["m.o", "rela.o"]), ("rm", ["rela.o", "m.o"])] {
+        let (mixed, plain, theirs) = (
+            format!("{name}-mixed.o"),
+            format!("{name}-plain.o"),
+            format!("{name}-gnu.o"),
+        );
+        let same_form = order.map(|file| if file == "rela.o" { "rel.o" } else { file });
+        link(&mixed, &order);
+        link(&plain, &same_form);
+        let ours = shown(&mixed);
+        assert_eq!(ours, shown(&plain), "{name}");
+        assert!(!ours.contains(".rela"), "{ours}");
+        assert!(ours.contains("== .rel.data\n"), "{ours}");
+        let args = [&["-m", "elf_i386", "-r", "-o", &theirs][..], &same_form].concat();
+        if !run(&dir, &gnu.ld, &args).status.success() {
+            skip("GNU ld has no elf_i386 emulation");
+            continue;
+        }
+        assert_eq!(ours, shown(&theirs), "{name}: GNU ld (right)");
+    }
+
+    // Sections of one form each keep it, as with both linkers.
+    link("apart-q.o", &["apart.o", "rela.o"]);
+    run_ok(
+        &dir,
+        &suite.lld,
+        &[
+            "-m",
+            "elf_i386",
+            "-r",
+            "-o",
+            "apart-l.o",
+            "apart.o",
+            "rela.o",
+        ],
+    );
+    let ours = shown("apart-q.o");
+    assert_eq!(ours, shown("apart-l.o"));
+    assert!(ours.contains("== .rela.data\n"), "{ours}");
+    let all = readelf(&dir, &gnu, &["-SW"], "apart-q.o");
+    assert!(all.contains(" .rel.other "), "{all}");
+
+    // An addend the field cannot hold (0x12345, and the member offset 8) is
+    // an error, not a wrong value.
+    fs::write(
+        dir.join("wide.yaml"),
+        rela.replace(
+            "        Type:            R_386_32\n        Addend:          12",
+            "        Type:            R_386_16\n        Addend:          0x12345",
+        ),
+    )
+    .unwrap();
+    run_ok(&dir, &yaml2obj, &["wide.yaml", "-o", "wide.o"]);
+    let wide = run(
         &dir,
         Path::new(env!("CARGO_BIN_EXE_qld")),
-        &["-m", "elf_i386", "-r", "-o", "mixed.o", "m.o", "na.o"],
+        &["-m", "elf_i386", "-r", "-o", "w.o", "m.o", "wide.o"],
     );
-    assert!(!mixed.status.success());
-    let message = String::from_utf8_lossy(&mixed.stderr);
-    assert!(message.contains("SHT_RELA relocations"), "{message}");
+    let message = String::from_utf8_lossy(&wide.stderr);
+    assert!(!wide.status.success(), "{message}");
+    assert!(message.contains("wide.o: R_386_16"), "{message}");
+    assert!(message.contains("0x1234d does not fit"), "{message}");
+}
+
+/// The immediate of an Arm `movt` is the whole `SHT_REL` addend, not its
+/// high half, so a member offset is added to it as it is (GNU ld; lld loses
+/// it). GNU ld 2.47 adds the offset to the wrong bits of a Thumb `movw` or
+/// `movt`, so those are checked by what they must hold.
+#[test]
+fn relocatable_output_moves_movt_addends_as_gnu_ld_does() {
+    let Some(suite) = suite() else { return };
+    let Some(gnu) = gnu_suite() else { return };
+    let Some((ld, emulation)) = gnu_arm_ld() else {
+        skip("no GNU ld for 32-bit Arm");
+        return;
+    };
+    let dir = scratch("movt-arm");
+    let source = |mode: &str| {
+        format!(
+            "\t.syntax unified\n\t.text\n\t{mode}\n\
+             \tmovw r0, :lower16:.data+4\n\tmovt r0, :upper16:.data+4\n\
+             \t.data\n\t.space 12\n"
+        )
+    };
+    for (name, mode) in [("a", ".arm"), ("t", ".thumb")] {
+        if !assemble(
+            &dir,
+            &suite.cc,
+            name,
+            &source(mode),
+            &["--target=armv7-none-eabi"],
+        ) {
+            skip("clang cannot assemble Arm sources");
+            return;
+        }
+    }
+    let args = ["-m", emulation, "-r", "a.o", "a.o", "-o"];
+    qld(&dir, &[&args[..], &["q.o"]].concat());
+    run_ok(&dir, &ld, &[&args[..], &["g.o"]].concat());
+    let shown = |path: &str| contents_and_relocs(&dir, &gnu.readelf, path, &[".text"]);
+    let ours = shown("q.o");
+    assert_eq!(ours, shown("g.o"));
+    assert!(ours.contains("R_ARM_MOVT_ABS"), "{ours}");
+    qld(&dir, &["-m", emulation, "-r", "t.o", "t.o", "-o", "qt.o"]);
+    // `movw r0, #4; movt r0, #4; movw r0, #16; movt r0, #16`.
+    let thumb = shown("qt.o");
+    assert!(
+        thumb.contains("40f20400 c0f20400 40f21000 c0f21000"),
+        "{thumb}"
+    );
 }
 
 /// `--compress-debug-sections` with `-r`: the non-allocated `.debug_*`
@@ -1571,32 +1712,237 @@ fn relocatable_output_orders_arm_sections_as_gnu_ld_does() {
     }
 }
 
-/// `--verbose -r` prints the built-in `-r` script of the emulation where
-/// there is one (the x86 family and 32-bit Arm), with GNU ld's output
-/// sections in GNU ld's order, and a comment elsewhere.
+/// An architecture whose `-r` layout only a cross GNU ld can check.
+struct CrossLd {
+    emulation: &'static str,
+    /// The clang target.
+    triple: &'static str,
+    /// The names its GNU linker has.
+    programs: &'static [&'static str],
+    /// Sections only this architecture's script names.
+    own: &'static [&'static str],
+}
+
+const SMALL_DATA: &[&str] = &[".sbss2", ".sbss", ".sdata", ".sdata2"];
+
+const RISCV_LD: &[&str] = &[
+    "riscv64-linux-gnu-ld.bfd",
+    "riscv64-linux-gnu-ld",
+    "riscv64-unknown-elf-ld",
+];
+
+const CROSS_LDS: &[CrossLd] = &[
+    CrossLd {
+        emulation: "aarch64linux",
+        triple: "aarch64-linux-gnu",
+        programs: &["aarch64-linux-gnu-ld.bfd", "aarch64-linux-gnu-ld"],
+        own: &[".note.gnu.arm.ident"],
+    },
+    CrossLd {
+        emulation: "elf64lriscv",
+        triple: "riscv64-linux-gnu",
+        programs: RISCV_LD,
+        own: SMALL_DATA,
+    },
+    CrossLd {
+        emulation: "elf32lriscv",
+        triple: "riscv32-linux-gnu",
+        programs: RISCV_LD,
+        own: SMALL_DATA,
+    },
+    CrossLd {
+        emulation: "elf64loongarch",
+        triple: "loongarch64-linux-gnu",
+        programs: &["loongarch64-linux-gnu-ld.bfd", "loongarch64-linux-gnu-ld"],
+        own: SMALL_DATA,
+    },
+    CrossLd {
+        emulation: "elf64lppc",
+        triple: "powerpc64le-linux-gnu",
+        programs: &["powerpc64le-linux-gnu-ld.bfd", "powerpc64le-linux-gnu-ld"],
+        own: PPC64_SECTIONS,
+    },
+    CrossLd {
+        emulation: "elf64ppc",
+        triple: "powerpc64-linux-gnu",
+        programs: &["powerpc64-linux-gnu-ld.bfd", "powerpc64-linux-gnu-ld"],
+        own: PPC64_SECTIONS,
+    },
+    CrossLd {
+        emulation: "elf64_s390",
+        triple: "s390x-linux-gnu",
+        programs: &["s390x-linux-gnu-ld.bfd", "s390x-linux-gnu-ld"],
+        own: &[],
+    },
+];
+
+const PPC64_SECTIONS: &[&str] = &[
+    ".sbss",
+    ".tocbss",
+    ".sdata",
+    ".toc",
+    ".branch_lt",
+    ".toc1",
+    ".opd",
+    ".sbss2",
+    ".sdata2",
+];
+
+impl CrossLd {
+    /// The GNU linker with this emulation and its version, if one is
+    /// installed (`QLD_REQUIRE_CROSS_LD` makes a missing one a failure).
+    fn find(&self) -> Option<(PathBuf, (u32, u32))> {
+        let found = self.programs.iter().filter_map(find_program);
+        for ld in found {
+            let listed = Command::new(&ld).arg("-V").output().ok();
+            let listed = listed.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            if listed.is_some_and(|l| l.lines().any(|line| line.trim() == self.emulation))
+                && let Some(version) = common::fixture::binutils_version(&ld)
+            {
+                return Some((ld, version));
+            }
+        }
+        assert!(
+            std::env::var_os("QLD_REQUIRE_CROSS_LD").is_none(),
+            "no GNU ld for {}",
+            self.emulation
+        );
+        skip(format!("no GNU ld for {}", self.emulation));
+        None
+    }
+}
+
+/// What moved between GNU ld 2.42 and 2.47, whose scripts qld follows
+/// outside the x86 family: `.interp` was the first statement and is the
+/// second, `.relr.dyn` and `.note.GNU-stack` were not named, and LoongArch
+/// had its `.got` after `.data1`. Everything else has one order in both.
+const MOVED_SINCE_2_42: &[&str] = &[
+    ".interp",
+    ".relr.dyn",
+    ".note.GNU-stack",
+    ".got",
+    ".got.plt",
+];
+
+/// The `-r` output of the architectures with no GNU ld on most machines
+/// has its sections in GNU ld's order: an object that names its sections in
+/// about the reverse of it, and compiled C++. An older GNU ld is compared
+/// by the sections the script names, less the ones that moved.
+#[test]
+fn relocatable_output_orders_cross_sections_as_gnu_ld_does() {
+    let Some(suite) = suite() else { return };
+    let Some(gnu) = gnu_suite() else { return };
+    let named = [
+        ".jcr",
+        ".tdata",
+        ".gcc_except_table",
+        ".rodata1",
+        ".rodata",
+        ".fini",
+        ".init",
+        ".data1",
+        ".data",
+        ".text",
+        ".comment",
+        ".stab",
+    ];
+    let source = "int ext(const char *, int);\n\
+                  inline int inl(int v) { return v * 2; }\n\
+                  struct S { virtual ~S() {} virtual int f() { return 1; } };\n\
+                  thread_local int tb; int data_v = 4; int bss_v;\n\
+                  int fb(int x) { S s; if (x > 100) throw 3;\n\
+                  return inl(x) + s.f() + tb + ext(\"z\", data_v + bss_v); }\n";
+    let mut compared = 0;
+    for target in CROSS_LDS {
+        let Some((ld, version)) = target.find() else {
+            continue;
+        };
+        let dir = scratch(&format!("order-{}", target.emulation));
+        let mut asm = String::from("\t.section .note.GNU-stack,\"\",@progbits\n");
+        for name in [".mine"].iter().chain(target.own).chain(&named) {
+            let (flags, kind) = match *name {
+                ".text" | ".init" | ".fini" => ("ax", "@progbits"),
+                ".rodata" | ".rodata1" | ".sdata2" | ".gcc_except_table" => ("a", "@progbits"),
+                ".comment" | ".stab" | ".note.gnu.arm.ident" => ("", "@progbits"),
+                ".sbss" | ".sbss2" | ".tocbss" => ("aw", "@nobits"),
+                ".tdata" => ("awT", "@progbits"),
+                _ => ("aw", "@progbits"),
+            };
+            asm.push_str(&format!(
+                "\t.section {name},\"{flags}\",{kind}\n\t.balign 8\n\t.space 24\n"
+            ));
+        }
+        asm.push_str("\t.section .text.apart,\"ax\",@progbits\n\t.space 8\n");
+        fs::write(dir.join("d.cc"), source).unwrap();
+        let triple = format!("--target={}", target.triple);
+        if !assemble(&dir, &suite.cc, "s", &asm, &[&triple])
+            || !run(&dir, &suite.cxx, &[&triple, "-g", "-O1", "-c", "d.cc"])
+                .status
+                .success()
+        {
+            assert!(!tools_required(), "clang cannot build {}", target.triple);
+            skip(format!("clang cannot build {}", target.triple));
+            continue;
+        }
+        for (what, inputs) in [("asm", &["s.o"][..]), ("both", &["s.o", "d.o"])] {
+            let link = [&["-m", target.emulation, "-r"][..], inputs, &["-o"]].concat();
+            run_ok(&dir, &ld, &[&link[..], &["g.o"]].concat());
+            qld(&dir, &[&link[..], &["q.o"]].concat());
+            let mut ours = section_list(&dir, &gnu, "q.o");
+            let mut theirs = section_list(&dir, &gnu, "g.o");
+            if version < (2, 47) {
+                let script =
+                    verbose_script(&dir, Path::new(env!("CARGO_BIN_EXE_qld")), target.emulation);
+                let script = statement_names(&script.expect("a script"));
+                let stable = |line: &String| {
+                    let name = line.split(' ').next().unwrap_or("");
+                    script.iter().any(|s| s == name) && !MOVED_SINCE_2_42.contains(&name)
+                };
+                ours.retain(stable);
+                theirs.retain(stable);
+                assert!(ours.len() > named.len(), "{ours:?}");
+            }
+            assert_eq!(ours, theirs, "{} {what} (GNU ld right)", target.emulation);
+        }
+        compared += 1;
+    }
+    if compared == 0 {
+        skip("no cross GNU ld to compare the -r layouts with");
+    }
+}
+
+/// What `program -m emulation -r --verbose` prints between its two rules,
+/// or `None` when it does not have the emulation.
+fn verbose_script(dir: &Path, program: &Path, emulation: &str) -> Option<String> {
+    let rule = format!("{}\n", "=".repeat(50));
+    let output = run(dir, program, &["-m", emulation, "-r", "--verbose"]);
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.split(rule.as_str()).nth(1).map(str::to_owned)
+}
+
+/// The names of the output section statements of a `-r` script:
+/// `.name [0] [(TYPE)] :`.
+fn statement_names(script: &str) -> Vec<String> {
+    script
+        .lines()
+        .skip_while(|line| !line.starts_with("SECTIONS"))
+        .map(str::trim_start)
+        .filter(|line| line.starts_with('.') && line.contains(':'))
+        .filter_map(|line| line.split([' ', '\t', ':']).next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `--verbose -r` prints the built-in `-r` script of the emulation, with
+/// GNU ld's output sections in GNU ld's order.
 #[test]
 fn verbose_prints_the_relocatable_script() {
     let dir = scratch("verbose-r");
-    let rule = format!("{}\n", "=".repeat(50));
-    let script = |program: &Path, emulation: &str| -> Option<String> {
-        let output = run(&dir, program, &["-m", emulation, "-r", "--verbose"]);
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.split(rule.as_str()).nth(1).map(str::to_owned)
-    };
-    // The output section statements: `.name [0] [(TYPE)] :`.
-    let names = |script: &str| -> Vec<String> {
-        script
-            .lines()
-            .skip_while(|line| !line.starts_with("SECTIONS"))
-            .map(str::trim_start)
-            .filter(|line| line.starts_with('.') && line.contains(':'))
-            .filter_map(|line| line.split([' ', '\t', ':']).next())
-            .map(str::to_owned)
-            .collect()
-    };
+    let script = |program: &Path, emulation: &str| verbose_script(&dir, program, emulation);
+    let names = statement_names;
     let this = Path::new(env!("CARGO_BIN_EXE_qld"));
     let host_gnu = tools().gnu_ld.clone();
     let arm_gnu = gnu_arm_ld();
@@ -1636,14 +1982,34 @@ fn verbose_prints_the_relocatable_script() {
             compared += 1;
         }
     }
+    for target in CROSS_LDS {
+        let emulation = target.emulation;
+        let ours = script(this, emulation).unwrap_or_else(|| panic!("{emulation}"));
+        let mut ours = names(&ours);
+        for own in target.own {
+            assert!(ours.iter().any(|name| name == own), "{emulation}: {own}");
+        }
+        let Some((ld, version)) = target.find() else {
+            continue;
+        };
+        let mut theirs = names(&script(&ld, emulation).expect("the emulation is listed"));
+        if version < (2, 47) {
+            let stable = |name: &String| !MOVED_SINCE_2_42.contains(&name.as_str());
+            ours.retain(stable);
+            theirs.retain(stable);
+            assert!(ours.len() > 70, "{emulation}: {ours:?}");
+        }
+        assert_eq!(ours, theirs, "{emulation} (GNU ld right)");
+        compared += 1;
+    }
     if compared == 0 {
         skip("no GNU ld to compare the -r scripts with");
     }
-    for emulation in ["aarch64linux", "elf64lriscv", "elf64lppc", "elf64_s390"] {
-        let ours = script(this, emulation).unwrap_or_else(|| panic!("{emulation}"));
-        assert!(!ours.contains("SECTIONS"), "{emulation}: {ours}");
-        assert!(ours.contains("order in which"), "{emulation}: {ours}");
-    }
+    // The bare-metal AArch64 script has a stack; m68k has no script.
+    let elf = names(&script(this, "aarch64elf").expect("aarch64elf"));
+    assert!(elf.iter().any(|name| name == ".stack"), "{elf:?}");
+    let m68k = script(this, "m68kelf").expect("m68kelf");
+    assert!(m68k.contains("order in which"), "{m68k}");
 }
 
 /// A reference from a debug section to a discarded COMDAT copy goes to

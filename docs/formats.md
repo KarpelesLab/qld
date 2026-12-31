@@ -167,7 +167,8 @@ DICE manuals, and `vamos` runs a program that uses it.
 
 `-r` writes records in the output's class and byte order, with the
 architecture's relocation form (`SHT_REL` for i386 and 32-bit Arm,
-`SHT_RELA` elsewhere, and for inputs that are all `SHT_RELA`). Code gaps
+`SHT_RELA` elsewhere, and for output sections whose inputs all use it).
+Sections are in the order of GNU ld's `-r` script for the emulation. Code gaps
 between members are padded with NOPs, as GNU ld does. Section groups stay
 groups, COMDAT or not; `.eh_frame` loses the FDEs of functions that are
 not in the output; `--compress-debug-sections` applies.

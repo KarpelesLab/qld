@@ -277,8 +277,8 @@ succeed. The error message names the missing search path.
   `.plt.got` entries exist, and calls to undefined weak symbols in static PIEs
   go through `.plt.got`; copy-relocated aliases share one copy (lld style).
 - Imports appear in `.symtab` as `name@VERSION`.
-- **`-r`:** outside the x86 family and 32-bit Arm, output sections appear
-  in first-appearance order (GNU uses its script order); `SHF_MERGE` sections
+- **`-r`:** on m68k, output sections appear in first-appearance order
+  (GNU uses its script order, as qld does elsewhere); `SHF_MERGE` sections
   are concatenated, not deduplicated; with `--gc-sections`, unreferenced
   common symbols are kept; `--defsym x=sym+off` makes `x` relative to
   `sym`'s section (GNU makes it absolute).
@@ -293,6 +293,10 @@ succeed. The error message names the missing search path.
   a `-T` script output that has data commands or symbols inside it. An
   addend that points into an edited `.eh_frame` section from elsewhere is
   not adjusted (symbols are).
+- **`-r` and `.data.rel`:** a section such as `.data.rel`, which GCC gives
+  position-independent data, stays apart from `.data`, so that a link of
+  the combined object places data in another order than a link of the
+  original objects, a few bytes away. GNU ld and lld do the same.
 - **`-r` and section groups:** groups that are not COMDAT are kept, one
   per input, as in GNU ld and lld, and `--gc-sections` keeps or drops a
   group as a whole (in final links too). Under a `-T` script no group
@@ -464,10 +468,9 @@ estimated; and without `PHDRS`, code gets segments of its own only where
     the page boundary (the address of the empty `.ldata` counts when it
     sizes the data segment); qld keeps the page offset of
     `DATA_SEGMENT_ALIGN`.
-  - For `-r` the script is GNU ld's section order for the x86 family and
-    32-bit Arm (the output section statements of GNU ld's `.xr` script
-    of the emulation, in its order); other architectures print a comment
-    (sections keep the order of first appearance). PE/COFF and Mach-O
+  - For `-r` the script is GNU ld's section order (the output section
+    statements of GNU ld's `.xr` script of the emulation, in its order);
+    m68k prints a comment (sections keep the order of first appearance). PE/COFF and Mach-O
     emulations print no script. The lines GNU ld adds while
     linking (`attempt to open ...`) are not printed, and a command line
     with only `-T` scripts and `--verbose` or `--print-output-format`
@@ -485,12 +488,15 @@ estimated; and without `PHDRS`, code gets segments of its own only where
 - **`-r` with `-T`** runs the script for relocatable output, with GNU's rules:
   section group members (COMDAT or not) never match wildcards, orphans
   follow the script's sections,
-  and `. = ALIGN(n)` pads as GNU does. Without a script, x86-64, i386,
-  x32 and 32-bit Arm use GNU's built-in `-r` section order (the `.xr`
-  script of the emulation; `-m armelf` and `-m armelfb` take the
-  bare-metal one, with `.persistent`, `.noinit` and `.stack`); other
-  architectures keep first-appearance order, since no GNU linker for them
-  was at hand to compare with.
+  and `. = ALIGN(n)` pads as GNU does. Without a script, `-r` uses GNU's
+  built-in section order (the `.xr` script of the emulation; `-m armelf`
+  and `-m armelfb` take the bare-metal one, with `.persistent`, `.noinit`
+  and `.stack`, and `-m aarch64elf` one with `.stack`); m68k keeps
+  first-appearance order. The order is that of GNU ld 2.46 for the x86
+  family and of 2.47 elsewhere. The two differ in one statement: 2.47
+  places `.note.GNU-stack` before the debug sections, where 2.46 has it
+  among the orphans. Older versions also put `.interp` first, and
+  LoongArch's `.got` after `.data1`.
 - **`--defsym`** takes full linker-script expressions (`ADDR`, `SIZEOF`,
   `ALIGN`, `LOADADDR`, `MAX`, `DEFINED`, `CONSTANT`, forward references).
   Arithmetic gives an absolute symbol and a lone symbol keeps its section, as
@@ -919,23 +925,25 @@ headers, the hybrid metadata and the import tables.
   Arm, `SHT_RELA` elsewhere, as GNU ld chooses. A `SHT_REL` entry has no
   addend field, so the offset a redirected section reference needs is added
   to the field being patched, as BFD does.
-- On i386 and Arm, inputs whose relocation sections are all `SHT_RELA`
-  give `SHT_RELA` output, as with lld. A mix of the two forms is refused,
-  as lld refuses it (GNU ld writes both a `.rel` and a `.rela` section but
-  loses the `SHT_RELA` addends on these architectures); so is `SHT_REL`
-  on an architecture that uses `SHT_RELA`, in final links too.
+- On i386 and Arm, an output section whose inputs all use `SHT_RELA` gets
+  a `SHT_RELA` relocation section, as with GNU ld and lld. When its inputs
+  mix the two forms, qld writes `SHT_REL` for all of them and stores the
+  `SHT_RELA` addends in the fields; an addend its field cannot hold is an
+  error. lld refuses the mix, and GNU ld writes both a `.rel` and a
+  `.rela` section but adds the member offsets of the `SHT_RELA` ones to
+  the fields, where nothing reads them. `SHT_REL` on an architecture that
+  uses `SHT_RELA` is refused, in final links too.
 - The in-place addends of `SHT_REL` output are GNU ld's on i386 (fields
   of 8, 16 and 32 bits) and lld's on Arm (Arm and Thumb branches,
-  `movw`/`movt`, data). GNU ld also appends an `EXIDX_CANTUNWIND` entry to
+  `movw`/`movt`, data), except that the offset added to a `movt` against a
+  section symbol is GNU ld's (lld drops it). GNU ld also appends an `EXIDX_CANTUNWIND` entry to
   each `.ARM.exidx` section in `-r`; qld and lld do not.
 - `--emit-relocs` keeps `.ARM.exidx` relocations that lld drops, and on
   RISC-V keeps debug-section relocations lld drops.
 - `.gdb_index` is little-endian on every target, as in GDB's format and
   lld's output; `.debug_names` follows the output's byte order. Both work
   for big-endian output.
-- Still open: `-r` with `--gdb-index` or `--debug-names`, and GNU's
-  built-in `-r` layout for architectures other than the x86 family and
-  32-bit Arm.
+- Still open: `-r` with `--gdb-index` or `--debug-names`.
 
 ## x86 family (i386, x32, x86-64)
 

@@ -80,8 +80,8 @@ pub fn for_options(options: &LinkOptions) -> Option<String> {
     Some(Writer::new(options, arch, target).script())
 }
 
-/// The layout of `-r` output: GNU ld's order where qld has it (the x86
-/// family and 32-bit Arm), and the order of first appearance elsewhere.
+/// The layout of `-r` output: GNU ld's order where qld has it (everywhere
+/// but m68k), and the order of first appearance elsewhere.
 fn relocatable(arch: Arch, target: Target) -> String {
     let mut text = String::from("/* Script for -r */\n");
     let embedded = target.os == crate::target::OperatingSystem::None;

@@ -352,27 +352,116 @@ PROVIDE (etext = .);
     s
 }
 
+/// What GNU ld's emulation parameters (`ld/emulparams/`) make of the shared
+/// `-r` script, besides its common part.
+struct RelocatableParams {
+    /// The prefixes of the relocation sections.
+    prefixes: &'static [&'static str],
+    /// `.relr.dyn` (`HAVE_DT_RELR`).
+    relr: bool,
+    /// The PLT sections that follow `.init`.
+    text_plt: &'static [&'static str],
+    /// `.sdata`, `.sbss`, `.sdata2` and `.sbss2` (not `NO_SMALL_DATA`).
+    small_data: bool,
+    /// The large-model sections (`LARGE_SECTIONS`).
+    large: bool,
+    /// The IFUNC relocations have the name of the `.iplt` ones
+    /// (`IREL_IN_PLT` unset).
+    iplt: bool,
+    /// What goes between `.dynamic` and `.data`.
+    got: &'static [&'static str],
+}
+
+/// The parameters of `arch`, or `None` when it has no `-r` script.
+fn relocatable_params(arch: Arch) -> Option<RelocatableParams> {
+    let base = RelocatableParams {
+        prefixes: &[".rela"],
+        relr: false,
+        text_plt: &[".plt"],
+        small_data: false,
+        large: false,
+        iplt: false,
+        got: &[".got", ".got.plt"],
+    };
+    Some(match arch {
+        Arch::X86_64 | Arch::X32 => RelocatableParams {
+            relr: true,
+            text_plt: &[".plt", ".plt.got", ".plt.sec"],
+            large: true,
+            ..base
+        },
+        Arch::I386 => RelocatableParams {
+            prefixes: &[".rel"],
+            relr: true,
+            text_plt: &[".plt", ".plt.got", ".plt.sec"],
+            ..base
+        },
+        Arch::Arm | Arch::ArmBe => RelocatableParams {
+            prefixes: &[".rel", ".rela"],
+            text_plt: &[".plt", ".iplt"],
+            iplt: true,
+            got: &[".got"],
+            ..base
+        },
+        Arch::AArch64 => RelocatableParams { relr: true, ..base },
+        Arch::RiscV64 | Arch::RiscV32 => RelocatableParams {
+            small_data: true,
+            ..base
+        },
+        Arch::LoongArch64 => RelocatableParams {
+            relr: true,
+            text_plt: &[".plt", ".iplt"],
+            small_data: true,
+            iplt: true,
+            ..base
+        },
+        // The TOC and the function descriptors, the small data and the PLT
+        // (which is data) come before `.data`. GNU ld names `.toc` twice:
+        // the second statement finds nothing left.
+        Arch::Ppc64 | Arch::Ppc64Be => RelocatableParams {
+            relr: true,
+            text_plt: &[],
+            small_data: true,
+            iplt: true,
+            got: &[
+                ".opd",
+                ".toc1",
+                ".branch_lt",
+                ".got",
+                ".toc",
+                ".toc",
+                ".sdata",
+                ".tocbss",
+                ".sbss",
+                ".plt",
+                ".iplt",
+            ],
+            ..base
+        },
+        Arch::S390x => RelocatableParams {
+            got: &[".got"],
+            ..base
+        },
+        Arch::M68k => return None,
+    })
+}
+
 /// The built-in layout of relocatable output (`-r`) for `arch`, after GNU
 /// ld's per-emulation `.xr` scripts: every output section at address 0, in
-/// GNU ld's order, with `-r`'s narrower patterns (`.text.*` sections stay
-/// apart); what it does not name is an orphan, written after it in input
-/// order. `None` for the architectures whose `-r` output keeps the order
-/// of first appearance (no GNU linker for them was at hand to compare
-/// with).
+/// GNU ld's order (2.46's for the x86 family, 2.47's elsewhere), with `-r`'s narrower patterns (`.text.*`
+/// sections stay apart); what it does not name is an orphan, written after
+/// it in input order. `None` for m68k, whose `-r` output keeps the order of
+/// first appearance.
 ///
-/// The x86 family and 32-bit Arm have one: `elf_x86_64.xr`, `elf_i386.xr`
-/// (no large-model sections), `elf32_x86_64.xr`, `armelf_linux_eabi.xr`
-/// and, with `embedded` (a bare-metal emulation such as `-m armelf`),
-/// `armelf.xr`, which adds `.persistent`, `.noinit` and `.stack`.
+/// With `embedded` (a bare-metal emulation), Arm takes the `armelf` script,
+/// which adds `.persistent`, `.noinit` and `.stack`, and AArch64 the
+/// `aarch64elf` one, which adds `.stack`.
 #[must_use]
 pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
+    let params = relocatable_params(arch)?;
     let arm = arch.is_arm();
     let x86 = matches!(arch, Arch::X86_64 | Arch::I386 | Arch::X32);
-    if !arm && !x86 {
-        return None;
-    }
-    let large = matches!(arch, Arch::X86_64 | Arch::X32);
-    let embedded = embedded && arm;
+    let ppc = matches!(arch, Arch::Ppc64 | Arch::Ppc64Be);
     let mut s = String::with_capacity(8192);
     s.push_str("SECTIONS\n{\n");
     let plain = |s: &mut String, name: &str| {
@@ -396,12 +485,11 @@ pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
     }
     // Relocation sections are not input sections of a `-r` link; the
     // statements are GNU ld's, and match nothing.
-    let prefixes: &[&str] = match arch {
-        Arch::I386 => &[".rel"],
-        _ if arm => &[".rel", ".rela"],
-        _ => &[".rela"],
-    };
-    let mut relocated = vec![
+    let mut relocated = Vec::with_capacity(32);
+    if ppc {
+        relocated.push("opd");
+    }
+    relocated.extend([
         "init",
         "text",
         "fini",
@@ -413,32 +501,40 @@ pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
         "ctors",
         "dtors",
         "got",
-    ];
+    ]);
     if x86 {
         relocated.push("tls");
     }
+    if ppc {
+        relocated.extend(["toc", "toc1", "tocbss", "branch_lt"]);
+    }
+    if params.small_data {
+        relocated.extend(["sdata", "sbss", "sdata2", "sbss2"]);
+    }
     relocated.push("bss");
-    if large {
+    if params.large {
         relocated.extend(["ldata", "lbss", "lrodata"]);
     }
-    relocated.push(if arm { "iplt" } else { "ifunc" });
+    relocated.push(if params.iplt { "iplt" } else { "ifunc" });
     relocated.push("plt");
     for name in relocated {
-        for prefix in prefixes {
+        for prefix in params.prefixes {
             plain(&mut s, &format!("{prefix}.{name}"));
         }
     }
-    if x86 {
+    if params.relr {
         s.push_str(".relr.dyn : { *(.relr.dyn) }\n");
     }
     s.push_str(".init 0 : { KEEP (*(SORT_NONE(.init))) }\n");
-    plain(&mut s, ".plt");
+    for name in params.text_plt {
+        if arch == Arch::AArch64 && !embedded {
+            let _ = writeln!(s, "{name} 0 : ALIGN(16) {{ *({name}) }}");
+        } else {
+            plain(&mut s, name);
+        }
+    }
     if arm {
-        plain(&mut s, ".iplt");
         s.push_str(".gnu.sgstubs : { *(.gnu.sgstubs*) }\n");
-    } else {
-        plain(&mut s, ".plt.got");
-        plain(&mut s, ".plt.sec");
     }
     s.push_str(
         ".text 0 : { *(.text .stub) *(.gnu.warning) }\n\
@@ -446,6 +542,10 @@ pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
     );
     plain(&mut s, ".rodata");
     plain(&mut s, ".rodata1");
+    if params.small_data {
+        plain(&mut s, ".sdata2");
+        plain(&mut s, ".sbss2");
+    }
     if arm {
         plain(&mut s, ".ARM.extab");
         plain(&mut s, ".ARM.exidx");
@@ -468,21 +568,30 @@ pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
     plain(&mut s, ".tbss");
     keep(&mut s, ".jcr");
     plain(&mut s, ".dynamic");
-    plain(&mut s, ".got");
-    if x86 {
-        plain(&mut s, ".got.plt");
+    for name in params.got {
+        if *name == ".opd" {
+            keep(&mut s, name);
+        } else {
+            plain(&mut s, name);
+        }
     }
     plain(&mut s, ".data");
     plain(&mut s, ".data1");
-    if embedded {
+    if params.small_data && !ppc {
+        plain(&mut s, ".sdata");
+        plain(&mut s, ".sbss");
+    }
+    if embedded && arm {
         plain(&mut s, ".persistent");
     }
     plain(&mut s, ".bss");
-    if embedded {
+    if embedded && arm {
         s.push_str(".noinit 0 (NOLOAD) : { *(.noinit) }\n");
+    }
+    if embedded && (arm || arch == Arch::AArch64) {
         plain(&mut s, ".stack");
     }
-    if large {
+    if params.large {
         plain(&mut s, ".lbss");
         plain(&mut s, ".lrodata");
         plain(&mut s, ".ldata");
@@ -501,7 +610,9 @@ pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
         ".comment 0 (INFO) : { *(.comment) }\n\
          .gnu.build.attributes : { *(.gnu.build.attributes) }\n",
     );
-    if arm {
+    // GNU ld 2.47 names it for every emulation; the x86 family follows 2.46,
+    // where it is an orphan.
+    if !x86 {
         s.push_str(".note.GNU-stack : { *(.note.GNU-stack) }\n");
     }
     for name in [
@@ -535,7 +646,7 @@ pub fn relocatable_script(arch: Arch, embedded: bool) -> Option<String> {
     ] {
         plain(&mut s, name);
     }
-    if arm {
+    if arm || arch == Arch::AArch64 {
         s.push_str(".ARM.attributes 0 : { KEEP (*(.ARM.attributes)) KEEP (*(.gnu.attributes)) }\n");
         keep(&mut s, ".note.gnu.arm.ident");
     } else {
@@ -581,14 +692,12 @@ mod tests {
     #[test]
     fn relocatable_scripts_parse() {
         use Arch::*;
-        for arch in [X86_64, I386, X32, Arm, ArmBe] {
-            for embedded in [false, true] {
-                let text = relocatable_script(arch, embedded).expect("a script");
-                parse_script(text.as_bytes(), Path::new("default"), &mut NoIncludes)
-                    .unwrap_or_else(|e| panic!("{e}\n{text}"));
-            }
-        }
         for arch in [
+            X86_64,
+            I386,
+            X32,
+            Arm,
+            ArmBe,
             AArch64,
             RiscV64,
             RiscV32,
@@ -596,10 +705,14 @@ mod tests {
             Ppc64,
             Ppc64Be,
             S390x,
-            M68k,
         ] {
-            assert_eq!(relocatable_script(arch, false), None);
+            for embedded in [false, true] {
+                let text = relocatable_script(arch, embedded).expect("a script");
+                parse_script(text.as_bytes(), Path::new("default"), &mut NoIncludes)
+                    .unwrap_or_else(|e| panic!("{e}\n{text}"));
+            }
         }
+        assert_eq!(relocatable_script(M68k, false), None);
         // The x86-64 order, which the other scripts vary.
         let names = statement_names(&relocatable_script(X86_64, false).unwrap());
         assert_eq!(names.len(), 95);
@@ -621,5 +734,34 @@ mod tests {
             statement_names(&relocatable_script(Arm, false).unwrap()).len(),
             104
         );
+        // The others, by the number of statements in GNU ld 2.47's scripts
+        // and by what each has of its own.
+        for (arch, embedded, count, run) in [
+            (
+                AArch64,
+                false,
+                88,
+                &[".dynamic", ".got", ".got.plt", ".data"][..],
+            ),
+            (AArch64, true, 89, &[".data1", ".bss", ".stack", ".stab"]),
+            (RiscV64, false, 94, &[".data1", ".sdata", ".sbss", ".bss"]),
+            (RiscV32, false, 94, &[".rodata1", ".sdata2", ".sbss2"]),
+            (LoongArch64, false, 96, &[".init", ".plt", ".iplt", ".text"]),
+            (
+                Ppc64,
+                false,
+                106,
+                &[".dynamic", ".opd", ".toc1", ".branch_lt"],
+            ),
+            (Ppc64Be, false, 106, &[".toc", ".toc", ".sdata", ".tocbss"]),
+            (S390x, false, 85, &[".dynamic", ".got", ".data", ".data1"]),
+        ] {
+            let names = statement_names(&relocatable_script(arch, embedded).unwrap());
+            assert_eq!(names.len(), count, "{arch:?} {names:?}");
+            assert!(
+                names.windows(run.len()).any(|w| w == run),
+                "{arch:?}: no {run:?} in {names:?}"
+            );
+        }
     }
 }

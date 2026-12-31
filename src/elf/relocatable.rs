@@ -8,8 +8,7 @@
 //!
 //! # Sections
 //!
-//! A linker script (`-T`, or for the x86 family and 32-bit Arm the
-//! built-in `-r` layout of
+//! A linker script (`-T`, or else the built-in `-r` layout of
 //! [`crate::elf::script_layout::defaults::relocatable_script`]) decides the
 //! output sections it names, in its order
 //! ([`crate::elf::script_layout::relocatable`]); the rules below place the
@@ -59,11 +58,13 @@
 //! The records are the output class's and byte order's, and the relocations
 //! keep the form the architecture's inputs use: `.rela` sections of
 //! `Elf_Rela` everywhere except i386 and 32-bit Arm, which get `.rel`
-//! sections of `Elf_Rel` (unless every input uses `SHT_RELA`; a mix is
-//! refused). A `SHT_REL` relocation has no addend field, so
+//! sections of `Elf_Rel`. A `SHT_REL` relocation has no addend field, so
 //! the member offset a redirected section reference needs goes into the
 //! field the relocation patches instead, as GNU ld's
-//! `_bfd_relocate_contents` does.
+//! `_bfd_relocate_contents` does. On those two architectures an output
+//! section whose members all use `SHT_RELA` keeps that form; one whose
+//! members mix the two forms gets `SHT_REL`, with the `SHT_RELA` addends
+//! stored in the fields (`convert_addend`).
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -346,6 +347,8 @@ struct OutSection<'a> {
     /// The linker script output this section is, by index in
     /// [`RelocatableScript::outputs`].
     script: Option<u32>,
+    /// Whether its relocation section is `SHT_REL` ([`section_uses_rel`]).
+    use_rel: bool,
 }
 
 impl<'a> OutSection<'a> {
@@ -375,6 +378,7 @@ impl<'a> OutSection<'a> {
             name_prefix: b"",
             compressed: None,
             script: None,
+            use_rel: false,
         }
     }
 
@@ -404,6 +408,12 @@ impl<'a> OutSection<'a> {
             Some(bytes) => bytes.len() as u64,
             None => self.size,
         }
+    }
+
+    /// `arch`, when the relocations keep their addends in the fields they
+    /// patch (`SHT_REL`).
+    fn addend_arch(&self, arch: crate::elf::arch::Arch) -> Option<crate::elf::arch::Arch> {
+        self.use_rel.then_some(arch)
     }
 }
 
@@ -519,12 +529,6 @@ struct Plan<'a> {
     /// The merged `.riscv.attributes` or `.ARM.attributes`, written in
     /// place of the first input section (the others become empty).
     attributes: Option<MergedAttributes>,
-    /// Whether the relocation sections are `SHT_REL` (i386, Arm).
-    use_rel: bool,
-    /// Size of one output relocation.
-    reloc_size: u64,
-    /// The architecture, for `SHT_REL` in-place addends.
-    arch_for_addends: Option<crate::elf::arch::Arch>,
     /// The `.eh_frame` sections that lose records, by section ID.
     eh_edits: Vec<EhEdit>,
     /// The symbols COMDAT group members define ([`member_symbols`]), once
@@ -544,7 +548,7 @@ impl<'a> Plan<'a> {
             offsets: &self.offsets,
             kept: &self.kept,
             script_outs: &self.script_outs,
-            use_rel: self.use_rel,
+            arch: self.arch,
             eh_edits: &self.eh_edits,
             member_symbols: &self.member_symbols,
         }
@@ -637,15 +641,58 @@ fn merged_attributes<F: ElfFormat>(
 /// [`Arch::implicit_addend`](crate::elf::arch::Arch::implicit_addend) reads
 /// them the same way.
 fn adjust_in_place(arch: crate::elf::arch::Arch, rel: &Relocation, delta: i64, data: &mut [u8]) {
-    use crate::elf::arch::Arch;
-    if delta == 0 {
-        return;
+    if delta != 0 {
+        let old = arch.implicit_addend(rel.r_type, data, rel.offset);
+        store_addend(arch, rel, old.wrapping_add(delta), data);
     }
+}
+
+/// Stores `addend`, that of `SHT_RELA` relocation `rel`, in the field `rel`
+/// patches at its offset of `data`, for `SHT_REL` output. What the field
+/// held before is replaced: a `SHT_RELA` relocation does not read it.
+///
+/// Returns `false` when the field cannot hold the addend, or when the
+/// relocation has no field to keep a nonzero one in.
+#[must_use]
+fn convert_addend(
+    arch: crate::elf::arch::Arch,
+    rel: &Relocation,
+    addend: i64,
+    data: &mut [u8],
+) -> bool {
+    use crate::arch::arm::Field;
+    use crate::elf::arch::{Arch, arm, i386};
+    // How many low bits of the addend the result depends on: a field that
+    // holds that many needs no more of it. 64 asks for the exact value.
+    let bits = match arch {
+        Arch::I386 => i386::field_size(rel.r_type).saturating_mul(8),
+        _ => match arm::patch_of(rel.r_type) {
+            arm::Patch::Data(size) => usize::from(size).saturating_mul(8),
+            arm::Patch::Insn(Field::Movw | Field::ThumbMovw) => 16,
+            arm::Patch::Insn(_) | arm::Patch::None => 64,
+        },
+    };
+    // An addend wider than a data field, signed or unsigned, overflows it.
+    // (`movw` takes the low half of whatever the sum is.)
+    let data_field = arch == Arch::I386 || matches!(arm::patch_of(rel.r_type), arm::Patch::Data(_));
+    let limit = 1i64.checked_shl(bits as u32).unwrap_or(0);
+    if data_field && bits < 64 && !(limit.wrapping_neg() / 2..limit).contains(&addend) {
+        return false;
+    }
+    store_addend(arch, rel, addend, data);
+    let stored = arch.implicit_addend(rel.r_type, data, rel.offset);
+    let unused = 64usize.saturating_sub(bits) as u32;
+    (stored ^ addend).checked_shl(unused).unwrap_or(0) == 0
+}
+
+/// Stores `new` as the implicit addend of `rel` in the field it patches, as
+/// [`Arch::implicit_addend`](crate::elf::arch::Arch::implicit_addend) reads
+/// it. A value that does not fit an instruction's field changes nothing.
+fn store_addend(arch: crate::elf::arch::Arch, rel: &Relocation, new: i64, data: &mut [u8]) {
+    use crate::elf::arch::Arch;
     let Ok(at) = usize::try_from(rel.offset) else {
         return;
     };
-    let old = arch.implicit_addend(rel.r_type, data, rel.offset);
-    let new = old.wrapping_add(delta);
     let order = crate::arch::arm::Order::new(arch == Arch::ArmBe);
     let put = |data: &mut [u8], size: usize| {
         let bytes = new.to_le_bytes();
@@ -666,8 +713,15 @@ fn adjust_in_place(arch: crate::elf::arch::Arch, rel: &Relocation, delta: i64, d
             crate::elf::arch::arm::Patch::None => {}
             crate::elf::arch::arm::Patch::Data(size) => put(data, usize::from(size)),
             crate::elf::arch::arm::Patch::Insn(field) => {
+                // The immediate of a `movt` is the addend itself, not its
+                // high half, which is what `encode` stores.
+                use crate::arch::arm::Field;
+                let value = match field {
+                    Field::Movt | Field::ThumbMovt => new.wrapping_shl(16),
+                    _ => new,
+                };
                 if let Some(insn) = field.read_as(data, at, order)
-                    && let Ok(patched) = field.encode(insn, new)
+                    && let Ok(patched) = field.encode(insn, value)
                 {
                     let _ = field.write_as(data, at, patched, order);
                 }
@@ -947,10 +1001,6 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     let machine = arch.machine();
     let flags = arch.output_flags(files);
     let attributes = merged_attributes(arch, refs);
-    // i386 and Arm inputs carry their addends in the fields they patch, and
-    // GNU ld writes them back the same way.
-    let use_rel = output_uses_rel(arch, refs);
-    let reloc_size = reloc_size::<F>(use_rel);
     let mut kept: KeptGroups<'a> =
         HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x6b65_7074));
     for (file_index, file) in files.iter().enumerate() {
@@ -1408,8 +1458,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             let mut pad = member.align_pad;
             if synthesize_align && !keep_offsets {
                 let align = section.header.sh_addralign;
-                // LoongArch relocations are always `SHT_RELA`.
-                let need = match relocations_of(object, section, false)? {
+                let need = match relocations_of(object, section, arch)? {
                     Some(crate::elf::read::Relocations::Rela(relocs)) => {
                         crate::elf::arch::loongarch::relax::section_align(&relocs, align)
                     }
@@ -1481,7 +1530,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         offsets: &offsets,
         kept: &kept,
         script_outs: &script_outs,
-        use_rel,
+        arch,
         eh_edits: &eh_edits,
         member_symbols: &member_symbols,
     };
@@ -1496,6 +1545,10 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         plan.counts = counts;
     }
     for out in &mut outs {
+        // i386 and Arm inputs carry their addends in the fields they patch,
+        // and GNU ld writes them back the same way.
+        out.use_rel = section_uses_rel(arch, files, out);
+        let reloc_size = reloc_size::<F>(out.use_rel);
         let mut total = 0u64;
         for member in &mut out.members {
             let count = file_plans
@@ -1528,7 +1581,6 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     if let Some(compression) =
         OutputCompression::from_option(input.options.compress_debug_sections, level)
     {
-        let addend_arch = use_rel.then_some(arch);
         let compressed: Vec<Result<Option<Vec<u8>>>> = outs
             .par_iter()
             .map(|out| {
@@ -1540,7 +1592,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                 {
                     return Ok(None);
                 }
-                let bytes = render_content(input, &context, attributes.as_ref(), addend_arch, out)?;
+                let bytes = render_content(input, &context, attributes.as_ref(), out)?;
                 let packed = compress_section::<F>(&bytes, compression, out.align);
                 Ok((packed.len() < bytes.len()).then_some(packed))
             })
@@ -1681,7 +1733,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     for out in &mut outs {
         out.name_offset = put_name(&[out.name_prefix, out.name])?;
         if out.relocs > 0 {
-            let prefix: &[u8] = if use_rel { b".rel" } else { b".rela" };
+            let prefix: &[u8] = if out.use_rel { b".rel" } else { b".rela" };
             out.rela_name_offset = put_name(&[prefix, out.name_prefix, out.name])?;
         }
     }
@@ -1710,7 +1762,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         if out.relocs > 0 {
             offset = align_to(offset, word)?;
             out.rela_offset = offset;
-            offset = add(offset, mul(out.relocs, reloc_size)?)?;
+            offset = add(offset, mul(out.relocs, reloc_size::<F>(out.use_rel))?)?;
         }
     }
     let symtab_offset = align_to(offset, word)?;
@@ -1758,9 +1810,6 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         script_outs,
         flags,
         attributes,
-        use_rel,
-        reloc_size,
-        arch_for_addends: use_rel.then_some(arch),
         eh_edits,
         member_symbols,
     })
@@ -1801,8 +1850,8 @@ struct Context<'c, 'r, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::El
     kept: &'c KeptGroups<'a>,
     /// The output section list index of each linker script output.
     script_outs: &'c [u32],
-    /// Whether the output relocation sections are `SHT_REL`.
-    use_rel: bool,
+    /// The output's architecture.
+    arch: crate::elf::arch::Arch,
     /// The `.eh_frame` sections that lose records, by section ID.
     eh_edits: &'c [EhEdit],
     /// The symbols COMDAT group members define ([`member_symbols`]).
@@ -1988,42 +2037,53 @@ fn rewrite<F: crate::elf::read::ElfFormat>(
     })
 }
 
-/// Whether the output's relocation sections are `SHT_REL`: on the
+/// Whether the relocation section of `out` is `SHT_REL`: on the
 /// architectures whose objects use it (i386 and Arm; GNU ld's
-/// `default_use_rela_p`), unless every relocation section copied is
-/// `SHT_RELA`, which then stays `SHT_RELA` as with lld.
-fn output_uses_rel<F: ElfFormat>(arch: crate::elf::arch::Arch, refs: &Refs<'_, '_, F>) -> bool {
+/// `default_use_rela_p`), unless every member with relocations uses
+/// `SHT_RELA`, which GNU ld and lld keep too.
+///
+/// For members that mix the two forms GNU ld writes a relocation section of
+/// each, but on these architectures it leaves the member offsets of the
+/// `SHT_RELA` ones in the fields, where nothing reads them; lld refuses the
+/// mix. qld writes `SHT_REL` for all of them ([`convert_addend`]).
+fn section_uses_rel<F: ElfFormat>(
+    arch: crate::elf::arch::Arch,
+    files: &[ElfInput<'_, F>],
+    out: &OutSection<'_>,
+) -> bool {
     if !arch.uses_rel() {
         return false;
     }
     let mut rela = false;
-    for (file_index, file) in refs.files.iter().enumerate() {
-        let Some(object) = &file.object else {
-            continue;
-        };
-        for (index, section) in object.sections.iter().enumerate() {
-            let live =
-                u32::try_from(index).is_ok_and(|index| refs.sections.is_live_in(file_index, index));
-            match object.section(section.relocs).map(|r| r.header.sh_type) {
-                Some(SHT_REL) if section.relocs != 0 && live => return true,
-                Some(SHT_RELA) if section.relocs != 0 && live => rela = true,
-                _ => {}
-            }
+    for member in &out.members {
+        let form = files
+            .get(member.file as usize)
+            .and_then(|file| file.object.as_ref())
+            .and_then(|object| {
+                let relocs = object.section(member.section)?.relocs;
+                object.section(relocs).filter(|_| relocs != 0)
+            })
+            .filter(|relocs| relocs.header.sh_size != 0)
+            .map(|relocs| relocs.header.sh_type);
+        match form {
+            Some(SHT_REL) => return true,
+            Some(SHT_RELA) => rela = true,
+            _ => {}
         }
     }
     !rela
 }
 
-/// The relocations of a copied section, in the form the output uses.
+/// The relocations of a copied section.
 ///
-/// The output has one form ([`output_uses_rel`]); an input that disagrees
-/// would need its addends moved into or out of the fields they patch,
-/// which is not implemented (lld refuses the mix too, and GNU ld writes
-/// both forms but loses the `SHT_RELA` addends on these architectures).
+/// # Errors
+///
+/// `SHT_REL` on an architecture that has no in-place addends, which final
+/// links refuse as well.
 fn relocations_of<'a, F: ElfFormat>(
     object: &ObjectInput<'a, F>,
     section: &InputSection<'a>,
-    use_rel: bool,
+    arch: crate::elf::arch::Arch,
 ) -> Result<Option<Relocations<'a, F>>> {
     if section.relocs == 0 {
         return Ok(None);
@@ -2032,16 +2092,10 @@ fn relocations_of<'a, F: ElfFormat>(
         return Ok(None);
     };
     match object.elf.relocation_section(section.relocs, &header)? {
-        Some(r) if r.relocations.is_rela() == !use_rel => Ok(Some(r.relocations)),
-        Some(r) => Err(Error::Unimplemented(format!(
-            "{} relocations in relocatable output from {} (the output uses {})",
-            if r.relocations.is_rela() {
-                "SHT_RELA"
-            } else {
-                "SHT_REL"
-            },
+        Some(r) if r.relocations.is_rela() || arch.uses_rel() => Ok(Some(r.relocations)),
+        Some(_) => Err(Error::Unimplemented(format!(
+            "SHT_REL relocations in relocatable output from {} (the output uses SHT_RELA)",
             object.source().path.display(),
-            if use_rel { "SHT_REL" } else { "SHT_RELA" },
         ))),
         None => Ok(None),
     }
@@ -2067,7 +2121,7 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
         if context.placed(file_index, index).is_none() {
             continue;
         }
-        let Some(relas) = relocations_of(object, section, context.use_rel)? else {
+        let Some(relas) = relocations_of(object, section, context.arch)? else {
             continue;
         };
         let edit = eh_edit(
@@ -2575,7 +2629,7 @@ fn write_file<'a, F: crate::elf::read::ElfFormat>(
                         chunks.push((
                             ChunkRange::new(
                                 add(out.rela_offset, member.rela_offset)?,
-                                mul(member.relocs, plan.reloc_size)?,
+                                mul(member.relocs, reloc_size::<F>(out.use_rel))?,
                             ),
                             Chunk::Rela(out_u32, member_u32),
                         ));
@@ -2692,10 +2746,10 @@ fn write_chunk<'a, F: crate::elf::read::ElfFormat>(
             Ok(())
         }
         Chunk::Member(out_index, member) => {
-            let Some(member) = plan
+            let Some((section, member)) = plan
                 .outs
                 .get(out_index as usize)
-                .and_then(|o| o.members.get(member as usize))
+                .and_then(|o| Some((o, o.members.get(member as usize)?)))
             else {
                 return Ok(());
             };
@@ -2711,7 +2765,7 @@ fn write_chunk<'a, F: crate::elf::read::ElfFormat>(
             write_member(
                 &context,
                 plan.attributes.as_ref(),
-                plan.arch_for_addends,
+                section.addend_arch(plan.arch),
                 object,
                 member,
                 out,
@@ -2875,7 +2929,6 @@ fn render_content<'a, F: ElfFormat>(
     input: &RelocatableInput<'_, 'a, F>,
     context: &Context<'_, '_, 'a, F>,
     attributes: Option<&MergedAttributes>,
-    addend_arch: Option<crate::elf::arch::Arch>,
     out: &OutSection<'a>,
 ) -> Result<Vec<u8>> {
     let size = usize::try_from(out.size)
@@ -2894,6 +2947,7 @@ fn render_content<'a, F: ElfFormat>(
             }
         }
     }
+    let addend_arch = out.addend_arch(context.arch);
     for member in &out.members {
         let Some(object) = context
             .refs
@@ -2914,9 +2968,11 @@ fn render_content<'a, F: ElfFormat>(
     Ok(bytes)
 }
 
-/// Moves the addends of one member's `SHT_REL` relocations into the fields
-/// they patch, for the references [`rewrite`] redirects to an output
-/// section's symbol. `data` is the member's copy in the output.
+/// Puts the addends of one member's relocations into the fields they patch,
+/// for `SHT_REL` output: the offset of the references [`rewrite`] redirects
+/// to an output section's symbol, and the whole addend of the `SHT_RELA`
+/// relocations of a mixed output section. `data` is the member's copy in
+/// the output.
 fn adjust_member<'a, F: ElfFormat>(
     context: &Context<'_, '_, 'a, F>,
     member: &Member,
@@ -2926,12 +2982,25 @@ fn adjust_member<'a, F: ElfFormat>(
     arch: crate::elf::arch::Arch,
 ) -> Result<()> {
     let file = member.file as usize;
-    let Some(relocations) = relocations_of(object, section, context.use_rel)? else {
+    let Some(relocations) = relocations_of(object, section, context.arch)? else {
         return Ok(());
     };
     for rel in (0..relocations.len()).filter_map(|i| relocations.get(i)) {
-        if let Rewritten::Keep { addend, .. } = rewrite(context, file, object, &rel, section)? {
+        let Rewritten::Keep { r_type, addend, .. } = rewrite(context, file, object, &rel, section)?
+        else {
+            continue;
+        };
+        if !relocations.is_rela() {
             adjust_in_place(arch, &rel, addend, data);
+        } else if r_type != R_NONE && !convert_addend(arch, &rel, addend, data) {
+            return Err(Error::Unimplemented(format!(
+                "SHT_REL form of a SHT_RELA relocation: {}: {} at offset {:#x} of section {}: the addend {addend:#x} does not fit the \
+                 relocated field, where SHT_REL output keeps it",
+                object.source().path.display(),
+                arch.reloc_label(rel.r_type),
+                rel.offset,
+                String::from_utf8_lossy(section.name),
+            )));
         }
     }
     Ok(())
@@ -3124,14 +3193,20 @@ fn write_section_headers<'a, F: crate::elf::read::ElfFormat>(
             put_shdr::<F>(
                 entry,
                 out_section.rela_name_offset,
-                if plan.use_rel { SHT_REL } else { SHT_RELA },
+                if out_section.use_rel {
+                    SHT_REL
+                } else {
+                    SHT_RELA
+                },
                 SHF_INFO_LINK | group,
                 out_section.rela_offset,
-                out_section.relocs.saturating_mul(plan.reloc_size),
+                out_section
+                    .relocs
+                    .saturating_mul(reloc_size::<F>(out_section.use_rel)),
                 plan.symtab_index,
                 out_section.index,
                 F::WORD_SIZE as u64,
-                plan.reloc_size,
+                reloc_size::<F>(out_section.use_rel),
             );
         }
     }
@@ -3203,10 +3278,10 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
     member_index: u32,
     out: &mut [u8],
 ) -> Result<()> {
-    let Some(member) = plan
+    let Some((use_rel, member)) = plan
         .outs
         .get(out_index as usize)
-        .and_then(|o| o.members.get(member_index as usize))
+        .and_then(|o| Some((o.use_rel, o.members.get(member_index as usize)?)))
     else {
         return Ok(());
     };
@@ -3227,9 +3302,9 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
         r_type: crate::elf::arch::loongarch::R_LARCH_ALIGN,
         addend: member.align_pad as i64,
     });
-    let Some(relas) = relocations_of(object, section, plan.use_rel)? else {
+    let Some(relas) = relocations_of(object, section, plan.arch)? else {
         if let Some(rel) = synthesized {
-            write_one_reloc::<F>(out, plan, &rel);
+            write_one_reloc::<F>(out, use_rel, &rel);
         }
         return Ok(());
     };
@@ -3271,12 +3346,12 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
             r_type,
             // `SHT_REL` keeps the addend in the field the relocation
             // patches; `adjust_member` put it there.
-            addend: if plan.use_rel { 0 } else { addend },
+            addend: if use_rel { 0 } else { addend },
         });
     }
     sorted.extend(synthesized);
     sorted.sort_by_key(|rel| rel.offset);
-    let size = usize::try_from(plan.reloc_size).unwrap_or(usize::MAX);
+    let size = usize::try_from(reloc_size::<F>(use_rel)).unwrap_or(usize::MAX);
     let entries = out.chunks_mut(size.max(1));
     if sorted.len() as u64 != member.relocs || entries.len() < sorted.len() {
         return Err(Error::Internal(
@@ -3284,7 +3359,7 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
         ));
     }
     for (entry, rel) in entries.zip(sorted) {
-        write_one_reloc::<F>(entry, plan, &rel);
+        write_one_reloc::<F>(entry, use_rel, &rel);
     }
     Ok(())
 }
@@ -3293,10 +3368,10 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
 /// relocation form.
 fn write_one_reloc<F: crate::elf::read::ElfFormat>(
     entry: &mut [u8],
-    plan: &Plan<'_>,
+    use_rel: bool,
     rel: &Relocation,
 ) {
-    if plan.use_rel {
+    if use_rel {
         let encoded = F::encode_rel(rel);
         if let Some(dest) = entry.get_mut(..<F::Rel as RawRecord>::SIZE) {
             dest.copy_from_slice(encoded.as_bytes());

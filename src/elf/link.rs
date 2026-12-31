@@ -244,7 +244,7 @@ fn link_as<F: crate::elf::read::ElfFormat>(
     };
     lap("inputs");
     // Relocatable output follows GNU ld's built-in `-r` layout of the
-    // architecture, where qld has it (the x86 family and 32-bit Arm).
+    // architecture, where qld has it (all but m68k).
     let relocatable_default =
         prepared.relocatable_default(super::arch::Arch::of(options, &inputs.files))?;
     if let Some(default) = &relocatable_default {

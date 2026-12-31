@@ -15,9 +15,6 @@ parts of M4, M5 and M9.
 ## M4: More ELF architectures
 
 - **ARM (32-bit):** nothing big-endian has been run under qemu yet.
-- **s390x:** with GNU `as` objects, a shared object linked from `-r`
-  output places some data four bytes away from a direct link's (seen in
-  CI; `tests/s390x.rs` compares the code without those addresses).
 
 **Exit criteria:** For each architecture, the fixture suite passes under
 `qemu-user`, and a Debian or Alpine userland package set builds with qld as
@@ -46,10 +43,6 @@ for every benchmark.
 - PowerPC64 ELFv1: a call to a preemptible "dot" symbol (`.name`, which
   only compilers before GCC 4 wrote) gets a PLT entry whose `JMP_SLOT`
   names the code; it has to name the descriptor's symbol, `name`.
-- `-r`: a built-in layout for AArch64, RISC-V, PowerPC64, s390x and
-  LoongArch (GNU ld's per-emulation `.xr` scripts; the x86 family and
-  32-bit Arm have theirs, compared with `ld.bfd` and `arm-none-eabi-ld`);
-  inputs that mix `SHT_REL` and `SHT_RELA`.
 
 ## M9: Library API stabilization and 1.0
 
