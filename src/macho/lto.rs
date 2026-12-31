@@ -74,14 +74,15 @@ pub fn prepare<'o>(
     options: &'o LinkOptions,
     arch: Arch,
     diagnostics: &dyn DiagnosticSink,
+    search: &super::inputs::SearchPaths,
 ) -> Result<Prepared<'o>> {
     #[cfg(all(feature = "plugin", unix))]
     {
-        driver::prepare(options, arch, diagnostics)
+        driver::prepare(options, arch, diagnostics, search)
     }
     #[cfg(not(all(feature = "plugin", unix)))]
     {
-        let _ = (arch, diagnostics);
+        let _ = (arch, diagnostics, search);
         Ok(Prepared {
             options: Cow::Borrowed(options),
             inputs: Vec::new(),

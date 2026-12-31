@@ -78,7 +78,11 @@ use super::write::{self, Commands, DylibLoad, HeaderInput, Linkedit};
 /// [`Error::Cancelled`] once the link is cancelled, and any I/O or parse
 /// error.
 pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
-    let bytes = link_to_bytes(options, diagnostics)?;
+    let search = inputs::SearchPaths::new(options);
+    let bytes = link_to_bytes(options, diagnostics, &search)?;
+    crate::diag::check_errors(options, diagnostics)?;
+    options.check_cancelled()?;
+    search.dependencies.write(options)?;
     options.check_cancelled()?;
     if let Some(buffer) = &options.output_buffer {
         buffer.store(bytes);
@@ -90,7 +94,7 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
         to_u64(bytes.len()),
         &OutputOptions {
             mode: FileMode::Executable,
-            ..OutputOptions::default()
+            ..OutputOptions::for_link(options)
         },
     )?;
     output.write_at(0, &bytes)?;
@@ -101,12 +105,11 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
 /// `-v` with a link: the version line, then the library and framework
 /// search directories that exist, as ld64 and ld64.lld print them, to
 /// [`LinkOptions::notice_output`].
-fn print_version(options: &LinkOptions) {
+fn print_version(options: &LinkOptions, search: &inputs::SearchPaths) {
     let Some(output) = &options.notice_output else {
         return;
     };
     use std::fmt::Write as _;
-    let search = super::inputs::SearchPaths::new(options);
     let mut text = crate::version_line();
     text.push_str("\nLibrary search paths:\n");
     for directory in search.libraries.iter().filter(|d| d.is_dir()) {
@@ -128,9 +131,10 @@ fn print_version(options: &LinkOptions) {
 pub(crate) fn link_to_bytes(
     options: &LinkOptions,
     diagnostics: &dyn DiagnosticSink,
+    search: &inputs::SearchPaths,
 ) -> Result<Vec<u8>> {
     if options.darwin.print_version {
-        print_version(options);
+        print_version(options, search);
     }
     let archs = match options.darwin.archs.as_slice() {
         [] => vec![infer_arch(options)?],
@@ -138,12 +142,12 @@ pub(crate) fn link_to_bytes(
     };
     if archs.len() == 1 {
         let arch = archs.first().copied().unwrap_or(Arch::ARM64);
-        return link_arch(options, arch, diagnostics);
+        return link_arch(options, arch, diagnostics, search);
     }
     let slices: Vec<Result<Slice>> = archs
         .par_iter()
         .map(|&arch| {
-            let data = link_arch(options, arch, diagnostics)?;
+            let data = link_arch(options, arch, diagnostics, search)?;
             let cpu_subtype = MachOFile::parse(&data, Source::new(&options.output_path()))
                 .map_or(0, |f| f.header().cpu_subtype);
             Ok(Slice {
@@ -227,6 +231,7 @@ fn link_arch(
     options: &LinkOptions,
     arch: Arch,
     diagnostics: &dyn DiagnosticSink,
+    search: &inputs::SearchPaths,
 ) -> Result<Vec<u8>> {
     // Archive members extracted during resolution may ask for more
     // libraries with LC_LINKER_OPTION; link again with them.
@@ -235,7 +240,7 @@ fn link_arch(
     // object; link again with it. One attempt finds both.
     // Bitcode inputs are compiled by LTO first; its objects follow the
     // command line.
-    let lto = super::lto::prepare(options, arch, diagnostics)?;
+    let lto = super::lto::prepare(options, arch, diagnostics, search)?;
     let mut options = lto.options;
     let mut selectors: Vec<Vec<u8>> = Vec::new();
     let mut selrefs: Vec<Vec<u8>> = Vec::new();
@@ -252,7 +257,7 @@ fn link_arch(
                 std::sync::Arc::from(super::objc_stubs::object(arch, &selectors, &only)),
             ));
         }
-        match link_arch_once(&options, arch, diagnostics, &generated, &selrefs)? {
+        match link_arch_once(&options, arch, diagnostics, &generated, &selrefs, search)? {
             Attempt::Done(bytes) => return Ok(bytes),
             Attempt::MoreInputs(more) => {
                 let options = options.to_mut();
@@ -315,10 +320,11 @@ fn link_arch_once(
     diagnostics: &dyn DiagnosticSink,
     generated: &[(std::path::PathBuf, std::sync::Arc<[u8]>)],
     requested_selrefs: &[Vec<u8>],
+    search: &inputs::SearchPaths,
 ) -> Result<Attempt> {
     let config = Config::new(options, arch, infer_platform(options, arch))?;
     let table = FileTable::for_link(options);
-    let collected = inputs::collect(options, &config, &table, diagnostics, generated)?;
+    let collected = inputs::collect(options, &config, &table, diagnostics, generated, search)?;
     let internal = InternalNames::new(options, &config)?;
     let mut files = collected.files(&internal)?;
 
@@ -327,7 +333,7 @@ fn link_arch_once(
     let resolution = resolve_symbols(&mut symbols, &MachRules, &mut files)?;
     // `-r` leaves both to the final link.
     if !config.is_relocatable() {
-        let more = inputs::missing_linker_options(options, &collected, &files, |index| {
+        let more = inputs::missing_linker_options(search, &collected, &files, |index| {
             resolution.is_live(crate::ids::FileId::new(index))
         });
         if !more.is_empty() {

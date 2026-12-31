@@ -40,6 +40,7 @@ pub mod addr;
 pub mod buf;
 pub mod codesign;
 pub mod config;
+mod dependency;
 pub mod eh_frame;
 pub mod fat;
 pub mod fixups;

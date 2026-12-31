@@ -1343,6 +1343,7 @@ fn universal_binary() {
         ]
     ));
     let root = syslibroot();
+    let deps = dir.join("fat.d");
     let args = os(&[
         "-arch",
         "arm64",
@@ -1357,7 +1358,13 @@ fn universal_binary() {
         fat_object.to_str().unwrap(),
         "-lSystem",
     ]);
-    let (bytes, _) = link_bytes(&args).unwrap();
+    let mut fat_args = args.clone();
+    fat_args.extend(os(&["-dependency_info", deps.to_str().unwrap()]));
+    let (bytes, _) = link_bytes(&fat_args).unwrap();
+    let deps = std::fs::read(&deps).unwrap();
+    let path = fat_object.as_os_str().as_encoded_bytes();
+    assert_eq!(deps.windows(path.len()).filter(|w| *w == path).count(), 1);
+    assert_eq!(deps.windows(2).filter(|w| *w == b"\0\x40").count(), 1);
     let exe = dir.join("hello-universal");
     std::fs::write(&exe, &bytes).unwrap();
     make_executable(&exe);
@@ -2881,4 +2888,89 @@ fn manual() {
         panic!("{error}");
     }
     let _: &dyn DiagnosticSink = &Collect::new();
+}
+
+/// A slice can record the same input more than once (LTO discovery,
+/// archive extraction, etc.). The dependency file must list it only once.
+#[test]
+fn dependency_info_records_files_and_failed_probes() {
+    if !clang_for("x86_64") {
+        skip("dependency-info", "no x86_64 Apple target");
+        return;
+    }
+    let dir = scratch("dependency-info");
+    let object = compile("dependency-info", "hello.c", "x86_64", &[]);
+    let archive = dir.join("libextra.a");
+    if !make_archive(&archive, &[&object]) {
+        skip("dependency-info", "no Darwin archive tool");
+        return;
+    }
+    let deps = dir.join("info");
+    let args = os(&[
+        "-arch",
+        "x86_64",
+        "-platform_version",
+        "macos",
+        "13.0",
+        "13.0",
+        "-syslibroot",
+        syslibroot().to_str().unwrap(),
+        "-o",
+        "app",
+        "-L",
+        dir.to_str().unwrap(),
+        "-dependency_info",
+        deps.to_str().unwrap(),
+        "-lextra",
+        "-lSystem",
+    ]);
+    link_bytes(&args).unwrap();
+    let records = std::fs::read(&deps).unwrap();
+    assert!(records.starts_with(b"\0qld "));
+    assert!(records.ends_with(b"\x40app\0"));
+    let entries = records[1..].split(|&b| b == 0).collect::<Vec<_>>();
+    let check = |tag: u8, path: &Path| {
+        let record = [&[tag][..], path.as_os_str().as_encoded_bytes()].concat();
+        assert_eq!(
+            entries.iter().filter(|&&v| v == record.as_slice()).count(),
+            1,
+            "{path:?}: {entries:?}"
+        );
+    };
+    check(0x10, &archive);
+    for ext in ["dylib", "tbd", "so"] {
+        check(0x11, &dir.join(format!("libextra.{ext}")));
+    }
+    assert!(!String::from_utf8_lossy(&records).contains("hello-x86_64.o"));
+    link_bytes(&args).unwrap();
+    assert_eq!(records, std::fs::read(&deps).unwrap());
+}
+
+#[test]
+fn dependency_failure_preserves_previous_macho() {
+    if !clang_for("x86_64") {
+        skip("dependency-error", "no x86_64 Apple target");
+        return;
+    }
+    let dir = scratch("dependency-error");
+    let object = compile("dependency-error", "hello.c", "x86_64", &[]);
+    let out = dir.join("old.o");
+    std::fs::write(&out, b"original").unwrap();
+    let args = os(&[
+        "ld64.qld",
+        "-arch",
+        "x86_64",
+        "-r",
+        "-o",
+        out.to_str().unwrap(),
+        "-dependency_info",
+        dir.join("missing/dep").to_str().unwrap(),
+        object.to_str().unwrap(),
+    ]);
+    let ParseOutcome::Link(parsed) = parse_darwin(&args).unwrap() else {
+        panic!("expected link")
+    };
+    let error = qld::link(parsed.options(), &Collect::new()).unwrap_err();
+    assert!(matches!(error, qld::Error::Io { .. }), "{error}");
+    assert_eq!(std::fs::read(out).unwrap(), b"original");
 }

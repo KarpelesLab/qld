@@ -395,6 +395,7 @@ pub struct SearchPaths {
     pub dylibs_first: bool,
     /// [`LinkOptions::input_provider`]: files it holds exist too.
     pub provider: Option<Arc<dyn InputProvider>>,
+    pub(super) dependencies: super::dependency::Dependencies,
 }
 
 fn join_root(root: &Path, path: &Path) -> PathBuf {
@@ -460,6 +461,7 @@ impl SearchPaths {
             roots,
             dylibs_first: darwin.search_dylibs_first,
             provider: options.input_provider.clone(),
+            dependencies: super::dependency::Dependencies::new(options),
         }
     }
 
@@ -531,7 +533,12 @@ impl SearchPaths {
 impl SearchPaths {
     /// Whether `path` is a file, in the input provider or on disk.
     fn exists(&self, path: &Path) -> bool {
-        self.provider.as_ref().is_some_and(|p| p.contains(path)) || path.is_file()
+        if self.provider.as_ref().is_some_and(|p| p.contains(path)) {
+            return true;
+        }
+        let found = path.is_file();
+        self.dependencies.probe(path, found);
+        found
     }
 
     fn find_in(&self, dirs: &[PathBuf], stem: &str, extensions: &[&str]) -> Option<PathBuf> {
@@ -630,8 +637,8 @@ pub fn collect<'t>(
     table: &'t FileTable,
     diagnostics: &dyn DiagnosticSink,
     generated: &[(PathBuf, Arc<[u8]>)],
+    search: &SearchPaths,
 ) -> Result<Collected<'t>> {
-    let search = SearchPaths::new(options);
     let mut specs: Vec<DarwinInput> = Vec::new();
     // The bundle loader comes first, as in lld.
     if let Some(loader) = &options.darwin.bundle_loader {
@@ -645,7 +652,7 @@ pub fn collect<'t>(
         options,
         config,
         table,
-        search: &search,
+        search,
         diagnostics,
         entries: Vec::new(),
         dylibs: Vec::new(),
@@ -654,7 +661,7 @@ pub fn collect<'t>(
         first_platform: None,
         linker_option_libraries: Vec::new(),
     };
-    let pending = resolve_specs(&search, &specs)?;
+    let pending = resolve_specs(search, &specs)?;
     walker.walk(&pending)?;
     // Objects the linker generates (Objective-C selector stubs) follow the
     // command line.
@@ -683,7 +690,7 @@ pub fn collect<'t>(
     }
     let mut extra = Vec::new();
     for request in &requested {
-        match resolve_spec(&search, request) {
+        match resolve_spec(search, request) {
             Ok(path) => extra.push(Pending {
                 source: Source::Path(path),
                 input: request.clone(),
@@ -698,6 +705,7 @@ pub fn collect<'t>(
     }
     walker.walk(&extra)?;
     requested.extend(specs);
+    search.dependencies.inputs(table);
 
     Ok(Collected {
         table,
@@ -714,12 +722,11 @@ pub fn collect<'t>(
 /// the first collection never saw.
 #[must_use]
 pub fn missing_linker_options(
-    options: &LinkOptions,
+    search: &SearchPaths,
     collected: &Collected<'_>,
     files: &[MachInput<'_>],
     live: impl Fn(usize) -> bool,
 ) -> Vec<DarwinInput> {
-    let search = SearchPaths::new(options);
     let mut out: Vec<DarwinInput> = Vec::new();
     for (index, file) in files.iter().enumerate() {
         if !live(index) {
@@ -745,7 +752,7 @@ pub fn missing_linker_options(
             let input = DarwinInput::requested(kind);
             let known = collected.requested.iter().any(|r| r.kind == input.kind)
                 || out.iter().any(|r| r.kind == input.kind);
-            if !known && resolve_spec(&search, &input).is_ok() {
+            if !known && resolve_spec(search, &input).is_ok() {
                 out.push(input);
             }
         }

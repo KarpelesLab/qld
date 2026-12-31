@@ -1824,6 +1824,12 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 
 ## ld64 flavor notes
 
+- `-dependency_info FILE` writes ld64 binary records. Each starts with a
+  byte tag followed by a NUL-terminated string. The tags are `0x00` for the
+  linker version, `0x10` for a disk input, `0x11` for a missing search
+  candidate and `0x40` for the logical output path. A universal link
+  combines the dependencies of all slices, sorted and deduplicated by path
+  within each category. In-memory inputs and generated objects are omitted.
 - Single-dash long options only (`-dylib`, `-framework Foo`, `-arch arm64`).
 - `-arch` may be given several times. qld then links each architecture
   (in parallel) and writes a universal binary. This is an extension:

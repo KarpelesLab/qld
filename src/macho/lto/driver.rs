@@ -61,8 +61,7 @@ struct Candidate {
 /// The inputs of `options` that name a file, in the order input collection
 /// visits them. Inputs that cannot be found are left to input collection
 /// to report.
-fn candidates(options: &LinkOptions) -> Vec<Candidate> {
-    let search = SearchPaths::new(options);
+fn candidates(options: &LinkOptions, search: &SearchPaths) -> Vec<Candidate> {
     let all_load = options.darwin.all_load;
     let mut out = Vec::new();
     for (index, spec) in options.inputs.iter().enumerate() {
@@ -203,7 +202,11 @@ fn scan<'t>(candidates: &'t [Candidate], table: &'t FileTable, arch: Arch) -> Re
         modules: Vec::new(),
     };
     for (index, candidate) in candidates.iter().enumerate() {
-        if !may_hold_bitcode(&candidate.path) {
+        if !table
+            .provider()
+            .is_some_and(|p| p.contains(&candidate.path))
+            && !may_hold_bitcode(&candidate.path)
+        {
             continue;
         }
         let Some(file) = table
@@ -460,18 +463,20 @@ fn resolve(
     module_count: usize,
     quiet: &Collect,
 ) -> Result<Decision> {
+    let search = SearchPaths::new(options);
     let mut options = Cow::Borrowed(options);
     for _ in 0..8 {
         let config = Config::new(&options, arch, None)?;
-        let table = FileTable::new();
-        let collected = inputs::collect(&options, &config, &table, quiet, &generated.inputs)?;
+        let table = FileTable::for_link(&options);
+        let collected =
+            inputs::collect(&options, &config, &table, quiet, &generated.inputs, &search)?;
         let internal = InternalNames::new(&options, &config)?;
         let mut files = collected.files(&internal)?;
         let mut symbols = SymbolTable::new();
         let resolution = resolve_symbols(&mut symbols, &MachRules, &mut files)?;
         let live = |index: usize| resolution.is_live(FileId::new(index));
         if !config.is_relocatable() {
-            let more = inputs::missing_linker_options(&options, &collected, &files, live);
+            let more = inputs::missing_linker_options(&search, &collected, &files, live);
             if !more.is_empty() {
                 let options = options.to_mut();
                 for input in &more {
@@ -726,13 +731,15 @@ pub(super) fn prepare<'o>(
     options: &'o LinkOptions,
     arch: Arch,
     diagnostics: &dyn DiagnosticSink,
+    search: &SearchPaths,
 ) -> Result<Prepared<'o>> {
-    let candidates = candidates(options);
-    let table = FileTable::new();
+    let candidates = candidates(options, search);
+    let table = FileTable::for_link(options);
     let Scan {
         mut replaced,
         modules: found,
     } = scan(&candidates, &table, arch)?;
+    search.dependencies.inputs(&table);
     if replaced.is_empty() {
         return Ok(Prepared {
             options: Cow::Borrowed(options),

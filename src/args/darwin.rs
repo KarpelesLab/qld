@@ -163,6 +163,8 @@ pub struct DarwinArgs {
     pub unexported_symbols: Vec<String>,
     /// `-no_exported_symbols`.
     pub no_exported_symbols: bool,
+    /// `-dependency_info` output in ld64 binary record format.
+    pub dependency_info: Option<PathBuf>,
     /// `-order_file`.
     pub order_file: Option<PathBuf>,
     /// `-adhoc_codesign` (`Some(true)`) / `-no_adhoc_codesign`
@@ -251,6 +253,7 @@ impl Default for DarwinArgs {
             exported_symbols: Vec::new(),
             unexported_symbols: Vec::new(),
             no_exported_symbols: false,
+            dependency_info: None,
             order_file: None,
             adhoc_codesign: None,
             headerpad: None,
@@ -377,6 +380,7 @@ enum Act {
     Unexported,
     NoExported,
     OrderFile,
+    DependencyInfo,
     LtoLibrary,
     LtoObjectPath,
     LtoCachePath,
@@ -966,7 +970,12 @@ pub(crate) const DARWIN_OPTIONS: &[DarwinOption] = &[
     ignored("debug_variant", Flag),
     ignored("application_extension", Flag),
     ignored("no_application_extension", Flag),
-    ignored("dependency_info", V1),
+    opt(
+        "dependency_info",
+        V1,
+        Act::DependencyInfo,
+        "Write ld64 dependency records",
+    ),
     ignored("final_output", V1),
     ignored("reproducible", Flag),
     // Behavior qld has anyway.
@@ -1488,6 +1497,7 @@ impl Parser<'_> {
             Act::Exported => darwin.exported_symbols.push(first.to_owned()),
             Act::Unexported => darwin.unexported_symbols.push(first.to_owned()),
             Act::NoExported => darwin.no_exported_symbols = true,
+            Act::DependencyInfo => darwin.dependency_info = Some(PathBuf::from(first)),
             Act::OrderFile => darwin.order_file = Some(PathBuf::from(first)),
             Act::LtoLibrary => darwin.lto_library = Some(PathBuf::from(first)),
             Act::LtoObjectPath => darwin.lto.object_path = Some(PathBuf::from(first)),
