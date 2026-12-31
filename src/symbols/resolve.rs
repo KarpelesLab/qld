@@ -169,6 +169,21 @@ pub trait ResolveFile<'a>: Send + Sync {
     }
 }
 
+/// Resolve `--undefined-glob` before the first extraction round. Preserve
+/// the order of the archive indices, including the distinction between
+/// symbol namespaces supplied by the backend.
+pub(crate) fn matching_lazy_names<'a>(
+    files: &[impl ResolveFile<'a>],
+    matches: impl Fn(&[u8]) -> bool,
+) -> Vec<SymbolName<'a>> {
+    let mut seen = hashbrown::HashSet::new();
+    files
+        .iter()
+        .flat_map(|file| file.lazy_names().iter().copied())
+        .filter(|name| matches(name.bytes()) && seen.insert(*name))
+        .collect()
+}
+
 /// A file that became live in the current round, as handed to
 /// [`RoundHook::after_load`].
 #[derive(Debug)]

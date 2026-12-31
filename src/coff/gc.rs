@@ -90,14 +90,20 @@ impl Request<'_, '_> {
 
     /// A partial link has no implicit entry. An absolute symbol, an
     /// unresolved reference or an unused archive definition cannot root it.
-    pub(super) fn has_root(&self, options: &crate::args::LinkOptions) -> bool {
+    pub(super) fn has_root(
+        &self,
+        options: &crate::args::LinkOptions,
+        glob_roots: &[SymbolId],
+    ) -> bool {
         options
             .entry
             .iter()
             .chain(&options.undefined)
             .chain(&options.require_defined)
-            .any(|name| {
-                let mut next = self.symbols.lookup(&hybrid::symbol(name.as_bytes(), false));
+            .filter_map(|name| self.symbols.lookup(&hybrid::symbol(name.as_bytes(), false)))
+            .chain(glob_roots.iter().copied())
+            .any(|id| {
+                let mut next = Some(id);
                 for _ in 0..16 {
                     let Some(id) = next else { break };
                     if let Some((file, number)) = self.definition(id) {
@@ -330,10 +336,14 @@ pub(super) fn relocations<'s>(
 /// Finds the sections the image does not need.
 #[must_use]
 pub fn mark(request: &Request<'_, '_>) -> Outcome {
-    mark_with_reasons(request, &[])
+    mark_with_reasons(request, &[], &[])
 }
 
-pub(super) fn mark_with_reasons(request: &Request<'_, '_>, patterns: &[String]) -> Outcome {
+pub(super) fn mark_with_reasons(
+    request: &Request<'_, '_>,
+    patterns: &[String],
+    glob_roots: &[SymbolId],
+) -> Outcome {
     let mut marker = Marker::new(request, !patterns.is_empty());
     let mut out = Outcome::default();
     for file in request.files {
@@ -352,6 +362,9 @@ pub(super) fn mark_with_reasons(request: &Request<'_, '_>, patterns: &[String]) 
         if let Some(id) = request.symbols.lookup(&hybrid::symbol(name, *native)) {
             marker.symbol(id);
         }
+    }
+    for &id in glob_roots {
+        marker.symbol(id);
     }
     marker.run();
     marker.debug();
@@ -660,7 +673,7 @@ impl<'r, 'a> Marker<'r, 'a> {
     }
 
     fn explain(&self, paths: &Paths, patterns: &[String]) -> Vec<Diagnostic> {
-        let selectors = crate::output::liveness::Selectors::new(patterns);
+        let selectors = crate::script::PatternSet::sections(patterns);
         let symbols = self.request.symbols;
         let mut reasons = Vec::new();
         for id in symbols.ids() {

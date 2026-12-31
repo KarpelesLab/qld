@@ -1,23 +1,31 @@
-//! Symbol selectors for liveness diagnostics.
+//! Match byte strings against repeated symbol or section options.
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use crate::script::Pattern;
+use super::Pattern;
 use hashbrown::HashSet;
 
 /// Index exact names once per request. Preserve the script pattern
 /// matcher's treatment of escapes, character classes and wildcards.
 #[derive(Default)]
-pub(crate) struct Selectors {
+pub(crate) struct PatternSet {
     exact: HashSet<Vec<u8>>,
     other: Vec<Pattern>,
 }
 
-impl Selectors {
-    pub(crate) fn new(patterns: &[String]) -> Self {
+impl PatternSet {
+    pub(crate) fn sections(patterns: &[String]) -> Self {
+        Self::new(patterns, Pattern::section)
+    }
+
+    pub(crate) fn files(patterns: &[String]) -> Self {
+        Self::new(patterns, Pattern::file)
+    }
+
+    fn new(patterns: &[String], compile: fn(&[u8]) -> Pattern) -> Self {
         let mut selectors = Self::default();
         for text in patterns {
-            let pattern = Pattern::section(text.as_bytes());
+            let pattern = compile(text.as_bytes());
             if pattern.matches_everything() {
                 return Self {
                     exact: HashSet::new(),

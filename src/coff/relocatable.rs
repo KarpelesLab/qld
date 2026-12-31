@@ -2,7 +2,7 @@
 //!
 //! As GNU `ld -r` does with its built-in script:
 //!
-//! - Sections of one name become one section. A COMDAT section stays a
+//! - Sections of one name merge unless selected by `--unique`. A COMDAT stays a
 //!   section of its own, with its selection, so that a later link can still
 //!   drop it; of several copies the usual one is kept.
 //! - Relocations stay as they are but for the place and the symbol. A symbol
@@ -63,6 +63,18 @@ const FIRST: &[&[u8]] = &[
     b".xdata",
     b".bss",
 ];
+
+/// Exact names in the built-in PE partial-link script. In particular a
+/// grouped subsection like `.text$fn` is an orphan, even though it lands
+/// next to `.text` in the object and joins it in a final image.
+fn is_orphan(name: &[u8], machine: Machine) -> bool {
+    if name == b".xdata" && machine == Machine::I386 {
+        return true;
+    }
+    !FIRST.contains(&name)
+        && !matches!(name, b".jcr" | b".edata" | b".tls" | b".rsrc" | b".reloc")
+        && !super::layout::is_debug_section(name)
+}
 
 const FEAT00: &[u8] = b"@feat.00";
 
@@ -293,6 +305,11 @@ impl<'a> Object<'_, 'a> {
     fn place_sections(&mut self) -> Result<bool> {
         let request = self.request;
         let mut merged: HashMap<&'a [u8], usize> = HashMap::default();
+        let unique = crate::script::PatternSet::sections(&request.options.unique_sections);
+        let separate = |name: &[u8]| {
+            (request.options.unique_orphans && is_orphan(name, request.machine))
+                || (!request.options.unique_sections.is_empty() && unique.matches(name))
+        };
         // COMDAT sections with no symbol but the section's (GCC's `.pdata$f`)
         // are known by their names.
         let mut anonymous: HashMap<&'a [u8], usize> = HashMap::default();
@@ -350,13 +367,19 @@ impl<'a> Object<'_, 'a> {
                     });
                     self.outs.len().wrapping_sub(1)
                 } else {
-                    *merged.entry(name).or_insert_with(|| {
+                    let mut add = || {
+                        let at = self.outs.len();
                         self.outs.push(Out {
                             name,
                             ..Out::default()
                         });
-                        self.outs.len().wrapping_sub(1)
-                    })
+                        at
+                    };
+                    if separate(name) {
+                        add()
+                    } else {
+                        *merged.entry(name).or_insert_with(add)
+                    }
                 };
                 let Some(out) = self.outs.get_mut(at) else {
                     continue;

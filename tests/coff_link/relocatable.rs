@@ -535,3 +535,152 @@ int start(void) { return callee(); }
         qld_link(&options, &PeOptions::from_link_options(&options)).unwrap();
     }
 }
+
+#[test]
+fn partial_unique_preserves_subsections_and_relocations() {
+    let dir = scratch("partial-unique");
+    for stem in ["a", "b"] {
+        let asm = format!(
+            r#"
+.text
+.globl entry_{stem}
+entry_{stem}: call fn_{stem}
+ret
+.section .text$fn,"x"
+.globl fn_{stem}
+fn_{stem}: ret
+.section .other,"dr"
+.long fn_{stem}@imgrel
+.section .data,"dw"
+.long entry_{stem}@imgrel
+"#
+        );
+        let file = format!("{stem}.s");
+        std::fs::write(dir.join(&file), asm).unwrap();
+        if run(
+            &mingw("gcc"),
+            &["-c", &file, "-o", &format!("{stem}.o")],
+            &dir,
+        )
+        .is_none()
+        {
+            return;
+        }
+    }
+    for (options, counts) in [
+        (&[][..], [1, 1, 1, 1]),
+        (&["--unique"], [1, 2, 2, 1]),
+        (&["--unique=.text*"], [2, 2, 1, 1]),
+        (&["--unique=.ot?er", "--unique=.data"], [1, 1, 2, 2]),
+        (&["--unique=*"], [2, 2, 2, 2]),
+    ] {
+        let mut args = options.to_vec();
+        args.extend(["a.o", "b.o"]);
+        combine(&dir, "i386pep", pe_target(), &args, "both.o");
+        let Some(placed) = sections(&dir, "both.o") else {
+            return;
+        };
+        let got = [".text", ".text$fn", ".other", ".data"]
+            .map(|name| placed.iter().filter(|(n, ..)| n == name).count());
+        assert_eq!(got, counts, "{options:?}: {placed:?}");
+        let args = ["-e", "entry_b", dir.join("both.o").to_str().unwrap()].map(str::to_owned);
+        let options = options_from(&args, &dir.join("final.exe"));
+        qld_link(&options, &PeOptions::from_link_options(&options)).unwrap();
+        let Some(symbols) = names(&dir, "both.o", false) else {
+            return;
+        };
+        assert_eq!(symbols, ["T entry_a", "T entry_b", "T fn_a", "T fn_b"]);
+        let mut args = vec!["-e", "entry_b", "both.o", "-o", "gnu.exe"];
+        args.push("--no-insert-timestamp");
+        if run(&mingw("ld"), &args, &dir).is_none() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn undefined_globs_extract_and_retain_only_matching_symbols() {
+    let dir = scratch("coff-undefined-glob");
+    for name in ["hook_a", "hook_b", "other", "direct"] {
+        let asm = format!(
+            r#"
+.section .text${name},"x"
+.globl {name}
+{name}: ret
+.section .text$discard,"x"
+.globl discard_{name}
+discard_{name}: ret
+"#
+        );
+        let file = format!("{name}.s");
+        std::fs::write(dir.join(&file), asm).unwrap();
+        if run(
+            &mingw("gcc"),
+            &["-c", &file, "-o", &format!("{name}.o")],
+            &dir,
+        )
+        .is_none()
+        {
+            return;
+        }
+    }
+    for (flags, archive) in [("rcs", "with.a"), ("rcS", "without.a")] {
+        if run(
+            &mingw("ar"),
+            &[flags, archive, "hook_a.o", "other.o", "hook_b.o"],
+            &dir,
+        )
+        .is_none()
+        {
+            return;
+        }
+        let options = [
+            "--gc-sections",
+            "--undefined-glob=hook_[ab]",
+            "--undefined-glob=hook_a",
+            "--undefined-glob=dir?ct",
+            "--undefined-glob=none*",
+            "direct.o",
+            archive,
+        ];
+        combine(&dir, "i386pep", pe_target(), &options, "hooks.o");
+        let Some(symbols) = names(&dir, "hooks.o", false) else {
+            return;
+        };
+        assert_eq!(symbols, ["T direct", "T hook_a", "T hook_b"]);
+        let archive_path = dir.join(archive);
+        let args = [
+            "--gc-sections",
+            "--undefined-glob=hook_*",
+            "-e",
+            "direct",
+            dir.join("direct.o").to_str().unwrap(),
+            archive_path.to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        let options = options_from(&args, &dir.join("final.exe"));
+        let report = options.link_with_report(&Collect::new()).unwrap();
+        assert_eq!(report.archives[0].extracted, 2);
+        let Some(symbols) = names(&dir, "final.exe", false) else {
+            return;
+        };
+        for name in ["T direct", "T hook_a", "T hook_b"] {
+            assert!(symbols.iter().any(|s| s == name), "{symbols:?}");
+        }
+        assert!(
+            !symbols
+                .iter()
+                .any(|s| s.contains("discard_") || s.ends_with(" other"))
+        );
+    }
+    let args = [
+        "-r",
+        "--gc-sections",
+        "--undefined-glob=none*",
+        dir.join("direct.o").to_str().unwrap(),
+    ]
+    .map(str::to_owned);
+    let options = options_from(&args, &dir.join("bad.o"));
+    let error = qld_link(&options, &PeOptions::from_link_options(&options)).unwrap_err();
+    assert!(error.contains("requires a defined symbol root"), "{error}");
+}

@@ -6,8 +6,8 @@
 use std::fmt::Write as _;
 
 use crate::ids::SectionId;
-use crate::output::liveness::Selectors;
 use crate::passes::ReferenceTree;
+use crate::script::PatternSet;
 
 use super::state::Link;
 
@@ -58,7 +58,7 @@ pub(super) fn render(
     tree: &ReferenceTree,
     order: &[SectionId],
 ) {
-    let selectors = Selectors::new(names);
+    let selectors = PatternSet::sections(names);
     for &id in order {
         let Some((file, atom)) = owner(link, id) else {
             continue;

@@ -40,7 +40,7 @@ use crate::input::identify::{ElfIdent, FileFormat};
 use crate::input::{
     FileTable, InputFile, LibraryNaming, MemberEntry, SearchContext, SearchedLibrary, Source,
 };
-use crate::script::{self, CommandKind, InputName, Pattern};
+use crate::script::{self, CommandKind, InputName};
 use crate::symbols::{DefinitionKind, InputPosition, ResolveFile, SymbolName, SymbolUse};
 use crate::target::Target;
 
@@ -808,14 +808,8 @@ fn refer_to_globs<F: ElfFormat>(files: &mut [ElfInput<'_, F>], globs: &[String])
     if globs.is_empty() {
         return;
     }
-    let globs: Vec<Pattern> = globs.iter().map(|g| Pattern::file(g.as_bytes())).collect();
-    let mut seen = std::collections::HashSet::new();
-    let names: Vec<SymbolName<'_>> = files
-        .iter()
-        .flat_map(|file| file.lazy_names.iter().copied())
-        .filter(|name| globs.iter().any(|glob| glob.matches(name.bytes())))
-        .filter(|name| seen.insert(name.bytes()))
-        .collect();
+    let globs = crate::script::PatternSet::files(globs);
+    let names = crate::symbols::resolve::matching_lazy_names(files, |name| globs.matches(name));
     if let Some(internal) = files.first_mut().map(|file| &mut file.internal) {
         for name in names {
             internal.names.push(name);

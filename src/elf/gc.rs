@@ -34,7 +34,6 @@ use crate::elf::read::consts::{
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
 use crate::passes::{ReferenceTree, SectionGraph, collect_garbage, mark_reachable};
-use crate::script::Pattern;
 use crate::symbols::SymbolName;
 
 use super::defined::LinkerSymbols;
@@ -180,11 +179,7 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
     let keep_visible = |flags: crate::symbols::SymbolFlags| {
         options.gc_keep_exported && matches!(merged_visibility(flags), STV_DEFAULT | STV_PROTECTED)
     };
-    let globs: Vec<Pattern> = options
-        .undefined_glob
-        .iter()
-        .map(|glob| Pattern::file(glob.as_bytes()))
-        .collect();
+    let globs = crate::script::PatternSet::files(&options.undefined_glob);
     // COMMON has no input section to mark. Record its explicit roots in
     // the same flag the scan sets for references from live sections.
     let keep_common = placement.script.as_ref().is_some_and(|p| p.keep_common);
@@ -207,9 +202,8 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
                     || (keep_common
                         && refs.symbols.definition_kind(id)
                             == crate::symbols::DefinitionKind::Common)
-                    || globs
-                        .iter()
-                        .any(|glob| glob.matches(refs.symbols.name(id).bytes()))
+                    || (!options.undefined_glob.is_empty()
+                        && globs.matches(refs.symbols.name(id).bytes()))
             })
             .filter_map(|id| root_section(&refs.global_target(id, true))),
     );
@@ -375,7 +369,7 @@ pub fn report_why_live<F: crate::elf::read::ElfFormat>(
     patterns: &[String],
     diagnostics: &dyn DiagnosticSink,
 ) {
-    let patterns = crate::output::liveness::Selectors::new(patterns);
+    let patterns = crate::script::PatternSet::sections(patterns);
     let descriptors = super::arch::Arch::of_files(refs.files) == Some(super::arch::Arch::Ppc64Be);
     let matches: Vec<(crate::ids::SymbolId, SectionId)> = refs
         .symbols

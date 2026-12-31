@@ -36,6 +36,7 @@ mod eval;
 mod lexer;
 mod parser;
 mod pattern;
+mod pattern_set;
 
 pub use ast::{
     Assert, AssignKind, AssignOp, Assignment, BinaryOp, Command, CommandKind, DataSize, Expr,
@@ -55,3 +56,4 @@ pub use parser::{
     parse_section_ordering, parse_version_script,
 };
 pub use pattern::{Pattern, file_matches, init_priority};
+pub(crate) use pattern_set::PatternSet;

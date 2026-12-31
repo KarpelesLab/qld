@@ -43,7 +43,6 @@ pub(crate) mod cref;
 pub mod depfile;
 mod file;
 pub mod hash;
-pub(crate) mod liveness;
 pub(crate) mod map;
 mod mmap;
 mod positional;

@@ -1614,13 +1614,12 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
                             .any(|symbol| symbol == name.as_bytes())
                     })
             });
+        let globs = crate::script::PatternSet::files(&options.undefined_glob);
         if !named_root
-            && !options.undefined_glob.iter().any(|glob| {
-                let pattern = crate::script::Pattern::file(glob.as_bytes());
-                symbols
+            && (options.undefined_glob.is_empty()
+                || !symbols
                     .ids()
-                    .any(|id| pattern.matches(symbols.name(id).bytes()) && is_root(id))
-            })
+                    .any(|id| globs.matches(symbols.name(id).bytes()) && is_root(id)))
         {
             return Err(Error::Option(
                 "--gc-sections requires a defined symbol root specified by -e or -u".into(),

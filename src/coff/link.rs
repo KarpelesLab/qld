@@ -344,6 +344,16 @@ fn link_once<'a>(
         Ok(())
     };
     let files = &mut inputs.files;
+    let globs = crate::script::PatternSet::files(&options.undefined_glob);
+    if !options.undefined_glob.is_empty() {
+        let names = crate::symbols::resolve::matching_lazy_names(files, |name| globs.matches(name));
+        if let Some(internal) = files.first_mut().map(|file| &mut file.internal) {
+            for name in names {
+                internal.names.push(name);
+                internal.uses.push(SymbolUse::Reference { weak: false });
+            }
+        }
+    }
 
     let rules = CoffRules {
         allow_multiple_definition: options.allow_multiple_definition,
@@ -355,6 +365,13 @@ fn link_once<'a>(
         input.file
     });
     timer.stage("resolution");
+    let mut glob_roots = Vec::new();
+    if options.gc_sections && !options.undefined_glob.is_empty() {
+        glob_roots.extend(symbols.ids().filter(|&id| {
+            symbols.definition_kind(id) == DefinitionKind::Regular
+                && globs.matches(symbols.name(id).bytes())
+        }));
+    }
     if options.strip >= StripMode::Debug {
         for file in files.iter_mut() {
             file.drop_debug_sections();
@@ -431,12 +448,12 @@ fn link_once<'a>(
                 roots: &roots,
                 verdicts: &HashMap::default(),
             };
-            if !request.has_root(options) {
+            if !request.has_root(options, &glob_roots) {
                 return Err(Error::Option(
                     "--gc-sections requires a defined symbol root specified by -e or -u".into(),
                 ));
             }
-            let outcome = gc::mark_with_reasons(&request, &options.why_live);
+            let outcome = gc::mark_with_reasons(&request, &options.why_live, &glob_roots);
             gc::sweep(
                 &mut inputs.files,
                 &outcome,
@@ -762,7 +779,7 @@ fn link_once<'a>(
         // An executable without its entry point starts at the first code
         // there is, whichever that may be: then all of it stays.
         let outcome = (pe.dll || gc::is_any_defined(&request, &entries))
-            .then(|| gc::mark_with_reasons(&request, &options.why_live));
+            .then(|| gc::mark_with_reasons(&request, &options.why_live, &glob_roots));
         errors = errors.saturating_add(unresolved(outcome.as_ref()));
         if errors > 0 && !options.noinhibit_exec {
             return Err(Error::Reported { errors });
@@ -1405,10 +1422,6 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
         }
         for (given, name) in [
             (!options.defsym.is_empty(), "-r with --defsym"),
-            (
-                options.unique_orphans || !options.unique_sections.is_empty(),
-                "-r with --unique",
-            ),
             (machine.is_ec(), "-r for ARM64EC and ARM64X"),
         ] {
             if given {

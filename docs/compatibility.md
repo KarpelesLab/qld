@@ -341,6 +341,10 @@ succeed. The error message names the missing search path.
   on a path back to a root, or reports that GC removed it. Repeat the
   option or use shell-style wildcards to inspect more than one symbol.
   The library sends these notes to the diagnostic sink.
+- **`--undefined-glob=PATTERN`** requests each matching symbol from
+  archives. Matching definitions in ordinary objects are GC roots too.
+  Repeat the option for more patterns. A pattern that matches nothing
+  is harmless unless a partial link needs a root and has none.
 - **Debug tombstones.** A relocation in `.debug_loc` whose target was
   discarded gets `1` (lld's value), so the location list is not cut short.
   GNU ld 2.46 writes `0` there, which ends the list early. `.debug_ranges`
@@ -907,13 +911,19 @@ Diagnostics, map files and `--print-*` output demangle names unless
     bits that all objects have.
   - An output with more than 65279 sections is a `/bigobj` file, which GNU ld
     writes only for `--oformat pe-bigobj-x86-64`.
-  - `-r --gc-sections` needs a defined section root named by `-e`, `-u`
-    or `--require-defined`. Each can pull a member from an archive.
+  - `-r --gc-sections` needs a defined section root named by `-e`, `-u`,
+    `--undefined-glob` or `--require-defined`. Each can pull a member
+    from an archive.
     qld preserves targets of `.drectve` exports and includes for the
     final link, and omits undefined references used only by discarded
     code. A live relocation to an undefined symbol can still be resolved
     in a later link.
-  - `-T`, `--defsym` and `--unique` are refused with `-r`,
+  - `-r --unique=PATTERN` keeps matching input sections separate,
+    including sections the built-in script would merge. With bare
+    `--unique` only orphan sections stay separate. For example, two
+    `.text$fn` sections stay separate and two `.text` sections merge.
+    COMDATs keep their normal selection rules.
+  - `-T` and `--defsym` are refused with `-r`,
     and so is `-r` for ARM64EC and ARM64X. `--icf`, `--delayload`,
     `--out-implib`, `--output-def` and `--base-file` are an error.
 - The import library and the `.def` file are written only once the link
@@ -1107,6 +1117,9 @@ its place and not by a reference. Differences from GNU ld:
 - An executable whose entry point is not defined, or is a number, keeps
   everything.
 - Common symbols, and the import tables of every DLL named, are kept.
+- `--undefined-glob` extracts matching archive members and roots
+  matching definitions, as on ELF. Use the decorated symbol names
+  that appear in the COFF symbol table.
 - With a `-T` script, sections it places without `KEEP` can go, of whatever
   name; orphans follow the rules above. What `/DISCARD/` takes keeps nothing
   alive.
