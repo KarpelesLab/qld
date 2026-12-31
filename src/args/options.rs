@@ -575,6 +575,37 @@ pub enum WarnExecStack {
     All,
 }
 
+/// `--sort-common=`: the order of common symbols. Alignments of 16 and more
+/// count as one, as in GNU ld.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortCommon {
+    /// The largest alignment first (the default order).
+    Descending,
+    /// The smallest alignment first.
+    Ascending,
+}
+
+/// `--time-trace` and `--time-trace-granularity`.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeTrace {
+    /// The file to write; `None` is the output's name with `.time-trace`
+    /// appended, and `-` standard output.
+    pub path: Option<PathBuf>,
+    /// Stages shorter than this many microseconds are left out.
+    pub granularity: u64,
+}
+
+impl Default for TimeTrace {
+    fn default() -> Self {
+        Self {
+            path: None,
+            granularity: 500,
+        }
+    }
+}
+
 /// `--icf=`: which identical sections are folded together.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1914,6 +1945,21 @@ pub struct LinkOptions {
     pub dependent_libraries: bool,
     /// Optimization level (`-O`).
     pub optimize: u8,
+    /// `-O0`, given explicitly: the contents of mergeable sections are not
+    /// merged, except in relocatable output.
+    pub no_merge: bool,
+    /// `--sort-common`: the order of common symbols, by alignment.
+    pub sort_common: Option<SortCommon>,
+    /// `--stats`: have [`use_process_defaults`](Self::use_process_defaults)
+    /// send [`timing`](Self::timing) to standard error.
+    pub stats: bool,
+    /// `--time-trace`: write the time each stage took as a Chrome trace.
+    pub time_trace: Option<TimeTrace>,
+    /// `--print-map-discarded`: list the sections the link dropped in the
+    /// link map.
+    pub print_map_discarded: bool,
+    /// `--print-map-locals`: list local symbols in the link map too.
+    pub print_map_locals: bool,
     /// Thread count (`--threads`). `Some(n)` runs the link in a pool of
     /// `n` threads that [`crate::link`] creates for it.
     ///
@@ -2223,6 +2269,12 @@ impl LinkOptions {
             discard_sframe: Default::default(),
             dependent_libraries: Default::default(),
             optimize: Default::default(),
+            no_merge: Default::default(),
+            sort_common: Default::default(),
+            stats: Default::default(),
+            time_trace: Default::default(),
+            print_map_discarded: Default::default(),
+            print_map_locals: Default::default(),
             threads: Default::default(),
             map_file: Default::default(),
             print_map: Default::default(),
@@ -2271,7 +2323,7 @@ impl LinkOptions {
     ///
     /// - [`map_output`](Self::map_output) to standard output, where GNU ld
     ///   writes the map of `-M` and a `--cref` table with no `-Map` file;
-    /// - [`timing`](Self::timing) to standard error when `QLD_TIMING` is
+    /// - [`timing`](Self::timing) to standard error with `--stats` or when `QLD_TIMING` is
     ///   set in the environment;
     /// - [`notice_output`](Self::notice_output) to standard error, where
     ///   ld64 prints what `-v` asks for;
@@ -2290,7 +2342,7 @@ impl LinkOptions {
     pub fn use_process_defaults(&mut self) {
         self.map_output = Some(TextOutput::stdout());
         self.notice_output = Some(TextOutput::stderr());
-        if std::env::var_os("QLD_TIMING").is_some() {
+        if self.stats || std::env::var_os("QLD_TIMING").is_some() {
             self.timing = Some(TextOutput::stderr());
         }
         if let Some(run_path) = std::env::var_os("LD_RUN_PATH") {

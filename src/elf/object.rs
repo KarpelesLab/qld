@@ -223,6 +223,8 @@ impl WrapTable {
 pub struct ParseConfig<'a> {
     /// Drop debug sections (`-S`, `-s`).
     pub strip_debug: bool,
+    /// Copy mergeable sections as they are (`-O0`).
+    pub no_merge: bool,
     /// `--wrap` redirections.
     pub wrap: &'a WrapTable,
     /// Where decompressed section contents are kept for the link.
@@ -478,6 +480,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                 }
                 _ if elf.is_eh_frame(&header)? && flags & SHF_ALLOC != 0 => SectionKind::EhFrame,
                 _ if flags & SHF_MERGE != 0
+                    && !config.no_merge
                     && header.sh_entsize != 0
                     && flags & SHF_WRITE == 0
                     && header.sh_type != SHT_NOBITS =>

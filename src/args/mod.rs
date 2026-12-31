@@ -82,8 +82,8 @@ pub use options::{
     InputKind, InputSpec, LandingPads, LinkOptions, MagicMode, OrphanHandling, OutputBacking,
     OutputBuffer, OutputCompleteHook, OutputFormat, OutputKind, PeArgs, PeExplicit, PeHybrid,
     Ppc64PltOptions, PropertyReport, ReportLevel, RiscvFeatures, SectionGroup, SectionOrder,
-    SeparateCode, SortSection, Stm32l4xxFix, StripMode, SymbolicMode, TextOutput,
-    UnresolvedSymbols, V4bxFix, Vfp11Fix, Visibility, WarnExecStack, X86Features,
+    SeparateCode, SortCommon, SortSection, Stm32l4xxFix, StripMode, SymbolicMode, TextOutput,
+    TimeTrace, UnresolvedSymbols, V4bxFix, Vfp11Fix, Visibility, WarnExecStack, X86Features,
 };
 pub use parse::{
     ParseOutcome, Parsed, parse_darwin, parse_darwin_with, parse_gnu, parse_gnu_with,

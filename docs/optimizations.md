@@ -65,6 +65,7 @@ that shard's table in piece order, so the first occurrence always leads.
 Offsets of groups without tail merging are assigned in parallel over runs of
 sections, each laid out from 0 and shifted by its aligned start.
 
+- `-O0` turns merging off: the sections are copied as they are.
 - `-O2` enables **tail merging** of strings (`"bar"` shares the storage of
   `"foobar"`). It costs a suffix sort per output section, so it is off at `-O1`.
 - Splitting happens while objects are parsed, so relocations that point into

@@ -77,6 +77,8 @@ fn render(options: &LinkOptions) -> String {
 /// A valid value for options that validate theirs.
 fn sample(name: &str) -> &'static str {
     match name {
+        "sort-common" => "ascending",
+        "time-trace-granularity" => "10",
         "m" => "elf_x86_64",
         "b" | "format" => "binary",
         "a" => "archive",
@@ -142,6 +144,11 @@ fn prefix(name: &str) -> &'static [&'static str] {
 
 /// Implemented options whose sample use leaves `LinkOptions` at its default.
 const SETS_DEFAULT: &[&str] = &[
+    "no-print-map-discarded",
+    "no-print-map-locals",
+    "no-stats",
+    // Changes `--time-trace`.
+    "time-trace-granularity",
     "no-error-execstack",
     "no-error-rwx-segments",
     "no-hunk-short-relocs",

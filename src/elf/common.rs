@@ -10,6 +10,7 @@
 
 use rayon::prelude::*;
 
+use crate::args::SortCommon;
 use crate::ids::{FileId, SymbolId};
 use crate::symbols::{Definition, DefinitionKind, Resolution, SymbolFlags, SymbolTable, SymbolUse};
 
@@ -79,9 +80,13 @@ pub fn undefine<F: crate::elf::read::ElfFormat>(
         .for_each(|id| symbols.replace_definition(id, &Definition::undefined()));
 }
 
-/// Lays out the common symbols that won resolution.
+/// Lays out the common symbols that won resolution, in input order or, with
+/// `--sort-common`, by alignment first.
 #[must_use]
-pub fn allocate<F: crate::elf::read::ElfFormat>(refs: &Refs<'_, '_, F>) -> Commons {
+pub fn allocate<F: crate::elf::read::ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    sort: Option<SortCommon>,
+) -> Commons {
     let symbols = refs.symbols;
     let mut winners: Vec<(u64, u32, SymbolId, u64, u64)> = symbols
         .ids()
@@ -107,6 +112,17 @@ pub fn allocate<F: crate::elf::read::ElfFormat>(refs: &Refs<'_, '_, F>) -> Commo
         })
         .collect();
     winners.sort_unstable();
+    if let Some(sort) = sort {
+        // GNU ld (`lang_common`) goes through the powers of two up to 8,
+        // and takes the rest together.
+        winners.sort_by_key(|&(.., align)| {
+            let power = align.trailing_zeros().min(4);
+            match sort {
+                SortCommon::Ascending => power,
+                SortCommon::Descending => 4u32.saturating_sub(power),
+            }
+        });
+    }
     let mut commons = Commons {
         entries: Vec::with_capacity(winners.len()),
         size: 0,

@@ -20,7 +20,7 @@ use crate::args::options::{
 use crate::args::options::{
     AutoImageBase, BuildId, ColorChoice, CompressSections, DebugCompression, FeatureMark,
     FunctionPad, GotType, HashStyle, IcfMode, InputAttrs, InputFormat, InputKind, LandingPads,
-    LinkOptions, OrphanHandling, OutputFormat, OutputKind, ReportLevel, SortSection,
+    LinkOptions, OrphanHandling, OutputFormat, OutputKind, ReportLevel, SortCommon, SortSection,
     UnresolvedSymbols, Visibility,
 };
 use crate::args::print::{self, PrintRequest};
@@ -619,6 +619,8 @@ struct GnuParser {
     ignored: Vec<OsString>,
     attrs: InputAttrs,
     saved: Vec<InputAttrs>,
+    /// `--time-trace-granularity`, which alone writes no trace.
+    time_trace_granularity: Option<u64>,
     /// The number of the last [`InputAttrs::group`].
     groups: u32,
     shared: bool,
@@ -638,6 +640,7 @@ impl GnuParser {
             ignored: Vec::new(),
             attrs: InputAttrs::default(),
             saved: Vec::new(),
+            time_trace_granularity: None,
             groups: 0,
             shared: false,
             pie: None,
@@ -730,6 +733,11 @@ impl GnuParser {
     }
 
     fn finish(mut self) -> Result<ParseOutcome> {
+        if let (Some(trace), Some(granularity)) =
+            (&mut self.options.time_trace, self.time_trace_granularity)
+        {
+            trace.granularity = granularity;
+        }
         let prints = self.print_output_format || self.options.verbose;
         // Scripts count as inputs here, but not for GNU ld, which exits
         // after printing when no file is to be linked.
@@ -1260,6 +1268,7 @@ impl GnuParser {
                 let level = text(m)?;
                 let level: u64 = level.parse().map_err(|_| bad_value(m, &level))?;
                 o.optimize = u8::try_from(level).unwrap_or(u8::MAX);
+                o.no_merge = level == 0;
             }
             Action::Threads => {
                 o.threads = match &m.value {
@@ -1277,6 +1286,25 @@ impl GnuParser {
             Action::Fork(on) => o.fork = on,
             Action::MapFile => o.map_file = Some(path(m)?),
             Action::PrintMap => o.print_map = true,
+            Action::PrintMapDiscarded(on) => o.print_map_discarded = on,
+            Action::PrintMapLocals(on) => o.print_map_locals = on,
+            Action::Stats(on) => o.stats = on,
+            Action::SortCommon => {
+                let order = m.value.is_some().then(|| text(m)).transpose()?;
+                o.sort_common = Some(match order.as_deref() {
+                    None | Some("descending") => SortCommon::Descending,
+                    Some("ascending") => SortCommon::Ascending,
+                    Some(other) => return Err(bad_value(m, other)),
+                });
+            }
+            Action::TimeTrace => {
+                let path = m.value.is_some().then(|| text(m)).transpose()?;
+                let trace = o.time_trace.get_or_insert_default();
+                trace.path = path.filter(|path| !path.is_empty()).map(PathBuf::from);
+            }
+            Action::TimeTraceGranularity => {
+                self.time_trace_granularity = Some(integer(m)?);
+            }
             Action::Cref => o.cref = true,
             Action::Trace => o.trace = true,
             Action::Verbose => o.verbose = true,

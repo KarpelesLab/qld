@@ -141,9 +141,6 @@ above `--warn-*` are in `qld --help` too.
 | `--warn-once` | Nothing: an undefined symbol is always reported once, with its references |
 | `--warn-ifunc-textrel` | Nothing, as in current lld |
 | `-z pauth-report=`, `-z report-relative-reloc` | No report |
-| `--stats`, `--time-trace`, `--print-map-discarded`, `--print-map-locals` | Nothing is printed or written |
-| `-O0` | Mergeable sections are still merged, where GNU ld 2.47 and lld leave them alone |
-| `--sort-common` | Common symbols keep their usual order |
 | `--disable-multiple-abs-defs`, `--error-handling-script`, `--qmagic`, `-z noreloc-overflow` | Nothing |
 | `--enable-linker-version`, `--disable-linker-version` | `.comment` always names qld |
 | `--toc-optimize`, `--tls-get-addr-optimize`, `--power10-stubs`, `--pcrel-optimize` and their `no-` forms | qld chooses by itself |
@@ -369,6 +366,20 @@ succeed. The error message names the missing search path.
   by default, unless it was configured otherwise; lld and mold do not.
 - **`-z …-report=` keywords** of all linkers are accepted for every target,
   and report nothing where the property does not exist (lld: an error).
+- **`-O0`** copies mergeable sections as they are, except into relocatable
+  output, as lld and GNU ld 2.47 do. GNU ld 2.46 and older merge them.
+- **`--sort-common`** sorts by alignment as GNU ld does, which tells
+  alignments of 16 and more apart no better; symbols of one alignment stay in
+  input order, where GNU ld has its hash table's.
+- **`--stats`** prints the time that has passed after each stage of an ELF
+  link to standard error, and at the end GNU ld's `total time in link` line,
+  with elapsed instead of CPU time. `QLD_TIMING=1` in the environment does the
+  same. **`--time-trace`** writes the stages in lld's JSON format, with qld's
+  own stage names and without events for single files.
+- **The link map** has lld's format. `--print-map-locals` adds the local
+  symbols, except those of merged sections, and `--print-map-discarded` a
+  list of the sections left out, which GNU ld prints by default. Neither a
+  relocatable link nor PE output has these.
 - **COMDAT selection** takes the earliest resolution round, then the lowest
   input position. GNU ld keeps the first copy it loads; the two differ only
   when an archive member extracted for a later file's reference carries the

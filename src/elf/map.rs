@@ -20,6 +20,8 @@ use crate::error::{Error, Result};
 use crate::ids::SectionId;
 
 use super::layout::{Member, Trailer};
+use super::object::SectionKind;
+use super::read::consts::{STT_FILE, STT_SECTION};
 use super::refs::Def;
 use super::symtab::SymtabPlan;
 use super::values::Addresses;
@@ -29,12 +31,13 @@ use super::values::Addresses;
 pub fn render<F: crate::elf::read::ElfFormat>(
     addresses: &Addresses<'_, '_, F>,
     plan: &SymtabPlan,
+    options: &LinkOptions,
 ) -> String {
     let refs = &addresses.refs;
     let layout = addresses.layout;
 
     // Global symbols by defining section.
-    let mut symbols: Vec<(SectionId, u64, &[u8])> = plan
+    let mut symbols: Vec<(SectionId, u64, &[u8], bool)> = plan
         .globals
         .iter()
         .chain(&plan.hidden)
@@ -45,9 +48,12 @@ pub fn render<F: crate::elf::read::ElfFormat>(
             };
             let section = refs.sections.id(file, section)?;
             let address = addresses.globals.get(id.index()).copied()?;
-            Some((section, address, refs.symbols.name(id).bytes()))
+            Some((section, address, refs.symbols.name(id).bytes(), false))
         })
         .collect();
+    if options.print_map_locals {
+        locals(addresses, &mut symbols);
+    }
     symbols.sort_unstable();
 
     let mut text = String::new();
@@ -84,20 +90,92 @@ pub fn render<F: crate::elf::read::ElfFormat>(
             if let Member::Input(id) = placed.member {
                 let start = symbols.partition_point(|(s, ..)| *s < id);
                 let end = symbols.partition_point(|(s, ..)| *s <= id);
-                for &(_, value, name) in symbols.get(start..end).unwrap_or_default() {
+                for &(_, value, name, local) in symbols.get(start..end).unwrap_or_default() {
                     let _ = writeln!(
                         text,
-                        "{:>16x} {:>8x} {:>5}                 {}",
+                        "{:>16x} {:>8x} {:>5}                 {}{}",
                         value,
                         0,
                         0,
+                        if local { "(local) " } else { "" },
                         String::from_utf8_lossy(name)
                     );
                 }
             }
         }
     }
+    if options.print_map_discarded {
+        discarded(addresses, &mut text);
+    }
     text
+}
+
+/// `--print-map-locals`: the local symbols of live sections, but not those
+/// of merged ones, which the map does not list one by one. Names an
+/// assembler leaves out of its objects (`.L…`) are left out, as in GNU ld.
+fn locals<'a, F: crate::elf::read::ElfFormat>(
+    addresses: &Addresses<'_, 'a, F>,
+    symbols: &mut Vec<(SectionId, u64, &'a [u8], bool)>,
+) {
+    let refs = &addresses.refs;
+    for (file, input) in refs.files.iter().enumerate() {
+        let Some(object) = &input.object else {
+            continue;
+        };
+        for index in 1..object.first_global {
+            let Ok(symbol) = object.elf.symbols().get(index) else {
+                continue;
+            };
+            if symbol.name.is_empty()
+                || symbol.name.starts_with(b".L")
+                || matches!(symbol.info & 0xf, STT_SECTION | STT_FILE)
+            {
+                continue;
+            }
+            let Some(target) = refs.target(file, index) else {
+                continue;
+            };
+            let Def::Section { file, section, .. } = target.def else {
+                continue;
+            };
+            if let Some(id) = refs.sections.id(file, section)
+                && refs.sections.is_live(id)
+                && let Some((address, _)) = addresses.symbol_address(&target, 0)
+            {
+                symbols.push((id, address, symbol.name, true));
+            }
+        }
+    }
+}
+
+/// `--print-map-discarded`: the sections with contents of live inputs that
+/// are not in the output: garbage, copies of COMDAT groups and folded
+/// sections, and what a script discards.
+fn discarded<F: crate::elf::read::ElfFormat>(addresses: &Addresses<'_, '_, F>, text: &mut String) {
+    let refs = &addresses.refs;
+    text.push_str("\nDiscarded input sections\n\n");
+    let _ = writeln!(text, "{:>8} {:>5} In", "Size", "Align");
+    for id in (0..refs.sections.len()).map(SectionId::new) {
+        if refs.sections.is_live(id) {
+            continue;
+        }
+        let section = refs
+            .sections
+            .locate(id)
+            .and_then(|(file, index)| refs.files.get(file)?.object.as_ref()?.section(index));
+        if let Some(section) = section
+            && section.kind != SectionKind::Ignored
+        {
+            let size = section.header.sh_size;
+            let _ = writeln!(
+                text,
+                "{:>8x} {:>5} {}",
+                size,
+                section.alignment(),
+                describe(addresses, id)
+            );
+        }
+    }
 }
 
 fn describe<F: crate::elf::read::ElfFormat>(
@@ -137,7 +215,7 @@ pub fn write<F: crate::elf::read::ElfFormat>(
     if options.map_file.is_none() && !options.print_map {
         return write_cref(options, cref);
     }
-    let mut text = render(addresses, plan);
+    let mut text = render(addresses, plan, options);
     if let Some(cref) = cref {
         text.push_str(cref);
     }

@@ -1024,3 +1024,176 @@ fn other_property_reports() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// -O0, --sort-common, --stats, --time-trace, --print-map-*
+// ---------------------------------------------------------------------------
+
+/// `-O0` copies mergeable sections as they are, as in lld and GNU ld 2.47;
+/// references still find their strings.
+#[test]
+fn unmerged_sections() {
+    require!("as");
+    let dir = scratch("no-merge");
+    let strings = "
+        .section .rodata.str1.1,\"aMS\",@progbits,1
+        one: .string \"abc\"
+        two: .string \"abc\"
+        .data
+        .quad one, two, .rodata.str1.1 + 4\n";
+    assemble(&dir, "a", &format!("{}{strings}", function("_start", &[])));
+    assemble(&dir, "b", strings);
+    let gnu = common::tools::find_program("ld.bfd")
+        .and_then(|ld| common::fixture::binutils_version(&ld))
+        .is_some_and(|version| version >= (2, 47));
+    let mut all = linkers("ld.lld");
+    all.extend(gnu.then_some("ld.bfd"));
+    let link = |linker: &str, args: &[&str]| {
+        run_ok(&dir, linker, &[&["-oout", "a.o", "b.o"], args].concat());
+        let image = Image::read(&dir, "out");
+        let &(_, address, offset, size) = image.section(".rodata").unwrap();
+        let contents = &image.bytes[offset as usize..(offset + size) as usize];
+        let offsets: Vec<u64> = image.words(".data").iter().map(|a| a - address).collect();
+        (contents.to_vec(), offsets)
+    };
+    for linker in all {
+        assert_eq!(
+            link(linker, &["-O0"]),
+            (b"abc\0abc\0abc\0abc\0".to_vec(), vec![0, 4, 4, 8, 12, 12]),
+            "{linker}"
+        );
+        // The last level given counts.
+        for args in [&["-O0", "-O1"][..], &["-O1"], &[]] {
+            assert_eq!(
+                link(linker, args),
+                (b"abc\0".to_vec(), vec![0; 6]),
+                "{linker}"
+            );
+        }
+    }
+}
+
+#[test]
+fn common_symbols_in_order_of_alignment() {
+    require!("as", "nm");
+    let dir = scratch("sort-common");
+    let common = [
+        ("a", 1),
+        ("b", 8),
+        ("c", 2),
+        ("d", 32),
+        ("e", 4),
+        ("f", 64),
+        ("g", 8),
+    ];
+    let mut source = function("_start", &[]);
+    for (name, align) in common {
+        source.push_str(&format!(".comm {name},{align},{align}\n"));
+    }
+    assemble(&dir, "a", &source);
+    let order = |linker: &str, option: &[&str]| -> Vec<u32> {
+        run_ok(&dir, linker, &[&["-oout", "a.o"], option].concat());
+        let symbols = run(&dir, "nm", &["-n", "out"]).stdout;
+        String::from_utf8(symbols)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split(' ').next_back())
+            .filter_map(|name| common.iter().find(|(n, _)| *n == name))
+            // GNU ld does not tell alignments above 8 apart.
+            .map(|(_, align)| 16.min(*align))
+            .collect()
+    };
+    for linker in linkers("ld.bfd") {
+        let descending = [16, 16, 8, 8, 4, 2, 1];
+        assert_eq!(order(linker, &["--sort-common"]), descending, "{linker}");
+        let option = ["--sort-common=descending"];
+        assert_eq!(order(linker, &option), descending, "{linker}");
+        let ascending = [1, 2, 4, 8, 8, 16, 16];
+        let option = ["--sort-common=ascending"];
+        assert_eq!(order(linker, &option), ascending, "{linker}");
+    }
+    assert_eq!(order(QLD, &[]), [1, 8, 2, 16, 4, 16, 8]);
+    let args = ["-oout", "a.o", "--sort-common=sideways"];
+    assert!(!run(&dir, QLD, &args).status.success());
+}
+
+#[test]
+fn times() {
+    require!("as");
+    let dir = scratch("times");
+    assemble(&dir, "a", &function("_start", &[]));
+    for linker in linkers("ld.bfd") {
+        let output = run(&dir, linker, &["-oout", "a.o", "--stats"]);
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains(": total time in link: "), "{linker}: {text}");
+        let output = run(&dir, linker, &["-oout", "a.o", "--stats", "--no-stats"]);
+        assert!(output.stderr.is_empty(), "{linker}");
+    }
+    for linker in linkers("ld.lld") {
+        for (option, file) in [
+            ("--time-trace", "out.time-trace"),
+            ("--time-trace=trace.json", "trace.json"),
+        ] {
+            let args = ["-oout", "a.o", option, "--time-trace-granularity=0"];
+            run_ok(&dir, linker, &args);
+            let trace = fs::read_to_string(dir.join(file)).unwrap();
+            fs::remove_file(dir.join(file)).unwrap();
+            assert!(trace.starts_with("{\"traceEvents\":[{\"pid\":"), "{linker}");
+            assert!(
+                trace.matches("\"ph\":\"X\",\"dur\":").count() > 5,
+                "{linker}"
+            );
+            assert_eq!(trace.matches('{').count(), trace.matches('}').count());
+        }
+        run_ok(
+            &dir,
+            linker,
+            &["-oout", "a.o", "--time-trace-granularity=0"],
+        );
+        assert!(!dir.join("out.time-trace").exists(), "{linker}");
+    }
+}
+
+#[test]
+fn map_contents() {
+    require!("as");
+    let dir = scratch("map-contents");
+    let source = "
+        local: ret
+        .section .text.kept,\"axG\",@progbits,group,comdat
+        inner: ret
+        .section .text.unused,\"ax\",@progbits
+        gone: ret\n";
+    assemble(
+        &dir,
+        "a",
+        &format!("{}{source}", function("_start", &["inner"])),
+    );
+    assemble(&dir, "b", source);
+    let map = |args: &[&str]| {
+        let common = ["-oout", "a.o", "b.o", "--gc-sections", "-Map=map"];
+        run_ok(&dir, QLD, &[&common, args].concat());
+        fs::read_to_string(dir.join("map")).unwrap()
+    };
+    let plain = map(&[]);
+    assert!(
+        plain.contains("_start") && !plain.contains("inner"),
+        "{plain}"
+    );
+    assert!(!plain.contains("Discarded"), "{plain}");
+    let locals = map(&["--print-map-locals"]);
+    assert_eq!(locals.matches("(local) inner").count(), 1, "{locals}");
+    assert_eq!(locals.matches("(local) local").count(), 1, "{locals}");
+    assert!(!locals.contains("gone"), "{locals}");
+    let discarded = map(&["--print-map-discarded"]);
+    let (sections, discarded) = discarded.split_once("Discarded input sections").unwrap();
+    assert_eq!(sections.trim_end(), plain.trim_end());
+    for section in [
+        "a.o:(.text.unused)",
+        "b.o:(.text.kept)",
+        "b.o:(.text.unused)",
+    ] {
+        assert!(discarded.contains(section), "{discarded}");
+    }
+    assert!(!discarded.contains("a.o:(.text.kept)"), "{discarded}");
+}

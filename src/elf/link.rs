@@ -66,6 +66,7 @@ use super::scan::{self, UndefinedRef};
 use super::sections::Sections;
 use super::symtab;
 use super::synth::{self, Synth};
+use super::time_trace::TimeTrace;
 use super::values::Addresses;
 use super::write::{self, WriteInput};
 use super::xref;
@@ -232,13 +233,29 @@ fn link_as<F: crate::elf::read::ElfFormat>(
     let options = &prepared.options;
     let timing = options.timing.as_ref();
     let start = Instant::now();
+    let trace = options
+        .time_trace
+        .as_ref()
+        .map(|options| TimeTrace::new(options, start));
     let lap = |what: &str| {
+        if let Some(trace) = &trace {
+            trace.stage(what);
+        }
         if let Some(timing) = timing {
             timing.write_line(&format!(
                 "qld: {what}: {:.1} ms",
                 start.elapsed().as_secs_f64() * 1000.0
             ));
         }
+    };
+    let report_times = || -> Result<()> {
+        if let Some(timing) = timing {
+            timing.write_line(&format!(
+                "qld: total time in link: {:.6}",
+                start.elapsed().as_secs_f64()
+            ));
+        }
+        trace.as_ref().map_or(Ok(()), |trace| trace.write(options))
     };
 
     let wrap = WrapTable::new(&options.wrap);
@@ -248,6 +265,7 @@ fn link_as<F: crate::elf::read::ElfFormat>(
     let table = FileTable::for_link(options);
     let config = ParseConfig {
         strip_debug: options.strip >= StripMode::Debug,
+        no_merge: options.no_merge && options.kind != OutputKind::Relocatable,
         wrap: &wrap,
         table: &table,
     };
@@ -308,6 +326,7 @@ fn link_as<F: crate::elf::read::ElfFormat>(
                 script,
                 dependencies,
                 &lap,
+                &report_times,
                 &narrow,
             )
         }),
@@ -319,6 +338,7 @@ fn link_as<F: crate::elf::read::ElfFormat>(
             script,
             dependencies,
             &lap,
+            &report_times,
             &narrow,
         ),
     }
@@ -570,6 +590,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     script: Option<&'a super::script_layout::LayoutScript>,
     dependencies: Option<&depfile::DependencyFile>,
     lap: &(dyn Fn(&str) + Sync),
+    report_times: &(dyn Fn() -> Result<()> + Sync),
     narrow: &Narrow,
 ) -> Result<()> {
     // Before the hook that tells the caller the output is complete.
@@ -577,6 +598,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         if let Some(dependencies) = dependencies {
             dependencies.write()?;
         }
+        report_times()?;
         options.output_complete();
         Ok(())
     };
@@ -1051,7 +1073,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     lap("scan");
     options.check_cancelled()?;
 
-    let commons = narrow.run(|| common::allocate(&refs));
+    let commons = narrow.run(|| common::allocate(&refs, options.sort_common));
     let mut merged = merged?;
     lap("merge");
     options.check_cancelled()?;
@@ -1657,7 +1679,9 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
         resolution,
         sections: &sections,
     };
-    let commons = options.define_common.then(|| common::allocate(&refs));
+    let commons = options
+        .define_common
+        .then(|| common::allocate(&refs, options.sort_common));
     let script_layout = match (script, &script_placement) {
         (Some(script), Some(placement)) => Some(super::script_layout::relocatable::layout(
             script, placement, files, &sections, symbols, options,
