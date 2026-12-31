@@ -24,6 +24,10 @@ use super::read::{CoffObject, SectionHeader, SectionNumber, Symbol};
 /// The section listing an i386 object's registered exception handlers.
 pub const SXDATA_SECTION: &[u8] = b".sxdata";
 
+/// The tables for Control Flow Guard, of symbol indices; see
+/// [`super::guard`].
+pub const GUARD_TABLES: &[&[u8]] = &[b".gfids$y", b".giats$y", b".gljmp$y", b".gehcont$y"];
+
 /// Alignment used for a section whose header gives none. MSVC and GNU `ld`
 /// use 16 bytes; lld uses 1.
 pub const DEFAULT_ALIGNMENT: u32 = 16;
@@ -36,7 +40,7 @@ pub enum SectionKind {
     /// `.drectve`: read for directives, never emitted.
     Directive,
     /// Dropped: `IMAGE_SCN_LNK_REMOVE`, CodeView (`.debug$*`), LTO IR
-    /// leftovers, `.llvm_addrsig` and, with `-S` or `-s`, debugging
+    /// leftovers, `.llvm_addrsig`, [`GUARD_TABLES`] and, with `-S` or `-s`, debugging
     /// sections.
     Dropped,
 }
@@ -507,7 +511,8 @@ fn classify(name: &[u8], header: &SectionHeader) -> SectionKind {
         || name == super::read::ADDRSIG_SECTION
         || name == b".gnu_object_only"
         || name == b".note.GNU-stack"
-        || name == b".chks64";
+        || name == b".chks64"
+        || GUARD_TABLES.contains(&name);
     if dropped {
         SectionKind::Dropped
     } else {

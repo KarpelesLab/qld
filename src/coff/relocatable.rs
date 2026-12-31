@@ -37,7 +37,7 @@ use super::inputs::{CoffInput, InputRole};
 use super::layout::{CommonSymbol, align_up32};
 use super::machine::Machine;
 use super::object::{
-    GlobalKind, InputSection, ParsedObject, RecordTarget, SXDATA_SECTION, SectionKind,
+    GUARD_TABLES, GlobalKind, InputSection, ParsedObject, RecordTarget, SXDATA_SECTION, SectionKind,
 };
 use super::read::consts::{
     IMAGE_COMDAT_SELECT_ANY, IMAGE_FILE_32BIT_MACHINE, IMAGE_FILE_LINE_NUMS_STRIPPED,
@@ -48,14 +48,10 @@ use super::read::consts::{
 };
 use super::read::{ADDRSIG_SECTION, AddrsigIter, DRECTVE_SECTION, Symbol};
 
-/// Sections whose words are symbol table indices.
-const INDEX_TABLES: &[&[u8]] = &[
-    SXDATA_SECTION,
-    b".gfids$y",
-    b".giats$y",
-    b".gljmp$y",
-    b".gehcont$y",
-];
+/// Whether a section's words are symbol table indices.
+fn is_index_table(name: &[u8]) -> bool {
+    name == SXDATA_SECTION || GUARD_TABLES.contains(&name)
+}
 
 /// The sections GNU `ld`'s script for `-r` names, which come first.
 const FIRST: &[&[u8]] = &[
@@ -257,7 +253,7 @@ impl<'a> Object<'_, 'a> {
                         return Err(Error::Internal("a renamed section with -r".into()));
                     }
                 };
-                let is_table = INDEX_TABLES.contains(&name) || name == DRECTVE_SECTION;
+                let is_table = is_index_table(name) || name == DRECTVE_SECTION;
                 if section.discarded
                     || !section.live
                     || !(section.kind == SectionKind::Regular || is_table)
@@ -637,7 +633,7 @@ impl<'a> Object<'_, 'a> {
             if !self.places.contains_key(&(file, section.number)) {
                 continue;
             }
-            if INDEX_TABLES.contains(&&*section.name) {
+            if is_index_table(&section.name) {
                 words(&section.data).for_each(&mut mark);
             }
             for (_, _, record) in gc::relocations(parsed, section) {
@@ -706,7 +702,7 @@ impl<'a> Object<'_, 'a> {
                 continue;
             };
             slot.fill(0);
-            if INDEX_TABLES.contains(&out.name) {
+            if is_index_table(out.name) {
                 let words = words(&section.data).map(|record| self.translate(file, record));
                 for (slot, word) in slot.as_chunks_mut::<4>().0.iter_mut().zip(words) {
                     // Symbol 0 is a section's, which no such table lists.

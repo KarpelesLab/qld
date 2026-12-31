@@ -372,6 +372,8 @@ pub(crate) enum PeFlag {
     CompatImplib,
     LeadingUnderscore,
     ForceExeSuffix,
+    GuardCf,
+    GuardLongjmp,
     AddStdcallAlias,
     StdcallFixup,
     LongSectionNames,
@@ -495,7 +497,6 @@ const PE_V1: &str = "qld emits version 2 runtime pseudo-relocations only";
 const PE_DEFAULT_BASE: &str = "use --image-base to choose the image base";
 const PE_PDB: &str = "PDB debug information is not supported";
 const PE_XLINK: &str = "passing options through to link.exe is not supported";
-const PE_GUARD: &str = "Control Flow Guard is not supported";
 const INCREMENTAL: &str = "incremental linking is not supported";
 const NOT_PLANNED: &str = "not supported by qld";
 const BB_SECTIONS: &str = "it edits the jumps between the basic block sections of \
@@ -2745,9 +2746,6 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     ign("enable-extra-pep-debug", F),
     // Interworking with old Arm code, which qld makes no image for.
     ign("support-old-code", F),
-    // Control Flow Guard is off, as these ask.
-    ign("no-guard-cf", F),
-    ign("no-guard-longjmp", F),
     ign("full-shutdown", F),
     imp(
         "base-file",
@@ -2795,8 +2793,34 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "Load DLL when one of its functions is first called",
     ),
     uns("Xlink", V, PE_XLINK),
-    uns("guard-cf", F, PE_GUARD),
-    uns("guard-longjmp", F, PE_GUARD),
+    imp(
+        "guard-cf",
+        F,
+        A::Pe(P::Flag(PeFlag::GuardCf, true)),
+        "",
+        "Write the tables of Control Flow Guard",
+    ),
+    imp(
+        "no-guard-cf",
+        F,
+        A::Pe(P::Flag(PeFlag::GuardCf, false)),
+        "",
+        "Write no Control Flow Guard tables",
+    ),
+    imp(
+        "guard-longjmp",
+        F,
+        A::Pe(P::Flag(PeFlag::GuardLongjmp, true)),
+        "",
+        "Let --guard-cf cover longjmp (default)",
+    ),
+    imp(
+        "no-guard-longjmp",
+        F,
+        A::Pe(P::Flag(PeFlag::GuardLongjmp, false)),
+        "",
+        "Leave longjmp out of --guard-cf",
+    ),
     imp(
         "dependent-load-flag",
         V,

@@ -1335,6 +1335,8 @@ impl GnuParser {
                 PeFlag::CompatImplib => pe.compat_implib = on,
                 PeFlag::LeadingUnderscore => pe.leading_underscore = Some(on),
                 PeFlag::ForceExeSuffix => pe.force_exe_suffix = on,
+                PeFlag::GuardCf => pe.guard_cf = on,
+                PeFlag::GuardLongjmp => pe.guard_longjmp = Some(on),
                 PeFlag::AddStdcallAlias => pe.add_stdcall_alias = on,
                 PeFlag::StdcallFixup => pe.stdcall_fixup = Some(on),
                 PeFlag::LongSectionNames => pe.long_section_names = Some(on),

@@ -211,6 +211,7 @@ const SETS_DEFAULT: &[&str] = &[
     "enable-runtime-pseudo-reloc",
     "enable-runtime-pseudo-reloc-v2",
     "disable-auto-image-base",
+    "no-guard-cf",
 ];
 
 /// Every way an option can be written, each as a list of argv entries.

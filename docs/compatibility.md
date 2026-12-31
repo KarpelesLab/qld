@@ -723,8 +723,7 @@ Diagnostics, map files and `--print-*` output demangle names unless
 - `--wrap` follows GNU ld: references an object cannot resolve itself are
   redirected, and explicit imports (`__imp_sym`) are not. lld redirects
   those too. `--wrap` and `--defsym` are refused for ARM64EC and ARM64X.
-- `--guard-cf`, `--guard-longjmp`, `--pdb` and `--Xlink` are refused, and so
-  is `--just-symbols` for PE.
+- `--pdb` and `--Xlink` are refused, and so is `--just-symbols` for PE.
 - `--force-exe-suffix` writes a second file, `NAME.exe`, as GNU ld does.
 - `--base-file` has 8 bytes for each address, as the GNU ld of a 64-bit host
   writes, in the order of the addresses. Those in debugging sections, which
@@ -734,11 +733,16 @@ Diagnostics, map files and `--print-*` output demangle names unless
   without one; lld fails if there is one without room. The second leaves
   room only in objects that say in their CodeView information that their
   code can be patched, which GCC's never do.
+- `--guard-cf` and `--guard-longjmp` are lld's, with its tables. As with lld,
+  the load configuration has to come from the C runtime, which MinGW builds
+  only with `--enable-cfguard`; without one, qld warns that the option has no
+  effect. In an object without tables of its own, functions of an import
+  library made by `dlltool` count too, which lld leaves out.
 - `-t` names each file and library once, as GNU ld does; `-t -t`, which
   adds the archive members, is the same as `-t`.
 - `--compat-implib`, `--base-file`, `--dependent-load-flag`,
-  `--functionpadmin` and `--leading-underscore` are refused for ARM64EC and
-  ARM64X.
+  `--functionpadmin`, `--guard-cf` and `--leading-underscore` are refused for
+  ARM64EC and ARM64X.
 - `--delayload=DLL` is lld's; GNU ld has no such option, and has
   `dlltool --output-delaylib` make a delay import library instead. Both
   work. qld writes the tables with the sections and the symbols
@@ -798,7 +802,7 @@ Diagnostics, map files and `--print-*` output demangle names unless
 
 ### PE/COFF inputs (MinGW flavor)
 
-The readers exist; linking PE output is M7. Behaviour already fixed by them:
+What the readers do where GNU ld, lld and MSVC differ:
 
 - **`.drectve` quoting**: values are split outside quotes first, so
   `-export:"a,b"` is one name (GNU ld's reading; lld splits it).

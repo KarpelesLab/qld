@@ -124,7 +124,7 @@ every output format:
 | Kinds | EXE (console/windows subsystems), DLL, with `--out-implib`; relocatable objects (`-r`) |
 | Imports | short and long import libraries, direct `.dll` linking, delay-loaded DLLs (`--delayload`) |
 | Exports | `.def` files, `__declspec(dllexport)` via `.drectve`, `--export-all-symbols` |
-| Runtime support | base relocations, TLS directory, load config, SEH (`.pdata`/`.xdata`), SafeSEH (i386) |
+| Runtime support | base relocations, TLS directory, load config, SEH (`.pdata`/`.xdata`), SafeSEH (i386), Control Flow Guard (`--guard-cf`) |
 | MinGW specifics | auto-import with runtime pseudo relocations, `__CTOR_LIST__`/`__DTOR_LIST__` |
 | Headers | subsystem, OS/image versions, `--dynamicbase`, `--nxcompat`, `--high-entropy-va`, `--no-seh`, `--image-base`, `--enable-auto-image-base` |
 | Determinism | fixed timestamp unless `--insert-timestamp` is given |

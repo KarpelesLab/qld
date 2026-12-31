@@ -16,6 +16,8 @@
 mod common;
 #[path = "coff_link/delay.rs"]
 mod delay;
+#[path = "coff_link/guard.rs"]
+mod guard;
 #[path = "coff_link/icf.rs"]
 mod icf;
 #[path = "coff_link/relocatable.rs"]

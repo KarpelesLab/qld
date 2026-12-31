@@ -965,6 +965,13 @@ pub struct PeArgs {
     /// `--functionpadmin[=N]`: room before each function that can be
     /// patched.
     pub function_pad: FunctionPad,
+    /// `--guard-cf` / `--no-guard-cf` (default): the tables of Control Flow
+    /// Guard.
+    pub guard_cf: bool,
+    /// `--guard-longjmp` / `--no-guard-longjmp`: whether
+    /// [`guard_cf`](Self::guard_cf) covers `longjmp`. `None` means that it
+    /// does.
+    pub guard_longjmp: Option<bool>,
     /// `--enable-auto-image-base[=ADDRESS]` / `--disable-auto-image-base`
     /// (default).
     pub auto_image_base: AutoImageBase,
@@ -1075,6 +1082,8 @@ impl Default for PeArgs {
             base_file: None,
             dependent_load_flags: 0,
             function_pad: FunctionPad::None,
+            guard_cf: false,
+            guard_longjmp: None,
             auto_image_base: AutoImageBase::Disabled,
             explicit: PeExplicit::default(),
         }

@@ -41,6 +41,7 @@ use super::directives::{Directives, ExportRequest};
 use super::ec;
 use super::edata;
 use super::gc;
+use super::guard;
 use super::icf;
 use super::implib;
 use super::inputs::{self, CoffInput, InternalNames};
@@ -671,6 +672,18 @@ fn link_once<'a>(
             diagnostics,
         )?;
     }
+    let guarded = if is_ec {
+        guard::Plan::default()
+    } else {
+        let request = guard::Request {
+            symbols: &symbols,
+            resolution: &resolution,
+            aliases: &aliases,
+            exports: &exports,
+            entries: &entry_names(options, pe, pe.subsystem),
+        };
+        guard::plan(pe, &mut inputs.files, &request)
+    };
     let files = &inputs.files;
     let view = ec::View {
         symbols: &symbols,
@@ -739,7 +752,8 @@ fn link_once<'a>(
             pseudo_reloc_size: pseudo_size,
             native_pseudo_reloc_size: native_pseudo_size,
             thunks: &thunks,
-            safe_seh_size: seh.reserved_size(),
+            // The Control Flow Guard tables follow the SafeSEH table.
+            safe_seh_size: seh.reserved_size().saturating_add(guarded.reserved_size()),
             function_pad: function_pad.as_ref(),
             ec: reservation.as_ref(),
         };
@@ -832,6 +846,20 @@ fn link_once<'a>(
                 at.map(|(section, offset)| (section, offset, safeseh::encode(&rvas)))
             }
         };
+        let guard_at = plan.markers.iter().find_map(|&(marker, section, offset)| {
+            (marker == layout::Marker::SafeSehTable)
+                .then_some((section, offset.saturating_add(seh.reserved_size())))
+        });
+        let guard_place = guard_at.and_then(|(section, offset)| {
+            let rva = plan.sections.get(section as usize)?.rva;
+            Some((rva.wrapping_add(offset), section))
+        });
+        let mut guard_bytes = Vec::new();
+        if !is_ec {
+            let (bytes, values) = guarded.render(&addresses, pe.names(), guard_place);
+            guard_bytes = bytes;
+            addresses.linker.extend(values);
+        }
         let mut generated: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         // Export problems are reported once, from the final pass.
         let export_diagnostics = crate::diag::Collect::new();
@@ -1006,6 +1034,23 @@ fn link_once<'a>(
             }
         }
 
+        if let Some((section, offset)) = guard_at
+            && let Some(data) = contents.get_mut(section as usize)
+        {
+            let start = offset as usize;
+            if let Some(slot) = data.get_mut(start..start.saturating_add(guard_bytes.len())) {
+                slot.copy_from_slice(&guard_bytes);
+            }
+        }
+        if pe.guard_cf
+            && addresses
+                .by_name(&pe.names().decorate(b"_load_config_used"))
+                .is_none()
+        {
+            diagnostics.emit(Diagnostic::warning(
+                "--guard-cf has no effect: there is no _load_config_used",
+            ));
+        }
         if let Some((section, offset, bytes)) = &seh_table
             && let Some(data) = contents.get_mut(*section as usize)
         {
@@ -1263,6 +1308,7 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
         (pe.leading_underscore == Some(true), "--leading-underscore"),
         (pe.base_file.is_some(), "--base-file"),
         (pe.function_pad != FunctionPad::None, "--functionpadmin"),
+        (pe.guard_cf, "--guard-cf"),
     ] {
         if given && machine.is_ec() {
             return unimplemented(&format!("{name} for ARM64EC and ARM64X"));
@@ -1723,6 +1769,7 @@ fn linker_defined(script: Option<&crate::elf::script_layout::plan::LayoutScript>
     let mut names: Vec<&[u8]> = script::option_symbols()
         .map(|name| -> &[u8] { name })
         .chain([safeseh::TABLE_SYMBOL, safeseh::COUNT_SYMBOL])
+        .chain(guard::symbol_names().map(|name| -> &[u8] { name }))
         .collect();
     // A script replaces the symbols of the built-in layout with its own.
     match script {

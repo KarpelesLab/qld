@@ -200,6 +200,10 @@ pub struct PeOptions {
     pub dependent_load_flags: u16,
     /// `--functionpadmin`.
     pub function_pad: FunctionPad,
+    /// `--guard-cf`.
+    pub guard_cf: bool,
+    /// Whether `--guard-cf` covers `longjmp`.
+    pub guard_longjmp: bool,
     /// SafeSEH on i386: the table of registered exception handlers the
     /// load configuration points at.
     ///
@@ -291,6 +295,8 @@ impl PeOptions {
             base_file: None,
             dependent_load_flags: 0,
             function_pad: FunctionPad::None,
+            guard_cf: false,
+            guard_longjmp: true,
             safe_seh: None,
         }
     }
@@ -426,6 +432,8 @@ impl PeOptions {
             base_file: pe.base_file.clone(),
             dependent_load_flags: pe.dependent_load_flags,
             function_pad: pe.function_pad,
+            guard_cf: pe.guard_cf,
+            guard_longjmp: pe.guard_longjmp.unwrap_or(true),
             safe_seh: None,
         }
     }

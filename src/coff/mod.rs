@@ -19,6 +19,7 @@
 //! | [`delay`] | Delay-loaded DLLs (`--delayload`) |
 //! | [`gc`] | `--gc-sections` |
 //! | [`icf`] | `--icf` |
+//! | [`guard`] | The Control Flow Guard tables (`--guard-cf`) |
 //! | [`layout`] | Output sections, grouped-section ordering, RVAs |
 //! | [`script`] | Linker scripts: placement and addresses as a script says |
 //! | [`defined`] | The symbols MinGW's C runtime expects the linker to define |
@@ -44,6 +45,7 @@ pub mod directives;
 pub mod ec;
 pub mod edata;
 pub mod gc;
+pub mod guard;
 pub mod icf;
 pub mod implib;
 pub mod imports;
