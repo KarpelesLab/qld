@@ -1,9 +1,13 @@
 //! `--debug-names`: one `.debug_names` name index (DWARF 5 section 6.1.1)
-//! merged from the objects' own, as lld 18 and later merge them.
+//! merged from the objects' own, as lld 18 and later merge them, and from
+//! the DIEs of the units that have none.
 //!
 //! Each object's `.debug_names` holds one or more name indexes, usually
 //! one per compilation unit. The merged index lists every unit of every
 //! index; its names are the union of theirs, each with all its entries.
+//! Units of `.debug_info` that no index lists are indexed by reading their
+//! DIEs (`scan`), which lld does not do; when every unit is listed, the
+//! result is lld's.
 //!
 //! 1. [`DebugNames::build`] parses the inputs in parallel. Abbreviations
 //!    are then merged in input order into one table (identical ones share
@@ -16,6 +20,10 @@
 //!    are known at this point.
 //! 2. [`DebugNames::render`], after layout, relocates the unit offsets and
 //!    the name string offsets (into the merged `.debug_str`).
+//!
+//! A name read from a DIE may be in no `.debug_str`: GCC writes short ones
+//! into the DIE. [`DebugNames::strings`] holds those; layout puts them at
+//! the end of the output's `.debug_str`.
 //!
 //! The records are written in the output's byte order, as a DWARF section
 //! is (lld's `DebugNamesSection` is templated on `ELFT`); only the name
@@ -31,6 +39,8 @@
 //! `DW_IDX_compile_unit`. Only DWARF 32 indexes are read, as in lld.
 
 pub mod hash;
+mod location;
+mod scan;
 
 use rayon::prelude::*;
 
@@ -42,6 +52,7 @@ use super::gdb_index::input::{DebugObject, Malformed, Reader, Section, string_at
 // Index attributes and forms.
 const DW_IDX_COMPILE_UNIT: u64 = 1;
 const DW_IDX_TYPE_UNIT: u64 = 2;
+const DW_IDX_DIE_OFFSET: u64 = 3;
 const DW_IDX_PARENT: u64 = 4;
 const DW_FORM_DATA1: u64 = 0x0b;
 const DW_FORM_DATA2: u64 = 0x05;
@@ -95,7 +106,8 @@ struct InputEntry {
 struct InputName<'a> {
     name: &'a [u8],
     hash: u32,
-    string: Field,
+    /// Where the name is in `.debug_str`; `None` if it is not there.
+    string: Option<Field>,
     entries: Vec<InputEntry>,
 }
 
@@ -120,13 +132,33 @@ struct Entry {
     id: u32,
 }
 
+/// Where a name of the merged index is.
+#[derive(Clone, Copy, Debug)]
+enum Text {
+    /// In an input `.debug_str`.
+    Input(Field),
+    /// At this offset of [`DebugNames::strings`].
+    Added(u32),
+}
+
 /// A name of the merged index.
 #[derive(Clone, Debug)]
 struct Name {
     hash: u32,
-    string: Field,
+    string: Text,
     entry_offset: u32,
     entries: Vec<Entry>,
+}
+
+/// What [`DebugNames::build`] reads in one object.
+#[derive(Debug, Default)]
+struct Read<'a> {
+    /// The `.debug_names` section read.
+    section: Option<u32>,
+    indexes: Vec<InputIndex<'a>>,
+    /// The units without an index.
+    scanned: scan::Scanned<'a>,
+    problems: Vec<(usize, u32, Malformed)>,
 }
 
 /// A planned merged `.debug_names`.
@@ -145,6 +177,13 @@ pub struct DebugNames {
     big: bool,
     /// The input sections merged, as (file, section index).
     pub inputs: Vec<(usize, u32)>,
+    /// NUL-terminated strings to add at the end of the output's
+    /// `.debug_str`: names found in DIEs that are in no input `.debug_str`.
+    pub strings: Vec<u8>,
+    /// Problems found in the DIEs of units without an index, as `(file
+    /// index, section index, problem)`, in input order. Those units are
+    /// not in the table.
+    pub problems: Vec<(usize, u32, Malformed)>,
 }
 
 /// The size in bytes and form of an index attribute holding values below
@@ -195,8 +234,10 @@ fn push_uleb(out: &mut Vec<u8>, mut value: u64) {
 
 impl DebugNames {
     /// Reads and merges the `.debug_names` sections of `objects` (the live
-    /// objects as (index, object), in input order); `live` tells whether a
-    /// section of a file is in the output.
+    /// objects as (index, object), in input order), and indexes the units
+    /// they do not cover. `live` tells whether a section of a file is in
+    /// the output, `definition` where the symbol of a file is defined
+    /// (file, section and value), for DIEs that refer to other objects'.
     ///
     /// # Errors
     ///
@@ -206,19 +247,33 @@ impl DebugNames {
     pub fn build<'a, F: crate::elf::read::ElfFormat>(
         objects: &[(usize, &ObjectInput<'a, F>)],
         live: &(dyn Fn(usize, u32) -> bool + Sync),
+        definition: &(dyn Fn(usize, u32) -> Option<(usize, u32, u64)> + Sync),
     ) -> Result<Self> {
-        // Parse every object's last `.debug_names`, as lld picks it.
-        type Parsed<'a> = Result<Option<(u32, Vec<InputIndex<'a>>)>>;
-        let parsed: Vec<Parsed<'a>> = objects
+        // Parse every object's last `.debug_names`, as lld picks it, and
+        // scan the units it does not list.
+        let parsed: Vec<Result<Read<'a>>> = objects
             .par_iter()
             .map(|&(file, object)| {
                 let obj = DebugObject::new(object, &|s| live(file, s))?;
-                let Some(section) = obj.names.last() else {
-                    return Ok(None);
-                };
-                let indexes = parse_section(&obj, file, section)
-                    .map_err(|e| object.malformed(section_offset(object, section, e), e.what))?;
-                Ok(Some((section.index, indexes)))
+                let mut read = Read::default();
+                if let Some(section) = obj.names.last() {
+                    read.indexes = parse_section(&obj, file, section).map_err(|e| {
+                        object.malformed(section_offset(object, section, e), e.what)
+                    })?;
+                    for index in &mut read.indexes {
+                        drop_dead_type_units(index, &|section| live(file, section));
+                    }
+                    read.section = Some(section.index);
+                }
+                let listed: hashbrown::HashSet<(u32, u64), foldhash::fast::FixedState> = read
+                    .indexes
+                    .iter()
+                    .flat_map(|index| index.units.iter().chain(&index.local_types))
+                    .filter_map(|unit| Some((unit.section?, unit.value)))
+                    .collect();
+                let indexed = |section: u32, offset: u64| listed.contains(&(section, offset));
+                read.scanned = scan::scan(&obj, file, &indexed, definition, &mut read.problems);
+                Ok(read)
             })
             .collect();
         let mut chunks: Vec<(usize, Vec<InputIndex<'a>>)> = Vec::new();
@@ -227,11 +282,25 @@ impl DebugNames {
                 == crate::target::Endianness::Big,
             ..Self::default()
         };
+        let mut scanned = Vec::with_capacity(objects.len());
         for (result, &(file, _)) in parsed.into_iter().zip(objects) {
-            if let Some((section, indexes)) = result? {
+            let read = result?;
+            if let Some(section) = read.section {
                 this.inputs.push((file, section));
-                chunks.push((file, indexes));
             }
+            this.problems.extend(read.problems);
+            chunks.push((file, read.indexes));
+            scanned.push(read.scanned);
+        }
+        let object = |file: usize| {
+            let at = objects.binary_search_by_key(&file, |&(f, _)| f).ok()?;
+            objects.get(at).map(|&(_, object)| object)
+        };
+        scan::resolve(&mut scanned, &object, live, definition, &mut this.problems)?;
+        let built: Vec<Option<InputIndex<'a>>> = scanned.par_iter().map(scan::index).collect();
+        drop(scanned);
+        for ((_, indexes), index) in chunks.iter_mut().zip(built) {
+            indexes.extend(index);
         }
         // Number the entries, and find each entry's parent (an entry of
         // the same index, by offset).
@@ -263,10 +332,11 @@ impl DebugNames {
         Ok(this)
     }
 
-    /// Whether no input had an index.
+    /// Whether there is nothing to write: no input had an index, and none
+    /// a name to index.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.inputs.is_empty()
+        self.inputs.is_empty() && self.names.is_empty()
     }
 
     fn merge(&mut self, chunks: &[(usize, Vec<InputIndex<'_>>)]) -> Result<()> {
@@ -360,10 +430,12 @@ impl DebugNames {
 
         // Rewrite the entries and gather the names in shards.
         let indexes: Vec<&InputIndex<'_>> = all().collect();
-        let shards: Vec<Vec<Name>> = (0..SHARDS)
+        // With the text of each name that has no place yet.
+        type Placed<'x> = (Name, Option<&'x [u8]>);
+        let shards: Vec<Vec<Placed<'_>>> = (0..SHARDS)
             .into_par_iter()
             .map(|shard| {
-                let mut names: Vec<Name> = Vec::new();
+                let mut names: Vec<Placed<'_>> = Vec::new();
                 let mut seen: hashbrown::HashMap<&[u8], usize, foldhash::fast::FixedState> =
                     hashbrown::HashMap::with_hasher(foldhash::fast::FixedState::default());
                 for (i, index) in indexes.iter().enumerate() {
@@ -387,18 +459,29 @@ impl DebugNames {
                         });
                         match seen.get(name.name) {
                             Some(&at) => {
-                                if let Some(merged) = names.get_mut(at) {
+                                if let Some((merged, missing)) = names.get_mut(at) {
                                     merged.entries.extend(entries);
+                                    if missing.is_some()
+                                        && let Some(field) = name.string
+                                    {
+                                        merged.string = Text::Input(field);
+                                        *missing = None;
+                                    }
                                 }
                             }
                             None => {
                                 seen.insert(name.name, names.len());
-                                names.push(Name {
+                                let (string, missing) = match name.string {
+                                    Some(field) => (Text::Input(field), None),
+                                    None => (Text::Added(0), Some(name.name)),
+                                };
+                                let merged = Name {
                                     hash: name.hash,
-                                    string: name.string,
+                                    string,
                                     entry_offset: 0,
                                     entries: entries.collect(),
-                                });
+                                };
+                                names.push((merged, missing));
                             }
                         }
                     }
@@ -406,7 +489,17 @@ impl DebugNames {
                 names
             })
             .collect();
-        self.names = shards.into_iter().flatten().collect();
+        self.names = Vec::with_capacity(shards.iter().map(Vec::len).sum());
+        for (mut name, missing) in shards.into_iter().flatten() {
+            if let Some(text) = missing {
+                name.string = Text::Added(u32::try_from(self.strings.len()).map_err(|_| {
+                    Error::Limit("--debug-names: added strings exceed 4 GiB".into())
+                })?);
+                self.strings.extend_from_slice(text);
+                self.strings.push(0);
+            }
+            self.names.push(name);
+        }
 
         // Lay out the entry pool, then point parents at their new offsets.
         let too_big = || Error::Limit("--debug-names: entry pool exceeds 4 GiB".into());
@@ -466,6 +559,8 @@ impl DebugNames {
     /// Writes the section. `offset(file, section, value)` relocates a field:
     /// the output offset of offset `value` of input section `section`
     /// (unit offsets into `.debug_info`, names into `.debug_str`).
+    /// `strings_at` is where [`strings`](Self::strings) starts in the output
+    /// `.debug_str`.
     ///
     /// # Errors
     ///
@@ -473,6 +568,7 @@ impl DebugNames {
     pub fn render(
         &self,
         offset: &(dyn Fn(usize, u32, u64) -> Option<u64> + Sync),
+        strings_at: u64,
     ) -> Result<Vec<u8>> {
         let size = self.size();
         let length = u32::try_from(size.saturating_sub(4))
@@ -493,6 +589,14 @@ impl DebugNames {
             f.section
                 .and_then(|s| offset(f.file, s, f.value))
                 .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX))
+        };
+        let text = |text: &Text| -> u32 {
+            match text {
+                Text::Input(f) => field(f),
+                Text::Added(at) => {
+                    u32::try_from(strings_at.saturating_add(u64::from(*at))).unwrap_or(u32::MAX)
+                }
+            }
         };
         w32(&mut out, length);
         out.extend_from_slice(&if big {
@@ -541,7 +645,7 @@ impl DebugNames {
             w32(&mut out, name.hash);
         }
         for name in ordered() {
-            w32(&mut out, field(&name.string));
+            w32(&mut out, text(&name.string));
         }
         for name in ordered() {
             w32(&mut out, name.entry_offset);
@@ -670,6 +774,50 @@ fn rewrite(
         parent,
         id: entry.id,
     }
+}
+
+/// Drops the type units of `index` whose section is not in the output, with
+/// their entries: another object's copy was kept, which that object's index
+/// (or a scan of its DIEs) covers.
+fn drop_dead_type_units(index: &mut InputIndex<'_>, live: &dyn Fn(u32) -> bool) {
+    let kept: Vec<bool> = index
+        .local_types
+        .iter()
+        .map(|unit| unit.section.is_none_or(live))
+        .collect();
+    if kept.iter().all(|&kept| kept) {
+        return;
+    }
+    // Where each local type unit goes; foreign ones follow them all.
+    let mut to: Vec<Option<u64>> = Vec::with_capacity(kept.len());
+    let mut next = 0u64;
+    for &kept in &kept {
+        to.push(kept.then_some(next));
+        next = next.saturating_add(u64::from(kept));
+    }
+    let locals = kept.len() as u64;
+    let abbrevs = &index.abbrevs;
+    for name in &mut index.names {
+        name.entries.retain_mut(|entry| {
+            let unit = abbrevs
+                .iter()
+                .find(|a| a.code == entry.code)
+                .and_then(|a| a.attrs.iter().position(|&(idx, _)| idx == DW_IDX_TYPE_UNIT))
+                .and_then(|at| entry.values.get_mut(at)?.as_mut());
+            let Some((unit, _)) = unit else {
+                return true;
+            };
+            let new = match usize::try_from(*unit).ok().and_then(|at| to.get(at)) {
+                Some(&new) => new,
+                None => Some(unit.saturating_sub(locals).saturating_add(next)),
+            };
+            *unit = new.unwrap_or(0);
+            new.is_some()
+        });
+    }
+    index.names.retain(|name| !name.entries.is_empty());
+    let mut kept = kept.into_iter();
+    index.local_types.retain(|_| kept.next().unwrap_or(false));
 }
 
 /// The file offset of a problem in `section`, for diagnostics.
@@ -872,7 +1020,7 @@ fn parse_index<'a, F: crate::elf::read::ElfFormat>(
         index.names.push(InputName {
             name,
             hash: hash::hash(name),
-            string,
+            string: Some(string),
             entries,
         });
     }

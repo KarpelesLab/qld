@@ -2873,6 +2873,7 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         }
     }
 
+    crate::elf::layout::add_debug_strings(input, &mut out_sections);
     // Compressed debug sections.
     let compressed: &[CompressedOutput] = input.compressed;
     for c in compressed {

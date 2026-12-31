@@ -452,6 +452,32 @@ pub(crate) fn add(a: u64, b: u64) -> Result<u64> {
         .ok_or_else(|| Error::Limit("output larger than the address space".into()))
 }
 
+/// Whether `section` is the output's `.debug_str` (or `.zdebug_str`).
+pub(crate) fn is_debug_str(section: &OutSection<'_>) -> bool {
+    !section.is_alloc()
+        && section.has_file_bytes()
+        && (section.name == b".debug_str"
+            || (section.name_prefix == b".z" && section.name == b"debug_str"))
+}
+
+/// Puts the strings `--debug-names` adds at the end of `.debug_str`, if
+/// there is one, before its compressed size is set.
+pub(crate) fn add_debug_strings<F: crate::elf::read::ElfFormat>(
+    input: &LayoutInput<'_, '_, F>,
+    out_sections: &mut [OutSection<'_>],
+) {
+    let strings = &input.merged.debug_strings;
+    if strings.is_empty() || input.trailers.debug_names == 0 {
+        return;
+    }
+    if let Some(section) = out_sections.iter_mut().find(|s| is_debug_str(s)) {
+        section.data.push((section.size, strings.clone()));
+        section.size = section
+            .size
+            .saturating_add(u64::try_from(strings.len()).unwrap_or(u64::MAX));
+    }
+}
+
 /// Sort key of an input member within its output section.
 /// Members whose sizes one parallel task looks up, in [`layout_once`].
 const MIN_SIZES_PER_TASK: usize = 4096;
@@ -882,6 +908,8 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             data: Vec::new(),
         });
     }
+
+    add_debug_strings(input, &mut out_sections);
 
     // Compressed debug sections: their input sections keep their offsets in
     // the uncompressed data, only the section shrinks.
@@ -1850,6 +1878,25 @@ pub(crate) fn add_trailers<F: crate::elf::read::ElfFormat>(
             rela.info = u32::try_from(position.saturating_add(1)).unwrap_or(0);
             out_sections.push(rela);
         }
+    }
+    // The strings `.debug_names` adds, when there is no `.debug_str` they
+    // could follow.
+    let strings = &input.merged.debug_strings;
+    if !strings.is_empty()
+        && input.trailers.debug_names != 0
+        && !out_sections.iter().any(is_debug_str)
+    {
+        let mut section = trailer(
+            b".debug_str",
+            Trailer::Generated,
+            crate::elf::read::consts::SHT_PROGBITS,
+            u64::try_from(strings.len()).unwrap_or(u64::MAX),
+            1,
+        );
+        section.flags |=
+            crate::elf::read::consts::SHF_MERGE | crate::elf::read::consts::SHF_STRINGS;
+        section.entsize = 1;
+        out_sections.push(section);
     }
     // Linker-generated debug indexes follow the other non-allocated
     // sections, as lld's synthetic sections do.

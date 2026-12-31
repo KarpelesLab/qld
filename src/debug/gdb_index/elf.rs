@@ -5,8 +5,9 @@
 use crate::args::LinkOptions;
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::elf::inputs::ElfInput;
-use crate::elf::layout::Trailer;
+use crate::elf::layout::{Trailer, is_debug_str};
 use crate::elf::object::ObjectInput;
+use crate::elf::refs::{Def, Refs};
 use crate::elf::sections::Sections;
 use crate::elf::values::Addresses;
 use crate::elf::write::Prerendered;
@@ -15,6 +16,7 @@ use crate::ids::FileId;
 use crate::symbols::Resolution;
 
 use super::GdbIndex;
+use super::input::Malformed;
 use crate::debug::debug_names::DebugNames;
 use crate::debug::section::{OutputCompression, compress_section};
 
@@ -37,22 +39,31 @@ impl<'a> DebugIndexes<'a> {
     ///
     /// Returns errors for unreadable inputs and oversized indexes.
     pub fn build<F: crate::elf::read::ElfFormat>(
-        files: &[ElfInput<'a, F>],
-        resolution: &Resolution<'_>,
-        sections: &Sections,
+        refs: &Refs<'_, 'a, F>,
         options: &LinkOptions,
     ) -> Result<Self> {
         let mut this = Self::default();
         if !options.gdb_index && !options.debug_names {
             return Ok(this);
         }
-        let objects = live_objects(files, resolution);
-        let live = |file: usize, section: u32| sections.is_present_in(file, section);
+        let objects = live_objects(refs.files, refs.resolution);
+        let live = |file: usize, section: u32| refs.sections.is_present_in(file, section);
         if options.gdb_index {
             this.gdb_index = Some(GdbIndex::build(&objects, &live)?);
         }
         if options.debug_names {
-            this.debug_names = Some(DebugNames::build(&objects, &live)?);
+            let definition = |file: usize, symbol: u32| match refs
+                .target(file, usize::try_from(symbol).ok()?)?
+                .def
+            {
+                Def::Section {
+                    file,
+                    section,
+                    value,
+                } => Some((file, section, value)),
+                _ => None,
+            };
+            this.debug_names = Some(DebugNames::build(&objects, &live, &definition)?);
         }
         Ok(this)
     }
@@ -68,6 +79,10 @@ impl<'a> DebugIndexes<'a> {
     ) {
         // The merged `.debug_names` replaces the inputs'.
         if let Some(names) = &self.debug_names {
+            for problem in &names.problems {
+                let what = "--debug-names leaves the unit out";
+                report(files, problem, what, diagnostics);
+            }
             for (file, object) in live_objects(files, resolution) {
                 for (index, section) in object.sections.iter().enumerate() {
                     if section.name == b".debug_names"
@@ -87,20 +102,8 @@ impl<'a> DebugIndexes<'a> {
         let Some(index) = &self.gdb_index else {
             return;
         };
-        for (file, section, problem) in &index.problems {
-            let (name, object) = files
-                .get(*file)
-                .map(|f| (f.display(), f.object.as_ref()))
-                .unwrap_or_default();
-            let section_name = object
-                .and_then(|o| o.section(*section))
-                .map_or_else(String::new, |s| {
-                    String::from_utf8_lossy(s.name).into_owned()
-                });
-            diagnostics.emit(Diagnostic::warning(format!(
-                "{name}:({section_name}): malformed DWARF ({} at offset {:#x}); --gdb-index skips the rest",
-                problem.what, problem.offset
-            )));
+        for problem in &index.problems {
+            report(files, problem, "--gdb-index skips the rest", diagnostics);
         }
         // `.debug_gnu_pub{names,types}` exist only to build the index.
         for (file, object) in live_objects(files, resolution) {
@@ -116,6 +119,14 @@ impl<'a> DebugIndexes<'a> {
         if index.is_empty() {
             self.gdb_index = None;
         }
+    }
+
+    /// The strings to put at the end of the output's `.debug_str`.
+    #[must_use]
+    pub fn debug_strings(&self) -> &[u8] {
+        self.debug_names
+            .as_ref()
+            .map_or(&[], |names| &names.strings)
     }
 
     /// The size of `.debug_names` (0: none).
@@ -147,7 +158,7 @@ impl<'a> DebugIndexes<'a> {
         let offset = |file: usize, section: u32, value: u64| {
             addresses.section_offset_address(file, section, value)
         };
-        let bytes = names.render(&offset)?;
+        let bytes = names.render(&offset, added_strings_offset(addresses))?;
         let compressed = compress_section::<F>(&bytes, compression, 4);
         if compressed.len() >= bytes.len() {
             return Ok(None);
@@ -179,12 +190,24 @@ impl<'a> DebugIndexes<'a> {
             };
             let (bytes, compressed) = match &self.compressed_names {
                 Some(bytes) => (bytes.clone(), true),
-                None => (names.render(&offset)?, false),
+                None => {
+                    let strings_at = added_strings_offset(addresses);
+                    (names.render(&offset, strings_at)?, false)
+                }
             };
             prerendered.push(Prerendered {
                 position,
                 bytes,
                 compressed,
+            });
+        }
+        if !self.debug_strings().is_empty()
+            && let Ok(position) = generated_position(addresses, b".debug_str")
+        {
+            prerendered.push(Prerendered {
+                position,
+                bytes: self.debug_strings().to_vec(),
+                compressed: false,
             });
         }
         let Some(index) = &self.gdb_index else {
@@ -200,6 +223,41 @@ impl<'a> DebugIndexes<'a> {
         });
         Ok(())
     }
+}
+
+/// Warns about malformed DWARF; `what` says what the index does about it.
+fn report<F: crate::elf::read::ElfFormat>(
+    files: &[ElfInput<'_, F>],
+    (file, section, problem): &(usize, u32, Malformed),
+    what: &str,
+    diagnostics: &dyn DiagnosticSink,
+) {
+    let (name, object) = files
+        .get(*file)
+        .map(|f| (f.display(), f.object.as_ref()))
+        .unwrap_or_default();
+    let section_name = object
+        .and_then(|o| o.section(*section))
+        .map_or_else(String::new, |s| {
+            String::from_utf8_lossy(s.name).into_owned()
+        });
+    diagnostics.emit(Diagnostic::warning(format!(
+        "{name}:({section_name}): malformed DWARF ({} at offset {:#x}); {what}",
+        problem.what, problem.offset
+    )));
+}
+
+/// Where [`DebugIndexes::debug_strings`] starts in the (uncompressed)
+/// output `.debug_str`: after the inputs' strings, or at 0 in a section of
+/// its own when there are none.
+fn added_strings_offset<F: crate::elf::read::ElfFormat>(addresses: &Addresses<'_, '_, F>) -> u64 {
+    addresses
+        .layout
+        .sections
+        .iter()
+        .find(|s| s.trailer == Trailer::None && is_debug_str(s))
+        .and_then(|s| s.data.last())
+        .map_or(0, |&(offset, _)| offset)
 }
 
 /// The live objects of the link, as (file index, object).

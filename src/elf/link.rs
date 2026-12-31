@@ -678,14 +678,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
                         narrow.widen,
                     )
                 },
-                || {
-                    crate::debug::gdb_index::elf::DebugIndexes::build(
-                        files,
-                        &resolution,
-                        &sections,
-                        options,
-                    )
-                },
+                || crate::debug::gdb_index::elf::DebugIndexes::build(&refs, options),
             )
         },
     );
@@ -732,7 +725,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     options.check_cancelled()?;
 
     let commons = narrow.run(|| common::allocate(&refs));
-    let merged = merged?;
+    let mut merged = merged?;
     lap("merge");
     options.check_cancelled()?;
     let icf_mode = match options.icf {
@@ -756,6 +749,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     }
     let mut debug_indexes = debug_indexes?;
     debug_indexes.apply(files, &resolution, &mut sections, diagnostics);
+    merged.debug_strings = debug_indexes.debug_strings().to_vec();
     let refs = Refs {
         files,
         symbols: &symbols,

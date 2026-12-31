@@ -36,6 +36,9 @@ pub struct Merged<'s, 'a> {
     pub input_of: Vec<u32>,
     /// The merged layout.
     pub merged: MergedSections<'s, 'a>,
+    /// `--debug-names`: strings that layout puts at the end of the output's
+    /// `.debug_str` ([`crate::debug::debug_names::DebugNames::strings`]).
+    pub debug_strings: Vec<u8>,
 }
 
 impl Merged<'_, '_> {
@@ -153,5 +156,6 @@ pub fn merge<'s, 'a, F: crate::elf::read::ElfFormat>(
         group_first,
         input_of,
         merged,
+        debug_strings: Vec::new(),
     })
 }

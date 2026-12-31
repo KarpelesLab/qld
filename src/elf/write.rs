@@ -469,6 +469,14 @@ pub fn prerender_debug_sections<F: crate::elf::read::ElfFormat>(
             .map(|(slice, &(_, chunk))| write_chunk(&local, chunk, slice))
             .collect();
         results.into_iter().collect::<Result<()>>()?;
+        for (offset, data) in &section.data {
+            if let Ok(start) = usize::try_from(*offset)
+                && let Some(end) = start.checked_add(data.len())
+                && let Some(dest) = bytes.get_mut(start..end)
+            {
+                dest.copy_from_slice(data);
+            }
+        }
         let compressed =
             crate::debug::section::compress_section::<F>(&bytes, compression, section.align);
         let position =
