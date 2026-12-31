@@ -911,7 +911,7 @@ pub fn write_pcrel_stub(out: &mut [u8], address: u64, slot: u64) -> Result<(), A
 }
 
 /// Writes the global entry stub at `address` for the PLT word at `slot`
-/// ([`insn::global_entry_stub`]).
+/// (`insn::global_entry_stub`).
 ///
 /// # Errors
 ///

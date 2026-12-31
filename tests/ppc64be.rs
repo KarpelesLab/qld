@@ -2336,6 +2336,7 @@ fn overlapping_descriptors_are_expanded() {
                \t.data\n\t.globl table\n\t.p2align 3\ntable:\n\
                \t.quad first, second, third, .opd+32\n";
     compile(tools, &dir, "opd.s", &source, &[]);
+    let ours = Path::new(env!("CARGO_BIN_EXE_qld"));
     let check = |linker: &Path, out: &str, flags: &[&str], size: u64, spacing: &[u64]| {
         let mut args = vec!["-m", "elf64ppc", "-static", "-o", out, "opd.o"];
         args.extend_from_slice(flags);
@@ -2349,6 +2350,11 @@ fn overlapping_descriptors_are_expanded() {
             .filter(|name| *name != "gone" || gone)
             .collect();
         assert_eq!(kept.len(), spacing.len(), "{out}");
+        // GNU ld makes no `.got` here, and puts the TOC pointer elsewhere.
+        let toc = image.word(opd.addr + 8);
+        if linker == ours {
+            assert_eq!(toc, toc_base(&image), "{out}");
+        }
         let mut at = opd.addr;
         for (name, step) in kept.iter().zip(spacing) {
             let descriptor = image.symbols[*name].value;
@@ -2356,7 +2362,7 @@ fn overlapping_descriptors_are_expanded() {
             let index = names.iter().position(|n| n == name).unwrap() as u64;
             let mut machine = Machine::new(&image);
             assert_eq!(machine.call(name, 100), 100 + index, "{out}: {name}");
-            assert_eq!(image.word(at + 8), toc_base(&image), "{out}: {name}");
+            assert_eq!(image.word(at + 8), toc, "{out}: {name}");
             if *step == 24 {
                 assert_eq!(image.word(at + 16), 0, "{out}: {name}");
             }
@@ -2368,7 +2374,6 @@ fn overlapping_descriptors_are_expanded() {
             assert_eq!(pointer, image.symbols[*name].value, "{out}: {name}");
         }
     };
-    let ours = Path::new(env!("CARGO_BIN_EXE_qld"));
     let expand = "--non-overlapping-opd";
     check(ours, "plain", &[], 88, &[16, 16, 16, 24, 16]);
     check(ours, "expanded", &[expand], 120, &[24; 5]);
