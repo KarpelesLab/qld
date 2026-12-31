@@ -1197,7 +1197,9 @@ pub fn layout(input: &LayoutInput<'_, '_>) -> Result<Layout> {
     }
     for per_section in &mut placements {
         for slot in per_section.iter_mut() {
-            *slot = remap.get(*slot as usize).copied().unwrap_or(u32::MAX);
+            if *slot != DISCARDED {
+                *slot = remap.get(*slot as usize).copied().unwrap_or(u32::MAX);
+            }
         }
     }
     let remapped = |markers: Vec<(Marker, u32, u32)>| -> Vec<(Marker, u32, u32)> {
