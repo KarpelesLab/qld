@@ -778,6 +778,8 @@ pub fn finish_call<E: Endian>(
         return put::<E>(out, next, LD_R2_24_R1);
     }
     match call_type(branch.r_type) {
+        // Nothing to restore, and a tail call is fine.
+        R_PPC64_REL24 if branch.via_stub && branch.keeps_toc => Ok(()),
         R_PPC64_REL24 if branch.via_stub || insn::clobbers_toc(branch.st_other) => {
             let next = offset.wrapping_add(4);
             if get::<E>(out, next).ok() == Some(NOP) {
@@ -891,6 +893,79 @@ pub fn write_plt_entry<E: Endian>(out: &mut [u8], entry: u64, plt: u64) -> Resul
     put::<E>(out, 0, word)
 }
 
+/// The boundary `--plt-align` is about, in bytes; 1 without it.
+#[must_use]
+pub fn stub_boundary(flags: super::PltFlags) -> u64 {
+    1u64.checked_shl(u32::from(flags.ppc64.align.unsigned_abs()))
+        .unwrap_or(1)
+}
+
+/// The distance between PLT call stubs of `size` bytes: `size`, rounded up
+/// to the boundary for a positive `--plt-align`, or as far as it takes for
+/// no stub to cross more boundaries than it must for a negative one. (GNU
+/// ld pads each stub for itself; stubs of one size at equal distances are
+/// found by their index.)
+#[must_use]
+pub fn stub_pitch(size: u64, flags: super::PltFlags) -> u64 {
+    let boundary = stub_boundary(flags);
+    if flags.ppc64.align < 0 && size < boundary {
+        return size.checked_next_power_of_two().unwrap_or(size);
+    }
+    size.checked_next_multiple_of(boundary).unwrap_or(size)
+}
+
+/// The size of a PLT call stub, padding included.
+#[must_use]
+pub fn call_stub_size(flags: super::PltFlags) -> u64 {
+    let size = if flags.pc_relative {
+        insn::THUNK_SIZE
+    } else {
+        insn::PLT_CALL_STUB_SIZE
+    };
+    stub_pitch(size, flags)
+}
+
+/// Whether the function `target` keeps the caller's TOC pointer: its
+/// `st_other` says that it has one entry point and leaves `r2` alone
+/// (`.localentry` 0). With `--plt-localentry`, a call to it through the PLT
+/// need not save `r2`. An IFUNC is not one, as what it resolves to is not
+/// known, nor is an undefined function.
+#[must_use]
+pub fn keeps_toc(target: &crate::elf::refs::Target) -> bool {
+    use crate::elf::refs::Def;
+    matches!(target.def, Def::Section { .. } | Def::Shared(_))
+        && target.raw.is_some_and(|raw| {
+            raw.kind() == crate::elf::read::consts::STT_FUNC && raw.st_other >> 5 == 0
+        })
+}
+
+/// Writes the PLT call stub at `address` that jumps through the GOT word at
+/// `slot`, in the form `flags` ask for; `toc` is the TOC pointer.
+///
+/// # Errors
+///
+/// [`ApplyError`] when the slot is out of reach, or `out` is too short.
+pub fn write_stub(
+    out: &mut [u8],
+    address: u64,
+    slot: u64,
+    toc: u64,
+    flags: super::PltFlags,
+) -> Result<(), ApplyError> {
+    type E = crate::elf::read::Little;
+    write_nops::<E>(out);
+    if flags.pc_relative {
+        return write_pcrel_stub(out, address, slot, flags.keeps_toc);
+    }
+    if flags.keeps_toc {
+        let words = insn::plt_call_stub(slot.wrapping_sub(toc) as i64).map_err(encode_error)?;
+        // All but the `std r2, 24(r1)`.
+        let rest = words.get(1..).unwrap_or_default();
+        return insn::write_words::<E>(out, 0, rest).map_err(encode_error);
+    }
+    write_call_stub::<E>(out, slot, toc)
+}
+
 /// Writes a PLT call stub that jumps through the GOT word at `slot`,
 /// addressed from the TOC pointer `toc`.
 ///
@@ -903,14 +978,21 @@ pub fn write_call_stub<E: Endian>(out: &mut [u8], slot: u64, toc: u64) -> Result
 }
 
 /// Writes the PLT call stub at `address` that jumps through `slot` in a
-/// link with several TOC pointers ([`super::ppc64_toc`]): it saves `r2` too,
-/// but finds the slot from its own address, in the words of a thunk.
+/// link with several TOC pointers ([`super::ppc64_toc`]): it saves `r2` too
+/// (unless the callee `keeps_toc`), but finds the slot from its own address,
+/// in the words of a thunk.
 ///
 /// # Errors
 ///
 /// [`ApplyError::Overflow`] when the slot is out of reach.
-pub fn write_pcrel_stub(out: &mut [u8], address: u64, slot: u64) -> Result<(), ApplyError> {
-    let key = slot | insn::THUNK_VIA_SLOT | insn::THUNK_SAVE_TOC;
+pub fn write_pcrel_stub(
+    out: &mut [u8],
+    address: u64,
+    slot: u64,
+    keeps_toc: bool,
+) -> Result<(), ApplyError> {
+    let save = if keeps_toc { 0 } else { insn::THUNK_SAVE_TOC };
+    let key = slot | insn::THUNK_VIA_SLOT | save;
     insn::write_thunk::<crate::elf::read::Little>(out, 0, address, key).map_err(encode_error)
 }
 
@@ -1451,6 +1533,7 @@ mod tests {
             via_stub: false,
             slot: None,
             toc_switch: false,
+            keeps_toc: false,
         };
         assert_eq!(branch_destination(call), 0x1000_0108);
         assert_eq!(branch_thunk(call), None);

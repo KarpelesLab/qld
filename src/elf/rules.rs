@@ -607,6 +607,9 @@ pub struct RuleSet<'r> {
     /// Where layout reports script problems (region overflows, failed
     /// assertions, orphans).
     pub diagnostics: Option<&'r dyn crate::diag::DiagnosticSink>,
+    /// `--enable-non-contiguous-regions`: the sections that did not fit
+    /// their memory region.
+    pub refit: Option<&'r crate::elf::script_layout::Refit>,
 }
 
 impl std::fmt::Debug for RuleSet<'_> {
@@ -651,12 +654,10 @@ impl<'r> RuleSet<'r> {
     #[must_use]
     pub fn for_link(
         script: Option<&'r crate::elf::script_layout::LayoutScript>,
-        diagnostics: &'r dyn crate::diag::DiagnosticSink,
         arch: crate::elf::arch::Arch,
     ) -> Self {
         let mut rules = Self::default_rules_for(arch);
         rules.script = script;
-        rules.diagnostics = Some(diagnostics);
         rules
     }
 
@@ -710,6 +711,7 @@ impl<'r> RuleSet<'r> {
             by_name: false,
             script: None,
             diagnostics: None,
+            refit: None,
         }
     }
 

@@ -38,7 +38,7 @@ use crate::input::FileTable;
 use crate::passes::IcfMode;
 #[cfg(doc)]
 use crate::symbols::resolve_symbols_with;
-use crate::symbols::{SymbolName, SymbolTable};
+use crate::symbols::{Resolution, SymbolName, SymbolTable};
 
 use super::arch::arm::cmse;
 use super::common;
@@ -84,6 +84,9 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
     // `-plugin` needs no check here: compiler drivers always pass it, and
     // an IR input is reported as Unimplemented (M6) when it is loaded.
     let mut prepared = super::script_layout::prepare(options)?;
+    for warning in &prepared.warnings {
+        diagnostics.emit(Diagnostic::warning(warning.clone()));
+    }
     super::arch::Arch::apply_byte_order(&mut prepared.options);
     check_supported(&prepared.options)?;
     if prepared.options.kind == OutputKind::Relocatable && crate::hunk::wanted(&prepared.options) {
@@ -490,6 +493,14 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     }
     let files = &inputs.files;
     narrow.run(|| dso::bind_unextracted(files, &symbols, &resolution));
+    // PowerPC64 ELFv1: `.name` stands for the code of `name`.
+    let dot_symbols = if options.kind != OutputKind::Relocatable
+        && super::arch::Arch::of(options, files) == super::arch::Arch::Ppc64Be
+    {
+        super::arch::ppc64_dot::bind(files, &mut symbols)
+    } else {
+        Vec::new()
+    };
     lap("resolution");
     options.check_cancelled()?;
 
@@ -553,27 +564,128 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         return Ok(());
     }
 
+    let mut placed = Placed {
+        options,
+        files,
+        symbols: &mut symbols,
+        resolution: &resolution,
+        rules: &rules,
+        dot_symbols: &dot_symbols,
+        gateways: &gateways,
+        internal,
+        script,
+        errors,
+        cref: cref.as_deref(),
+        lap,
+        narrow,
+    };
+    if options.non_contiguous_regions && script.is_some() {
+        let mut refit = super::script_layout::Refit::default();
+        loop {
+            let result = link_placed(&mut placed, sections.clone(), &refit, Some(&refit));
+            if result.is_err() && refit.advance() {
+                options.check_cancelled()?;
+                continue;
+            }
+            refit.report(diagnostics);
+            result?;
+            break;
+        }
+    } else {
+        link_placed(&mut placed, sections, diagnostics, None)?;
+    }
+    lto.finish(diagnostics)?;
+    // Freeing the link's data and unmapping the inputs come after this.
+    options.output_complete();
+    Ok(())
+}
+
+/// What [`link_placed`] works on: the inputs with their symbols resolved.
+struct Placed<'p, 'a, F: crate::elf::read::ElfFormat> {
+    options: &'p LinkOptions,
+    files: &'p [inputs::ElfInput<'a, F>],
+    symbols: &'p mut SymbolTable<'a>,
+    resolution: &'p Resolution<'a>,
+    rules: &'p ElfRules,
+    /// PowerPC64 ELFv1 dot symbols ([`super::arch::ppc64_dot`]).
+    dot_symbols: &'p [super::arch::ppc64_dot::Pair],
+    /// The secure gateway veneers of an ARMv8-M link.
+    gateways: &'p cmse::Gateways,
+    internal: &'p InternalNames,
+    script: Option<&'a super::script_layout::LayoutScript>,
+    /// Errors reported so far.
+    errors: usize,
+    /// The cross reference table for the map.
+    cref: Option<&'p str>,
+    lap: &'p (dyn Fn(&str) + Sync),
+    narrow: &'p Narrow,
+}
+
+/// The link from placement to the written output. With
+/// `--enable-non-contiguous-regions` this runs again, with what `refit`
+/// noted, while layout finds sections that do not fit
+/// ([`super::script_layout::refit`]).
+#[allow(clippy::too_many_lines)]
+fn link_placed<F: crate::elf::read::ElfFormat>(
+    placed: &mut Placed<'_, '_, F>,
+    mut sections: Sections,
+    diagnostics: &dyn DiagnosticSink,
+    refit: Option<&super::script_layout::Refit>,
+) -> Result<()> {
+    let Placed {
+        options,
+        files,
+        ref mut symbols,
+        resolution,
+        rules,
+        dot_symbols,
+        gateways,
+        internal,
+        script,
+        mut errors,
+        cref,
+        lap,
+        narrow,
+    } = *placed;
     let mode = Mode::new(options, files.iter().any(|f| f.shared.is_some()));
-    let mut rule_set =
-        RuleSet::for_link(script, diagnostics, super::arch::Arch::of(options, files));
+    let mut rule_set = RuleSet::for_link(script, super::arch::Arch::of(options, files));
     rule_set.by_name = script.is_none() && crate::hunk::wanted(options);
     // Which shared objects the output needs and where input sections go are
     // independent passes; neither keeps every thread busy.
     let (needed, mut placement) = narrow.run(|| {
         rayon::join(
-            || dso::plan_needed(files, &symbols, &rules, &resolution),
-            || place::place(&rule_set, files, &sections, options),
+            || dso::plan_needed(files, symbols, rules, resolution),
+            || place::place(&rule_set, files, &sections, options, refit),
         )
     });
+    // Layout reports to the sinks of this round.
+    let mut rule_set: RuleSet<'_> = rule_set;
+    rule_set.diagnostics = Some(diagnostics);
+    rule_set.refit = refit;
     if mode.dynamic && !mode.shared {
-        narrow.run(|| dso::mark_dependency_symbols(files, &symbols, &needed, options));
+        narrow.run(|| dso::mark_dependency_symbols(files, symbols, &needed, options));
     }
     let always = defined::always_defined(mode, script.is_some(), files);
     for name in &always {
         symbols.intern(SymbolName::new(name.as_bytes()));
     }
     let always = always.as_slice();
+    let symbols: &SymbolTable<'_> = symbols;
 
+    if let (Some(refit), Some(script), Some(placed)) = (refit, script, &placement.script)
+        && options.non_contiguous_regions_warnings
+    {
+        for warning in super::script_layout::matching::refit_warnings(
+            script,
+            placed,
+            files,
+            &sections,
+            &placement.discarded,
+            refit,
+        ) {
+            diagnostics.emit(Diagnostic::warning(warning));
+        }
+    }
     for id in &placement.discarded {
         if let Some(slot) = sections.live.get_mut(id.index()) {
             *slot = false;
@@ -582,14 +694,14 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     if crate::hunk::wanted(options) {
         let refs = Refs {
             files,
-            symbols: &symbols,
-            resolution: &resolution,
+            symbols,
+            resolution,
             sections: &sections,
         };
         crate::hunk::small_data::place(&refs, &mut placement, script.is_none())?;
     }
-    let linker = narrow
-        .run(|| defined::register(&symbols, files, &placement, options, mode.dynamic, always));
+    let linker =
+        narrow.run(|| defined::register(symbols, files, &placement, options, mode.dynamic, always));
     let (mut version_script, dynamic_patterns) = export::read_scripts(options)?;
     if version_script.is_none()
         && let Some(nodes) = script.map(|s| &s.version).filter(|v| !v.is_empty())
@@ -599,8 +711,8 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     let exports = narrow.run(|| {
         export::plan(
             files,
-            &symbols,
-            &resolution,
+            symbols,
+            resolution,
             &needed,
             options,
             mode,
@@ -609,6 +721,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
             &linker,
         )
     })?;
+    super::arch::ppc64_dot::settle(symbols, dot_symbols);
     lap("placement");
     options.check_cancelled()?;
 
@@ -623,8 +736,8 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     if let Some(eh_frames) = eh_frames.as_mut() {
         let refs = Refs {
             files,
-            symbols: &symbols,
-            resolution: &resolution,
+            symbols,
+            resolution,
             sections: &sections,
         };
         let why_live = !options.why_live.is_empty();
@@ -651,8 +764,8 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
 
     let refs = Refs {
         files,
-        symbols: &symbols,
-        resolution: &resolution,
+        symbols,
+        resolution,
         sections: &sections,
     };
     let arch = super::arch::Arch::of(options, files);
@@ -672,7 +785,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         copy_relocs: options.copy_relocs,
         arch,
         weak_zero: reloc::Context::weak_zero(arch, mode),
-        got_pointer: arch.got_pointer_symbol(&symbols),
+        got_pointer: arch.got_pointer_symbol(symbols),
         arm_targets: super::arch::arm::Targets::new(options),
     };
     // Section merging needs neither the scan's results nor anything it
@@ -722,8 +835,8 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     ));
     errors = errors.saturating_add(dso::check_shlib_undefined(
         files,
-        &symbols,
-        &resolution,
+        symbols,
+        resolution,
         &needed,
         options,
         diagnostics,
@@ -771,12 +884,12 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         options.check_cancelled()?;
     }
     let mut debug_indexes = debug_indexes?;
-    debug_indexes.apply(files, &resolution, &mut sections, diagnostics);
+    debug_indexes.apply(files, resolution, &mut sections, diagnostics);
     merged.debug_strings = debug_indexes.debug_strings().to_vec();
     let refs = Refs {
         files,
-        symbols: &symbols,
-        resolution: &resolution,
+        symbols,
+        resolution,
         sections: &sections,
     };
     let order = super::ordering::for_link(&refs, &placement, options, diagnostics)?;
@@ -787,6 +900,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         got_type: options.got_type,
         m68k_plt: arch.plt_form(files),
         long_plt: options.arm.long_plt,
+        ppc64_plt: options.ppc64_plt,
         ..Synth::default()
     };
     // The live `.eh_frame` records, the GOT/PLT entries and the non-empty
@@ -815,7 +929,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     {
         use super::rules::Synthetic::{Got, GotPlt, Plt};
         defined::drop_unused_got_base(
-            &symbols,
+            symbols,
             &linker,
             context.arch,
             scan.uses_got_base()
@@ -846,7 +960,10 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         .saturating_mul(context.arch.kind().word_size());
     synth.ibt = synth::plan_ibt(files, options);
     synth.pac_plt = synth::plan_pac_plt(files, options);
-    for warning in synth::force_bti_warnings(files, options) {
+    for warning in synth::force_bti_warnings(files, options)
+        .into_iter()
+        .chain(synth::feature_warnings(files, options))
+    {
         diagnostics.emit(warning);
     }
     synth.build_id = synth::plan_build_id(options);
@@ -1013,22 +1130,12 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         )
         .map_err(|e| Error::Option(e.0))?;
 
-    // --compress-debug-sections: render and compress the debug sections
-    // with the final addresses, then lay out again with their new sizes
+    // --compress-debug-sections and --compress-sections: render and
+    // compress the sections with the final addresses, then lay out again with their new sizes
     // (they follow every allocated section, so no address moves).
-    let compression = {
-        let level = if options.optimize >= 2 {
-            crate::debug::compress::deflate::Level::DEFAULT
-        } else {
-            crate::debug::compress::deflate::Level::FASTEST
-        };
-        crate::debug::section::OutputCompression::from_option(
-            options.compress_debug_sections,
-            level,
-        )
-    };
+    let compression = crate::debug::section::CompressionRules::new(options);
     let mut prerendered = Vec::new();
-    if let Some(compression) = compression {
+    if !compression.is_empty() {
         let addresses = Addresses::new(
             refs, &layout, &merged, &eh_frames, &synth, &commons, &placement, &linker, options,
         );
@@ -1047,7 +1154,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
                 prerendered: &[],
                 diagnostics,
             },
-            compression,
+            &compression,
         )?;
         let sizes: Vec<layout::CompressedOutput> = prerendered
             .iter()
@@ -1057,12 +1164,14 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
                 Some(layout::CompressedOutput {
                     output: section.output,
                     size: u64::try_from(p.bytes.len()).ok()?,
-                    gnu: !compression.is_gabi(),
+                    gnu: p.gnu,
                 })
             })
             .collect();
         // The merged `.debug_names` is compressed too.
-        if let Some(gnu) = debug_indexes.compress(&addresses, compression)? {
+        if let Some(compression) = compression.of(b".debug_names", false)?
+            && let Some(gnu) = debug_indexes.compress(&addresses, compression)?
+        {
             trailers.debug_names = debug_indexes.debug_names_size();
             trailers.debug_names_compressed = Some(gnu);
         }
@@ -1111,7 +1220,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         // `--separate-debug-file`: the output is laid out again without
         // the debug sections (allocated sections do not move), written,
         // and the complete layout becomes the debug file's.
-        narrow.run(|| map::write(options, &addresses, &plan, cref.as_deref()))?;
+        narrow.run(|| map::write(options, &addresses, &plan, cref))?;
         drop(addresses);
         let stripped = super::separate_debug::stripped_sections(&sections, &placement);
         let stripped_refs = Refs {
@@ -1149,6 +1258,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
                 position,
                 bytes: super::separate_debug::debuglink_contents(debug_path),
                 compressed: false,
+                gnu: false,
             });
         let main_addresses = Addresses::new(
             stripped_refs,
@@ -1232,12 +1342,9 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
                 diagnostics,
             })
         })?;
-        narrow.run(|| map::write(options, &addresses, &plan, cref.as_deref()))?;
+        narrow.run(|| map::write(options, &addresses, &plan, cref))?;
     }
     lap("write");
-    lto.finish(diagnostics)?;
-    // Freeing the link's data and unmapping the inputs come after this.
-    options.output_complete();
     Ok(())
 }
 
@@ -1292,7 +1399,7 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
         let placement = match &script_placement {
             Some(placement) => placement,
             None => {
-                default_placement = place::place(&rule_set, files, &sections, options);
+                default_placement = place::place(&rule_set, files, &sections, options, None);
                 &default_placement
             }
         };

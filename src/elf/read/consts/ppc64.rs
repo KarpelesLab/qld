@@ -181,3 +181,9 @@ pub const DT_PPC64_OPT: i64 = 0x7000_0003;
 /// `PPC64_OPT_MULTI_TOC` in `DT_PPC64_OPT`: calls through the PLT may come
 /// from code with another TOC pointer, or none.
 pub const PPC64_OPT_MULTI_TOC: u64 = 2;
+/// `STO_PPC64_LOCAL_MASK`: the bits of `st_other` with the ELFv2 local
+/// entry point's offset.
+pub const STO_PPC64_LOCAL_MASK: u8 = 0xe0;
+/// `PPC64_OPT_LOCALENTRY` in `DT_PPC64_OPT`: some call stubs do not save
+/// `r2`, because the function they are for keeps it (`.localentry` 0).
+pub const PPC64_OPT_LOCALENTRY: u64 = 4;

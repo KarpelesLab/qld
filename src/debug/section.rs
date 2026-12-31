@@ -289,6 +289,70 @@ impl OutputCompression {
     }
 }
 
+/// Which output sections are written compressed, and how:
+/// `--compress-debug-sections` and `--compress-sections`.
+#[derive(Clone, Debug, Default)]
+pub struct CompressionRules {
+    debug: Option<OutputCompression>,
+    /// `--compress-sections`, in command-line order.
+    rules: Vec<(super::tombstone::Glob, Option<OutputCompression>)>,
+}
+
+impl CompressionRules {
+    /// The rules of a command line.
+    #[must_use]
+    pub fn new(options: &crate::args::LinkOptions) -> Self {
+        let level = if options.optimize >= 2 {
+            Level::DEFAULT
+        } else {
+            Level::FASTEST
+        };
+        let rule = |rule: &crate::args::CompressSections| {
+            // As with lld, level 0 is the default too.
+            let level = match rule.level {
+                None | Some(0) => Level::FASTEST,
+                Some(level) => Level::new(level),
+            };
+            // The command line parser refuses a malformed pattern.
+            let glob = super::tombstone::Glob::new(rule.glob.as_bytes())?;
+            Some((glob, OutputCompression::from_option(rule.format, level)))
+        };
+        Self {
+            debug: OutputCompression::from_option(options.compress_debug_sections, level),
+            rules: options.compress_sections.iter().filter_map(rule).collect(),
+        }
+    }
+
+    /// Whether no section is compressed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.debug.is_none() && self.rules.iter().all(|(_, format)| format.is_none())
+    }
+
+    /// How output section `name` is compressed, if it is; `alloc` tells
+    /// whether it has `SHF_ALLOC`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Option`] when `--compress-sections` names an
+    /// allocated section, which nothing would decompress at run time.
+    pub fn of(&self, name: &[u8], alloc: bool) -> Result<Option<OutputCompression>> {
+        let rule = self.rules.iter().rev().find(|(glob, _)| glob.matches(name));
+        let format = match rule {
+            Some((_, format)) => *format,
+            None if name.starts_with(b".debug") && !alloc => self.debug,
+            None => None,
+        };
+        if alloc && format.is_some() {
+            return Err(Error::Option(format!(
+                "--compress-sections: section '{}' with the SHF_ALLOC flag cannot be compressed",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        Ok(format)
+    }
+}
+
 /// The name of a compressed output section: `.debug_*` becomes `.zdebug_*`
 /// for [`OutputCompression::ZlibGnu`]; otherwise the name is unchanged.
 #[must_use]

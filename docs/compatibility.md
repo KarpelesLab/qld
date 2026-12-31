@@ -355,6 +355,10 @@ succeed. The error message names the missing search path.
 - Only the PLT header gets a `bti c` landing pad, as in GNU ld: entries are
   reached by direct branches.
 - `-z separate-code` is off by default, matching GNU ld.
+- `-z gcs=` follows lld and GNU ld 2.44: `always` marks the output and
+  warns about each object, and each shared library, without the mark;
+  `never` takes the mark away; `implicit` keeps it when every object has
+  it. For another architecture it is an error, as in lld.
 - Range-extension thunks and Cortex-A53 erratum patches go in pools every
   64 MiB of an output section's content plus one at its end, and a caller
   (or patched instruction) uses the nearest. Pools go only between input
@@ -423,7 +427,13 @@ section takes the alignment of `PT_TLS`; a section given an address keeps
 no more alignment than the address has; the layout is done again when
 the program header table does not have the size `SIZEOF_HEADERS`
 estimated; and without `PHDRS`, code gets segments of its own only where
-`-z separate-code` is GNU ld's default (x86). Known differences:
+`-z separate-code` is GNU ld's default (x86). With
+`--enable-non-contiguous-regions`, an input section that does not fit the
+memory region of its output section goes, with every later one, to the
+next output section it matches, and is discarded when there is none
+(`--enable-non-contiguous-regions-warnings` reports both). qld repeats
+the layout until every section fits; the result is GNU ld's. Known
+differences:
 
 - `_GLOBAL_OFFSET_TABLE_` in a link with no GOT. When an input names it
   without using it (the assembler adds it to every object with a GOT
@@ -531,6 +541,13 @@ estimated; and without `PHDRS`, code gets segments of its own only where
   mangled prefixes `_Znw*`, `_Zna*`, `_Zdl*`, `_Zda*`, `_ZTI*` and `_ZTS*`.
   GNU ld matches the demangled names through `extern "C++"`; under Itanium
   mangling the two sets are the same.
+- **`-z rewrite-endbr`** is mold's: in x86-64 output, the `endbr64` at the
+  start of a function whose address nothing takes becomes a `nop`. A
+  function counts as taken when anything but a direct branch refers to it,
+  when it is exported from a dynamic output, and when it is an entry point.
+  Other architectures ignore it, as in mold.
+- **`--optimize-bb-jumps`** is an error: it deletes jumps between the
+  sections of `-fbasic-block-sections`, which qld has no other support for.
 - **`extern "C++"` patterns** in version scripts and dynamic lists match
   the demangled name (`ns::f(int)`, as `c++filt` prints it), or the name
   itself when it is not mangled, as in GNU ld. The language name is
@@ -648,6 +665,19 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   code/execute flags; GNU ld looks at the section name.
 
 ## Debug indexes and section ordering
+
+- **`--compress-sections=GLOB={none,zlib,zstd}[:LEVEL]`** follows lld: the
+  last rule that matches a section counts, over `--compress-debug-sections`
+  too, and an allocated section is an error. The level is used for zlib;
+  qld's zstd encoder has one level. Linker-made tables (`.symtab`,
+  `.strtab`, `.shstrtab`) are never compressed.
+- **`--section-ordering-file`** is GNU ld's (2.43), not gold's: the file
+  holds output section statements, and theirs go before the first input
+  section description of the output section of that name in the layout,
+  given by `-T` or built in. The last file named counts, with a warning.
+  For m68k, whose `-r` layout is not built in, `-r` without a script makes
+  the output sections the file names first and does not require them to
+  exist.
 
 - **`--symbol-ordering-file`** follows lld, including its warnings and
   `--no-warn-symbol-ordering`. Ties keep input order, where lld's order is
@@ -882,6 +912,13 @@ headers, the hybrid metadata and the import tables.
   - section-symbol offsets into relaxed code are mapped to the moved code
     (lld leaves them);
   - `-r` does not synthesize `R_RISCV_ALIGN` as lld does.
+- **`-z zicfilp=`** and **`-z zicfiss=`** set or clear the output's
+  `GNU_PROPERTY_RISCV_FEATURE_1_AND` bits, warn about objects marked with
+  the other landing pad scheme, and are errors for other architectures, as
+  in lld. An output marked with unlabeled landing pads gets lld's PLT with
+  `lpad 0`; one marked `func-sig` keeps the plain PLT, as in lld. The
+  options that report unmarked objects (`-z zicfiss-report=` and the like)
+  are not known.
 - **Endianness:** big-endian RISC-V (`elf64briscv`) is rejected.
 
 ## x32
@@ -1218,12 +1255,24 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   are `.plt.sec`. `.got.plt` is `SHT_PROGBITS` zeros where GNU ld's `.plt`
   is `SHT_NOBITS`, and is present (with `DT_PLTGOT`) in every dynamic
   output, with or without PLT entries.
-- Call stubs are always GNU ld's thread-safe form (the one that compares
+- Call stubs are by default GNU ld's thread-safe form (the one that compares
   the entry point with zero is not needed: `xor r2,r12,r12; add r11,r11,r2`
-  orders the loads), always with the `addis`, 32 bytes; GNU ld drops the
+  orders the loads), always with the `addis`; GNU ld drops the
   `addis` when the PLT is within 32 KiB of the TOC pointer and the
-  thread-safe part when it finds no use of threads. They never load the static
-  chain (`r11`), as GNU ld's do not by default (`--no-plt-static-chain`).
+  thread-safe part when it finds no use of threads (it looks for calls of
+  `pthread_create` and the like). `--no-plt-thread-safe` drops that part in
+  qld too, `--plt-static-chain` loads the static chain (`r11`), and
+  `--plt-align=N` aligns stubs to 2^N bytes (or, negative, keeps them from
+  crossing such a boundary when they need not). All stubs of an output
+  take the space of the largest, where GNU ld packs them.
+- **"Dot" symbols** (`.name`, the code of `name`, which only compilers
+  before GCC 4 wrote) are bound as by GNU ld: a call to `.name` uses the
+  object's own code or the descriptor `name`, and a call to a function of
+  a shared library gets a PLT entry whose `JMP_SLOT` names `name`. Two
+  differences: an archive member that defines only `name` is not extracted
+  for a reference to `.name`, and a data word with the address of a
+  `.name` that only a shared library has is a dynamic relocation against
+  `.name`, which fails at load time, where GNU ld silently writes 0.
 - There are no canonical PLT entries: a function's address is the address
   of its descriptor, so a pointer to a function of a shared library is an
   `R_PPC64_ADDR64` dynamic relocation against the symbol. In read-only
@@ -1412,10 +1461,19 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   `PPC64_OPT_MULTI_TOC` when there are several TOC pointers, or when
   PC-relative code calls through the PLT or a
   function that needs its TOC pointer; lld also sets it for PC-relative
-  calls that only need a range-extension thunk. `PPC64_OPT_TLS` and
-  `PPC64_OPT_LOCALENTRY` (GNU ld's `__tls_get_addr_opt` and
-  `--plt-localentry`) are never set, so `--no-tls-get-addr-optimize` is
+  calls that only need a range-extension thunk. `PPC64_OPT_TLS` (GNU ld's
+  `__tls_get_addr_opt`) is never set, so `--no-tls-get-addr-optimize` is
   accepted and changes nothing.
+- **`--plt-localentry`** leaves out the save of the TOC pointer in calls to
+  functions the shared library marks `localentry:0`, and sets
+  `PPC64_OPT_LOCALENTRY`, as GNU ld does. The output is also marked
+  `BIND_NOW`: glibc's lazy resolver changes `r2`, so GNU ld's output
+  crashes on the first such call unless it is linked with `-z now`. GNU
+  ld's warning about a glibc before 2.26 is not given. The option does
+  nothing on ELFv1, as in GNU ld.
+- `--plt-align`, `--plt-static-chain` and `--plt-thread-safe` work as on
+  PowerPC64 BE (above); an ELFv2 stub has no static chain to load and needs
+  no ordering, so the last two change nothing there, as in GNU ld.
 
 ## LoongArch64
 

@@ -27,14 +27,15 @@
 
 use rayon::prelude::*;
 
-use crate::args::{BuildId, LinkOptions};
+use crate::args::{BuildId, FeatureMark, LandingPads, LinkOptions};
 use crate::diag::Diagnostic;
 use crate::elf::read::consts::{
     GNU_PROPERTY_1_NEEDED, GNU_PROPERTY_AARCH64_FEATURE_1_AND, GNU_PROPERTY_AARCH64_FEATURE_1_BTI,
-    GNU_PROPERTY_X86_FEATURE_1_AND, GNU_PROPERTY_X86_FEATURE_1_IBT,
-    GNU_PROPERTY_X86_FEATURE_1_SHSTK, GNU_PROPERTY_X86_FEATURE_2_NEEDED,
-    GNU_PROPERTY_X86_FEATURE_2_USED, GNU_PROPERTY_X86_ISA_1_NEEDED, GNU_PROPERTY_X86_ISA_1_USED,
-    NT_GNU_BUILD_ID, NT_GNU_PROPERTY_TYPE_0,
+    GNU_PROPERTY_AARCH64_FEATURE_1_GCS, GNU_PROPERTY_X86_FEATURE_1_AND,
+    GNU_PROPERTY_X86_FEATURE_1_IBT, GNU_PROPERTY_X86_FEATURE_1_SHSTK,
+    GNU_PROPERTY_X86_FEATURE_2_NEEDED, GNU_PROPERTY_X86_FEATURE_2_USED,
+    GNU_PROPERTY_X86_ISA_1_NEEDED, GNU_PROPERTY_X86_ISA_1_USED, NT_GNU_BUILD_ID,
+    NT_GNU_PROPERTY_TYPE_0,
 };
 use crate::ids::SymbolId;
 use crate::output::build_id::build_id_size;
@@ -229,6 +230,8 @@ pub struct Synth {
     /// PowerPC64: the TOC groups of a link that needs several TOC
     /// pointers.
     pub toc: super::arch::ppc64_toc::TocGroups,
+    /// PowerPC64: the shape of PLT call stubs.
+    pub ppc64_plt: crate::args::Ppc64PltOptions,
     /// 32-bit Arm: the merged `.ARM.attributes` and the exception index,
     /// which take the place of their first input section.
     pub arm: Option<Box<super::arch::arm::Prepared>>,
@@ -269,6 +272,8 @@ impl Synth {
             authenticate: self.pac_plt && self.arch == Arch::AArch64,
             pic: self.mode.is_some_and(|m| m.pic),
             pc_relative: !self.toc.is_empty(),
+            ppc64: self.ppc64_plt,
+            keeps_toc: false,
             m68k: self.m68k_plt,
             long: self.long_plt,
         }
@@ -858,7 +863,7 @@ impl Synth {
                     (
                         self.global_entries_offset()
                             .saturating_add(self.global_entries_size()),
-                        self.arch.iplt_align(),
+                        self.arch.stub_align(self.arch.iplt_align(), flags),
                     )
                 }
             }
@@ -869,7 +874,8 @@ impl Synth {
                     (
                         self.global_entries_offset()
                             .saturating_add(self.global_entries_size()),
-                        self.arch.plt_align(),
+                        self.arch
+                            .stub_align(self.arch.plt_align(), self.plt_flags()),
                     )
                 } else {
                     (0, self.arch.plt_align())
@@ -1098,26 +1104,58 @@ pub fn plan_build_id(options: &LinkOptions) -> Option<u64> {
 /// link targets.
 #[must_use]
 pub fn input_features<F: crate::elf::read::ElfFormat>(files: &[ElfInput<'_, F>]) -> u32 {
-    let aarch64 = Arch::of_files(files) == Some(Arch::AArch64);
+    let arch = Arch::of_files(files);
     let mut feature_and: Option<u32> = None;
     for file in files {
         let Some(object) = &file.object else {
             continue;
         };
         let properties = object.properties.unwrap_or_default();
-        let features = if aarch64 {
-            properties.aarch64_feature_1_and.unwrap_or(0)
-        } else {
-            properties.x86_feature_1_and.unwrap_or(0)
-        };
+        let features = match arch {
+            Some(Arch::AArch64) => properties.aarch64_feature_1_and,
+            Some(Arch::RiscV64 | Arch::RiscV32) => properties.riscv_feature_1_and,
+            _ => properties.x86_feature_1_and,
+        }
+        .unwrap_or(0);
         feature_and = Some(feature_and.map_or(features, |f| f & features));
     }
     feature_and.unwrap_or(0)
 }
 
+/// The features a RISC-V output is marked with: those every input is, as
+/// changed by `-z zicfilp=` and `-z zicfiss=`.
+fn riscv_features<F: crate::elf::read::ElfFormat>(
+    files: &[ElfInput<'_, F>],
+    options: &LinkOptions,
+) -> u32 {
+    use crate::elf::read::consts::{
+        GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_FUNC_SIG as FUNC_SIG,
+        GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_UNLABELED as UNLABELED,
+        GNU_PROPERTY_RISCV_FEATURE_1_CFI_SS as SHADOW_STACK,
+    };
+    let features = input_features(files);
+    let features = match options.riscv.zicfilp {
+        LandingPads::Unlabeled => (features & !FUNC_SIG) | UNLABELED,
+        LandingPads::FuncSig => (features & !UNLABELED) | FUNC_SIG,
+        LandingPads::Never => features & !(UNLABELED | FUNC_SIG),
+        LandingPads::Implicit => features,
+    };
+    mark(features, SHADOW_STACK, options.riscv.zicfiss)
+}
+
+/// `features` with `bit` as `-z gcs=` or `-z zicfiss=` ask for it.
+fn mark(features: u32, bit: u32, wanted: FeatureMark) -> u32 {
+    match wanted {
+        FeatureMark::Implicit => features,
+        FeatureMark::Never => features & !bit,
+        FeatureMark::Always => features | bit,
+    }
+}
+
 /// Whether PLT entries carry a landing pad: x86-64 IBT (`-z ibtplt`,
-/// `-z ibt`, or every object marked) or AArch64 BTI (every object marked,
-/// or `-z force-bti`).
+/// `-z ibt`, or every object marked), AArch64 BTI (every object marked,
+/// or `-z force-bti`) or RISC-V Zicfilp without labels (the output is so
+/// marked).
 #[must_use]
 pub fn plan_ibt<F: crate::elf::read::ElfFormat>(
     files: &[ElfInput<'_, F>],
@@ -1126,6 +1164,11 @@ pub fn plan_ibt<F: crate::elf::read::ElfFormat>(
     if Arch::of_files(files) == Some(Arch::AArch64) {
         return options.aarch64.force_bti
             || input_features(files) & GNU_PROPERTY_AARCH64_FEATURE_1_BTI != 0;
+    }
+    if matches!(Arch::of_files(files), Some(Arch::RiscV64 | Arch::RiscV32)) {
+        return riscv_features(files, options)
+            & crate::elf::read::consts::GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_UNLABELED
+            != 0;
     }
     options.x86.ibtplt
         || options.x86.ibt
@@ -1172,6 +1215,86 @@ pub fn force_bti_warnings<F: crate::elf::read::ElfFormat>(
             .order(file.position.raw())
         })
         .collect()
+}
+
+/// The warnings about objects at odds with the features the command line
+/// marks the output with, as lld gives them: `-z gcs=always` and objects
+/// not marked with GCS (and shared libraries, which the program then needs
+/// to be), or `-z zicfilp=` and objects marked with the other scheme.
+#[must_use]
+pub fn feature_warnings<F: crate::elf::read::ElfFormat>(
+    files: &[ElfInput<'_, F>],
+    options: &LinkOptions,
+) -> Vec<Diagnostic> {
+    use crate::elf::read::consts::{
+        GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_FUNC_SIG as FUNC_SIG,
+        GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_UNLABELED as UNLABELED,
+    };
+    let arch = Arch::of_files(files);
+    let gcs = arch == Some(Arch::AArch64) && options.aarch64.gcs == FeatureMark::Always;
+    let conflict = match (arch, options.riscv.zicfilp) {
+        (Some(Arch::RiscV64 | Arch::RiscV32), LandingPads::Unlabeled) => {
+            Some((FUNC_SIG, "unlabeled", "FUNC_SIG"))
+        }
+        (Some(Arch::RiscV64 | Arch::RiscV32), LandingPads::FuncSig) => {
+            Some((UNLABELED, "func-sig", "UNLABELED"))
+        }
+        _ => None,
+    };
+    if !gcs && conflict.is_none() {
+        return Vec::new();
+    }
+    let warning = |file: &ElfInput<'_, F>, text: String| {
+        Diagnostic::warning(format!("{}: {text}", file.display())).order(file.position.raw())
+    };
+    let mut warnings = Vec::new();
+    for file in files {
+        if gcs
+            && let Some(shared) = &file.shared
+            && shared
+                .elf
+                .elf()
+                .gnu_properties()
+                .ok()
+                .and_then(|properties| properties.aarch64_feature_1_and)
+                .unwrap_or(0)
+                & GNU_PROPERTY_AARCH64_FEATURE_1_GCS
+                == 0
+        {
+            warnings.push(warning(
+                file,
+                "GCS is required by -z gcs, but this shared library lacks the necessary \
+                 property note. The dynamic loader might not enable GCS or refuse to load \
+                 the program unless all shared library dependencies have the GCS marking."
+                    .into(),
+            ));
+        }
+        let Some(object) = &file.object else {
+            continue;
+        };
+        let properties = object.properties.unwrap_or_default();
+        if gcs
+            && properties.aarch64_feature_1_and.unwrap_or(0) & GNU_PROPERTY_AARCH64_FEATURE_1_GCS
+                == 0
+        {
+            warnings.push(warning(
+                file,
+                "-z gcs: file does not have GNU_PROPERTY_AARCH64_FEATURE_1_GCS property".into(),
+            ));
+        }
+        if let Some((bit, value, other)) = conflict
+            && properties.riscv_feature_1_and.unwrap_or(0) & bit != 0
+        {
+            warnings.push(warning(
+                file,
+                format!(
+                    "-z zicfilp={value}: file has conflicting property: \
+                     GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_{other}"
+                ),
+            ));
+        }
+    }
+    warnings
 }
 
 /// Merges the inputs' GNU properties into the output note, as GNU ld does:
@@ -1227,10 +1350,29 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
         } else {
             features
         };
+        let features = mark(
+            features,
+            GNU_PROPERTY_AARCH64_FEATURE_1_GCS,
+            options.aarch64.gcs,
+        );
         // AArch64 has one feature word; the x86 properties do not apply.
         let properties: Vec<(u32, u32)> = [
             (GNU_PROPERTY_1_NEEDED, needed_1),
             (GNU_PROPERTY_AARCH64_FEATURE_1_AND, features),
+        ]
+        .into_iter()
+        .filter(|&(_, value)| value != 0)
+        .collect();
+        return encode_property_note::<F::Endian>(&properties, F::WORD_SIZE);
+    }
+    if matches!(Arch::of_files(files), Some(Arch::RiscV64 | Arch::RiscV32)) {
+        // Nor do they to RISC-V.
+        let properties: Vec<(u32, u32)> = [
+            (GNU_PROPERTY_1_NEEDED, needed_1),
+            (
+                crate::elf::read::consts::GNU_PROPERTY_RISCV_FEATURE_1_AND,
+                riscv_features(files, options),
+            ),
         ]
         .into_iter()
         .filter(|&(_, value)| value != 0)

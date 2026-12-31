@@ -636,7 +636,10 @@ fn branch_target<F: crate::elf::read::ElfFormat>(
     addend: i64,
 ) -> Option<(u64, Option<u64>, u8)> {
     let refs = &input.refs;
-    let target = refs.target(file, symbol as usize)?;
+    let mut target = refs.target(file, symbol as usize)?;
+    if input.synth.arch == Arch::Ppc64Be {
+        target = super::ppc64_dot::called(refs, target);
+    }
     let owner = match target.global {
         Some(id) => Owner::Global(id),
         None => Owner::Local {
@@ -880,6 +883,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                     via_stub: stub_slot.is_some(),
                     slot,
                     toc_switch: switched.is_some(),
+                    keeps_toc: false,
                 };
                 if let Some(key) = arch.branch_thunk(branch) {
                     let pool = Pool::nearest(&layout.pools, output, place).unwrap_or(0);

@@ -199,6 +199,7 @@ impl<'a> DebugIndexes<'a> {
                 position,
                 bytes,
                 compressed,
+                gnu: false,
             });
         }
         if !self.debug_strings().is_empty()
@@ -208,6 +209,7 @@ impl<'a> DebugIndexes<'a> {
                 position,
                 bytes: self.debug_strings().to_vec(),
                 compressed: false,
+                gnu: false,
             });
         }
         let Some(index) = &self.gdb_index else {
@@ -220,6 +222,7 @@ impl<'a> DebugIndexes<'a> {
             position,
             bytes,
             compressed: false,
+            gnu: false,
         });
         Ok(())
     }

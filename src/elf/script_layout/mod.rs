@@ -21,6 +21,9 @@
 //! Without scripts and layout options, the default rules and layout of
 //! [`crate::elf::rules`] and [`crate::elf::layout`] are used unchanged.
 //!
+//! With `--enable-non-contiguous-regions`, steps 2 to 4 repeat until every
+//! section fits the memory region it is in ([`refit`]).
+//!
 //! Relocatable links (`-r`) with a script use [`relocatable`] instead of
 //! steps 3 and 4: sections are matched the same way, then laid out without
 //! addresses for [`crate::elf::relocatable`] to write.
@@ -32,6 +35,7 @@ pub mod engine;
 pub mod load;
 pub mod matching;
 pub mod plan;
+pub mod refit;
 pub mod relocatable;
 pub mod segments;
 
@@ -39,6 +43,7 @@ pub use engine::{ScriptSymbol, layout};
 pub use load::{Prepared, prepare};
 pub use matching::{ResolvedSymbols, ScriptPlacement, SymbolDef, place};
 pub use plan::LayoutScript;
+pub use refit::Refit;
 
 /// The bytes a linker-script data statement (`BYTE`, `SHORT`, `LONG`,
 /// `QUAD`) of `width` bytes writes for `value`, in the output's byte

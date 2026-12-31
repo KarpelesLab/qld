@@ -99,6 +99,8 @@ fn sample(name: &str) -> &'static str {
         "orphan-handling" => "warn",
         "sort-section" => "alignment",
         "compress-debug-sections" => "zlib",
+        "compress-sections" => ".foo=zstd",
+        "plt-align" => "4",
         "call-graph-profile-sort" => "hfsort",
         "color-diagnostics" => "never",
         "pack-dyn-relocs" => "relr",
@@ -181,6 +183,10 @@ const SETS_DEFAULT: &[&str] = &[
     "no-separate-debug-file",
     "fix-arm1176",
     "target1-abs",
+    "no-plt-align",
+    "no-plt-localentry",
+    "no-plt-static-chain",
+    "plt-thread-safe",
     // PE/COFF options whose value is the GNU ld `i386pep` default.
     "dynamicbase",
     "nxcompat",
@@ -314,6 +320,8 @@ fn z_sample(name: &str) -> &'static str {
         "start-stop-visibility" => "hidden",
         "cet-report" => "error",
         "dead-reloc-in-nonalloc" => ".debug_*=0xffffffff",
+        "gcs" | "zicfiss" => "always",
+        "zicfilp" => "unlabeled",
         _ => "value",
     }
 }
@@ -332,6 +340,7 @@ const Z_SETS_DEFAULT: &[&str] = &[
     "sectionheader",
     "nomemory-seal",
     "execstack-if-needed",
+    "norewrite-endbr",
 ];
 
 #[test]

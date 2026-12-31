@@ -92,7 +92,8 @@ disables this.
 
 ## Section ordering
 
-- `--symbol-ordering-file` (lld) and `--section-ordering-file` (gold)
+- `--symbol-ordering-file` (lld) and `--section-ordering-file` (GNU ld
+  2.43: linker-script statements for existing output sections)
 - `--call-graph-profile-sort` using `.llvm.call-graph-profile` or a supplied
   call graph, with the C³ heuristic
 - `.text.hot.*`, `.text.unlikely.*` and `.text.startup.*` grouping, as in

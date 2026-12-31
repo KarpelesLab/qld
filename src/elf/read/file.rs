@@ -2,11 +2,12 @@
 //! tables, and section names.
 
 use super::consts::{
-    EI_VERSION, ELFMAG, EV_CURRENT, PN_XNUM, SHN_UNDEF, SHN_XINDEX, SHT_REL, SHT_RELA, SHT_RELR,
-    SHT_SYMTAB_SHNDX,
+    EI_VERSION, ELF_NOTE_GNU, ELFMAG, EV_CURRENT, NT_GNU_PROPERTY_TYPE_0, PN_XNUM, SHN_UNDEF,
+    SHN_XINDEX, SHT_NOTE, SHT_REL, SHT_RELA, SHT_RELR, SHT_SYMTAB_SHNDX,
 };
 use super::format::{ElfFormat, Endian, RawRecord};
 use super::header::FileHeader;
+use super::note::{GnuProperties, NoteIter};
 use super::reloc::{RelSlice, RelaSlice, RelocationSection, Relocations, RelrSlice};
 use super::section::{SectionHeader, SectionTable};
 use super::segment::{ProgramHeader, ProgramHeaderTable};
@@ -315,6 +316,38 @@ impl<'a, F: ElfFormat> ElfFile<'a, F> {
     pub fn section_by_name(&self, name: &[u8]) -> Option<(u32, SectionHeader)> {
         self.enumerate_sections()
             .find(|(_, hdr)| self.shstrtab.get(hdr.sh_name) == Some(name))
+    }
+
+    /// The GNU properties of every `.note.gnu.property` section, merged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Malformed` if a property note is malformed.
+    pub fn gnu_properties(&self) -> Result<GnuProperties> {
+        let mut props = GnuProperties::default();
+        let machine = self.header().e_machine;
+        for (_, hdr) in self.enumerate_sections() {
+            if hdr.sh_type != SHT_NOTE || self.section_name(&hdr)? != b".note.gnu.property" {
+                continue;
+            }
+            let data = self.section_data(&hdr)?;
+            for note in
+                NoteIter::<F::Endian>::new(data, hdr.sh_addralign, hdr.sh_offset, self.source())
+            {
+                let note = note?;
+                if note.name == ELF_NOTE_GNU && note.n_type == NT_GNU_PROPERTY_TYPE_0 {
+                    let at = hdr.sh_offset.saturating_add(to_u64(note.offset));
+                    props.merge_note::<F::Endian>(
+                        note.desc,
+                        F::WORD_SIZE,
+                        machine,
+                        at,
+                        self.source(),
+                    )?;
+                }
+            }
+        }
+        Ok(props)
     }
 
     /// Returns the contents of a segment.

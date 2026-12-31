@@ -1,17 +1,17 @@
 //! Relocatable objects (`ET_REL`).
 
 use super::consts::{
-    ELF_NOTE_GNU, EM_X86_64, ET_REL, NT_GNU_PROPERTY_TYPE_0, SHT_GROUP, SHT_NOTE, SHT_REL,
-    SHT_RELA, SHT_SYMTAB, SHT_SYMTAB_SHNDX, SHT_X86_64_UNWIND,
+    EM_X86_64, ET_REL, SHT_GROUP, SHT_REL, SHT_RELA, SHT_SYMTAB, SHT_SYMTAB_SHNDX,
+    SHT_X86_64_UNWIND,
 };
 use super::eh_frame::{EhFrameEntry, split_eh_frame};
 use super::file::ElfFile;
 use super::format::{ElfFormat, RawRecord};
 use super::group::Group;
-use super::note::{GnuProperties, NoteIter};
+use super::note::GnuProperties;
 use super::reloc::{RelaSlice, RelocationSection, Relocations};
 use super::section::{CompressionHeader, SectionHeader};
-use super::source::{Source, to_u64};
+use super::source::Source;
 use super::symbol::{SectionIndex, SymbolTable};
 use crate::error::Result;
 use crate::target::Architecture;
@@ -317,30 +317,7 @@ impl<'a, F: ElfFormat> ObjectFile<'a, F> {
     ///
     /// Returns `Error::Malformed` if a property note is malformed.
     pub fn gnu_properties(&self) -> Result<GnuProperties> {
-        let mut props = GnuProperties::default();
-        let machine = self.elf.header().e_machine;
-        for (_, hdr) in self.elf.enumerate_sections() {
-            if hdr.sh_type != SHT_NOTE || self.section_name(&hdr)? != b".note.gnu.property" {
-                continue;
-            }
-            let data = self.section_data(&hdr)?;
-            for note in
-                NoteIter::<F::Endian>::new(data, hdr.sh_addralign, hdr.sh_offset, self.source())
-            {
-                let note = note?;
-                if note.name == ELF_NOTE_GNU && note.n_type == NT_GNU_PROPERTY_TYPE_0 {
-                    let at = hdr.sh_offset.saturating_add(to_u64(note.offset));
-                    props.merge_note::<F::Endian>(
-                        note.desc,
-                        F::WORD_SIZE,
-                        machine,
-                        at,
-                        self.source(),
-                    )?;
-                }
-            }
-        }
-        Ok(props)
+        self.elf.gnu_properties()
     }
 
     /// Whether a section is an `.eh_frame` section (by name, or by the

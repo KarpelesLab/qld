@@ -330,7 +330,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                         && (!options.gc_sections || live_import(flags))
                 }
             };
-            if !emit {
+            if !emit || descriptors && super::dynsym::is_import_code(symbols, id) {
                 return None;
             }
             let visibility = global_visibility(refs, linker, options, id);
@@ -756,7 +756,7 @@ fn write_symtab_as<F: ElfFormat>(
                 let raw = target.raw.unwrap_or_default();
                 (
                     raw.binding(),
-                    raw.kind(),
+                    super::arch::ppc64_elfv1::symbol_type(refs, &target, raw.kind()),
                     raw.st_other,
                     shndx_for(addresses, file, section),
                     addresses.symbol_size(file, section, value, raw.st_size),

@@ -277,6 +277,9 @@ pub struct Aarch64Features {
     pub force_bti: bool,
     /// `-z pac-plt`: PLT entries authenticate the address they load.
     pub pac_plt: bool,
+    /// `-z gcs=`: whether the output is marked compatible with the guarded
+    /// control stack.
+    pub gcs: FeatureMark,
     /// `--fix-cortex-a53-835769`.
     pub fix_cortex_a53_835769: bool,
 }
@@ -344,6 +347,92 @@ impl Default for ArmOptions {
             thumb_entry: None,
             cmse_implib: false,
             in_implib: None,
+        }
+    }
+}
+
+/// How an output is marked as supporting a hardware feature that needs
+/// every object's cooperation (`-z gcs=`, `-z zicfiss=`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FeatureMark {
+    /// `implicit`: marked when every input object is (default).
+    #[default]
+    Implicit,
+    /// `never`: not marked, whatever the inputs say.
+    Never,
+    /// `always`: marked, whatever the inputs say.
+    Always,
+}
+
+/// `-z zicfilp=`: the RISC-V landing pad scheme the output is marked with.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LandingPads {
+    /// `implicit`: the one every input object is marked with (default).
+    #[default]
+    Implicit,
+    /// `never`: none.
+    Never,
+    /// `unlabeled`: landing pads without labels, in the PLT too.
+    Unlabeled,
+    /// `func-sig`: landing pads labeled with the function's signature.
+    FuncSig,
+}
+
+/// RISC-V control-flow integrity options.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RiscvFeatures {
+    /// `-z zicfilp=`: the landing pads the output is marked with.
+    pub zicfilp: LandingPads,
+    /// `-z zicfiss=`: whether the output is marked compatible with the
+    /// shadow stack.
+    pub zicfiss: FeatureMark,
+}
+
+/// The shape of PowerPC64 PLT call stubs.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ppc64PltOptions {
+    /// `--plt-align=N`: a positive N aligns each stub to 2^N bytes, a
+    /// negative one pads stubs so that none crosses a 2^-N boundary it need
+    /// not cross; 0 (default, `--no-plt-align`) packs them.
+    pub align: i8,
+    /// `--plt-localentry` (ELFv2): a call through the PLT to a function
+    /// that keeps `r2` (`.localentry` 0) does not save and restore it.
+    pub localentry: bool,
+    /// `--plt-static-chain` (ELFv1): stubs load the third word of the
+    /// callee's descriptor into `r11`.
+    pub static_chain: bool,
+    /// `--no-plt-thread-safe` (ELFv1): stubs do not order the loads of the
+    /// descriptor's words, which is safe only when no other thread runs
+    /// while a function is bound lazily.
+    pub thread_unsafe: bool,
+}
+
+/// One `--compress-sections` rule.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompressSections {
+    /// The names of the output sections it is for, as a glob pattern.
+    pub glob: String,
+    /// The format; [`DebugCompression::None`] leaves the sections
+    /// uncompressed.
+    pub format: DebugCompression,
+    /// The zlib level, 0 to 9 (qld's Zstandard encoder has one). `None`
+    /// takes the default.
+    pub level: Option<u8>,
+}
+
+impl CompressSections {
+    /// A rule for the output sections `glob` matches, at the default level.
+    #[must_use]
+    pub fn new(glob: impl Into<String>, format: DebugCompression) -> Self {
+        Self {
+            glob: glob.into(),
+            format,
+            level: None,
         }
     }
 }
@@ -1470,6 +1559,12 @@ pub struct LinkOptions {
     /// 32-bit Arm after their callers. `None` (and 1 and -1) is the
     /// default of the architecture, which larger values do not exceed.
     pub stub_group_size: Option<i64>,
+    /// RISC-V landing pad and shadow stack options.
+    pub riscv: RiscvFeatures,
+    /// `-z rewrite-endbr` (x86-64): the landing pad a global function starts
+    /// with becomes a `nop` when its address is not taken and it is not
+    /// exported.
+    pub rewrite_endbr: bool,
     /// `--spare-dynamic-tags`.
     pub spare_dynamic_tags: Option<u64>,
     /// `-q` / `--emit-relocs`: keep relocations in the output.
@@ -1508,6 +1603,9 @@ pub struct LinkOptions {
     /// pointer, even when the 16-bit TOC offsets of small-model code do not
     /// all reach from it, which is then an error.
     pub multi_toc: bool,
+    /// The shape of PowerPC64 PLT call stubs (`--plt-align`,
+    /// `--plt-localentry`, `--plt-static-chain`, `--no-plt-thread-safe`).
+    pub ppc64_plt: Ppc64PltOptions,
     /// Arm `--be8`: a big-endian output has its code in little-endian
     /// byte order (ARMv6 and later's BE8); data stays big-endian.
     pub be8: bool,
@@ -1541,6 +1639,20 @@ pub struct LinkOptions {
     pub sort_section: SortSection,
     /// `--compress-debug-sections=`.
     pub compress_debug_sections: DebugCompression,
+    /// `--compress-sections`: compression of the non-allocated output
+    /// sections each rule's glob matches, in command-line order. The last
+    /// rule that matches wins, over `--compress-debug-sections` too.
+    pub compress_sections: Vec<CompressSections>,
+    /// `--section-ordering-file`: scripts whose `SECTIONS` command places
+    /// input sections at the start of output sections of the layout.
+    pub section_ordering_files: Vec<PathBuf>,
+    /// `--enable-non-contiguous-regions`: an input section its output
+    /// section's memory region has no room for goes to the next output
+    /// section that matches it.
+    pub non_contiguous_regions: bool,
+    /// `--enable-non-contiguous-regions-warnings`: warn about the input
+    /// sections that moves may surprise with.
+    pub non_contiguous_regions_warnings: bool,
     /// `--package-metadata=`: contents of `.note.package`.
     pub package_metadata: Option<String>,
     /// `--symbol-ordering-file`: order input sections by the symbols listed
@@ -1829,6 +1941,8 @@ impl LinkOptions {
             aarch64: Default::default(),
             arm: Default::default(),
             stub_group_size: Default::default(),
+            riscv: Default::default(),
+            rewrite_endbr: Default::default(),
             spare_dynamic_tags: Default::default(),
             emit_relocs: Default::default(),
             define_common: Default::default(),
@@ -1842,6 +1956,7 @@ impl LinkOptions {
             opd_optimize: Default::default(),
             non_overlapping_opd: Default::default(),
             multi_toc: Default::default(),
+            ppc64_plt: Default::default(),
             be8: Default::default(),
             got_type: Default::default(),
             hunk_attributes: Default::default(),
@@ -1855,6 +1970,10 @@ impl LinkOptions {
             orphan_handling: Default::default(),
             sort_section: Default::default(),
             compress_debug_sections: Default::default(),
+            compress_sections: Default::default(),
+            section_ordering_files: Default::default(),
+            non_contiguous_regions: Default::default(),
+            non_contiguous_regions_warnings: Default::default(),
             package_metadata: Default::default(),
             symbol_ordering_file: Default::default(),
             no_warn_symbol_ordering: Default::default(),

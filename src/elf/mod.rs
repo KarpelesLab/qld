@@ -82,6 +82,7 @@ pub mod export;
 pub mod gc;
 pub mod icf;
 pub mod inputs;
+pub mod landing_pads;
 pub mod layout;
 pub mod link;
 pub mod lto;

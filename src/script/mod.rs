@@ -52,6 +52,6 @@ pub use eval::{
 };
 pub use parser::{
     FsReader, NoIncludes, ScriptReader, parse_defsym, parse_expression, parse_script,
-    parse_version_script,
+    parse_section_ordering, parse_version_script,
 };
 pub use pattern::{Pattern, file_matches, init_priority};

@@ -119,6 +119,30 @@ pub fn parse_script(
     })
 }
 
+/// Parses a `--section-ordering-file`: the contents of a `SECTIONS`
+/// command, without the command around it. The result holds them in a
+/// `SECTIONS` command.
+///
+/// # Errors
+///
+/// A [`ScriptError`] for the first syntax error.
+pub fn parse_section_ordering(
+    source: &[u8],
+    path: &Path,
+    reader: &mut dyn ScriptReader,
+) -> Result<Script, ScriptError> {
+    let mut parser = Parser::new(source, path, reader);
+    let mut commands = Vec::new();
+    parser.sections_commands(&mut commands, true)?;
+    Ok(Script {
+        commands: vec![Command {
+            span: Span::default(),
+            kind: CommandKind::Sections(commands),
+        }],
+        files: parser.files,
+    })
+}
+
 /// Parses a version script, as given to `--version-script`: a sequence of
 /// version nodes without the surrounding `VERSION { }`. Dynamic list files
 /// (`--dynamic-list`) use the same syntax with anonymous nodes.

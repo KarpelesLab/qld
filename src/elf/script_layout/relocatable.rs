@@ -160,7 +160,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     sections: &mut Sections,
     options: &LinkOptions,
 ) -> Placement<'a> {
-    let placement = super::place(script, files, sections, options);
+    let placement = super::place(script, files, sections, options, None);
     for id in &placement.discarded {
         if let Some(live) = sections.live.get_mut(id.index()) {
             *live = false;

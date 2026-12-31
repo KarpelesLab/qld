@@ -68,6 +68,7 @@ use rayon::prelude::*;
 
 use crate::arch::ppc64 as insn;
 use crate::elf::read::consts::ppc64::*;
+use crate::elf::read::consts::{STT_FUNC, STT_GNU_IFUNC};
 use crate::elf::read::{Big, ElfFormat, Relocation, Relocations};
 use crate::elf::refs::{Def, Refs};
 use crate::ids::SectionId;
@@ -339,7 +340,8 @@ fn descriptor_of_code<F: ElfFormat>(
 }
 
 /// Whether `target` is defined in a `.opd` section.
-fn in_opd<F: ElfFormat>(refs: &Refs<'_, '_, F>, target: &crate::elf::refs::Target) -> bool {
+#[must_use]
+pub fn in_opd<F: ElfFormat>(refs: &Refs<'_, '_, F>, target: &crate::elf::refs::Target) -> bool {
     let Def::Section { file, section, .. } = target.def else {
         return false;
     };
@@ -348,6 +350,27 @@ fn in_opd<F: ElfFormat>(refs: &Refs<'_, '_, F>, target: &crate::elf::refs::Targe
         .and_then(|f| f.object.as_ref())
         .and_then(|object| object.section(section))
         .is_some_and(|opd| opd.name == OPD_SECTION)
+}
+
+/// The type of global symbol `target`, whose definition has type `kind`, in
+/// the output's symbol tables: as with GNU ld, every global symbol in `.opd`
+/// is a function, whatever its object says.
+#[must_use]
+pub fn symbol_type<F: ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    target: &crate::elf::refs::Target,
+    kind: u8,
+) -> u8 {
+    let elfv1 = F::WORD_SIZE == 8
+        && matches!(
+            <F::Endian as crate::elf::read::Endian>::ENDIANNESS,
+            crate::target::Endianness::Big
+        );
+    if elfv1 && !matches!(kind, STT_FUNC | STT_GNU_IFUNC) && in_opd(refs, target) {
+        STT_FUNC
+    } else {
+        kind
+    }
 }
 
 /// Whether the function whose descriptor's entry point `entry` fills (a
@@ -656,23 +679,88 @@ fn encode_error(error: insn::EncodeError) -> ApplyError {
     }
 }
 
+/// The instructions of a call stub from where `r12` holds the entry point:
+/// jump there with the callee's TOC pointer, read `toc` bytes from `r11`,
+/// and with `--plt-static-chain` the static chain, 8 bytes further.
+///
+/// Unless `--no-plt-thread-safe` is given, an `xor`/`add` pair makes the
+/// load of the TOC pointer depend on the load of the entry point, so a
+/// thread racing the dynamic linker's lazy update of the descriptor (TOC
+/// pointer first, entry point last) never pairs a new entry point with an
+/// old TOC pointer.
+fn enter_function(toc: u32, options: crate::args::Ppc64PltOptions) -> impl Iterator<Item = u32> {
+    let order: &[u32] = if options.thread_unsafe {
+        &[]
+    } else {
+        &[XOR_R2_R12_R12, ADD_R11_R11_R2]
+    };
+    let chain = options
+        .static_chain
+        .then_some(LD_R11_0_R11 | (toc.wrapping_add(8) & 0xffff));
+    std::iter::once(insn::MTCTR_R12)
+        .chain(order.iter().copied())
+        .chain([LD_R2_0_R11 | toc])
+        .chain(chain)
+        .chain([insn::BCTR])
+}
+
+/// Writes `words` from the start of `out`, and `nop`s after them.
+fn write_code(out: &mut [u8], words: impl Iterator<Item = u32>) -> Result<(), ApplyError> {
+    super::ppc64::write_nops::<Big>(out);
+    let words: Vec<u32> = words.collect();
+    insn::write_words::<Big>(out, 0, &words).map_err(encode_error)
+}
+
+/// The size of a PLT call stub, padding included.
+#[must_use]
+pub fn call_stub_size(flags: super::PltFlags) -> u64 {
+    let base = if flags.pc_relative {
+        PCREL_STUB_SIZE
+    } else {
+        CALL_STUB_SIZE
+    };
+    let chain = if flags.ppc64.static_chain { 4 } else { 0 };
+    let order = if flags.ppc64.thread_unsafe { 8 } else { 0 };
+    let size = base.saturating_add(chain).saturating_sub(order);
+    super::ppc64::stub_pitch(size, flags)
+}
+
+/// Writes the PLT call stub at `address` for the PLT entry (a function
+/// descriptor) at `slot`, in the form `flags` ask for; `toc` is the TOC
+/// pointer.
+///
+/// # Errors
+///
+/// [`ApplyError`] when the entry is more than 2 GiB from the TOC pointer
+/// (or the stub, when that finds it from its own address), misaligned, or
+/// `out` is too short.
+pub fn write_stub(
+    out: &mut [u8],
+    address: u64,
+    slot: u64,
+    toc: u64,
+    flags: super::PltFlags,
+) -> Result<(), ApplyError> {
+    if flags.pc_relative {
+        write_pcrel_stub(out, address, slot, flags.ppc64)
+    } else {
+        write_call_stub(out, slot, toc, flags.ppc64)
+    }
+}
+
 /// Writes the PLT call stub for the PLT entry (a function descriptor) at
 /// `slot`, addressed from the TOC pointer `toc`: save the caller's TOC
 /// pointer, load the entry point and the callee's TOC pointer out of the
-/// descriptor, and jump. The caller's `nop` after the `bl` reloads its own
-/// TOC pointer ([`finish_call`]).
+/// descriptor, and jump (`enter_function`). The caller's `nop` after the
+/// `bl` reloads its own TOC pointer ([`finish_call`]).
 ///
-/// This is GNU ld's stub with `--plt-thread-safe`: the `xor`/`add` pair
-/// makes the load of the TOC pointer depend on the load of the entry
-/// point, so a thread racing the dynamic linker's lazy update of the
-/// descriptor (TOC pointer first, entry point last) never pairs a new
-/// entry point with an old TOC pointer. Unlike GNU ld, the `addis` is kept
-/// when its operand is zero, so every stub has the same size.
+/// GNU ld's stub with `--plt-thread-safe` compares the TOC pointer with
+/// zero instead when the lazy entry is in reach. Unlike GNU ld, the `addis`
+/// is kept when its operand is zero, so every stub has the same size.
 ///
-/// When the two words straddle a 64 KiB boundary of the TOC (the second
-/// displacement would be 0x8000), the address is formed with an `addi`
-/// instead, as GNU ld does, and the dependency pair is left out to stay
-/// within the stub's size.
+/// When the words straddle a 64 KiB boundary of the TOC (the displacement
+/// of a later one would be 0x8000 or more), the first load leaves the
+/// descriptor's address in `r11` (GNU ld adds an `addi`).
 ///
 /// An IFUNC's PLT entry is filled at startup by `R_PPC64_JMP_IREL`, so its
 /// stub is the same.
@@ -681,37 +769,26 @@ fn encode_error(error: insn::EncodeError) -> ApplyError {
 ///
 /// [`ApplyError`] when the entry is more than 2 GiB from the TOC pointer,
 /// misaligned, or `out` is too short.
-pub fn write_call_stub(out: &mut [u8], slot: u64, toc: u64) -> Result<(), ApplyError> {
+pub fn write_call_stub(
+    out: &mut [u8],
+    slot: u64,
+    toc: u64,
+    options: crate::args::Ppc64PltOptions,
+) -> Result<(), ApplyError> {
     let offset = slot.wrapping_sub(toc) as i64;
     if !insn::fits_signed(offset.wrapping_add(0x8000), 32) || offset & 3 != 0 {
         return Err(ApplyError::Overflow);
     }
     let value = offset as u64;
     let lo = insn::lo(value);
-    let words = if (0x7ff8..0x8000).contains(&lo) {
-        [
-            STD_R2_40_R1,
-            ADDIS_R11_R2 | insn::ha(value),
-            LD_R12_0_R11 | lo,
-            ADDI_R11_R11 | lo,
-            insn::MTCTR_R12,
-            LD_R2_0_R11 | 8,
-            insn::BCTR,
-            insn::NOP,
-        ]
+    let last = if options.static_chain { 16 } else { 8 };
+    let (load, next) = if lo < 0x8000 && lo.wrapping_add(last) >= 0x8000 {
+        (LDU_R12_0_R11 | lo, 8)
     } else {
-        [
-            STD_R2_40_R1,
-            ADDIS_R11_R2 | insn::ha(value),
-            LD_R12_0_R11 | lo,
-            insn::MTCTR_R12,
-            XOR_R2_R12_R12,
-            ADD_R11_R11_R2,
-            LD_R2_0_R11 | (lo.wrapping_add(8) & 0xffff),
-            insn::BCTR,
-        ]
+        (LD_R12_0_R11 | lo, lo.wrapping_add(8) & 0xffff)
     };
-    insn::write_words::<Big>(out, 0, &words).map_err(encode_error)
+    let start = [STD_R2_40_R1, ADDIS_R11_R2 | insn::ha(value), load];
+    write_code(out, start.into_iter().chain(enter_function(next, options)))
 }
 
 /// Size of a thunk ([`write_thunk`]).
@@ -750,17 +827,14 @@ fn load_descriptor(address: u64, descriptor: u64) -> Result<[u32; 7], ApplyError
 /// # Errors
 ///
 /// [`ApplyError`] when the entry is out of reach, or `out` is too short.
-pub fn write_pcrel_stub(out: &mut [u8], address: u64, slot: u64) -> Result<(), ApplyError> {
+pub fn write_pcrel_stub(
+    out: &mut [u8],
+    address: u64,
+    slot: u64,
+    options: crate::args::Ppc64PltOptions,
+) -> Result<(), ApplyError> {
     let start = load_descriptor(address, slot)?;
-    insn::write_words::<Big>(out, 0, &start).map_err(encode_error)?;
-    let rest = [
-        insn::MTCTR_R12,
-        XOR_R2_R12_R12,
-        ADD_R11_R11_R2,
-        LD_R2_0_R11 | 8,
-        insn::BCTR,
-    ];
-    insn::write_words::<Big>(out, 28, &rest).map_err(encode_error)
+    write_code(out, start.into_iter().chain(enter_function(8, options)))
 }
 
 /// The bits of a thunk key that make it a descriptor's address: the thunk
@@ -808,8 +882,6 @@ fn switches_toc(branch: Branch) -> bool {
 const LDU_R12_0_R11: u32 = 0xe98b_0001;
 /// `addis r11, r2, 0`.
 const ADDIS_R11_R2: u32 = 0x3d62_0000;
-/// `addi r11, r11, 0`.
-const ADDI_R11_R11: u32 = 0x396b_0000;
 /// `ld r12, 0(r11)`.
 const LD_R12_0_R11: u32 = 0xe98b_0000;
 /// `ld r2, 0(r11)`.
@@ -975,12 +1047,13 @@ mod tests {
             .collect()
     }
 
-    /// GNU ld's thread-safe ELFv1 stub, and its `addi` form when the two
-    /// words of the PLT entry straddle a 64 KiB boundary of the TOC.
+    /// The thread-safe stub, and its `ldu` form when the two words of the
+    /// PLT entry straddle a 64 KiB boundary of the TOC.
     #[test]
     fn call_stubs_load_the_descriptor() {
+        let default = crate::args::Ppc64PltOptions::default();
         let mut stub = [0u8; 32];
-        write_call_stub(&mut stub, 0x1_0018, 0x2_8000).unwrap();
+        write_call_stub(&mut stub, 0x1_0018, 0x2_8000, default).unwrap();
         assert_eq!(
             words(&stub),
             [
@@ -996,32 +1069,74 @@ mod tests {
         );
         // The second word 8 bytes below the TOC pointer: lo is -8, lo + 8
         // is 0 with the same `addis`.
-        write_call_stub(&mut stub, 0x2_7ff8, 0x2_8000).unwrap();
+        write_call_stub(&mut stub, 0x2_7ff8, 0x2_8000, default).unwrap();
         assert_eq!(words(&stub)[1..3], [0x3d62_0000, 0xe98b_fff8]);
         assert_eq!(words(&stub)[6], 0xe84b_0000);
         // lo is 0x7ff8: lo + 8 does not fit, the address is formed first.
-        write_call_stub(&mut stub, 0x2_fff8, 0x2_8000).unwrap();
+        write_call_stub(&mut stub, 0x2_fff8, 0x2_8000, default).unwrap();
         assert_eq!(
             words(&stub),
             [
                 0xf841_0028,
                 0x3d62_0000, // addis r11, r2, 0
-                0xe98b_7ff8, // ld r12, 32760(r11)
-                0x396b_7ff8, // addi r11, r11, 32760
+                0xe98b_7ff9, // ldu r12, 32760(r11)
                 0x7d89_03a6,
+                0x7d82_6278,
+                0x7d6b_1214,
                 0xe84b_0008, // ld r2, 8(r11)
                 0x4e80_0420,
-                0x6000_0000,
             ]
         );
         assert_eq!(
-            write_call_stub(&mut stub, 0x1_0000_0000_0000, 0),
+            write_call_stub(&mut stub, 0x1_0000_0000_0000, 0, default),
             Err(ApplyError::Overflow)
         );
         assert_eq!(
-            write_call_stub(&mut stub[..28], 0x1_0018, 0x2_8000),
+            write_call_stub(&mut stub[..28], 0x1_0018, 0x2_8000, default),
             Err(ApplyError::Overflow)
         );
+    }
+
+    /// `--plt-static-chain`, `--no-plt-thread-safe` and `--plt-align`.
+    #[test]
+    fn call_stubs_follow_the_options() {
+        let mut flags = super::super::PltFlags::default();
+        flags.ppc64.static_chain = true;
+        assert_eq!(call_stub_size(flags), 36);
+        flags.ppc64.thread_unsafe = true;
+        assert_eq!(call_stub_size(flags), 28);
+        flags.ppc64.align = 5;
+        assert_eq!(call_stub_size(flags), 32);
+        let mut stub = [0u8; 32];
+        write_stub(&mut stub, 0, 0x1_0018, 0x2_8000, flags).unwrap();
+        assert_eq!(
+            words(&stub),
+            [
+                0xf841_0028, // std r2, 40(r1)
+                0x3d62_ffff, // addis r11, r2, -1
+                0xe98b_8018, // ld r12, -32744(r11)
+                0x7d89_03a6, // mtctr r12
+                0xe84b_8020, // ld r2, -32736(r11)
+                0xe96b_8028, // ld r11, -32728(r11)
+                0x4e80_0420, // bctr
+                0x6000_0000,
+            ]
+        );
+        // The third word is past the boundary: the address is formed first.
+        write_stub(&mut stub, 0, 0x2_fff0, 0x2_8000, flags).unwrap();
+        assert_eq!(
+            words(&stub)[2..6],
+            [0xe98b_7ff1, 0x7d89_03a6, 0xe84b_0008, 0xe96b_0010]
+        );
+        flags.ppc64.static_chain = false;
+        flags.ppc64.align = -5;
+        assert_eq!(call_stub_size(flags), 32);
+        flags.ppc64.align = -4;
+        flags.ppc64.thread_unsafe = false;
+        assert_eq!(call_stub_size(flags), 32);
+        flags.pc_relative = true;
+        flags.ppc64.align = 6;
+        assert_eq!(call_stub_size(flags), 64);
     }
 
     /// `.glink` as glibc's `elf_machine_runtime_setup` walks it: the first
@@ -1098,6 +1213,7 @@ mod tests {
             via_stub: false,
             slot: Some(0x2_0010),
             toc_switch: true,
+            keeps_toc: false,
         };
         assert_eq!(branch_thunk(call), Some(0x2_0010 | VIA_DESCRIPTOR));
         let code = |insns: [u32; 2]| {

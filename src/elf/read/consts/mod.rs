@@ -670,6 +670,9 @@ pub const GNU_PROPERTY_RISCV_FEATURE_1_AND: u32 = 0xc000_0000;
 pub const GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_UNLABELED: u32 = 1 << 0;
 /// RISC-V: shadow stack (Zicfiss).
 pub const GNU_PROPERTY_RISCV_FEATURE_1_CFI_SS: u32 = 1 << 1;
+/// `GNU_PROPERTY_RISCV_FEATURE_1_AND`: landing pads labeled with the
+/// function's signature.
+pub const GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_FUNC_SIG: u32 = 1 << 2;
 
 /// x86: start of the "AND" `u32` property range.
 pub const GNU_PROPERTY_X86_UINT32_AND_LO: u32 = 0xc000_0002;

@@ -193,6 +193,14 @@ pub(crate) enum Action {
     NonOverlappingOpd,
     /// PowerPC64 `--no-multi-toc`.
     NoMultiToc,
+    /// PowerPC64 `--plt-align[=N]` and `--no-plt-align`.
+    PltAlign(bool),
+    /// PowerPC64 `--plt-localentry` and `--no-plt-localentry`.
+    PltLocalEntry(bool),
+    /// PowerPC64 `--plt-static-chain` and `--no-plt-static-chain`.
+    PltStaticChain(bool),
+    /// PowerPC64 `--plt-thread-safe` and `--no-plt-thread-safe`.
+    PltThreadSafe(bool),
     /// Arm `--be8`.
     Be8,
     /// The other 32-bit Arm options.
@@ -218,6 +226,10 @@ pub(crate) enum Action {
     BuildId,
     HashStyle,
     CompressDebugSections,
+    CompressSections,
+    SectionOrderingFile,
+    NonContiguousRegions,
+    NonContiguousRegionsWarnings,
     PackageMetadata,
     SymbolOrderingFile,
     WarnSymbolOrdering(bool),
@@ -374,6 +386,14 @@ pub(crate) enum ZAction {
     CetReport,
     ForceBti,
     PacPlt,
+    /// AArch64 `-z gcs=`.
+    Gcs,
+    /// RISC-V `-z zicfilp=`.
+    Zicfilp,
+    /// RISC-V `-z zicfiss=`.
+    Zicfiss,
+    /// `-z rewrite-endbr` and `-z norewrite-endbr`.
+    RewriteEndbr(bool),
     IsaLevel(u8),
     DynamicUndefinedWeak(bool),
     ExternProtectedData(bool),
@@ -467,6 +487,8 @@ const PE_FUNCTIONPADMIN: &str = "hot-patchable prologue padding is not supported
 const PE_EXE_SUFFIX: &str = "qld writes the output file it was given, with no added suffix";
 const INCREMENTAL: &str = "incremental linking is not supported";
 const NOT_PLANNED: &str = "not supported by qld";
+const BB_SECTIONS: &str = "it edits the jumps between the basic block sections of \
+    -fbasic-block-sections=all, which qld does not relax";
 const REPORT: &str = "writing this report is not supported yet";
 const DYNAMIC: &str = "not supported by qld's dynamic linking yet";
 
@@ -1369,7 +1391,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "TYPE",
         "Compress debug sections: none, zlib, zlib-gnu, zlib-gabi or zstd",
     ),
-    uns("compress-sections", V, NOT_YET),
+    imp(
+        "compress-sections",
+        V,
+        A::CompressSections,
+        "GLOB=TYPE[:LEVEL]",
+        "Compress non-allocated output sections: none, zlib or zstd",
+    ),
     imp(
         "package-metadata",
         OV,
@@ -1428,7 +1456,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "SECTION",
         "Do not merge input sections named SECTION (default: orphan sections)",
     ),
-    uns("section-ordering-file", V, NOT_YET),
+    imp(
+        "section-ordering-file",
+        V,
+        A::SectionOrderingFile,
+        "FILE",
+        "Place the input sections a SECTIONS script names first",
+    ),
     imp(
         "symbol-ordering-file",
         V,
@@ -1513,8 +1547,20 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Keep debug sections in the output (default)",
     ),
-    uns("enable-non-contiguous-regions", F, NOT_YET),
-    uns("enable-non-contiguous-regions-warnings", F, NOT_YET),
+    imp(
+        "enable-non-contiguous-regions",
+        F,
+        A::NonContiguousRegions,
+        "",
+        "Move input sections a full memory region has no room for to a later match",
+    ),
+    imp(
+        "enable-non-contiguous-regions-warnings",
+        F,
+        A::NonContiguousRegionsWarnings,
+        "",
+        "Warn about surprises of --enable-non-contiguous-regions",
+    ),
     uns("force-group-allocation", F, NOT_PLANNED),
     uns("split-by-file", OV, NOT_PLANNED),
     uns("split-by-reloc", OV, NOT_PLANNED),
@@ -1541,7 +1587,7 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Keep executable segments readable (default)",
     ),
-    uns("optimize-bb-jumps", F, NOT_YET),
+    uns("optimize-bb-jumps", F, BB_SECTIONS),
     ign("no-optimize-bb-jumps", F),
     ign("gnu-unique", F),
     uns("no-gnu-unique", F, NOT_PLANNED),
@@ -1726,10 +1772,62 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     ign("toc-sort", F),
     ign("tls-get-addr-optimize", F),
     ign("no-tls-get-addr-optimize", F),
-    uns("plt-align", OV, NOT_YET),
-    uns("plt-localentry", F, NOT_YET),
-    uns("plt-static-chain", F, NOT_YET),
-    uns("plt-thread-safe", F, NOT_YET),
+    imp(
+        "plt-align",
+        OV,
+        A::PltAlign(true),
+        "N",
+        "PowerPC64: align PLT call stubs to 2^N bytes (default 5; negative: do not cross 2^-N)",
+    ),
+    imp(
+        "no-plt-align",
+        F,
+        A::PltAlign(false),
+        "",
+        "PowerPC64: pack PLT call stubs (default)",
+    ),
+    imp(
+        "plt-localentry",
+        F,
+        A::PltLocalEntry(true),
+        "",
+        "PowerPC64 ELFv2: do not save r2 for functions that keep it",
+    ),
+    imp(
+        "no-plt-localentry",
+        F,
+        A::PltLocalEntry(false),
+        "",
+        "PowerPC64 ELFv2: save r2 for every PLT call (default)",
+    ),
+    imp(
+        "plt-static-chain",
+        F,
+        A::PltStaticChain(true),
+        "",
+        "PowerPC64 ELFv1: PLT call stubs load the static chain, r11",
+    ),
+    imp(
+        "no-plt-static-chain",
+        F,
+        A::PltStaticChain(false),
+        "",
+        "PowerPC64 ELFv1: PLT call stubs leave r11 alone (default)",
+    ),
+    imp(
+        "plt-thread-safe",
+        F,
+        A::PltThreadSafe(true),
+        "",
+        "PowerPC64 ELFv1: order the loads of PLT call stubs (default)",
+    ),
+    imp(
+        "no-plt-thread-safe",
+        F,
+        A::PltThreadSafe(false),
+        "",
+        "PowerPC64 ELFv1: PLT call stubs without the load ordering",
+    ),
     uns("mips-got-size", V, NOT_PLANNED),
     uns("embedded-relocs", F, NOT_PLANNED),
     uns("android-memtag-stack", F, NOT_PLANNED),
@@ -2937,7 +3035,6 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
     zign("zicfilp-func-sig-report", ZV),
     zign("zicfiss-report", ZV),
     zign("call-nop", ZV),
-    zign("norewrite-endbr", ZF),
     zuns("rel", ZF, NOT_PLANNED),
     zuns("rodynamic", ZF, NOT_PLANNED),
     zuns("wxneeded", ZF, NOT_PLANNED),
@@ -2948,9 +3045,24 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
         Z::DeadRelocInNonalloc,
         "Value for relocations to discarded sections in non-alloc sections: <glob>=<value>",
     ),
-    zuns("zicfilp", ZV, NOT_YET),
-    zuns("zicfiss", ZV, NOT_YET),
-    zuns("gcs", ZV, NOT_YET),
+    zimp(
+        "zicfilp",
+        ZV,
+        Z::Zicfilp,
+        "RISC-V landing pads: implicit (default), never, unlabeled or func-sig",
+    ),
+    zimp(
+        "zicfiss",
+        ZV,
+        Z::Zicfiss,
+        "RISC-V shadow stack marking: implicit (default), never or always",
+    ),
+    zimp(
+        "gcs",
+        ZV,
+        Z::Gcs,
+        "AArch64 guarded control stack marking: implicit (default), never or always",
+    ),
     zimp(
         "force-bti",
         ZF,
@@ -2974,7 +3086,18 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
     zuns("globalaudit", ZF, DYNAMIC),
     zuns("lam-u48", ZF, NOT_PLANNED),
     zuns("lam-u57", ZF, NOT_PLANNED),
-    zuns("rewrite-endbr", ZF, NOT_YET),
+    zimp(
+        "rewrite-endbr",
+        ZF,
+        Z::RewriteEndbr(true),
+        "Turn landing pads no indirect branch reaches into nops",
+    ),
+    zimp(
+        "norewrite-endbr",
+        ZF,
+        Z::RewriteEndbr(false),
+        "Keep every landing pad (default)",
+    ),
 ];
 
 /// Looks up an option by its name without dashes.

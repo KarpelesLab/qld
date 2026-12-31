@@ -73,7 +73,7 @@ use hashbrown::hash_map::Entry;
 use rayon::prelude::*;
 
 use crate::args::{DiscardMode, LinkOptions, StripMode};
-use crate::debug::section::{OutputCompression, compress_section};
+use crate::debug::section::{CompressionRules, compress_section};
 use crate::elf::read::consts::STT_FILE;
 use crate::elf::read::consts::{
     ELFOSABI_GNU, ET_REL, SHF_ALLOC, SHF_COMPRESSED, SHF_EXECINSTR, SHF_GROUP, SHF_INFO_LINK,
@@ -1569,40 +1569,35 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         out.relocs = total;
     }
 
-    // `--compress-debug-sections`: the debug sections are rendered and
-    // compressed now, since the file offsets depend on their sizes. As in
+    // `--compress-debug-sections` and `--compress-sections`: the sections
+    // are rendered and compressed now, since the file offsets depend on their sizes. As in
     // final links (and GNU ld), a section stays as it is when compression
     // does not make it smaller.
-    let level = if input.options.optimize >= 2 {
-        crate::debug::compress::deflate::Level::DEFAULT
-    } else {
-        crate::debug::compress::deflate::Level::FASTEST
-    };
-    if let Some(compression) =
-        OutputCompression::from_option(input.options.compress_debug_sections, level)
-    {
-        let compressed: Vec<Result<Option<Vec<u8>>>> = outs
+    let compression = CompressionRules::new(input.options);
+    if !compression.is_empty() {
+        // The compressed bytes, and whether they have an `Elf_Chdr`.
+        type Packed = Option<(Vec<u8>, bool)>;
+        let compressed: Vec<Result<Packed>> = outs
             .par_iter()
             .map(|out| {
-                if out.kind != OutKind::Content
-                    || out.flags & SHF_ALLOC != 0
-                    || !out.has_file_bytes()
-                    || out.size == 0
-                    || !out.name.starts_with(b".debug")
-                {
+                if out.kind != OutKind::Content || !out.has_file_bytes() || out.size == 0 {
                     return Ok(None);
                 }
+                let alloc = out.flags & SHF_ALLOC != 0;
+                let Some(compression) = compression.of(out.name, alloc)? else {
+                    return Ok(None);
+                };
                 let bytes = render_content(input, &context, attributes.as_ref(), out)?;
                 let packed = compress_section::<F>(&bytes, compression, out.align);
-                Ok((packed.len() < bytes.len()).then_some(packed))
+                Ok((packed.len() < bytes.len()).then_some((packed, compression.is_gabi())))
             })
             .collect();
         for (out, compressed) in outs.iter_mut().zip(compressed) {
-            let Some(bytes) = compressed? else {
+            let Some((bytes, gabi)) = compressed? else {
                 continue;
             };
             out.compressed = Some(bytes);
-            if compression.is_gabi() {
+            if gabi {
                 out.flags |= SHF_COMPRESSED;
                 // The alignment of the compression header; the section's
                 // own is in the header.

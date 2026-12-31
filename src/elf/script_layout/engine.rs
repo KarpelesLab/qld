@@ -1145,6 +1145,58 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
         }
     }
 
+    /// The first output section with an input section that ends past its
+    /// memory region, and the input sections that GNU ld takes out of it:
+    /// that one and every later one with contents
+    /// ([`super::refit`]).
+    fn misfits(&self) -> Option<(u32, Vec<SectionId>)> {
+        for statement in &self.placed.statements {
+            let Statement::Output(output) = statement else {
+                continue;
+            };
+            let Some(out) = self.outs.get(*output as usize) else {
+                continue;
+            };
+            let Some(region) = out
+                .region
+                .filter(|&r| out.exists && r != self.default_region)
+                .and_then(|r| self.regions.get(r))
+            else {
+                continue;
+            };
+            let end = region.origin.saturating_add(region.length);
+            let entries = self.entries.get(*output as usize)?;
+            let sized = |e: &&Entry| e.size != 0;
+            let Some(first) = entries.iter().position(|e| {
+                sized(&e) && out.vma.saturating_add(e.offset).saturating_add(e.size) > end
+            }) else {
+                continue;
+            };
+            let mut sections = Vec::new();
+            for entry in entries.iter().skip(first).filter(sized) {
+                match entry.member {
+                    Member::Input(id) => sections.push(id),
+                    Member::Merge(group) => {
+                        let merged = self.input.merged;
+                        sections.extend(
+                            (0..self.input.sections.len())
+                                .filter_map(|i| u32::try_from(i).ok())
+                                .map(SectionId::from_u32)
+                                .filter(|&id| merged.group_of(id) == Some(group)),
+                        );
+                    }
+                    // Sections the linker makes stay, and overflow the
+                    // region if they must.
+                    Member::Synthetic(_) | Member::TocGot(_) => {}
+                }
+            }
+            if !sections.is_empty() {
+                return Some((*output, sections));
+            }
+        }
+        None
+    }
+
     fn statement(&mut self, statement: &'e Statement) {
         match statement {
             Statement::Assign { assignment, span } => {
@@ -2422,6 +2474,15 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         if engine.relro && engine.dataseg.relro_end != 0 {
             relro = Some((engine.dataseg.base, engine.dataseg.relro_end));
         }
+    }
+    if let Some(refit) = input.rules.refit
+        && stable
+        && let Some((output, sections)) = engine.misfits()
+    {
+        refit.note(output, sections);
+        return Err(Error::Internal(
+            "a section does not fit its memory region".into(),
+        ));
     }
     let saved = engine.dataseg;
     engine.run_pass(true)?;

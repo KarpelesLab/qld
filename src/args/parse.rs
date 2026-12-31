@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use crate::args::emulation;
 use crate::args::options::{ArmOptions, ArmTarget2, CallGraphSort, Flavor};
 use crate::args::options::{
-    AutoImageBase, BuildId, ColorChoice, DebugCompression, GotType, HashStyle, IcfMode, InputAttrs,
-    InputFormat, InputKind, LinkOptions, OrphanHandling, OutputFormat, OutputKind, ReportLevel,
-    SortSection, UnresolvedSymbols, Visibility,
+    AutoImageBase, BuildId, ColorChoice, CompressSections, DebugCompression, FeatureMark, GotType,
+    HashStyle, IcfMode, InputAttrs, InputFormat, InputKind, LandingPads, LinkOptions,
+    OrphanHandling, OutputFormat, OutputKind, ReportLevel, SortSection, UnresolvedSymbols,
+    Visibility,
 };
 use crate::args::print::{self, PrintRequest};
 use crate::args::response::{self, FileReader, FsReader};
@@ -1010,6 +1011,27 @@ impl GnuParser {
             Action::NoOpdOptimize => o.opd_optimize = false,
             Action::NonOverlappingOpd => o.non_overlapping_opd = true,
             Action::NoMultiToc => o.multi_toc = false,
+            Action::PltAlign(on) => {
+                o.ppc64_plt.align = match (&m.value, on) {
+                    (_, false) => 0,
+                    // GNU ld's own default: 32-byte cache sublines.
+                    (None, true) => 5,
+                    (Some(_), true) => {
+                        let value = text(m)?;
+                        // GNU ld takes -8 to 8.
+                        value
+                            .parse::<i8>()
+                            .ok()
+                            .filter(|align| (-8..=8).contains(align))
+                            .ok_or_else(|| {
+                                Error::Option(format!("invalid --plt-align `{value}'"))
+                            })?
+                    }
+                };
+            }
+            Action::PltLocalEntry(on) => o.ppc64_plt.localentry = on,
+            Action::PltStaticChain(on) => o.ppc64_plt.static_chain = on,
+            Action::PltThreadSafe(on) => o.ppc64_plt.thread_unsafe = !on,
             Action::Be8 => o.be8 = true,
             Action::Arm(action) => apply_arm(&mut o.arm, action, m)?,
             Action::StubGroupSize => {
@@ -1108,6 +1130,18 @@ impl GnuParser {
                         _ => DebugCompression::None,
                     };
             }
+            Action::CompressSections => {
+                let spec = text(m)?;
+                o.compress_sections.push(compress_rule(&spec).ok_or_else(|| {
+                    Error::Option(format!(
+                        "{}: expected GLOB=none, GLOB=zlib[:LEVEL] or GLOB=zstd[:LEVEL], got: {spec}",
+                        m.spelling
+                    ))
+                })?);
+            }
+            Action::SectionOrderingFile => o.section_ordering_files.push(path(m)?),
+            Action::NonContiguousRegions => o.non_contiguous_regions = true,
+            Action::NonContiguousRegionsWarnings => o.non_contiguous_regions_warnings = true,
             Action::PackageMetadata => {
                 o.package_metadata = match &m.value {
                     Some(_) => Some(text(m)?),
@@ -1422,6 +1456,18 @@ impl GnuParser {
             ZAction::IbtPlt => o.x86.ibtplt = true,
             ZAction::ForceBti => o.aarch64.force_bti = true,
             ZAction::PacPlt => o.aarch64.pac_plt = true,
+            ZAction::Gcs => o.aarch64.gcs = feature_mark(value).ok_or_else(bad)?,
+            ZAction::Zicfiss => o.riscv.zicfiss = feature_mark(value).ok_or_else(bad)?,
+            ZAction::Zicfilp => {
+                o.riscv.zicfilp = match value {
+                    "implicit" => LandingPads::Implicit,
+                    "never" => LandingPads::Never,
+                    "unlabeled" => LandingPads::Unlabeled,
+                    "func-sig" => LandingPads::FuncSig,
+                    _ => return Err(bad()),
+                };
+            }
+            ZAction::RewriteEndbr(on) => o.rewrite_endbr = on,
             ZAction::CetReport => {
                 o.x86.cet_report = match value {
                     "none" => ReportLevel::None,
@@ -1443,6 +1489,41 @@ impl GnuParser {
         }
         Ok(())
     }
+}
+
+/// The value of `-z gcs=` and `-z zicfiss=`.
+fn feature_mark(value: &str) -> Option<FeatureMark> {
+    match value {
+        "implicit" => Some(FeatureMark::Implicit),
+        "never" => Some(FeatureMark::Never),
+        "always" => Some(FeatureMark::Always),
+        _ => None,
+    }
+}
+
+/// The value of `--compress-sections`: `GLOB=TYPE[:LEVEL]`.
+fn compress_rule(spec: &str) -> Option<CompressSections> {
+    let (glob, value) = spec.split_once('=')?;
+    crate::debug::tombstone::Glob::new(glob.as_bytes())?;
+    let (format, level) = match value.split_once(':') {
+        Some((format, level)) => (format, Some(level.parse::<u32>().ok()?)),
+        None => (value, None),
+    };
+    let format = match format {
+        "none" => DebugCompression::None,
+        "zlib" => DebugCompression::Zlib,
+        "zstd" => DebugCompression::Zstd,
+        _ => return None,
+    };
+    let mut rule = CompressSections::new(glob, format);
+    rule.level = match (format, level) {
+        // lld hands the level to zlib, which knows 0 to 9.
+        (DebugCompression::Zlib, Some(level)) => {
+            Some(u8::try_from(level).ok().filter(|level| *level <= 9)?)
+        }
+        (_, level) => level.map(|level| u8::try_from(level).unwrap_or(u8::MAX)),
+    };
+    Some(rule)
 }
 
 /// Matches `arg` (which starts with `-` and is at least two bytes long)

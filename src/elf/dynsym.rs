@@ -748,6 +748,29 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     plan_chosen(input, chosen)
 }
 
+/// What makes an imported symbol dynamic.
+fn dynamic_needs() -> SymbolFlags {
+    SymbolFlags::NEEDS_GOT
+        | SymbolFlags::NEEDS_PLT
+        | SymbolFlags::NEEDS_TLSGD
+        | SymbolFlags::NEEDS_GOTTPOFF
+        | SymbolFlags::NEEDS_TLSDESC
+        | super::scan::NEEDS_GOTDTPOFF
+        | SymbolFlags::NEEDS_DYNSYM
+        | SymbolFlags::NEEDS_COPY_RELOC
+}
+
+/// PowerPC64 ELFv1: whether `id` is the code (a dot symbol) of a function
+/// the output imports, which its descriptor's symbol stands for.
+#[must_use]
+pub fn is_import_code(symbols: &SymbolTable<'_>, id: SymbolId) -> bool {
+    matches!(
+        symbols.definition_kind(id),
+        DefinitionKind::Shared | DefinitionKind::Undefined | DefinitionKind::Lazy
+    ) && !symbols.flags(id).intersects(dynamic_needs())
+        && super::arch::ppc64_dot::is_dot(symbols, id)
+}
+
 /// The symbols the dynamic symbol table holds, in symbol ID order, each
 /// with whether the output defines it.
 ///
@@ -766,14 +789,7 @@ pub fn choose<F: crate::elf::read::ElfFormat>(
     if !mode.dynamic {
         return Vec::new();
     }
-    let needs = SymbolFlags::NEEDS_GOT
-        | SymbolFlags::NEEDS_PLT
-        | SymbolFlags::NEEDS_TLSGD
-        | SymbolFlags::NEEDS_GOTTPOFF
-        | SymbolFlags::NEEDS_TLSDESC
-        | super::scan::NEEDS_GOTDTPOFF
-        | SymbolFlags::NEEDS_DYNSYM
-        | SymbolFlags::NEEDS_COPY_RELOC;
+    let needs = dynamic_needs();
     // (id, defined)
     let chosen: Vec<(SymbolId, bool)> = (0..symbols.len())
         .into_par_iter()
@@ -785,6 +801,11 @@ pub fn choose<F: crate::elf::read::ElfFormat>(
                 || (kind == DefinitionKind::Shared && input.synth.copy_of(id).is_some())
             {
                 return Some((id, true));
+            }
+            // PowerPC64 ELFv1: the dynamic linker knows functions by their
+            // descriptors' symbols, never by their code's.
+            if input.synth.arch == super::arch::Arch::Ppc64Be && is_import_code(symbols, id) {
+                return None;
             }
             match kind {
                 DefinitionKind::Shared => {
@@ -1491,15 +1512,30 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
             ));
         }
     }
+    // PowerPC64 `--plt-localentry`: calls that do not save `r2` cannot be
+    // bound lazily, as the dynamic linker's resolver changes it (GNU ld's
+    // output crashes at the first such call unless `LD_BIND_NOW` is set).
+    let keeps_toc = synth.arch == crate::elf::arch::Arch::Ppc64
+        && synth.ppc64_plt.localentry
+        && synth.plt.iter().any(|owner| {
+            matches!(owner, super::synth::Owner::Global(id)
+                if super::arch::ppc64::keeps_toc(&input.refs.global_target(id, false)))
+        });
+    let bind_now = options.bind_now || keeps_toc;
     // ELFv1: no `DT_PPC64_OPD`/`DT_PPC64_OPDSZ`. GNU ld writes them only
     // when built without `.opd` relocations, which no distribution does.
     // lld writes `DT_PPC64_OPT` into every ELFv2 output.
     if synth.arch == crate::elf::arch::Arch::Ppc64 {
-        let options = if input.scan.multi_toc() || !synth.toc.is_empty() {
-            crate::elf::read::consts::ppc64::PPC64_OPT_MULTI_TOC
-        } else {
-            0
-        };
+        use crate::elf::read::consts::ppc64::{PPC64_OPT_LOCALENTRY, PPC64_OPT_MULTI_TOC};
+        let mut options = 0;
+        if input.scan.multi_toc() || !synth.toc.is_empty() {
+            options |= PPC64_OPT_MULTI_TOC;
+        }
+        // The dynamic linker then checks that the functions it binds keep
+        // `r2`, as those seen here do.
+        if keeps_toc {
+            options |= PPC64_OPT_LOCALENTRY;
+        }
         entries.push((
             crate::elf::read::consts::ppc64::DT_PPC64_OPT,
             Value(options),
@@ -1545,7 +1581,7 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
     if text {
         flags |= DF_TEXTREL;
     }
-    if options.bind_now {
+    if bind_now {
         flags |= DF_BIND_NOW;
     }
     if mode.shared && input.scan.static_tls() {
@@ -1556,7 +1592,7 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
     }
     let mut flags_1 = 0u64;
     for (on, bit) in [
-        (options.bind_now, DF_1_NOW),
+        (bind_now, DF_1_NOW),
         (mode.pic && mode.executable(), DF_1_PIE),
         (z.nodelete, DF_1_NODELETE),
         (z.nodlopen, DF_1_NOOPEN),
@@ -1709,9 +1745,13 @@ pub fn write_dynsym<F: ElfFormat>(
             let target = refs.global_target(id, true);
             let raw = target.raw.unwrap_or_default();
             // RISC-V keeps `STO_RISCV_VARIANT_CC`, which tells the dynamic
-            // linker not to bind the symbol lazily.
-            let arch_other =
-                crate::elf::arch::riscv::dynamic_st_other(addresses.synth, id, raw.st_other);
+            // linker not to bind the symbol lazily. PowerPC64 ELFv2 keeps
+            // the local entry point, also of what a shared library defines.
+            let arch_other = if addresses.synth.arch == Arch::Ppc64 {
+                raw.st_other & crate::elf::read::consts::ppc64::STO_PPC64_LOCAL_MASK
+            } else {
+                crate::elf::arch::riscv::dynamic_st_other(addresses.synth, id, raw.st_other)
+            };
             let copy = addresses.synth.copy_of(id).is_some();
             let import = match target.def {
                 Def::Shared(_) => !copy,
@@ -1731,11 +1771,14 @@ pub fn write_dynsym<F: ElfFormat>(
                     _ => STT_NOTYPE,
                 };
                 let canonical = flags.contains(SymbolFlags::NEEDS_CANONICAL_PLT);
+                // The address is then that of a PowerPC64 global entry
+                // stub, which has one entry point.
+                let stub = canonical && addresses.synth.arch == Arch::Ppc64;
                 put_sym::<F>(
                     slot,
                     name,
                     (binding << 4) | kind,
-                    STV_DEFAULT | arch_other | marks,
+                    STV_DEFAULT | if stub { 0 } else { arch_other } | marks,
                     SHN_UNDEF,
                     if canonical { value } else { 0 },
                     0,
@@ -1759,7 +1802,7 @@ pub fn write_dynsym<F: ElfFormat>(
                     value: offset,
                 } => (
                     raw.binding(),
-                    raw.kind(),
+                    super::arch::ppc64_elfv1::symbol_type(refs, &target, raw.kind()),
                     addresses.symbol_size(file, section, offset, raw.st_size),
                     match super::symtab::shndx_for(addresses, file, section) {
                         SHN_UNDEF | SHN_ABS => shndx_of_address(addresses, value),

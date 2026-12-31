@@ -943,14 +943,142 @@ fn name_static_or<'a>(original: &'a [u8], chosen: &[u8]) -> &'a [u8] {
     }
 }
 
+/// The first of `descs` that `matches` a section
+/// (`--enable-non-contiguous-regions`), or the first after output section
+/// statement `rejected`, which the section did not fit: the next with
+/// another name, as GNU ld offers a section once to each output section,
+/// and never `/DISCARD/`.
+fn next_match<'d, 's>(
+    script: &LayoutScript,
+    descs: &'d [Desc<'s>],
+    rejected: Option<u32>,
+    matches: impl Fn(&&Desc<'s>) -> bool,
+) -> Option<&'d Desc<'s>> {
+    let Some(rejected) = rejected else {
+        return descs.iter().find(matches);
+    };
+    let name = |output: u32| script.output(output).map(|o| o.name.as_slice());
+    let start = descs.iter().rposition(|d| d.output == rejected)?;
+    descs
+        .get(start..)?
+        .iter()
+        .filter(|d| {
+            name(d.output) != name(rejected)
+                && !script.output(d.output).is_some_and(OutputStmt::is_discard)
+        })
+        .find(matches)
+}
+
+/// The warnings of `--enable-non-contiguous-regions-warnings`: sections more
+/// than one output section matches, and those that fit none.
+pub fn refit_warnings<F: crate::elf::read::ElfFormat>(
+    script: &LayoutScript,
+    placed: &ScriptPlacement,
+    files: &[ElfInput<'_, F>],
+    sections: &Sections,
+    discarded: &[SectionId],
+    refit: &super::Refit,
+) -> Vec<String> {
+    let discarded: hashbrown::HashSet<u32> = discarded.iter().map(|id| id.as_u32()).collect();
+    let mut warnings = Vec::new();
+    let mut lost = Vec::new();
+    let mut descs = Vec::new();
+    for statement in &script.statements {
+        if let Statement::Output(output) = statement
+            && placed.enabled.get(*output as usize) == Some(&true)
+            && let Some(stmt) = script.output(*output)
+        {
+            for item in &stmt.items {
+                if let Item::Input { description, index } = item {
+                    descs.push(Desc {
+                        output: *output,
+                        sub: *index,
+                        keep: description.keep,
+                        description,
+                    });
+                }
+            }
+        }
+    }
+    let output_name = |output: u32| {
+        String::from_utf8_lossy(script.output(output).map_or(&[][..], |o| &o.name)).into_owned()
+    };
+    for (file_index, file) in files.iter().enumerate() {
+        let Some(object) = &file.object else {
+            continue;
+        };
+        let (fname, archive) = file_names(file);
+        for (index, section) in object.sections.iter().enumerate() {
+            let index = u32::try_from(index).unwrap_or(NONE);
+            let Some(id) = sections.id(file_index, index) else {
+                continue;
+            };
+            let gone = refit.rejected(id).is_some() && discarded.contains(&id.as_u32());
+            if !gone && !sections.is_live_in(file_index, index) {
+                continue;
+            }
+            let matches = |d: &&Desc<'_>| {
+                matches_desc(
+                    d.description,
+                    fname,
+                    archive,
+                    section.name,
+                    section.header.sh_flags,
+                )
+            };
+            let what = format!(
+                "section `{}' from `{}'",
+                String::from_utf8_lossy(section.name),
+                file.display()
+            );
+            let mut previous = descs.iter().find(matches).map(|d| d.output);
+            if previous.is_some_and(|o| script.output(o).is_some_and(OutputStmt::is_discard)) {
+                continue;
+            }
+            while let Some(output) = previous {
+                previous = next_match(script, &descs, Some(output), matches).map(|d| d.output);
+                if let Some(next) = previous {
+                    warnings.push((
+                        next,
+                        format!(
+                            "--enable-non-contiguous-regions may change behaviour for {what} \
+                             (assigned to {}, but additional match: {})",
+                            output_name(output),
+                            output_name(next)
+                        ),
+                    ));
+                }
+            }
+            if gone {
+                lost.push(format!("--enable-non-contiguous-regions discards {what}"));
+            }
+        }
+    }
+    // GNU ld matches statement by statement.
+    let position = |output: u32| {
+        script
+            .statements
+            .iter()
+            .position(|s| *s == Statement::Output(output))
+    };
+    warnings.sort_by_key(|(output, _)| position(*output));
+    warnings
+        .into_iter()
+        .map(|(_, warning)| warning)
+        .chain(lost)
+        .collect()
+}
+
 /// Assigns output sections under a script; see the [module
-/// documentation](self).
+/// documentation](self). `refit` holds the sections that did not fit their
+/// memory region in earlier rounds.
 #[allow(clippy::too_many_lines)]
 pub fn place<'a, F: crate::elf::read::ElfFormat>(
     script: &'a LayoutScript,
     files: &[ElfInput<'a, F>],
     sections: &Sections,
     options: &crate::args::LinkOptions,
+    refit: Option<&super::Refit>,
 ) -> Placement<'a> {
     let output_count = script.outputs.len();
     let total = sections.len();
@@ -1140,6 +1268,27 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                         })
                     } else if unique_sections.names(section) {
                         None
+                    } else if let Some(refit) = refit {
+                        let matches = |d: &&Desc<'_>| {
+                            matches_desc(
+                                d.description,
+                                fname,
+                                archive,
+                                section.name,
+                                header.sh_flags,
+                            )
+                        };
+                        let rejected = sections
+                            .id(file_index, index32)
+                            .and_then(|id| refit.rejected(id));
+                        let found = next_match(script, &descs, rejected, matches);
+                        if found.is_none() && rejected.is_some() {
+                            if let Some(id) = sections.id(file_index, index32) {
+                                discarded.push(id);
+                            }
+                            continue;
+                        }
+                        found
                     } else {
                         desc_index.find(&descs, section.name, |d| {
                             matches_desc(
@@ -1168,7 +1317,21 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                                 *slot = desc.sub;
                             }
                             if let Some(slot) = keep.get_mut(index) {
-                                *slot = desc.keep || flags_keep;
+                                // Whatever output section it ends up in,
+                                // any `KEEP` that names it counts.
+                                *slot = desc.keep
+                                    || flags_keep
+                                    || refit.is_some()
+                                        && descs.iter().any(|d| {
+                                            d.keep
+                                                && matches_desc(
+                                                    d.description,
+                                                    fname,
+                                                    archive,
+                                                    section.name,
+                                                    header.sh_flags,
+                                                )
+                                        });
                             }
                         }
                         None => {

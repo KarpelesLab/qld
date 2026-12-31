@@ -32,6 +32,7 @@ use crate::input::source::InputProvider;
 use crate::input::{LibraryNaming, SearchContext};
 use crate::script::{
     CommandKind, FsReader, InputFile, InputName, Script, ScriptReader, parse_script,
+    parse_section_ordering,
 };
 use crate::symbols::SymbolUse;
 
@@ -49,6 +50,10 @@ pub struct Prepared {
     /// of the architecture, when it has one
     /// ([`Prepared::relocatable_default`]).
     pub relocatable_builtin: bool,
+    /// The `--section-ordering-file`, for [`Prepared::relocatable_default`].
+    ordering: Option<Script>,
+    /// Problems to report once there is somewhere to.
+    pub warnings: Vec<String>,
 }
 
 impl Prepared {
@@ -84,6 +89,9 @@ impl Prepared {
         let mut builder = Builder::default();
         builder.add(&defsym_script(&self.options)?)?;
         builder.add(&default)?;
+        if let Some(ordering) = &self.ordering {
+            builder.add_ordering(ordering, false)?;
+        }
         Ok(Some(builder.finish()?))
     }
 
@@ -569,6 +577,17 @@ pub(crate) fn prepare_with(
             }
         }
     }
+    let mut warnings = Vec::new();
+    let ordering = match options.section_ordering_files.last() {
+        Some(path) => {
+            // As with GNU ld, the last file is the one that counts.
+            if options.section_ordering_files.len() > 1 {
+                warnings.push("section ordering file changed. Ignoring earlier definition".into());
+            }
+            Some(section_ordering(&mut loader, &fs, path)?)
+        }
+        None => None,
+    };
     for (offset, path) in loader.startup.iter().enumerate() {
         loader.out.inputs.insert(
             offset,
@@ -609,6 +628,7 @@ pub(crate) fn prepare_with(
     // them as a script of their own.
     let defsyms = defsym_script(options)?;
     let script = if loader.scripts.is_empty()
+        && ordering.is_none()
         && (!layout_options || relocatable)
         && !(relocatable && !options.defsym.is_empty())
     {
@@ -621,6 +641,9 @@ pub(crate) fn prepare_with(
         builder.add(&defsyms)?;
         for (script, _) in &loader.scripts {
             builder.add(script)?;
+        }
+        if let Some(ordering) = &ordering {
+            builder.add_ordering(ordering, loader.scripts.is_empty())?;
         }
         Some(builder.finish()?)
     } else {
@@ -639,6 +662,9 @@ pub(crate) fn prepare_with(
         for (script, _) in &loader.scripts {
             builder.add(script)?;
         }
+        if let Some(ordering) = &ordering {
+            builder.add_ordering(ordering, false)?;
+        }
         let mut plan = builder.finish()?;
         plan.addresses_first = !explicit_override;
         Some(plan)
@@ -648,7 +674,46 @@ pub(crate) fn prepare_with(
         options: loader.out,
         script,
         relocatable_builtin,
+        ordering,
+        warnings,
     })
+}
+
+/// Reads the `--section-ordering-file` at `path`, looked up as a `-T` script
+/// is, and notes its `ENTRY`.
+fn section_ordering(
+    loader: &mut Loader<'_>,
+    fs: &crate::input::FileTable,
+    path: &Path,
+) -> Result<Script> {
+    let search = SearchContext {
+        search_paths: &loader.out.search_paths,
+        sysroot: loader.options.sysroot.as_deref(),
+        naming: LibraryNaming::Elf,
+        fs,
+    };
+    let found = search.find_script(path).ok_or_else(|| {
+        Error::NotFound(format!("cannot open linker script file {}", path.display()))
+    })?;
+    let data = read_file(&loader.options.input_provider, &found)?;
+    let mut reader = IncludeReader {
+        provider: loader.options.input_provider.clone(),
+        files: FsReader {
+            search_dirs: loader.out.search_paths.clone(),
+        },
+    };
+    let script = parse_section_ordering(&data, &found, &mut reader)
+        .map_err(|e| Error::Script(Box::new(e)))?;
+    for command in &script.commands {
+        if let CommandKind::Sections(list) = &command.kind {
+            for item in list {
+                if let crate::script::SectionsCommandKind::Entry(name) = &item.kind {
+                    loader.entry = Some(name.clone());
+                }
+            }
+        }
+    }
+    Ok(script)
 }
 
 /// The `--defsym` options as a script of assignments.

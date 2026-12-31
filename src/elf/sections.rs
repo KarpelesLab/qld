@@ -22,7 +22,7 @@ use super::object::SectionKind;
 pub const NONE: u32 = u32::MAX;
 
 /// Dense numbering of the input sections of live objects.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Sections {
     /// First section ID of each file, or [`NONE`] if the file has no parsed
     /// object (dead archive members, the internal file).

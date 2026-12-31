@@ -133,16 +133,18 @@ impl UniqueSections {
     }
 }
 
-/// Assigns output sections to every live input section.
+/// Assigns output sections to every live input section. `refit` is for the
+/// script engine ([`crate::elf::script_layout::refit`]).
 #[must_use]
 pub fn place<'a, F: crate::elf::read::ElfFormat>(
     rules: &RuleSet<'a>,
     files: &[ElfInput<'a, F>],
     sections: &Sections,
     options: &crate::args::LinkOptions,
+    refit: Option<&crate::elf::script_layout::Refit>,
 ) -> Placement<'a> {
     if let Some(script) = rules.script {
-        return crate::elf::script_layout::place(script, files, sections, options);
+        return crate::elf::script_layout::place(script, files, sections, options, refit);
     }
     let total = sections.len();
     let mut out = vec![NONE; total];

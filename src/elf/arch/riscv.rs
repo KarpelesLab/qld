@@ -337,6 +337,65 @@ pub fn write_plt_header(
     Ok(())
 }
 
+/// `lpad 0`, an unlabeled landing pad: `auipc zero, 0`.
+const LPAD: u32 = utype(AUIPC, 0, 0);
+
+/// [`write_plt_header`] for a PLT whose entries have landing pads
+/// ([`write_landing_plt_entry`]), which put their own address plus 16 in
+/// `t1` and come here through `t2`, a jump that needs no landing pad. As
+/// lld writes it.
+///
+/// # Errors
+///
+/// As [`write_plt_header`].
+pub fn write_landing_plt_header(
+    out: &mut [u8],
+    plt: u64,
+    got_plt: u64,
+    word: u64,
+) -> Result<(), ApplyError> {
+    let offset = pc_offset(plt, got_plt, word);
+    insn::check_hi(offset).map_err(|_| ApplyError::Overflow)?;
+    let header_adjust = 0u32.wrapping_sub(PLT_HEADER_SIZE as u32).wrapping_sub(16);
+    let shift = if word == 4 { 2 } else { 1 };
+    let words = [
+        utype(AUIPC, T3, hi20(offset)),
+        rtype(SUB, T1, T1, T2),
+        itype(load(word), T2, T3, lo12(offset)),
+        itype(insn::ADDI, T1, T1, header_adjust),
+        itype(insn::ADDI, T0, T3, lo12(offset)),
+        itype(SRLI, T1, T1, shift),
+        itype(load(word), T0, T0, word as u32),
+        itype(JALR, 0, T2, 0),
+    ];
+    for (index, word) in (0u64..).zip(words) {
+        put(out, index.wrapping_mul(4), word)?;
+    }
+    Ok(())
+}
+
+/// [`write_plt_entry`] with an unlabeled landing pad (`-z
+/// zicfilp=unlabeled`): `lpad 0; auipc t2, %pcrel_hi(slot); ld t2,
+/// %pcrel_lo(slot)(t2); jalr t1, t2`. The jump goes through `t2` because
+/// the function it reaches need not start with a landing pad then.
+///
+/// # Errors
+///
+/// As [`write_plt_entry`].
+pub fn write_landing_plt_entry(
+    out: &mut [u8],
+    entry: u64,
+    slot: u64,
+    word: u64,
+) -> Result<(), ApplyError> {
+    let offset = pc_offset(entry.wrapping_add(4), slot, word);
+    insn::check_hi(offset).map_err(|_| ApplyError::Overflow)?;
+    put(out, 0, LPAD)?;
+    put(out, 4, utype(AUIPC, T2, hi20(offset)))?;
+    put(out, 8, itype(load(word), T2, T2, lo12(offset)))?;
+    put(out, 12, itype(JALR, T1, T2, 0))
+}
+
 /// Writes a PLT entry (or IFUNC stub) at address `entry` that jumps through
 /// the GOT word of `word` bytes at `slot`: `auipc t3, %pcrel_hi(slot); ld
 /// t3, %pcrel_lo(slot)(t3); jalr t1, t3; nop` (`lw` on RV32).

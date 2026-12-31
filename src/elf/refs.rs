@@ -9,9 +9,10 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::elf::read::consts::{STB_WEAK, STT_GNU_IFUNC, STT_TLS};
-use crate::elf::read::{RawSymbol, SectionIndex};
+use crate::elf::read::{Endian, RawSymbol, SectionIndex};
 use crate::ids::{FileId, SectionId, SymbolId};
 use crate::symbols::{DefinitionKind, Resolution, SymbolTable};
+use crate::target::Endianness;
 
 use super::inputs::ElfInput;
 use super::sections::Sections;
@@ -135,9 +136,83 @@ impl<'r, 'a, F: crate::elf::read::ElfFormat> Refs<'r, 'a, F> {
     }
 
     /// Resolves global symbol `id`; `weak` is the binding of the reference.
+    ///
+    /// A PowerPC64 ELFv1 dot symbol that only a function descriptor defines
+    /// ([`super::arch::ppc64_dot`]) resolves to the function's code.
     #[inline(always)]
     #[must_use]
     pub fn global_target(&self, id: SymbolId, weak: bool) -> Target {
+        let target = self.defined_target(id, weak);
+        if F::WORD_SIZE == 8
+            && matches!(<F::Endian as Endian>::ENDIANNESS, Endianness::Big)
+            && matches!(target.def, Def::Section { .. })
+            && self.symbols.name(id).bytes().first() == Some(&b'.')
+        {
+            return self.described_code(id, weak, target);
+        }
+        target
+    }
+
+    /// The code of the function whose descriptor `target`, the definition
+    /// of dot symbol `id`, is; `target` itself when it is no descriptor.
+    #[cold]
+    fn described_code(&self, id: SymbolId, weak: bool, target: Target) -> Target {
+        let Some((file, entry)) = super::arch::ppc64_elfv1::descriptor(self, &target, 0) else {
+            return target;
+        };
+        let undefined = Target {
+            global: Some(id),
+            def: Def::Undefined { weak },
+            raw: None,
+        };
+        let code = || {
+            let object = self.files.get(file)?.object.as_ref()?;
+            let index = entry.symbol as usize;
+            let code = match self.global_id(file, index) {
+                // Not `global_target`: descriptors may refer to dot symbols
+                // in a circle.
+                Some(code) => self.defined_target(code, weak),
+                None => {
+                    let raw = object.elf.symbols().get_raw(index)?;
+                    Target {
+                        global: None,
+                        def: local_def(file, index, &raw, object.elf.symbols())?,
+                        raw: Some(raw),
+                    }
+                }
+            };
+            let Def::Section {
+                file,
+                section,
+                value,
+            } = code.def
+            else {
+                return None;
+            };
+            if super::arch::ppc64_elfv1::in_opd(self, &code) {
+                return None;
+            }
+            Some(Target {
+                global: Some(id),
+                def: Def::Section {
+                    file,
+                    section,
+                    value: value.checked_add_signed(entry.addend)?,
+                },
+                // The code may be named by its section, or by a local label.
+                raw: Some(RawSymbol {
+                    st_info: (crate::elf::read::consts::STB_GLOBAL << 4)
+                        | crate::elf::read::consts::STT_FUNC,
+                    ..RawSymbol::default()
+                }),
+            })
+        };
+        code().unwrap_or(undefined)
+    }
+
+    /// Resolves global symbol `id` to its definition as it stands.
+    #[inline(always)]
+    fn defined_target(&self, id: SymbolId, weak: bool) -> Target {
         let def = self.symbols.definition(id);
         let undefined = Target {
             global: Some(id),

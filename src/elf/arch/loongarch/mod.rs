@@ -889,6 +889,7 @@ mod tests {
             via_stub: false,
             slot: None,
             toc_switch: false,
+            keeps_toc: false,
         };
         assert!(is_thunk_branch(R_LARCH_B26));
         assert!(!is_thunk_branch(R_LARCH_B16));

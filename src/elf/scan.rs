@@ -335,7 +335,7 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
                 }
                 continue;
             }
-            let Some(target) = targets.target(rel.symbol as usize) else {
+            let Some(mut target) = targets.target(rel.symbol as usize) else {
                 result.errors.push(
                     Diagnostic::error(format!(
                         "{}: relocation refers to invalid symbol index {}",
@@ -348,6 +348,11 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
             };
             if dead_descriptors.skips(refs, &target, &rel) {
                 continue;
+            }
+            // What an undefined reference is reported as.
+            let named = target.global;
+            if context.arch == Arch::Ppc64Be && context.arch.is_branch(rel.r_type) {
+                target = super::arch::ppc64_dot::called(refs, target);
             }
             let flags = target
                 .global
@@ -400,7 +405,7 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
             result.tls_ld |= decision.tls_ld;
             result.static_tls |= class.needs_gottpoff();
             if let Def::Undefined { weak: false } = target.def
-                && let Some(symbol) = target.global
+                && let Some(symbol) = named
                 && !eh_frame
             {
                 result.undefined.push(UndefinedRef {

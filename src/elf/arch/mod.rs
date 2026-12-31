@@ -33,6 +33,7 @@ pub mod m68k_got;
 pub mod overflow;
 pub mod ppc64;
 pub mod ppc64_attributes;
+pub mod ppc64_dot;
 pub mod ppc64_elfv1;
 pub mod ppc64_toc;
 pub mod riscv;
@@ -41,7 +42,7 @@ pub mod shrink;
 pub mod thunk;
 pub mod x86_64;
 
-use crate::args::LinkOptions;
+use crate::args::{FeatureMark, LandingPads, LinkOptions};
 use crate::elf::read::consts::{
     EM_AARCH64, EM_LOONGARCH, EM_PPC64, EM_RISCV, EM_X86_64, SHF_EXECINSTR, reloc_name,
 };
@@ -478,6 +479,9 @@ pub struct Branch {
     /// The callee is in another TOC group than the caller, so it needs its
     /// own `r2` ([`ppc64_toc`]).
     pub toc_switch: bool,
+    /// The callee is reached through a stub that does not save `r2`, as it
+    /// keeps it ([`ppc64::keeps_toc`]).
+    pub keeps_toc: bool,
 }
 
 /// Options that change the shape of PLT entries.
@@ -485,7 +489,8 @@ pub struct Branch {
 pub struct PltFlags {
     /// The PLT header starts with a landing pad: x86-64 `endbr64`, or
     /// AArch64 `bti c` because PLT entries reach the header through
-    /// `br x17`.
+    /// `br x17`. On RISC-V, the entries have one (`lpad 0`), which changes
+    /// the registers they and the header use.
     pub landing_pad: bool,
     /// PLT entries start with one too. On x86-64 that is IBT (and the
     /// jumps move to `.plt.sec`); on AArch64 it is an executable's BTI PLT,
@@ -502,6 +507,11 @@ pub struct PltFlags {
     /// PowerPC64 with several TOC groups ([`ppc64_toc`]): call stubs
     /// address their slot PC-relatively, not from the caller's `r2`.
     pub pc_relative: bool,
+    /// PowerPC64: what the command line says about call stubs.
+    pub ppc64: crate::args::Ppc64PltOptions,
+    /// PowerPC64 ELFv2 `--plt-localentry`: this call stub is for a function
+    /// that keeps `r2` ([`ppc64::keeps_toc`]).
+    pub keeps_toc: bool,
     /// m68k: the form the output's processor executes.
     pub m68k: m68k::PltForm,
     /// Arm `--long-plt`: four-instruction entries.
@@ -1158,6 +1168,22 @@ impl Arch {
                 "--execute-only is only supported on AArch64 targets".to_owned(),
             ));
         }
+        // The features of other architectures, as lld refuses them.
+        let gcs = options.aarch64.gcs != FeatureMark::Implicit;
+        let zicfilp = options.riscv.zicfilp != LandingPads::Implicit;
+        let zicfiss = options.riscv.zicfiss != FeatureMark::Implicit;
+        let misplaced = if gcs && self != Self::AArch64 {
+            Some("-z gcs only supported on AArch64")
+        } else if zicfilp && !self.is_riscv() {
+            Some("-z zicfilp is only supported on RISC-V targets")
+        } else if zicfiss && !self.is_riscv() {
+            Some("-z zicfiss is only supported on RISC-V targets")
+        } else {
+            None
+        };
+        if let Some(message) = misplaced {
+            return Err(crate::error::Error::Option(message.to_owned()));
+        }
         if options.execute_only && options.rosegment == Some(false) {
             return Err(crate::error::Error::Option(
                 "--execute-only and --no-rosegment cannot be used together".to_owned(),
@@ -1507,10 +1533,8 @@ impl Arch {
     #[must_use]
     pub fn plt_sec_entry_size(self, flags: PltFlags) -> u64 {
         match self {
-            Self::Ppc64 if flags.pc_relative => crate::arch::ppc64::THUNK_SIZE,
-            Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
-            Self::Ppc64Be if flags.pc_relative => ppc64_elfv1::PCREL_STUB_SIZE,
-            Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
+            Self::Ppc64 => ppc64::call_stub_size(flags),
+            Self::Ppc64Be => ppc64_elfv1::call_stub_size(flags),
             _ => self.plt_entry_size(flags),
         }
     }
@@ -1896,10 +1920,8 @@ impl Arch {
             Self::AArch64 => aarch64::plt_entry_size(aarch64::plt_got_flags(flags)),
             Self::RiscV64 | Self::RiscV32 => riscv::PLT_ENTRY_SIZE,
             Self::LoongArch64 => loongarch::PLT_ENTRY_SIZE,
-            Self::Ppc64 if flags.pc_relative => crate::arch::ppc64::THUNK_SIZE,
-            Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
-            Self::Ppc64Be if flags.pc_relative => ppc64_elfv1::PCREL_STUB_SIZE,
-            Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
+            Self::Ppc64 => ppc64::call_stub_size(flags),
+            Self::Ppc64Be => ppc64_elfv1::call_stub_size(flags),
             // No `.plt.got` (see `uses_plt_got`).
             Self::S390x => s390x::PLT_ENTRY_SIZE,
             Self::M68k => flags.m68k.entry_size(),
@@ -1914,6 +1936,16 @@ impl Arch {
             4
         } else {
             16
+        }
+    }
+
+    /// Alignment of the part call stubs are in: as `align`, the part's own,
+    /// or more for PowerPC64 `--plt-align`.
+    #[must_use]
+    pub fn stub_align(self, align: u64, flags: PltFlags) -> u64 {
+        match self {
+            Self::Ppc64 | Self::Ppc64Be => align.max(ppc64::stub_boundary(flags)),
+            _ => align,
         }
     }
 
@@ -1938,10 +1970,8 @@ impl Arch {
             Self::AArch64 => aarch64::plt_entry_size(flags),
             Self::RiscV64 | Self::RiscV32 => riscv::PLT_ENTRY_SIZE,
             Self::LoongArch64 => loongarch::PLT_ENTRY_SIZE,
-            Self::Ppc64 if flags.pc_relative => crate::arch::ppc64::THUNK_SIZE,
-            Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
-            Self::Ppc64Be if flags.pc_relative => ppc64_elfv1::PCREL_STUB_SIZE,
-            Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
+            Self::Ppc64 => ppc64::call_stub_size(flags),
+            Self::Ppc64Be => ppc64_elfv1::call_stub_size(flags),
             Self::S390x => s390x::PLT_ENTRY_SIZE,
             Self::M68k => flags.m68k.entry_size(),
         }
@@ -1999,6 +2029,9 @@ impl Arch {
             Self::Arm | Self::ArmBe => arm::write_plt_header(out, plt, got_plt),
             Self::X86_64 | Self::X32 => x86_64::write_plt_header(out, plt, got_plt),
             Self::AArch64 => aarch64::write_plt_header(out, plt, got_plt, flags),
+            Self::RiscV64 | Self::RiscV32 if flags.landing_pad => {
+                riscv::write_landing_plt_header(out, plt, got_plt, self.kind().word_size())
+            }
             Self::RiscV64 | Self::RiscV32 => {
                 riscv::write_plt_header(out, plt, got_plt, self.kind().word_size())
             }
@@ -2047,6 +2080,9 @@ impl Arch {
                 x86_64::write_plt_entry(out, entry, slot, index, plt, flags.landing_pad)
             }
             Self::AArch64 => aarch64::write_plt_entry(out, entry, slot, flags),
+            Self::RiscV64 | Self::RiscV32 if flags.landing_pad => {
+                riscv::write_landing_plt_entry(out, entry, slot, self.kind().word_size())
+            }
             Self::RiscV64 | Self::RiscV32 => {
                 riscv::write_plt_entry(out, entry, slot, self.kind().word_size())
             }
@@ -2081,14 +2117,15 @@ impl Arch {
             Self::AArch64 => {
                 aarch64::write_plt_entry(out, entry, slot, aarch64::plt_got_flags(flags))
             }
+            Self::RiscV64 | Self::RiscV32 if flags.landing_pad => {
+                riscv::write_landing_plt_entry(out, entry, slot, self.kind().word_size())
+            }
             Self::RiscV64 | Self::RiscV32 => {
                 riscv::write_plt_entry(out, entry, slot, self.kind().word_size())
             }
             Self::LoongArch64 => loongarch::write_plt_entry(out, entry, slot),
-            Self::Ppc64 if flags.pc_relative => ppc64::write_pcrel_stub(out, entry, slot),
-            Self::Ppc64 => ppc64::write_call_stub::<Little>(out, slot, got_base),
-            Self::Ppc64Be if flags.pc_relative => ppc64_elfv1::write_pcrel_stub(out, entry, slot),
-            Self::Ppc64Be => ppc64_elfv1::write_call_stub(out, slot, got_base),
+            Self::Ppc64 => ppc64::write_stub(out, entry, slot, got_base, flags),
+            Self::Ppc64Be => ppc64_elfv1::write_stub(out, entry, slot, got_base, flags),
             // No `.plt.sec` or `.plt.got`.
             Self::S390x | Self::M68k => Err(ApplyError::BadInstruction),
         }
@@ -2115,16 +2152,15 @@ impl Arch {
             // GNU ld writes IFUNC stubs as ordinary PLT entries, landing
             // pad and authentication included.
             Self::AArch64 => aarch64::write_plt_entry(out, stub, slot_address, flags),
+            Self::RiscV64 | Self::RiscV32 if flags.landing_pad => {
+                riscv::write_landing_plt_entry(out, stub, slot_address, self.kind().word_size())
+            }
             Self::RiscV64 | Self::RiscV32 => {
                 riscv::write_plt_entry(out, stub, slot_address, self.kind().word_size())
             }
             Self::LoongArch64 => loongarch::write_plt_entry(out, stub, slot_address),
-            Self::Ppc64 if flags.pc_relative => ppc64::write_pcrel_stub(out, stub, slot_address),
-            Self::Ppc64 => ppc64::write_call_stub::<Little>(out, slot_address, got_base),
-            Self::Ppc64Be if flags.pc_relative => {
-                ppc64_elfv1::write_pcrel_stub(out, stub, slot_address)
-            }
-            Self::Ppc64Be => ppc64_elfv1::write_call_stub(out, slot_address, got_base),
+            Self::Ppc64 => ppc64::write_stub(out, stub, slot_address, got_base, flags),
+            Self::Ppc64Be => ppc64_elfv1::write_stub(out, stub, slot_address, got_base, flags),
             Self::S390x => s390x::write_iplt(out, stub, slot_address),
             // No IFUNC on m68k: there is no `R_68K_IRELATIVE`.
             Self::M68k => Err(ApplyError::BadInstruction),

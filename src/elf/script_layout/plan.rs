@@ -16,10 +16,11 @@ use std::path::PathBuf;
 
 use crate::error::{Error, Result};
 use crate::script::{
-    Assert, AssignKind, Assignment, BinaryOp, CommandKind, DataSize, Expr, Fill,
+    Assert, AssignKind, Assignment, BinaryOp, CommandKind, DataSize, Expr, FileSpec, Fill,
     InputSectionDescription, InsertPosition, MemoryAttributes, OutputSection,
-    OutputSectionCommandKind, OutputSectionType, Overlay, Phdr, Script, ScriptError,
-    SectionConstraint, SectionsCommand, SectionsCommandKind, Span, VersionNode,
+    OutputSectionCommandKind, OutputSectionType, Overlay, Pattern, Phdr, Script, ScriptError,
+    SectionConstraint, SectionSpec, SectionsCommand, SectionsCommandKind, SortMode, Span,
+    VersionNode,
 };
 
 /// Most output section statements a plan may hold: output indices are
@@ -303,6 +304,30 @@ impl LayoutScript {
     }
 }
 
+fn too_many_descriptions() -> Error {
+    Error::Limit("too many input section descriptions in one output section".into())
+}
+
+/// The description `*(NAME)`.
+fn every_section_named(name: &[u8]) -> InputSectionDescription {
+    InputSectionDescription {
+        keep: false,
+        flags: Vec::new(),
+        file: FileSpec {
+            pattern: Pattern::file(b"*"),
+            exclude: Vec::new(),
+            sort: SortMode::None,
+            reverse: false,
+        },
+        sections: Some(vec![SectionSpec {
+            pattern: Pattern::section(name),
+            exclude_files: Vec::new(),
+            sort: SortMode::None,
+            reverse: false,
+        }]),
+    }
+}
+
 /// Collects scripts into a [`LayoutScript`].
 #[derive(Debug, Default)]
 pub struct Builder {
@@ -315,6 +340,10 @@ pub struct Builder {
     overwrite: Vec<Statement>,
     /// Whether any `SECTIONS` without `INSERT` was seen.
     saw_sections: bool,
+    /// The statements of the `--section-ordering-file`.
+    ordering: Vec<Statement>,
+    /// Whether the ordering file may name output sections no script has.
+    ordering_creates: bool,
 }
 
 impl Builder {
@@ -427,6 +456,131 @@ impl Builder {
         Ok(())
     }
 
+    /// Adds a `--section-ordering-file` ([`crate::script::parse_section_ordering`]).
+    /// Its statements go before the input section descriptions of the
+    /// output sections it names, which must exist when the plan is
+    /// finished. With `create`, an output section that does not is made,
+    /// taking the input sections of its name after the file's: a
+    /// relocatable link has no built-in script qld reads.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Builder::add`].
+    pub fn add_ordering(&mut self, script: &Script, create: bool) -> Result<()> {
+        let base = u32::try_from(self.plan.files.len())
+            .map_err(|_| Error::Limit("too many linker scripts".into()))?;
+        self.plan.files.extend(script.files.iter().cloned());
+        let rebase = |span: Span| Span {
+            file: span.file.saturating_add(base),
+            ..span
+        };
+        let mut list = Vec::new();
+        for command in &script.commands {
+            if let CommandKind::Sections(commands) = &command.kind {
+                for c in commands {
+                    self.sections_command(c, &rebase, &mut list)?;
+                }
+            }
+        }
+        self.ordering.extend(list);
+        self.ordering_creates |= create;
+        Ok(())
+    }
+
+    /// Merges the `--section-ordering-file` into the finished statement
+    /// list, as GNU ld's `lang_process_section_ordering` step does: the
+    /// items for an output section go before its first input section
+    /// description (at its end without one), after those an earlier
+    /// statement for the same section put there; other statements go to the
+    /// end of the list.
+    fn apply_ordering(&mut self, statements: &mut Vec<Statement>) -> Result<()> {
+        // Where the next items for an output section go.
+        let mut next: Vec<(u32, usize)> = Vec::new();
+        for statement in std::mem::take(&mut self.ordering) {
+            let Statement::Output(index) = statement else {
+                statements.push(statement);
+                continue;
+            };
+            let Some(ordering) = self.plan.output(index).cloned() else {
+                continue;
+            };
+            let plain = ordering.address.is_none()
+                && ordering.section_type == OutputSectionType::Normal
+                && ordering.load_address.is_none()
+                && ordering.align.is_none()
+                && !ordering.align_with_input
+                && ordering.subalign.is_none()
+                && ordering.constraint == SectionConstraint::None
+                && ordering.region.is_none()
+                && ordering.load_region.is_none()
+                && ordering.phdrs.is_empty()
+                && ordering.fill.is_none()
+                && ordering.overlay == OverlayRole::None;
+            if !plain {
+                return Err(self.plan.error_at(
+                    ordering.span,
+                    "a section ordering file gives output sections no attributes",
+                ));
+            }
+            let named = |s: &Statement| match s {
+                Statement::Output(i) => self
+                    .plan
+                    .output(*i)
+                    .filter(|o| o.name == ordering.name && !o.is_discard())
+                    .map(|_| *i),
+                _ => None,
+            };
+            let Some(target) = statements.iter().find_map(named) else {
+                if !self.ordering_creates || ordering.is_discard() {
+                    return Err(self.plan.error_at(
+                        ordering.span,
+                        format!(
+                            "output section '{}' must already exist",
+                            String::from_utf8_lossy(&ordering.name)
+                        ),
+                    ));
+                }
+                if let Some(stmt) = self.plan.outputs.get_mut(index as usize) {
+                    next.push((index, stmt.items.len()));
+                    stmt.items.push(Item::Input {
+                        description: every_section_named(&ordering.name),
+                        index: u16::try_from(ordering.input_count())
+                            .map_err(|_| too_many_descriptions())?,
+                    });
+                }
+                statements.push(Statement::Output(index));
+                continue;
+            };
+            let Some(stmt) = self.plan.outputs.get_mut(target as usize) else {
+                continue;
+            };
+            let slot = next.iter().position(|(output, _)| *output == target);
+            let at = match slot.and_then(|slot| next.get(slot)) {
+                Some((_, at)) => *at,
+                None => stmt
+                    .items
+                    .iter()
+                    .position(|item| matches!(item, Item::Input { .. }))
+                    .unwrap_or(stmt.items.len()),
+            };
+            let end = at.saturating_add(ordering.items.len());
+            match slot.and_then(|slot| next.get_mut(slot)) {
+                Some(entry) => entry.1 = end,
+                None => next.push((target, end)),
+            }
+            let at = at.min(stmt.items.len());
+            stmt.items.splice(at..at, ordering.items);
+            let mut inputs = 0u16;
+            for item in &mut stmt.items {
+                if let Item::Input { index, .. } = item {
+                    *index = inputs;
+                    inputs = inputs.checked_add(1).ok_or_else(too_many_descriptions)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the scripts replace the default layout (a `SECTIONS` command
     /// that is not inserted into the default one).
     #[must_use]
@@ -522,6 +676,7 @@ impl Builder {
                 None => self.plan.overwrite.push(index),
             }
         }
+        self.apply_ordering(&mut statements)?;
         self.plan.statements = statements;
         self.plan.has_sections = has_sections;
         Ok(self.plan)
@@ -615,11 +770,7 @@ impl Builder {
                 }
                 OutputSectionCommandKind::Input(description) => {
                     let index = inputs;
-                    inputs = inputs.checked_add(1).ok_or_else(|| {
-                        Error::Limit(
-                            "too many input section descriptions in one output section".into(),
-                        )
-                    })?;
+                    inputs = inputs.checked_add(1).ok_or_else(too_many_descriptions)?;
                     Item::Input {
                         description: description.clone(),
                         index,

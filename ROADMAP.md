@@ -36,12 +36,6 @@ below mold's and wild's on x86-64, on both 8-core and 64-core machines, with
 peak RSS no higher than lld's. Output is identical across 1, 2 and N threads
 for every benchmark.
 
-## ELF leftovers
-
-- PowerPC64 ELFv1: a call to a preemptible "dot" symbol (`.name`, which
-  only compilers before GCC 4 wrote) gets a PLT entry whose `JMP_SLOT`
-  names the code; it has to name the descriptor's symbol, `name`.
-
 ## M9: Library API stabilization and 1.0
 
 - **Exit criteria:** every milestone's exit criteria still pass, and the API

@@ -172,6 +172,8 @@ pub struct Prerendered {
     /// Whether `bytes` is the compressed form (the section's layout size
     /// then is the compressed size).
     pub compressed: bool,
+    /// Whether that form is the legacy one, `zlib-gnu`.
+    pub gnu: bool,
 }
 
 /// Writes the output file and applies the build-id.
@@ -343,11 +345,16 @@ pub fn write<F: crate::elf::read::ElfFormat>(input: &WriteInput<'_, '_, '_, F>) 
         prerendered: input.prerendered,
         diagnostics: &collected,
     };
+    let landing_pads = super::landing_pads::unneeded(&local);
     file.write_chunks(&ranges, |index, out| {
         let Some(&(_, chunk)) = chunks.get(index) else {
             return Err(Error::Internal("chunk index out of range".into()));
         };
-        write_chunk(&local, chunk, out)
+        write_chunk(&local, chunk, out)?;
+        if let Chunk::Input(id) | Chunk::PaddedInput(id, _) = chunk {
+            landing_pads.apply(id, out);
+        }
+        Ok(())
     })?;
     emit_collected(collected, input)?;
     if let Some(offset) = build_id {
@@ -414,8 +421,9 @@ fn emit_collected<F: crate::elf::read::ElfFormat>(
     Ok(())
 }
 
-/// Renders the non-allocated `.debug*` output sections and compresses them
-/// for `--compress-debug-sections`. A section keeps its uncompressed bytes
+/// Renders the non-allocated output sections that `rules` compress
+/// (`--compress-debug-sections` and `--compress-sections`) and compresses
+/// them. A section keeps its uncompressed bytes
 /// when compression does not make it smaller, as with GNU ld; either way
 /// its bytes are returned, so the write does not relocate it again.
 ///
@@ -425,7 +433,7 @@ fn emit_collected<F: crate::elf::read::ElfFormat>(
 /// [`Error::Internal`] for layout bugs.
 pub fn prerender_debug_sections<F: crate::elf::read::ElfFormat>(
     input: &WriteInput<'_, '_, '_, F>,
-    compression: crate::debug::section::OutputCompression,
+    rules: &crate::debug::section::CompressionRules,
 ) -> Result<Vec<Prerendered>> {
     let layout = input.addresses.layout;
     let collected = Collect::new();
@@ -435,12 +443,13 @@ pub fn prerender_debug_sections<F: crate::elf::read::ElfFormat>(
     };
     let mut out = Vec::new();
     for (position, section) in layout.sections.iter().enumerate() {
-        if section.trailer != Trailer::None
-            || section.is_alloc()
-            || !section.has_file_bytes()
-            || section.size == 0
-            || !section.name.starts_with(b".debug")
-        {
+        if section.trailer != Trailer::None || section.size == 0 {
+            continue;
+        }
+        let Some(compression) = rules.of(section.name, section.is_alloc())? else {
+            continue;
+        };
+        if !section.has_file_bytes() {
             continue;
         }
         let size = usize::try_from(section.size)
@@ -486,12 +495,14 @@ pub fn prerender_debug_sections<F: crate::elf::read::ElfFormat>(
                 position,
                 bytes: compressed,
                 compressed: true,
+                gnu: !compression.is_gabi(),
             });
         } else {
             out.push(Prerendered {
                 position,
                 bytes,
                 compressed: false,
+                gnu: false,
             });
         }
     }
@@ -788,18 +799,19 @@ fn write_synthetic_as<F: ElfFormat>(
             let size = arch.plt_sec_entry_size(synth.plt_flags());
             let step = usize::try_from(size).unwrap_or(16);
             let count = usize::try_from(synth.plt_entries()).unwrap_or(0);
+            let mut owners = synth.plt.iter();
             for (index, entry) in out.chunks_exact_mut(step).enumerate().take(count) {
                 let index64 = u64::try_from(index).unwrap_or(u64::MAX);
                 let address = base.saturating_add(index64.saturating_mul(size));
                 let slot = addresses.igot_address(index).unwrap_or(0);
-                arch.write_plt_jump(
-                    entry,
-                    address,
-                    slot,
-                    synth.plt_flags(),
-                    addresses.got_base(),
-                )
-                .map_err(|_| Error::Internal("PLT slot out of range".into()))?;
+                let mut flags = synth.plt_flags();
+                let owner = owners.next();
+                if flags.ppc64.localentry && arch == Arch::Ppc64 {
+                    flags.keeps_toc = matches!(owner, Some(super::synth::Owner::Global(id))
+                        if arch::ppc64::keeps_toc(&addresses.refs.global_target(id, false)));
+                }
+                arch.write_plt_jump(entry, address, slot, flags, addresses.got_base())
+                    .map_err(|_| Error::Internal("PLT slot out of range".into()))?;
             }
             write_global_entries(addresses, out)?;
         }
@@ -1984,9 +1996,12 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                     .order(order),
             );
         };
-        let Some(target) = targets.target(rel.symbol as usize) else {
+        let Some(mut target) = targets.target(rel.symbol as usize) else {
             continue;
         };
+        if arch == Arch::Ppc64Be && arch.is_branch(rel.r_type) {
+            target = arch::ppc64_dot::called(refs, target);
+        }
         // PowerPC64 ELFv1: the descriptor of a function that is not in
         // the output is not either, or stays zero; nor can it be referred
         // to, except from debug information.
@@ -2568,6 +2583,10 @@ fn ppc64_branch<F: crate::elf::read::ElfFormat>(
         via_stub: call.via_stub,
         slot,
         toc_switch: call.toc_switch,
+        keeps_toc: call.via_stub
+            && arch == Arch::Ppc64
+            && addresses.synth.ppc64_plt.localentry
+            && arch::ppc64::keeps_toc(call.callee),
     };
     let mut sa = arch.branch_destination(branch);
     if let Some(destination) = arch.branch_thunk(branch)
