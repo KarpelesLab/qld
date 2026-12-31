@@ -789,7 +789,12 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         nonempty
     });
     narrow.run(|| synth.plan_entries(&refs, &scan, mode));
-    if context.arch == super::arch::Arch::Ppc64 {
+    if options.multi_toc
+        && matches!(
+            context.arch,
+            super::arch::Arch::Ppc64 | super::arch::Arch::Ppc64Be
+        )
+    {
         narrow.run(|| synth.plan_toc(&refs, &context, &placement));
     }
     {

@@ -224,7 +224,7 @@ pub struct Synth {
     /// PowerPC64: the merged `.gnu.attributes`
     /// ([`Arch::one_gnu_attributes`]).
     pub gnu_attributes: Option<super::arch::ppc64_attributes::Output>,
-    /// PowerPC64 ELFv2: the TOC groups of a link that needs several TOC
+    /// PowerPC64: the TOC groups of a link that needs several TOC
     /// pointers.
     pub toc: super::arch::ppc64_toc::TocGroups,
     /// 32-bit Arm: the merged `.ARM.attributes` and the exception index,

@@ -737,24 +737,43 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                 else {
                     continue;
                 };
+                // PowerPC64: a callee in another TOC group, and in the
+                // ELFv1 ABI the descriptor that has its TOC pointer.
+                let switched = if input.synth.toc.is_empty() {
+                    None
+                } else {
+                    refs.target(file_index, rel.symbol as usize)
+                        .filter(|target| {
+                            super::ppc64_toc::switches_toc(
+                                &input.synth.toc,
+                                refs,
+                                file_index,
+                                target,
+                                rel.addend,
+                            )
+                        })
+                };
+                let mut slot = stub_slot;
+                if arch == Arch::Ppc64Be
+                    && slot.is_none()
+                    && let Some(callee) = &switched
+                {
+                    slot = super::ppc64_elfv1::callee_descriptor(
+                        refs,
+                        &|id| layout.section_addr.get(id.index()).copied(),
+                        input.relax,
+                        callee,
+                        rel.addend,
+                    );
+                }
                 let branch = Branch {
                     r_type: rel.r_type,
                     place,
                     target,
                     st_other,
                     via_stub: stub_slot.is_some(),
-                    slot: stub_slot,
-                    toc_switch: !input.synth.toc.is_empty()
-                        && refs
-                            .target(file_index, rel.symbol as usize)
-                            .is_some_and(|target| {
-                                super::ppc64_toc::switches_toc(
-                                    &input.synth.toc,
-                                    refs,
-                                    file_index,
-                                    &target,
-                                )
-                            }),
+                    slot,
+                    toc_switch: switched.is_some(),
                 };
                 if let Some(key) = arch.branch_thunk(branch) {
                     let pool = Pool::nearest(&layout.pools, output, place).unwrap_or(0);

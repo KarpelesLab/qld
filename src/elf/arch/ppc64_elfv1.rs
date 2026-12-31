@@ -47,6 +47,14 @@
 //! stub for that entry, and the address of the IFUNC is the address of the
 //! entry, a descriptor like any other function's.
 //!
+//! **Several TOC pointers** serve small-model code as in ELFv2
+//! ([`super::ppc64_toc`]). A function does not compute its TOC pointer here:
+//! its callers load it from the descriptor. So a call into another TOC group
+//! goes through a thunk that does what a call through a pointer does
+//! ([`write_thunk`]), finding the descriptor from its own address, and so do
+//! the PLT call stubs of such a link ([`write_pcrel_stub`]). Descriptors hold
+//! the TOC pointer of their function's group ([`descriptor_toc_file`]).
+//!
 //! The ABI also keeps the caller's TOC pointer at 40(r1) rather than the
 //! 24(r1) of ELFv2 ([`LD_R2_40_R1`]), and `e_flags` records ABI version 1.
 //!
@@ -62,6 +70,7 @@ use crate::arch::ppc64 as insn;
 use crate::elf::read::consts::ppc64::*;
 use crate::elf::read::{Big, ElfFormat, Relocation, Relocations};
 use crate::elf::refs::{Def, Refs};
+use crate::ids::SectionId;
 
 use super::shrink::{Edit, Relaxation, Rewrite, SectionRelax};
 use super::{ApplyError, Branch, Class, ClassifyContext, ClassifyError, Kind, Width};
@@ -162,7 +171,17 @@ pub fn descriptor<F: ElfFormat>(
     else {
         return None;
     };
-    let value = value.checked_add_signed(addend)?;
+    entry_at(refs, file, section, value.checked_add_signed(addend)?).map(|entry| (file, entry))
+}
+
+/// The relocation that fills the first doubleword of the descriptor at
+/// offset `value` of section `section` of `file`, when that is a `.opd`.
+fn entry_at<F: ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    file: usize,
+    section: u32,
+    value: u64,
+) -> Option<Relocation> {
     let object = refs.files.get(file)?.object.as_ref()?;
     let opd = object.section(section)?;
     if opd.name != OPD_SECTION {
@@ -184,10 +203,136 @@ pub fn descriptor<F: ElfFormat>(
         let candidate = relas.get(middle)?;
         match candidate.offset.cmp(&value) {
             std::cmp::Ordering::Equal => {
-                return (candidate.r_type == R_PPC64_ADDR64).then_some((file, candidate));
+                return (candidate.r_type == R_PPC64_ADDR64).then_some(candidate);
             }
             std::cmp::Ordering::Less => low = middle.checked_add(1)?,
             std::cmp::Ordering::Greater => high = middle,
+        }
+    }
+    None
+}
+
+/// The file whose TOC pointer the code at `target + addend` runs with: the
+/// one that defines the code a descriptor is for, or, when `--icf` folded
+/// that code, the one whose copy was kept. `None` when it needs none that
+/// can be told: a symbol that is not in a section, or code without
+/// relocations (the register save and restore routines), which cannot use
+/// `r2` or call what does.
+#[must_use]
+pub fn toc_file<F: ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    target: &crate::elf::refs::Target,
+    addend: i64,
+) -> Option<usize> {
+    let code = match descriptor(refs, target, addend) {
+        Some((file, entry)) => refs.target(file, entry.symbol as usize)?,
+        None => *target,
+    };
+    let Def::Section { file, section, .. } = code.def else {
+        return None;
+    };
+    let input = refs.files.get(file)?.object.as_ref()?.section(section)?;
+    if input.relocs == 0 {
+        return None;
+    }
+    Some(
+        refs.sections
+            .id(file, section)
+            .and_then(|id| refs.sections.resolve(id))
+            .and_then(|id| refs.sections.locate(id))
+            .map_or(file, |(file, _)| file),
+    )
+}
+
+/// The file whose TOC pointer `rel` stands for: `file`, except in the
+/// second doubleword of a descriptor, which holds that of the function's
+/// code ([`toc_file`]).
+#[must_use]
+pub fn descriptor_toc_file<F: ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    file: usize,
+    section: u32,
+    rel: &Relocation,
+) -> usize {
+    rel.offset
+        .checked_sub(8)
+        .and_then(|value| entry_at(refs, file, section, value))
+        .and_then(|entry| {
+            toc_file(
+                refs,
+                &refs.target(file, entry.symbol as usize)?,
+                entry.addend,
+            )
+        })
+        .unwrap_or(file)
+}
+
+/// The address of the descriptor of the function a call to `target +
+/// addend` reaches, through which a call from another TOC group gets the
+/// function's TOC pointer: the one `target` names, or, for a symbol of the
+/// code itself (an old compiler's "dot" symbol), the one in the same file
+/// that is for that code. `section_address` and `relax` are the layout's.
+#[must_use]
+pub fn callee_descriptor<F: ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    section_address: &dyn Fn(SectionId) -> Option<u64>,
+    relax: Option<&Relaxation>,
+    target: &crate::elf::refs::Target,
+    addend: i64,
+) -> Option<u64> {
+    let Def::Section {
+        file,
+        section,
+        value,
+    } = target.def
+    else {
+        return None;
+    };
+    let value = value.checked_add_signed(addend)?;
+    let (opd, offset) = if in_opd(refs, target) {
+        (section, value)
+    } else {
+        descriptor_of_code(refs, file, section, value)?
+    };
+    let id = refs.sections.id(file, opd)?;
+    let offset = relax.map_or(offset, |relax| relax.map(id, offset));
+    section_address(id)?.checked_add(offset)
+}
+
+/// The descriptor in `file` for the code at offset `value` of its section
+/// `section`: the index of its `.opd` section, and the offset there.
+fn descriptor_of_code<F: ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    file: usize,
+    section: u32,
+    value: u64,
+) -> Option<(u32, u64)> {
+    let object = refs.files.get(file)?.object.as_ref()?;
+    for (index, opd) in object.sections.iter().enumerate() {
+        if opd.name != OPD_SECTION {
+            continue;
+        }
+        let Some(Ok(Some(relocations))) = object
+            .section(opd.relocs)
+            .map(|r| object.elf.relocation_section(opd.relocs, &r.header))
+        else {
+            continue;
+        };
+        let Relocations::Rela(relas) = relocations.relocations else {
+            continue;
+        };
+        for rel in relas.iter().filter(|rel| rel.r_type == R_PPC64_ADDR64) {
+            let code = refs.target(file, rel.symbol as usize).map(|t| t.def);
+            if let Some(Def::Section {
+                file: owner,
+                section: of,
+                value: at,
+            }) = code
+                && (owner, of) == (file, section)
+                && at.checked_add_signed(rel.addend) == Some(value)
+            {
+                return Some((u32::try_from(index).ok()?, rel.offset));
+            }
         }
     }
     None
@@ -230,7 +375,7 @@ pub fn descriptor_edges<F: ElfFormat>(
     refs: &Refs<'_, '_, F>,
     target: &crate::elf::refs::Target,
     addend: i64,
-    push: &mut dyn FnMut(crate::ids::SectionId),
+    push: &mut dyn FnMut(SectionId),
 ) {
     if !in_opd(refs, target) {
         return;
@@ -261,7 +406,7 @@ pub fn opd_edges<F: ElfFormat>(
     refs: &Refs<'_, '_, F>,
     file: usize,
     section: u32,
-    push: &mut dyn FnMut(crate::ids::SectionId),
+    push: &mut dyn FnMut(SectionId),
 ) {
     let Some(object) = refs.files.get(file).and_then(|f| f.object.as_ref()) else {
         return;
@@ -299,9 +444,10 @@ pub fn opd_edges<F: ElfFormat>(
 /// `R_PPC64_ADDR64` and an `R_PPC64_TOC` per descriptor, in order, and
 /// descriptors of 24 bytes, or of 16 where one overlaps the unused third
 /// word of the one before. Dead descriptors of other sections stay, zeroed
-/// ([`DeadDescriptors`]).
+/// ([`DeadDescriptors`]). With `expand` (`--non-overlapping-opd`),
+/// descriptors of 16 bytes get a third word of their own.
 #[must_use]
-pub fn opd_edits<F: ElfFormat>(refs: &Refs<'_, '_, F>) -> Relaxation {
+pub fn opd_edits<F: ElfFormat>(refs: &Refs<'_, '_, F>, expand: bool) -> Relaxation {
     let sections: Vec<Vec<SectionRelax>> = refs
         .files
         .par_iter()
@@ -315,7 +461,9 @@ pub fn opd_edits<F: ElfFormat>(refs: &Refs<'_, '_, F>) -> Relaxation {
                 .iter()
                 .enumerate()
                 .filter(|(_, section)| section.name == OPD_SECTION)
-                .filter_map(|(index, _)| section_edits(refs, file, u32::try_from(index).ok()?))
+                .filter_map(|(index, _)| {
+                    section_edits(refs, file, u32::try_from(index).ok()?, expand)
+                })
                 .collect()
         })
         .collect();
@@ -329,6 +477,7 @@ fn section_edits<F: ElfFormat>(
     refs: &Refs<'_, '_, F>,
     file: usize,
     index: u32,
+    expand: bool,
 ) -> Option<SectionRelax> {
     let id = refs.sections.id(file, index)?;
     if !refs.sections.is_live(id) {
@@ -365,13 +514,28 @@ fn section_edits<F: ElfFormat>(
             return None;
         }
         expected = end;
+        let seq = u32::try_from(position).ok()?;
         if !code_discarded(refs, file, &entry) {
+            let missing = OPD_ENTRY_SIZE.saturating_sub(size);
+            if expand && missing != 0 {
+                // After the last byte of the descriptor, so that what is
+                // after it moves and its own relocations do not.
+                delta = delta.wrapping_sub(missing);
+                let seq = seq.checked_add(1)?;
+                edits.push(Edit {
+                    seq,
+                    index: seq,
+                    offset: end.checked_sub(1)?,
+                    remove: 0,
+                    delta,
+                    rewrite: Rewrite::Insert(u32::try_from(missing).ok()?),
+                });
+            }
             continue;
         }
-        delta = delta.checked_add(size)?;
+        delta = delta.wrapping_add(size);
         // One edit per relocation, so that both count as deleted; the
         // first removes the bytes.
-        let seq = u32::try_from(position).ok()?;
         for (seq, rel, remove) in [(seq, entry, size), (seq.checked_add(1)?, toc, 0)] {
             edits.push(Edit {
                 seq,
@@ -550,6 +714,98 @@ pub fn write_call_stub(out: &mut [u8], slot: u64, toc: u64) -> Result<(), ApplyE
     insn::write_words::<Big>(out, 0, &words).map_err(encode_error)
 }
 
+/// Size of a thunk ([`write_thunk`]).
+pub const THUNK_SIZE: u64 = 40;
+
+/// Size of a call stub that finds the PLT entry from its own address
+/// ([`write_pcrel_stub`]).
+pub const PCREL_STUB_SIZE: u64 = 48;
+
+/// The start of a stub at `address` that enters a function through the
+/// descriptor at `descriptor`, whatever the caller's TOC pointer is: save
+/// that, and leave the descriptor's address in `r11` and the entry point in
+/// `r12`.
+fn load_descriptor(address: u64, descriptor: u64) -> Result<[u32; 7], ApplyError> {
+    // From the label the `bcl` leaves in the link register.
+    let offset = descriptor.wrapping_sub(address.wrapping_add(12)) as i64;
+    if !insn::fits_signed(offset.wrapping_add(0x8000), 32) || offset & 3 != 0 {
+        return Err(ApplyError::Overflow);
+    }
+    let value = offset as u64;
+    Ok([
+        STD_R2_40_R1,
+        0x7d88_02a6,                   // mflr r12
+        0x429f_0005,                   // bcl 20, 31, 1f
+        0x7d68_02a6,                   // 1: mflr r11
+        0x7d88_03a6,                   // mtlr r12
+        0x3d6b_0000 | insn::ha(value), // addis r11, r11, ha
+        LDU_R12_0_R11 | insn::lo(value),
+    ])
+}
+
+/// Writes the call stub at `address` for the PLT entry at `slot` in a link
+/// with several TOC pointers ([`super::ppc64_toc`]): [`write_call_stub`]'s
+/// work, but the PLT entry is found from the stub's own address.
+///
+/// # Errors
+///
+/// [`ApplyError`] when the entry is out of reach, or `out` is too short.
+pub fn write_pcrel_stub(out: &mut [u8], address: u64, slot: u64) -> Result<(), ApplyError> {
+    let start = load_descriptor(address, slot)?;
+    insn::write_words::<Big>(out, 0, &start).map_err(encode_error)?;
+    let rest = [
+        insn::MTCTR_R12,
+        XOR_R2_R12_R12,
+        ADD_R11_R11_R2,
+        LD_R2_0_R11 | 8,
+        insn::BCTR,
+    ];
+    insn::write_words::<Big>(out, 28, &rest).map_err(encode_error)
+}
+
+/// The bits of a thunk key that make it a descriptor's address: the thunk
+/// saves `r2` and enters the function with the TOC pointer the descriptor
+/// holds.
+const VIA_DESCRIPTOR: u64 = insn::THUNK_VIA_SLOT | insn::THUNK_SAVE_TOC;
+
+/// The key of the thunk `branch` needs: as [`super::ppc64::branch_thunk`],
+/// and for a call into another TOC group the descriptor of the callee
+/// ([`callee_descriptor`]), which [`Branch::slot`] holds.
+#[must_use]
+pub fn branch_thunk(branch: Branch) -> Option<u64> {
+    if switches_toc(branch) {
+        return branch.slot.map(|slot| slot | VIA_DESCRIPTOR);
+    }
+    super::ppc64::branch_thunk(branch)
+}
+
+/// Writes the thunk at address `address` for `key` into `out` at `at`: a
+/// range-extension thunk (`crate::arch::ppc64::thunk`), or one that enters
+/// a function of another TOC group through its descriptor.
+///
+/// # Errors
+///
+/// [`ApplyError`] when the destination is out of reach, or `out` is too
+/// short.
+pub fn write_thunk(out: &mut [u8], at: u64, address: u64, key: u64) -> Result<(), ApplyError> {
+    let after = |bytes: u64| at.checked_add(bytes).ok_or(ApplyError::OutOfBounds);
+    if key & VIA_DESCRIPTOR == VIA_DESCRIPTOR {
+        let start = load_descriptor(address, key & !VIA_DESCRIPTOR)?;
+        insn::write_words::<Big>(out, at, &start).map_err(encode_error)?;
+        let rest = [insn::MTCTR_R12, LD_R2_0_R11 | 8, insn::BCTR];
+        return insn::write_words::<Big>(out, after(28)?, &rest).map_err(encode_error);
+    }
+    insn::write_thunk::<Big>(out, at, address, key).map_err(encode_error)?;
+    insn::write_words::<Big>(out, after(insn::THUNK_SIZE)?, &[insn::TRAP]).map_err(encode_error)
+}
+
+/// Whether `branch` is a call into another TOC group.
+fn switches_toc(branch: Branch) -> bool {
+    branch.toc_switch && !branch.via_stub && branch.r_type == R_PPC64_REL24
+}
+
+/// `ldu r12, 0(r11)`: loads the word, and leaves its address in `r11`.
+const LDU_R12_0_R11: u32 = 0xe98b_0001;
 /// `addis r11, r2, 0`.
 const ADDIS_R11_R2: u32 = 0x3d62_0000;
 /// `addi r11, r11, 0`.
@@ -640,13 +896,30 @@ pub fn write_glink_entry(
 ///
 /// # Errors
 ///
-/// As [`super::ppc64::finish_call`].
+/// As [`super::ppc64::finish_call`]; [`ApplyError::BadInstruction`] also
+/// for a call into another TOC group whose callee has no descriptor.
 pub fn finish_call(out: &mut [u8], offset: u64, branch: Branch) -> Result<(), ApplyError> {
+    let next = offset.wrapping_add(4);
+    let at = usize::try_from(next).map_err(|_| ApplyError::OutOfBounds)?;
+    if switches_toc(branch) {
+        // As in [`super::ppc64::finish_call`], the call has to restore
+        // `r2`. Without a descriptor the callee's own is unknown.
+        let call = usize::try_from(offset)
+            .ok()
+            .and_then(|at| insn::read_insn::<Big>(out, at))
+            .is_some_and(|insn| insn & 1 != 0);
+        let restores = matches!(
+            insn::read_insn::<Big>(out, at),
+            Some(insn::NOP | LD_R2_40_R1)
+        );
+        if !call || !restores || branch.slot.is_none() {
+            return Err(ApplyError::BadInstruction);
+        }
+        return insn::write_insn::<Big>(out, at, LD_R2_40_R1).ok_or(ApplyError::OutOfBounds);
+    }
     if !(branch.r_type == R_PPC64_REL24 && branch.via_stub) {
         return super::ppc64::finish_call::<Big>(out, offset, branch);
     }
-    let next = offset.wrapping_add(4);
-    let at = usize::try_from(next).map_err(|_| ApplyError::OutOfBounds)?;
     if insn::read_insn::<Big>(out, at) == Some(insn::NOP) {
         insn::write_insn::<Big>(out, at, LD_R2_40_R1).ok_or(ApplyError::OutOfBounds)?;
     }
@@ -811,5 +1084,65 @@ mod tests {
         assert!(Field::HaToc.rewrites_from_half());
         assert!(!Field::Rel24.rewrites_from_half());
         assert!(!Field::Ha.rewrites_from_half());
+    }
+
+    /// A call into another TOC group goes through a thunk that enters the
+    /// callee by its descriptor, and restores `r2` after it.
+    #[test]
+    fn calls_that_switch_tocs() {
+        let call = Branch {
+            r_type: R_PPC64_REL24,
+            place: 0,
+            target: 0x100,
+            st_other: 0,
+            via_stub: false,
+            slot: Some(0x2_0010),
+            toc_switch: true,
+        };
+        assert_eq!(branch_thunk(call), Some(0x2_0010 | VIA_DESCRIPTOR));
+        let code = |insns: [u32; 2]| {
+            let [a, b] = insns.map(u32::to_be_bytes);
+            [a, b].concat()
+        };
+        let mut out = code([0x4800_0001, insn::NOP]);
+        assert_eq!(finish_call(&mut out, 0, call), Ok(()));
+        assert_eq!(words(&out), [0x4800_0001, LD_R2_40_R1]);
+        // A tail call, a call without a nop, and no descriptor.
+        for (insns, slot) in [
+            ([0x4800_0000, insn::NOP], call.slot),
+            ([0x4800_0001, insn::BCTR], call.slot),
+            ([0x4800_0001, insn::NOP], None),
+        ] {
+            assert_eq!(
+                finish_call(&mut code(insns), 0, Branch { slot, ..call }),
+                Err(ApplyError::BadInstruction)
+            );
+        }
+        assert_eq!(
+            finish_call(&mut code([0x4800_0001, 0])[..4], 0, call),
+            Err(ApplyError::BadInstruction)
+        );
+
+        let mut thunk = [0u8; THUNK_SIZE as usize];
+        write_thunk(&mut thunk, 0, 0x1_0000, 0x2_0010 | VIA_DESCRIPTOR).unwrap();
+        assert_eq!(
+            words(&thunk),
+            [
+                0xf841_0028, // std r2, 40(r1)
+                0x7d88_02a6, // mflr r12
+                0x429f_0005, // bcl 20, 31, .+4
+                0x7d68_02a6, // mflr r11
+                0x7d88_03a6, // mtlr r12
+                0x3d6b_0001, // addis r11, r11, 1
+                0xe98b_0005, // ldu r12, 4(r11)
+                0x7d89_03a6, // mtctr r12
+                0xe84b_0008, // ld r2, 8(r11)
+                0x4e80_0420, // bctr
+            ]
+        );
+        assert_eq!(
+            write_thunk(&mut thunk[..36], 0, 0x1_0000, 0x2_0010 | VIA_DESCRIPTOR),
+            Err(ApplyError::Overflow)
+        );
     }
 }

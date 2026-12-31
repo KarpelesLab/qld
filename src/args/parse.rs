@@ -997,6 +997,8 @@ impl GnuParser {
             Action::RelaxGp(on) => o.relax_gp = on,
             Action::MergeExidx(on) => o.merge_exidx_entries = on,
             Action::NoOpdOptimize => o.opd_optimize = false,
+            Action::NonOverlappingOpd => o.non_overlapping_opd = true,
+            Action::NoMultiToc => o.multi_toc = false,
             Action::Be8 => o.be8 = true,
             Action::Got => {
                 let value = text(m)?;

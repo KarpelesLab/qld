@@ -322,7 +322,9 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
     #[must_use]
     #[inline]
     pub fn symbol_size(&self, file: usize, section: u32, value: u64, size: u64) -> u64 {
-        if self.layout.relax.is_empty() {
+        // The size of a PowerPC64 ELFv1 function symbol, which is in `.opd`,
+        // is that of its code, not of the descriptor.
+        if self.layout.relax.is_empty() || self.synth.arch == super::arch::Arch::Ppc64Be {
             return size;
         }
         match self.refs.sections.id(file, section) {

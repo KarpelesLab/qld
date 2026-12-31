@@ -1,4 +1,4 @@
-//! PowerPC64 ELFv2 multi-TOC: several TOC pointers in one output.
+//! PowerPC64 multi-TOC: several TOC pointers in one output.
 //!
 //! Code compiled for the small code model (`-mcmodel=small`) reads its TOC
 //! entries with one 16-bit offset from `r2`, so an object's entries must be
@@ -17,14 +17,18 @@
 //!   of each entry the group's code addresses with 16 bits
 //!   ([`crate::elf::layout::Member::TocGot`]).
 //!
-//! An object's `.TOC.` is its group's ([`Addresses::toc_base`]): functions
-//! compute `r2` from `r12` at their global entry point, so they get the
-//! right one. A call between groups cannot use the local entry point, which
+//! An object's `.TOC.` is its group's ([`Addresses::toc_base`]): ELFv2
+//! functions compute `r2` from `r12` at their global entry point, so they get
+//! the right one. A call between groups cannot use the local entry point, which
 //! expects the caller's `r2`: it goes through a thunk that saves `r2` and
 //! enters the callee at its global entry point, and the `nop` after the
 //! call restores `r2` ([`switches_toc`], [`super::Branch::toc_switch`]). PLT
 //! call stubs address their slot PC-relatively, since callers disagree
 //! about `r2` ([`super::PltFlags::pc_relative`]).
+//!
+//! In the ELFv1 ABI the callee's TOC pointer comes from its descriptor
+//! instead, whose second word holds the one of its group, and the thunk
+//! loads it from there ([`super::ppc64_elfv1`]).
 //!
 //! [`plan`] makes groups only when some offset does not reach under a
 //! single TOC pointer; a link without groups is not affected by any of this.
@@ -195,30 +199,54 @@ impl TocGroups {
     }
 }
 
-/// Whether a call from `caller`'s code to `target` enters code of another
-/// TOC group, which needs another `r2`.
+/// Whether a call from `caller`'s code to `target + addend` enters code of
+/// another TOC group, which needs another `r2`.
 #[must_use]
 pub fn switches_toc<F: crate::elf::read::ElfFormat>(
     toc: &TocGroups,
     refs: &Refs<'_, '_, F>,
     caller: usize,
     target: &Target,
+    addend: i64,
 ) -> bool {
-    if toc.is_empty() {
-        return false;
+    !toc.is_empty()
+        && super::ppc64_elfv1::toc_file(refs, target, addend)
+            .is_some_and(|callee| toc.group_of(caller) != toc.group_of(callee))
+}
+
+/// Whether `r_type` packs a TOC offset into 16 bits, as small-model code
+/// does, which limits what it reaches to 64 KiB around its TOC pointer.
+#[must_use]
+pub fn is_small_offset(r_type: u32) -> bool {
+    matches!(base_type(r_type), R_PPC64_TOC16 | R_PPC64_TOC16_DS) || is_small_got_offset(r_type)
+}
+
+/// [`is_small_offset`] of a GOT entry the linker makes.
+fn is_small_got_offset(r_type: u32) -> bool {
+    matches!(
+        base_type(r_type),
+        R_PPC64_GOT16
+            | R_PPC64_GOT16_DS
+            | R_PPC64_GOT_TLSGD16
+            | R_PPC64_GOT_TLSLD16
+            | R_PPC64_GOT_TPREL16_DS
+            | R_PPC64_GOT_DTPREL16_DS
+    )
+}
+
+/// What the message about a 16-bit TOC offset that does not reach says
+/// besides: why several TOC pointers did not help. One object has one TOC
+/// pointer, since its functions call each other without changing `r2`; GNU
+/// ld cannot split it either.
+#[must_use]
+pub fn out_of_reach_advice(multi_toc: bool) -> &'static str {
+    if multi_toc {
+        "; 16-bit TOC offsets (-mcmodel=small) reach 64 KiB, and one object file cannot use \
+         several TOC pointers; recompile with -mcmodel=medium"
+    } else {
+        "; 16-bit TOC offsets (-mcmodel=small) reach 64 KiB, and --no-multi-toc allows only \
+         one TOC pointer; recompile with -mcmodel=medium"
     }
-    let Def::Section { file, section, .. } = target.def else {
-        return false;
-    };
-    // The code of a function `--icf` folded is the kept one's, which
-    // computes the TOC pointer of its own file.
-    let callee = refs
-        .sections
-        .id(file, section)
-        .and_then(|id| refs.sections.resolve(id))
-        .and_then(|id| refs.sections.locate(id))
-        .map_or(file, |(file, _)| file);
-    toc.group_of(caller) != toc.group_of(callee)
 }
 
 /// How many words a GOT entry takes.
@@ -261,7 +289,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     placement: &Placement<'_>,
     synth: &Synth,
 ) -> TocGroups {
-    if synth.arch != Arch::Ppc64 {
+    if !matches!(synth.arch, Arch::Ppc64 | Arch::Ppc64Be) {
         return TocGroups::default();
     }
     let Some(sections) = got_sections(refs, placement, synth) else {
@@ -460,12 +488,7 @@ fn needs_of<F: crate::elf::read::ElfFormat>(
                         needs.end = needs.end.max(offset.saturating_add(1));
                     }
                 }
-                R_PPC64_GOT16
-                | R_PPC64_GOT16_DS
-                | R_PPC64_GOT_TLSGD16
-                | R_PPC64_GOT_TLSLD16
-                | R_PPC64_GOT_TPREL16_DS
-                | R_PPC64_GOT_DTPREL16_DS => {
+                r_type if is_small_got_offset(r_type) => {
                     let kind = if class.kind == Kind::GdToIe {
                         GotKind::TpOff
                     } else if class.needs_got() {

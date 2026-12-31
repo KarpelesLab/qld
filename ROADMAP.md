@@ -43,6 +43,9 @@ for every benchmark.
 
 ## ELF leftovers
 
+- PowerPC64 ELFv1: a call to a preemptible "dot" symbol (`.name`, which
+  only compilers before GCC 4 wrote) gets a PLT entry whose `JMP_SLOT`
+  names the code; it has to name the descriptor's symbol, `name`.
 - `-r`: a built-in layout for AArch64, RISC-V, PowerPC64, s390x and
   LoongArch (GNU ld's per-emulation `.xr` scripts; the x86 family and
   32-bit Arm have theirs, compared with `ld.bfd` and `arm-none-eabi-ld`);

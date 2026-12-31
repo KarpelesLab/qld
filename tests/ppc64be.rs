@@ -32,6 +32,8 @@
 
 mod common;
 
+use common::ppc64_cpu::Cpu;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -202,10 +204,12 @@ mod elf {
         pub name: String,
         pub value: u64,
         pub shndx: u16,
+        pub kind: u8,
     }
 
     pub struct Symbol {
         pub value: u64,
+        pub size: u64,
         pub shndx: u16,
     }
 
@@ -293,6 +297,7 @@ mod elf {
                         Symbol {
                             shndx: u16be(entry, 6),
                             value: u64be(entry, 8),
+                            size: u64be(entry, 16),
                         },
                     );
                 }
@@ -332,6 +337,7 @@ mod elf {
                 .map(|entry| DynSymbol {
                     name: name_at(strtab, u32be(entry, 0) as usize),
                     shndx: u16be(entry, 6),
+                    kind: entry[4] & 0xf,
                     value: u64be(entry, 8),
                 })
                 .collect()
@@ -382,6 +388,25 @@ mod elf {
                 .unwrap_or_else(|| panic!("no section holds {addr:#x}"));
             let start = (section.offset + (addr - section.addr)) as usize;
             &self.data[start..start + len]
+        }
+
+        /// [`Self::at`], for an address that no section with contents may
+        /// cover.
+        fn try_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+            let section = self
+                .sections
+                .iter()
+                .find(|s| s.addr != 0 && addr >= s.addr && addr + len as u64 <= s.addr + s.size)?;
+            let start = (section.offset + (addr - section.addr)) as usize;
+            (section.kind != 8).then(|| &self.data[start..start + len])
+        }
+
+        /// A processor that runs the image.
+        pub fn cpu(&self) -> super::Cpu<'_> {
+            super::Cpu::new(
+                Box::new(|at| self.try_at(at, 4).map(|b| u32be(b, 0))),
+                Box::new(|at| self.try_at(at, 8).map(|b| u64be(b, 0))),
+            )
         }
 
         pub fn word(&self, addr: u64) -> u64 {
@@ -1917,4 +1942,474 @@ fn relocatable_output_keeps_the_abi() {
         entries(&direct),
         "the descriptors must point at the same functions either way"
     );
+}
+
+/// Runs the code of `image`, loaded where it was linked, with its dynamic
+/// relocations applied. The functions it imports return their argument plus
+/// 1000, and leave another module's TOC pointer in `r2`.
+struct Machine<'e> {
+    image: &'e elf::Elf,
+    cpu: Cpu<'e>,
+    imports: BTreeMap<u64, String>,
+}
+
+impl<'e> Machine<'e> {
+    fn new(image: &'e elf::Elf) -> Self {
+        let mut machine = Self {
+            image,
+            cpu: image.cpu(),
+            imports: BTreeMap::new(),
+        };
+        let mut relocs = image.relocs(".rela.dyn");
+        relocs.extend(image.relocs(".rela.plt"));
+        let dynsym = image.dynsym();
+        let mut resolvers = Vec::new();
+        for (index, reloc) in relocs.iter().enumerate() {
+            let definition = dynsym
+                .iter()
+                .find(|s| s.name == reloc.symbol && s.shndx != 0);
+            let symbol = definition.map(|s| s.value);
+            let ifunc = definition.is_some_and(|s| s.kind == 10);
+            // An import's descriptor, and its code 8 bytes after.
+            let mut import = || {
+                let descriptor = 0x6600_0000 + index as u64 * 32;
+                let code = descriptor + 24;
+                machine.imports.insert(code, reloc.symbol.clone());
+                machine.cpu.memory.insert(descriptor, code);
+                machine.cpu.memory.insert(descriptor + 8, 0x4444_0000);
+                machine.cpu.memory.insert(descriptor + 16, 0);
+                descriptor
+            };
+            match reloc.kind {
+                R_PPC64_RELATIVE => {
+                    machine.cpu.memory.insert(reloc.offset, reloc.addend);
+                }
+                // ADDR64, GLOB_DAT.
+                R_PPC64_ADDR64 | 20 => {
+                    let value = symbol.unwrap_or_else(&mut import) + reloc.addend;
+                    machine.cpu.memory.insert(reloc.offset, value);
+                }
+                R_PPC64_JMP_SLOT => {
+                    let descriptor = symbol.unwrap_or_else(&mut import);
+                    resolvers.push((reloc.offset, descriptor, ifunc));
+                }
+                R_PPC64_JMP_IREL => resolvers.push((reloc.offset, reloc.addend, true)),
+                other => panic!("relocation {other}"),
+            }
+        }
+        // PLT entries are copies of descriptors, an IFUNC's of the one its
+        // resolver returns.
+        for (slot, descriptor, resolve) in resolvers {
+            let descriptor = if resolve {
+                machine.enter(descriptor, 0)
+            } else {
+                descriptor
+            };
+            for word in 0..3 {
+                let value = machine.cpu.load(descriptor + word * 8);
+                machine.cpu.memory.insert(slot + word * 8, value);
+            }
+        }
+        machine
+    }
+
+    /// Calls the function `name` with `argument`, and returns its result.
+    fn call(&mut self, name: &str, argument: u64) -> u64 {
+        self.enter(self.image.symbols[name].value, argument)
+    }
+
+    /// Calls the function whose descriptor is at `descriptor`.
+    fn enter(&mut self, descriptor: u64, argument: u64) -> u64 {
+        const RETURN: u64 = 0x5500_0000;
+        const STACK: u64 = 0x7000_0000;
+        let mut pc = self.cpu.load(descriptor);
+        self.cpu.gpr[1] = STACK;
+        self.cpu.gpr[2] = self.cpu.load(descriptor + 8);
+        self.cpu.gpr[3] = argument;
+        self.cpu.gpr[11] = 0xbad1;
+        self.cpu.gpr[12] = 0xbad2;
+        self.cpu.lr = RETURN;
+        for _ in 0..10_000 {
+            if pc == RETURN {
+                assert_eq!(self.cpu.gpr[1], STACK, "the stack pointer");
+                return self.cpu.gpr[3];
+            }
+            if self.imports.contains_key(&pc) {
+                assert_eq!(self.cpu.gpr[2], 0x4444_0000, "the import's TOC pointer");
+                self.cpu.gpr[3] += 1000;
+                self.cpu.gpr[2] = 0xbad0_0000;
+                pc = self.cpu.lr;
+                continue;
+            }
+            pc = self.cpu.step(pc);
+        }
+        panic!("{descriptor:#x} does not return");
+    }
+}
+
+/// An ELFv1 function `name` with a frame around `body`, which keeps its
+/// argument and result at 112(1).
+fn function(name: &str, body: &str) -> String {
+    format!(
+        "\t.section .opd, \"aw\"\n\t.p2align 3\n\t.globl {name}\n\t.type {name}, @function\n\
+         {name}:\n\t.quad .L.{name}, .TOC.@tocbase, 0\n\
+         \t.section .text.{name}, \"ax\", @progbits\n\t.p2align 2\n.L.{name}:\n\
+         \tmflr 0\n\tstd 0, 16(1)\n\tstdu 1, -128(1)\n\tstd 3, 112(1)\n{body}\
+         \tld 3, 112(1)\n\taddi 1, 1, 128\n\tld 0, 16(1)\n\tmtlr 0\n\tblr\n\
+         \t.size {name}, .-.L.{name}\n"
+    )
+}
+
+/// `call` with the value at 112(1) as its argument and result, and the
+/// `nop` after it.
+fn call_with(callee: &str) -> String {
+    format!("\tld 3, 112(1)\n\tbl {callee}\n\tnop\n\tstd 3, 112(1)\n")
+}
+
+/// Adds the doubleword at the address the instruction `load` loads into
+/// `r9` to the value at 112(1).
+fn add_word(load: &str) -> String {
+    format!("\t{load}\n\tld 9, 0(9)\n\tld 3, 112(1)\n\tadd 3, 3, 9\n\tstd 3, 112(1)\n")
+}
+
+/// Object `index` of a link of `count` whose small-model TOCs do not fit
+/// one 64 KiB window: `step<index>` adds `value<index>`, read through its
+/// `.toc` before and after the call of the next one, `shared_value`, read
+/// through a linker GOT entry, and does what `extra` says.
+fn small_toc_source(index: usize, count: usize, padding: usize, extra: &str) -> String {
+    let own = add_word("ld 9, .LC0@toc(2)");
+    let next = if index + 1 < count {
+        call_with(&format!("step{}", index + 1))
+    } else {
+        String::new()
+    };
+    let shared = add_word("ld 9, shared_value@got(2)");
+    let shared_definition = if index == 0 {
+        "\t.globl shared_value\nshared_value:\n\t.quad 1\n"
+    } else {
+        ""
+    };
+    function(
+        &format!("step{index}"),
+        &format!("{own}{next}{own}{shared}{extra}"),
+    ) + &format!(
+        "\t.section .toc, \"aw\"\n\t.skip {padding}\n.LC0:\n\t.quad value{index}\n\
+         \t.data\n\t.p2align 3\n\t.globl value{index}\nvalue{index}:\n\t.quad {}\n\
+         {shared_definition}",
+        10 << (4 * index)
+    )
+}
+
+/// What `step0(0)` returns for `count` objects.
+fn small_toc_sum(count: usize) -> u64 {
+    (0..count).map(|index| (20 << (4 * index)) + 1).sum()
+}
+
+/// The TOC pointers in the descriptors of the `step` functions.
+fn step_tocs(image: &elf::Elf, count: usize) -> Vec<u64> {
+    let cpu = Machine::new(image).cpu;
+    let mut tocs: Vec<u64> = (0..count)
+        .map(|index| cpu.load(image.symbols[&format!("step{index}")].value + 8))
+        .collect();
+    tocs.sort_unstable();
+    tocs.dedup();
+    tocs
+}
+
+/// Small-model objects whose TOC entries do not fit 64 KiB get several TOC
+/// pointers. Every function runs with the one its descriptor holds, whoever
+/// calls it: the code is executed.
+#[test]
+fn small_model_objects_get_several_tocs() {
+    let tools = require!();
+    let dir = scratch("multi-toc");
+    let count = 5;
+    let mut objects = Vec::new();
+    for index in 0..count {
+        let name = format!("step{index}");
+        let source = small_toc_source(index, count, 25_000, "");
+        compile(tools, &dir, &format!("{name}.s"), &source, &[]);
+        objects.push(format!("{name}.o"));
+    }
+    let script = "SECTIONS { . = 0x10000000; .text : { *(.text .text.*) } \
+                  . = ALIGN(0x10000); .opd : { *(.opd) } .got : { *(.got .toc) } \
+                  .data : { *(.data) } }";
+    fs::write(dir.join("t.ld"), script).unwrap();
+    for (out, flags) in [
+        ("static", &["-static"][..]),
+        ("pie", &["-pie", "--no-dynamic-linker"]),
+        (
+            "options",
+            &["-static", "--emit-relocs", "--gc-sections", "--icf=all"],
+        ),
+        ("scripted", &["-static", "-T", "t.ld"]),
+        (
+            "far",
+            &["-static", "--section-start=.text.step3=0x20000000"],
+        ),
+    ] {
+        let mut args = vec!["-o", out, "-e", "step0"];
+        args.extend_from_slice(flags);
+        args.extend(objects.iter().map(String::as_str));
+        qld_ok(&dir, &args);
+        let image = elf::Elf::read(&dir.join(out));
+        // Two 25,000-byte `.toc` sections fit a window, three do not.
+        let tocs = step_tocs(&image, count);
+        assert_eq!(tocs.len(), 3, "{out}: {tocs:x?}");
+        assert!(tocs.contains(&toc_base(&image)), "{out}: .TOC. is one");
+        let sum = Machine::new(&image).call("step0", 0);
+        assert_eq!(sum, small_toc_sum(count), "{out}");
+    }
+    // The output does not depend on the number of threads.
+    let link = |out: &str, threads: &str| {
+        let mut args = vec!["-o", out, "-static", "-e", "step0", threads];
+        args.extend(objects.iter().map(String::as_str));
+        qld_ok(&dir, &args);
+        fs::read(dir.join(out)).unwrap()
+    };
+    assert_eq!(link("one", "--threads=1"), link("four", "--threads=4"));
+
+    // With --no-multi-toc there is one TOC pointer, which has to do.
+    let single = |out: &str, objects: &[String]| {
+        let mut args = vec!["-o", out, "-static", "-e", "step3", "--no-multi-toc"];
+        args.extend(objects.iter().map(String::as_str));
+        qld(&dir, &args)
+    };
+    compile(
+        tools,
+        &dir,
+        "shared.s",
+        "\t.data\n\t.globl shared_value\nshared_value:\n\t.quad 1\n",
+        &[],
+    );
+    let mut some = objects[3..].to_vec();
+    some.push("shared.o".into());
+    let output = single("one-toc", &some);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = single("too-many", &objects);
+    let message = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success());
+    assert!(
+        message.contains("--no-multi-toc allows only one TOC pointer")
+            && message.contains("-mcmodel=medium"),
+        "{message}"
+    );
+
+    // A tail call into another group has nowhere to restore `r2`.
+    let tail = small_toc_source(0, 1, 60_000, "").replace("\tblr\n", "\tb step1\n");
+    compile(tools, &dir, "tail.s", &tail, &[]);
+    let mut args = vec!["-o", "tail", "-static", "-e", "step0", "tail.o"];
+    args.extend(objects[1..].iter().map(String::as_str));
+    let output = qld(&dir, &args);
+    let message = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success());
+    assert!(
+        message.contains("no nop to restore the TOC pointer") && message.contains("step1"),
+        "{message}"
+    );
+
+    let Some(reference) = &tools.reference else {
+        println!("SKIPPED: comparison with powerpc64-linux-gnu-ld");
+        return;
+    };
+    // GNU ld's output runs the same way.
+    let mut args = vec!["-m", "elf64ppc", "-o", "gnu", "-static", "-e", "step0"];
+    args.extend(objects.iter().map(String::as_str));
+    run_ok(&dir, reference, &args);
+    let theirs = elf::Elf::read(&dir.join("gnu"));
+    assert_eq!(step_tocs(&theirs, count).len(), 3);
+    assert_eq!(Machine::new(&theirs).call("step0", 0), small_toc_sum(count));
+}
+
+/// What a call into another TOC group can reach besides a plain function:
+/// the PLT, an IFUNC, a "dot" symbol (whose descriptor another symbol
+/// names), a function `--icf` folded into another group's, and a register
+/// save routine, which has no `nop` after the call and needs no TOC pointer.
+#[test]
+fn calls_between_toc_groups_reach_everything() {
+    let tools = require!();
+    let dir = scratch("multi-toc-calls");
+    let count = 3;
+    let mut objects = Vec::new();
+    for index in 0..count {
+        let other = (index + 1) % count;
+        let extra = [
+            call_with("imported"),
+            call_with("pick"),
+            call_with(&format!(".dot{other}")),
+            call_with(&format!("same{other}")),
+            "\taddi 12, 1, 104\n\tbl _savegpr1_31\n".to_string(),
+        ]
+        .concat();
+        let mut source = small_toc_source(index, count, 40_000, &extra);
+        // The functions adding `value<index>`, one called by a dot symbol
+        // and one that is the same in every object. The dot symbols are
+        // hidden: qld does not know that a preemptible one's PLT entry has
+        // to name the descriptor's symbol (`ROADMAP.md`).
+        let dot = function(&format!("dot{index}"), &add_word("ld 9, .LC0@toc(2)"));
+        source += &dot.replace(
+            &format!(".L.dot{index}:\n"),
+            &format!("\t.globl .dot{index}\n\t.hidden .dot{index}\n.dot{index}:\n.L.dot{index}:\n"),
+        );
+        source += &function(
+            &format!("same{index}"),
+            &add_word("ld 9, shared_value@got(2)"),
+        );
+        if index == 2 {
+            source += &function("picked", &add_word("ld 9, .LC0@toc(2)"));
+            source += &function("resolve", "\tld 9, .LC1@toc(2)\n\tstd 9, 112(1)\n");
+            source += "\t.section .toc, \"aw\"\n.LC1:\n\t.quad picked\n\
+                       \t.globl pick\n\t.type pick, @gnu_indirect_function\n\t.set pick, resolve\n";
+        }
+        let name = format!("step{index}");
+        compile(tools, &dir, &format!("{name}.s"), &source, &[]);
+        objects.push(format!("{name}.o"));
+    }
+    compile(tools, &dir, "lib.s", &function("imported", ""), &[]);
+    qld_ok(&dir, &["-shared", "-o", "lib.so", "lib.o"]);
+    let value = |index: usize| 10u64 << (4 * index);
+    let expected = small_toc_sum(count)
+        + (0..count)
+            .map(|index| 1000 + value(2) + value((index + 1) % count) + 1)
+            .sum::<u64>();
+    for (out, flags) in [
+        ("exe", &["-e", "step0"][..]),
+        ("pie", &["-pie", "-e", "step0"]),
+        ("folded", &["-e", "step0", "--icf=all"]),
+        ("shared", &["-shared", "-Bsymbolic"]),
+        ("preemptible", &["-shared"]),
+    ] {
+        let mut args = vec!["-o", out];
+        args.extend_from_slice(flags);
+        args.extend(objects.iter().map(String::as_str));
+        args.push("lib.so");
+        qld_ok(&dir, &args);
+        let image = elf::Elf::read(&dir.join(out));
+        assert_eq!(step_tocs(&image, count).len(), 3, "{out}");
+        let mut machine = Machine::new(&image);
+        assert_eq!(machine.call("step0", 0), expected, "{out}");
+        for index in 0..count {
+            let name = format!("same{index}");
+            assert_eq!(machine.call(&name, 5), 6, "{out}: {name}");
+        }
+        if out == "folded" {
+            let code = |index: usize| {
+                let descriptor = image.symbols[&format!("same{index}")].value;
+                (image.word(descriptor), image.word(descriptor + 8))
+            };
+            assert_eq!(code(0), code(1), "one copy, with one TOC pointer");
+            assert_eq!(code(0), code(2));
+        }
+    }
+}
+
+/// `--non-overlapping-opd` gives descriptors of 16 bytes, whose third word
+/// is the next one's first, 24 bytes, also when others are removed; what
+/// refers to them follows. `--no-opd-optimize` turns it off, as in GNU ld.
+#[test]
+fn overlapping_descriptors_are_expanded() {
+    let tools = require!();
+    let dir = scratch("opd-overlap");
+    let names = ["first", "gone", "second", "third", "_start"];
+    let mut source = String::from("\t.section .opd, \"aw\"\n\t.p2align 3\n");
+    for name in names {
+        source += &format!(
+            "\t.globl {name}\n\t.type {name}, @function\n{name}:\n\t.quad .L.{name}, .TOC.@tocbase\n"
+        );
+        if name == "third" {
+            source += "\t.quad 0\n"; // One that is full already.
+        }
+    }
+    for (index, name) in names.iter().enumerate() {
+        source += &format!(
+            "\t.section .text.{name}, \"ax\", @progbits\n.L.{name}:\n{}\taddi 3, 3, {index}\n\
+             \tblr\n\t.size {name}, .-.L.{name}\n",
+            "\tnop\n".repeat(20)
+        );
+    }
+    source += "\t.section .text._start\n\t.reloc ., R_PPC64_NONE, first\n\
+               \t.reloc ., R_PPC64_NONE, second\n\t.reloc ., R_PPC64_NONE, table\n\
+               \t.data\n\t.globl table\n\t.p2align 3\ntable:\n\
+               \t.quad first, second, third, .opd+32\n";
+    compile(tools, &dir, "opd.s", &source, &[]);
+    let check = |linker: &Path, out: &str, flags: &[&str], size: u64, spacing: &[u64]| {
+        let mut args = vec!["-m", "elf64ppc", "-static", "-o", out, "opd.o"];
+        args.extend_from_slice(flags);
+        run_ok(&dir, linker, &args);
+        let image = elf::Elf::read(&dir.join(out));
+        let opd = image.section(".opd");
+        assert_eq!(opd.size, size, "{out}");
+        let gone = image.symbols.contains_key("gone");
+        let kept: Vec<&str> = names
+            .into_iter()
+            .filter(|name| *name != "gone" || gone)
+            .collect();
+        assert_eq!(kept.len(), spacing.len(), "{out}");
+        let mut at = opd.addr;
+        for (name, step) in kept.iter().zip(spacing) {
+            let descriptor = image.symbols[*name].value;
+            assert_eq!(descriptor, at, "{out}: {name}");
+            let index = names.iter().position(|n| n == name).unwrap() as u64;
+            let mut machine = Machine::new(&image);
+            assert_eq!(machine.call(name, 100), 100 + index, "{out}: {name}");
+            assert_eq!(image.word(at + 8), toc_base(&image), "{out}: {name}");
+            if *step == 24 {
+                assert_eq!(image.word(at + 16), 0, "{out}: {name}");
+            }
+            at += step;
+        }
+        let table = image.symbols["table"].value;
+        for (index, name) in ["first", "second", "third", "second"].iter().enumerate() {
+            let pointer = image.word(table + index as u64 * 8);
+            assert_eq!(pointer, image.symbols[*name].value, "{out}: {name}");
+        }
+    };
+    let ours = Path::new(env!("CARGO_BIN_EXE_qld"));
+    let expand = "--non-overlapping-opd";
+    check(ours, "plain", &[], 88, &[16, 16, 16, 24, 16]);
+    check(ours, "expanded", &[expand], 120, &[24; 5]);
+    check(ours, "relocs", &[expand, "--emit-relocs"], 120, &[24; 5]);
+    check(ours, "collected", &[expand, "--gc-sections"], 96, &[24; 4]);
+    check(
+        ours,
+        "off",
+        &[expand, "--no-opd-optimize"],
+        88,
+        &[16, 16, 16, 24, 16],
+    );
+    let Some(reference) = &tools.reference else {
+        println!("SKIPPED: comparison with powerpc64-linux-gnu-ld");
+        return;
+    };
+    check(reference, "gnu", &[expand], 120, &[24; 5]);
+    check(
+        reference,
+        "gnu-gc",
+        &[expand, "--gc-sections"],
+        96,
+        &[24; 4],
+    );
+}
+
+/// The size of a function symbol, which is in `.opd`, is that of the code,
+/// whatever is removed from `.opd` after its descriptor.
+#[test]
+fn removed_descriptors_do_not_change_symbol_sizes() {
+    let tools = require!();
+    let dir = scratch("opd-sizes");
+    let source = [
+        function("_start", &"\tnop\n".repeat(50)),
+        function("gone", ""),
+        function("gone_too", ""),
+    ]
+    .concat();
+    compile(tools, &dir, "sizes.s", &source, &[]);
+    qld_ok(&dir, &["-static", "--gc-sections", "-o", "out", "sizes.o"]);
+    let image = elf::Elf::read(&dir.join("out"));
+    assert_eq!(image.section(".opd").size, 24);
+    assert_eq!(image.symbols["_start"].size, 59 * 4);
 }

@@ -1092,8 +1092,15 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   relocations or a symbol, with `--no-opd-optimize` and in a `.opd` that
   is not a plain list of descriptors. With `--emit-relocs` their two
   relocations are left as `R_PPC64_NONE`, where GNU ld drops them.
-  `--non-overlapping-opd` is not supported: 16-byte descriptors, which
-  current compilers do not write, are kept as they are.
+  `--non-overlapping-opd` expands 16-byte descriptors, which current
+  compilers do not write, to 24 bytes, as in GNU ld (there too
+  `--no-opd-optimize` turns it off). Without it GNU ld still pads the last
+  descriptor of the output, which qld leaves as it is.
+- Several TOC pointers serve small-model code as on PowerPC64 LE (below).
+  A call into another TOC group loads the callee's TOC pointer from its
+  function descriptor, in a thunk shared by all callers, where GNU ld's
+  stubs add the distance between the two groups to `r2`; the PLT call stubs
+  of such a link find the PLT entry from their own address (48 bytes).
 - `.gnu.attributes` is merged as GNU ld merges it for
   `Tag_GNU_Power_ABI_FP` (PowerPC64 LE too): the float ABI and the
   `long double` format each come from the first object stating one, and
@@ -1208,9 +1215,12 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
     TOC-adjusting stubs, and PLT call stubs address their slot
     PC-relatively. As in GNU ld, a call without a `nop` after it (a tail
     call) cannot reach another group.
-  - A single object with more than 64 KiB of small-model TOC entries
-    (such as `ld -r` output) is an error, and ELFv1 (big-endian) links
-    always have one TOC pointer, with an error when it does not reach.
+  - A single object with more than 64 KiB of small-model TOC entries,
+    most likely `ld -r` output, is an error, as in GNU ld, which does not
+    split input files either. The message says so and suggests
+    `-mcmodel=medium`.
+  - `--no-multi-toc` allows only one TOC pointer, as in GNU ld; offsets
+    that do not reach from it are errors.
 - Under a linker script the linker's GOT entries, from which the TOC
   pointer counts, come before the first object's `.toc`, as the pointer
   could not reach it otherwise.

@@ -32,6 +32,8 @@
 
 mod common;
 
+use common::ppc64_cpu::Cpu;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -2418,10 +2420,7 @@ fn inline_plt_calls_load_the_plt_slot() {
 /// integer loads and stores, calls and the prologues around them.
 struct Machine<'e> {
     elf: &'e elf::Elf,
-    memory: BTreeMap<u64, u64>,
-    gpr: [u64; 32],
-    lr: u64,
-    ctr: u64,
+    cpu: Cpu<'e>,
     /// Functions of other modules, by the address given to them.
     imports: BTreeMap<u64, String>,
     /// Where the thread's TLS block is.
@@ -2434,10 +2433,7 @@ impl<'e> Machine<'e> {
     fn new(elf: &'e elf::Elf) -> Self {
         let mut machine = Self {
             elf,
-            memory: BTreeMap::new(),
-            gpr: [0; 32],
-            lr: 0,
-            ctr: 0,
+            cpu: Cpu::new(Box::new(|at| elf.word(at)), Box::new(|at| elf.dword(at))),
             imports: BTreeMap::new(),
             tls: 0x7f00_0000,
         };
@@ -2477,22 +2473,14 @@ impl<'e> Machine<'e> {
                     .wrapping_add_signed(reloc.addend),
                 other => panic!("relocation {other}"),
             };
-            machine.memory.insert(reloc.offset, word);
+            machine.cpu.memory.insert(reloc.offset, word);
         }
         // IRELATIVE: what the resolver returns.
         for (offset, resolver) in resolvers {
             let address = machine.enter(resolver, 0xdead_0000, 0);
-            machine.memory.insert(offset, address);
+            machine.cpu.memory.insert(offset, address);
         }
         machine
-    }
-
-    fn load(&self, address: u64) -> u64 {
-        assert_eq!(address % 8, 0, "unaligned load at {address:#x}");
-        let stored = self.memory.get(&address).copied();
-        stored
-            .or_else(|| self.elf.dword(address))
-            .unwrap_or_else(|| panic!("load of unmapped {address:#x}"))
     }
 
     /// Calls the function `name` with `argument`, and returns its result.
@@ -2506,93 +2494,36 @@ impl<'e> Machine<'e> {
     fn enter(&mut self, address: u64, toc: u64, argument: u64) -> u64 {
         const RETURN: u64 = 0x5500_0000;
         let name = format!("{address:#x}");
-        self.gpr[1] = 0x7000_0000;
-        self.gpr[2] = toc;
-        self.gpr[3] = argument;
-        self.gpr[12] = address;
-        self.gpr[13] = self.tls + 0x7000;
-        self.lr = RETURN;
+        self.cpu.gpr[1] = 0x7000_0000;
+        self.cpu.gpr[2] = toc;
+        self.cpu.gpr[3] = argument;
+        self.cpu.gpr[12] = address;
+        self.cpu.gpr[13] = self.tls + 0x7000;
+        self.cpu.lr = RETURN;
         let mut pc = address;
         for _ in 0..10_000 {
             if pc == RETURN {
-                assert_eq!(self.gpr[1], 0x7000_0000, "the stack pointer");
-                return self.gpr[3];
+                assert_eq!(self.cpu.gpr[1], 0x7000_0000, "the stack pointer");
+                return self.cpu.gpr[3];
             }
             if let Some(name) = self.imports.get(&pc) {
-                assert_eq!(self.gpr[12], pc, "{name}: r12 at a global entry point");
+                assert_eq!(self.cpu.gpr[12], pc, "{name}: r12 at a global entry point");
                 if name == "__tls_get_addr" {
-                    let index = self.gpr[3];
-                    assert_eq!(self.load(index), 1, "the module");
-                    self.gpr[3] = self.tls + 0x8000;
-                    self.gpr[3] = self.gpr[3].wrapping_add(self.load(index + 8));
+                    let index = self.cpu.gpr[3];
+                    assert_eq!(self.cpu.load(index), 1, "the module");
+                    self.cpu.gpr[3] = self.tls + 0x8000;
+                    self.cpu.gpr[3] = self.cpu.gpr[3].wrapping_add(self.cpu.load(index + 8));
                 } else {
-                    self.gpr[3] += 1000;
+                    self.cpu.gpr[3] += 1000;
                 }
                 // Another module's TOC pointer.
-                self.gpr[2] = 0xbad0_0000;
-                pc = self.lr;
+                self.cpu.gpr[2] = 0xbad0_0000;
+                pc = self.cpu.lr;
                 continue;
             }
-            pc = self.step(pc);
+            pc = self.cpu.step(pc);
         }
         panic!("{name} does not return");
-    }
-
-    fn step(&mut self, pc: u64) -> u64 {
-        let insn = self
-            .elf
-            .word(pc)
-            .unwrap_or_else(|| panic!("jump to {pc:#x}"));
-        let field = |shift: u32| (insn >> shift & 31) as usize;
-        let (rt, ra, rb) = (field(21), field(16), field(11));
-        let signed = i64::from(insn as u16 as i16);
-        let base = if ra == 0 { 0 } else { self.gpr[ra] };
-        let mut next = pc + 4;
-        match insn >> 26 {
-            14 => self.gpr[rt] = base.wrapping_add_signed(signed),
-            15 => self.gpr[rt] = base.wrapping_add_signed(signed << 16),
-            16 if insn == 0x429f_0005 => self.lr = next,
-            18 => {
-                let distance = i64::from((insn & 0x03ff_fffc) << 6 >> 6);
-                let distance = (distance << 38) >> 38;
-                if insn & 1 != 0 {
-                    self.lr = next;
-                }
-                next = pc.wrapping_add_signed(distance);
-            }
-            19 => {
-                let target = match insn {
-                    0x4e80_0020 => self.lr,
-                    0x4e80_0420 | 0x4e80_0421 => self.ctr,
-                    _ => panic!("{pc:#x}: {insn:#010x}"),
-                };
-                if insn & 1 != 0 {
-                    self.lr = next;
-                }
-                next = target;
-            }
-            24 if insn == PPC_NOP => {}
-            31 => match insn & 0x7fe {
-                0x214 => self.gpr[rt] = self.gpr[ra].wrapping_add(self.gpr[rb]),
-                0x378 => self.gpr[ra] = self.gpr[rt] | self.gpr[rb],
-                0x2a6 if insn & 0x001f_f800 == 0x0008_0000 => self.gpr[rt] = self.lr,
-                0x3a6 if insn & 0x001f_f800 == 0x0008_0000 => self.lr = self.gpr[rt],
-                0x3a6 if insn & 0x001f_f800 == 0x0009_0000 => self.ctr = self.gpr[rt],
-                _ => panic!("{pc:#x}: {insn:#010x}"),
-            },
-            58 if insn & 3 == 0 => {
-                self.gpr[rt] = self.load(base.wrapping_add_signed(signed));
-            }
-            62 => {
-                let address = base.wrapping_add_signed(signed & !3);
-                self.memory.insert(address, self.gpr[rt]);
-                if insn & 3 == 1 {
-                    self.gpr[ra] = address;
-                }
-            }
-            _ => panic!("{pc:#x}: {insn:#010x}"),
-        }
-        next
     }
 }
 
@@ -2699,10 +2630,11 @@ fn function_addresses_do_not_need_our_toc_pointer() {
         let mut machine = Machine::new(&elf);
         let mut foreign = |address: u64| {
             machine
+                .cpu
                 .memory
                 .retain(|&at, _| at < 0x7000_0000 - 0x1000 || at > 0x7000_1000);
             let result = machine.enter(address, 0x1234_5678_0000, 1);
-            let saved = machine.memory.get(&(0x7000_0000 + 24));
+            let saved = machine.cpu.memory.get(&(0x7000_0000 + 24));
             assert_eq!(saved, None, "{out}: {address:#x} saves r2");
             result
         };
@@ -2896,7 +2828,29 @@ fn small_model_objects_get_several_tocs() {
     let message = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(!output.status.success());
     assert!(
-        message.contains("R_PPC64_TOC16_DS out of range"),
+        message.contains("R_PPC64_TOC16_DS out of range")
+            && message.contains("one object file cannot use several TOC pointers")
+            && message.contains("recompile with -mcmodel=medium"),
+        "{message}"
+    );
+
+    // So does a link that is told to use one TOC pointer, unless it is
+    // enough.
+    let single = |out: &str, objects: &[String]| {
+        let mut args = vec!["-o", out, "-static", "-e", "step0", "--no-multi-toc"];
+        args.push("--defsym=step2=step1");
+        args.extend(objects.iter().map(String::as_str));
+        qld(&dir, &args)
+    };
+    assert!(single("one-toc", &objects[..2]).status.success());
+    let mut three = objects[..2].to_vec();
+    three.push("tail.o".into());
+    let output = single("one-toc", &three[1..]);
+    let message = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success());
+    assert!(
+        message.contains("--no-multi-toc allows only one TOC pointer")
+            && message.contains("-mcmodel=medium"),
         "{message}"
     );
 }

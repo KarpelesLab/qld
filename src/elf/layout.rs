@@ -511,7 +511,8 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
     }
     // PowerPC64 ELFv1: `.opd` loses the descriptors of dead functions.
     if input.relax.is_none() && input.synth.arch == Arch::Ppc64Be && input.options.opd_optimize {
-        let edits = super::arch::ppc64_elfv1::opd_edits(&input.refs);
+        let expand = input.options.non_overlapping_opd;
+        let edits = super::arch::ppc64_elfv1::opd_edits(&input.refs, expand);
         if !edits.is_empty() {
             let mut edited = layout(&LayoutInput {
                 relax: Some(&edits),
@@ -2261,7 +2262,7 @@ pub(crate) fn set_links(sections: &mut [OutSection<'_>], synth: &Synth) {
                 // `.got.plt` is the ABI's `.plt` of function descriptors.
                 Synthetic::Plt if synth.arch == super::arch::Arch::Ppc64Be => section.entsize = 0,
                 Synthetic::PltSec if synth.arch == super::arch::Arch::Ppc64Be => {
-                    section.entsize = super::arch::ppc64_elfv1::CALL_STUB_SIZE;
+                    section.entsize = synth.arch.plt_sec_entry_size(synth.plt_flags());
                 }
                 Synthetic::GotPlt
                     if synth.arch == super::arch::Arch::Ppc64Be
@@ -2420,7 +2421,9 @@ pub(crate) fn member_size<F: crate::elf::read::ElfFormat>(
             }
             // PowerPC64 ELFv1: `.opd` loses the descriptors of dead functions.
             let removed = input.relax.map_or(0, |relax| relax.removed(id));
-            let size = section.header.sh_size.saturating_sub(removed);
+            // `--non-overlapping-opd` makes it longer instead, by a
+            // negative number.
+            let size = section.header.sh_size.wrapping_sub(removed);
             (size, section.header.sh_addralign)
         }
         Member::Merge(group) => {

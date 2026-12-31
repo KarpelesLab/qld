@@ -472,7 +472,8 @@ pub struct Branch {
     /// The branch goes to a PLT or IFUNC stub.
     pub via_stub: bool,
     /// The GOT word that stub jumps through, for calls that need a stub of
-    /// their own (PowerPC64 code without a TOC pointer).
+    /// their own (PowerPC64 code without a TOC pointer). In the PowerPC64
+    /// ELFv1 ABI, when `toc_switch`, the callee's function descriptor.
     pub slot: Option<u64>,
     /// The callee is in another TOC group than the caller, so it needs its
     /// own `r2` ([`ppc64_toc`]).
@@ -498,7 +499,7 @@ pub struct PltFlags {
     /// The output is position-independent: i386 PLT entries address the
     /// GOT through `%ebx` rather than absolutely.
     pub pic: bool,
-    /// PowerPC64 ELFv2 with several TOC groups ([`ppc64_toc`]): call stubs
+    /// PowerPC64 with several TOC groups ([`ppc64_toc`]): call stubs
     /// address their slot PC-relatively, not from the caller's `r2`.
     pub pc_relative: bool,
     /// m68k: the form the output's processor executes.
@@ -1202,7 +1203,8 @@ impl Arch {
     #[must_use]
     pub fn thunk_size(self) -> u64 {
         match self {
-            Self::Ppc64 | Self::Ppc64Be => crate::arch::ppc64::THUNK_SIZE,
+            Self::Ppc64 => crate::arch::ppc64::THUNK_SIZE,
+            Self::Ppc64Be => ppc64_elfv1::THUNK_SIZE,
             Self::Arm | Self::ArmBe => crate::arch::arm::THUNK_SIZE,
             Self::LoongArch64 => crate::arch::loongarch::THUNK_SIZE,
             _ => crate::arch::aarch64::THUNK_SIZE,
@@ -1225,8 +1227,7 @@ impl Arch {
         match self {
             Self::Ppc64 => crate::arch::ppc64::write_thunk::<Little>(out, at, address, key)
                 .map_err(|_| ApplyError::Overflow),
-            Self::Ppc64Be => crate::arch::ppc64::write_thunk::<Big>(out, at, address, key)
-                .map_err(|_| ApplyError::Overflow),
+            Self::Ppc64Be => ppc64_elfv1::write_thunk(out, at, address, key),
             Self::Arm | Self::ArmBe => arm::write_thunk(out, at, address, key),
             Self::LoongArch64 => crate::arch::loongarch::write_thunk(out, at, address, key)
                 .map_err(|_| ApplyError::Overflow),
@@ -1307,7 +1308,8 @@ impl Arch {
             Self::AArch64 => (self.is_thunk_branch(branch.r_type)
                 && !crate::arch::aarch64::branch_in_range(branch.place, branch.target))
             .then_some(branch.target),
-            Self::Ppc64 | Self::Ppc64Be => ppc64::branch_thunk(branch),
+            Self::Ppc64 => ppc64::branch_thunk(branch),
+            Self::Ppc64Be => ppc64_elfv1::branch_thunk(branch),
         }
     }
 
@@ -1495,6 +1497,7 @@ impl Arch {
         match self {
             Self::Ppc64 if flags.pc_relative => crate::arch::ppc64::THUNK_SIZE,
             Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
+            Self::Ppc64Be if flags.pc_relative => ppc64_elfv1::PCREL_STUB_SIZE,
             Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
             _ => self.plt_entry_size(flags),
         }
@@ -1882,6 +1885,7 @@ impl Arch {
             Self::LoongArch64 => loongarch::PLT_ENTRY_SIZE,
             Self::Ppc64 if flags.pc_relative => crate::arch::ppc64::THUNK_SIZE,
             Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
+            Self::Ppc64Be if flags.pc_relative => ppc64_elfv1::PCREL_STUB_SIZE,
             Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
             // No `.plt.got` (see `uses_plt_got`).
             Self::S390x => s390x::PLT_ENTRY_SIZE,
@@ -1923,6 +1927,7 @@ impl Arch {
             Self::LoongArch64 => loongarch::PLT_ENTRY_SIZE,
             Self::Ppc64 if flags.pc_relative => crate::arch::ppc64::THUNK_SIZE,
             Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
+            Self::Ppc64Be if flags.pc_relative => ppc64_elfv1::PCREL_STUB_SIZE,
             Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
             Self::S390x => s390x::PLT_ENTRY_SIZE,
             Self::M68k => flags.m68k.entry_size(),
@@ -2069,6 +2074,7 @@ impl Arch {
             Self::LoongArch64 => loongarch::write_plt_entry(out, entry, slot),
             Self::Ppc64 if flags.pc_relative => ppc64::write_pcrel_stub(out, entry, slot),
             Self::Ppc64 => ppc64::write_call_stub::<Little>(out, slot, got_base),
+            Self::Ppc64Be if flags.pc_relative => ppc64_elfv1::write_pcrel_stub(out, entry, slot),
             Self::Ppc64Be => ppc64_elfv1::write_call_stub(out, slot, got_base),
             // No `.plt.sec` or `.plt.got`.
             Self::S390x | Self::M68k => Err(ApplyError::BadInstruction),
@@ -2102,6 +2108,9 @@ impl Arch {
             Self::LoongArch64 => loongarch::write_plt_entry(out, stub, slot_address),
             Self::Ppc64 if flags.pc_relative => ppc64::write_pcrel_stub(out, stub, slot_address),
             Self::Ppc64 => ppc64::write_call_stub::<Little>(out, slot_address, got_base),
+            Self::Ppc64Be if flags.pc_relative => {
+                ppc64_elfv1::write_pcrel_stub(out, stub, slot_address)
+            }
             Self::Ppc64Be => ppc64_elfv1::write_call_stub(out, slot_address, got_base),
             Self::S390x => s390x::write_iplt(out, stub, slot_address),
             // No IFUNC on m68k: there is no `R_68K_IRELATIVE`.

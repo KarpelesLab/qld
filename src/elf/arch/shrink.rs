@@ -119,6 +119,9 @@ pub enum Rewrite {
     /// No byte changes; the writer applies relocation type `r_type` (an
     /// architecture-internal number, above 255) instead of the original.
     Retype(u32),
+    /// So many zero bytes are inserted after the byte at the edit's offset
+    /// (PowerPC64 ELFv1 `--non-overlapping-opd`).
+    Insert(u32),
 }
 
 impl Rewrite {
@@ -128,7 +131,7 @@ impl Rewrite {
     pub fn kept(self) -> u64 {
         match self {
             Self::Replace { len, .. } => u64::from(len),
-            Self::Align { .. } | Self::Delete | Self::Retype(_) => 0,
+            Self::Align { .. } | Self::Delete | Self::Retype(_) | Self::Insert(_) => 0,
         }
     }
 }
@@ -144,7 +147,8 @@ pub struct Edit {
     pub offset: u64,
     /// Bytes deleted after the kept part of the instruction.
     pub remove: u32,
-    /// Bytes deleted in the section up to and including this edit.
+    /// Bytes deleted in the section up to and including this edit, less
+    /// those inserted (modulo 2^64).
     pub delta: u64,
     /// What becomes of the instruction.
     pub rewrite: Rewrite,
@@ -163,7 +167,7 @@ pub struct SectionRelax {
 }
 
 impl SectionRelax {
-    /// Bytes the edits delete.
+    /// Bytes the edits delete, less those they insert (modulo 2^64).
     #[must_use]
     pub fn removed(&self) -> u64 {
         self.edits.last().map_or(0, |e| e.delta)
@@ -179,7 +183,7 @@ impl SectionRelax {
             .checked_sub(1)
             .and_then(|i| self.edits.get(i))
             .map_or(0, |e| e.delta);
-        offset.saturating_sub(deleted)
+        offset.wrapping_sub(deleted)
     }
 
     /// The edit of the relocation at position `seq`, if relaxed.
@@ -283,7 +287,8 @@ impl Relaxation {
         }
     }
 
-    /// Bytes relaxation deletes from section `id`.
+    /// Bytes relaxation deletes from section `id`, less those it inserts
+    /// (modulo 2^64).
     #[inline]
     #[must_use]
     pub fn removed(&self, id: SectionId) -> u64 {
@@ -386,6 +391,16 @@ pub fn copy(data: &[u8], relax: &SectionRelax, out: &mut [u8], fill: fn(&mut [u8
                 {
                     dest.copy_from_slice(src);
                 }
+            }
+            Rewrite::Insert(count) => {
+                copy(out, at, at.saturating_add(1), &mut to);
+                let end = to.saturating_add(count as usize);
+                if let Some(inserted) = out.get_mut(to..end) {
+                    inserted.fill(0);
+                }
+                to = end;
+                from = at.saturating_add(1);
+                continue;
             }
             Rewrite::Delete | Rewrite::Retype(_) => {}
         }
@@ -1008,6 +1023,30 @@ mod tests {
         expect.extend_from_slice(&0x6fu32.to_le_bytes());
         expect.extend_from_slice(&[0xee; 4]);
         expect.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(out, expect);
+    }
+
+    /// An insertion goes after the edit's byte, and may make a section
+    /// with removals larger.
+    #[test]
+    fn copy_inserts_bytes() {
+        let insert = |seq, offset, delta| edit(seq, offset, 0, delta, Rewrite::Insert(8));
+        let relax = SectionRelax {
+            id: SectionId::new(0),
+            sorted: true,
+            edits: vec![
+                insert(0, 15, 8u64.wrapping_neg()),
+                edit(1, 16, 16, 8, Rewrite::Delete),
+                insert(2, 47, 0),
+            ],
+        };
+        assert_eq!(relax.map(16), 24);
+        assert_eq!(relax.map(32), 24, "what follows the removed bytes");
+        assert_eq!(relax.map(48), 48);
+        let data: Vec<u8> = (0..48).collect();
+        let mut out = vec![0xaa; 48];
+        copy(&data, &relax, &mut out, |_| {});
+        let expect: Vec<u8> = (0..16).chain([0; 8]).chain(32..48).chain([0; 8]).collect();
         assert_eq!(out, expect);
     }
 }

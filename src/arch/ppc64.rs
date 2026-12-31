@@ -684,7 +684,7 @@ pub const THUNK_VIA_SLOT: u64 = 1;
 pub const THUNK_SAVE_TOC: u64 = 2;
 
 /// `trap`, which pads a thunk.
-const TRAP: u32 = 0x7fe0_0008;
+pub const TRAP: u32 = 0x7fe0_0008;
 
 /// The instructions of the range-extension thunk at `thunk` for thunk
 /// `key`: a destination address, possibly with [`THUNK_VIA_SLOT`] or
@@ -1027,6 +1027,17 @@ mod tests {
             stub,
             [0xf841_0018, 0x3d82_0000, 0xe98c_8010, MTCTR_R12, BCTR]
         );
+        // addis r12, r12, 1; ld r12, -0x8000(r12)
+        assert_eq!(
+            global_entry_stub(0x1000_0000, 0x1000_8000).unwrap(),
+            [0x3d8c_0001, 0xe98c_8000, MTCTR_R12, BCTR]
+        );
+        for slot in [0x1000_0002, 0x9000_0000] {
+            assert_eq!(
+                global_entry_stub(0x1000_0000, slot),
+                Err(EncodeError::Overflow)
+            );
+        }
         let thunk = thunk(0x1000_0000, 0x2000_0008).unwrap();
         assert_eq!(thunk[4], 0x3d8b_1000);
         assert_eq!(thunk[5], 0x398c_0000);

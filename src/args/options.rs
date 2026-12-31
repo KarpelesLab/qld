@@ -1405,6 +1405,14 @@ pub struct LinkOptions {
     /// PowerPC64 ELFv1 `--no-opd-optimize` clears this: descriptors of
     /// functions that are not in the output stay in `.opd`, zeroed.
     pub opd_optimize: bool,
+    /// PowerPC64 ELFv1 `--non-overlapping-opd`: function descriptors of 16
+    /// bytes, whose unused third word is the next one's first, get one of
+    /// their own (unless `--no-opd-optimize`).
+    pub non_overlapping_opd: bool,
+    /// PowerPC64 `--no-multi-toc` clears this: the output has one TOC
+    /// pointer, even when the 16-bit TOC offsets of small-model code do not
+    /// all reach from it, which is then an error.
+    pub multi_toc: bool,
     /// Arm `--be8`: a big-endian output has its code in little-endian
     /// byte order (ARMv6 and later's BE8); data stays big-endian.
     pub be8: bool,
@@ -1609,6 +1617,7 @@ impl LinkOptions {
             relax: true,
             merge_exidx_entries: true,
             opd_optimize: true,
+            multi_toc: true,
             be8: false,
             gnu_tls_tag: true,
             gnu2_tls_tag: true,
@@ -1734,6 +1743,8 @@ impl LinkOptions {
             relax: Default::default(),
             merge_exidx_entries: Default::default(),
             opd_optimize: Default::default(),
+            non_overlapping_opd: Default::default(),
+            multi_toc: Default::default(),
             be8: Default::default(),
             got_type: Default::default(),
             hunk_attributes: Default::default(),

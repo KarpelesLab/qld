@@ -880,6 +880,14 @@ fn section_and_common_options() {
 
 /// No message sends the user to a plan that may no longer exist.
 #[test]
+fn powerpc64_options() {
+    let options = link(&["a.o"]);
+    assert!(options.multi_toc && !options.non_overlapping_opd);
+    let options = link(&["--no-multi-toc", "--non-overlapping-opd", "a.o"]);
+    assert!(!options.multi_toc && options.non_overlapping_opd);
+}
+
+#[test]
 fn messages_name_no_milestone() {
     for args in [
         &["--why-extract=x", "a.o"][..],

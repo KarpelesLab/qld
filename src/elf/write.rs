@@ -1557,9 +1557,8 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
                 let value = if decision.class.kind == Kind::GotBase
                     || addresses.synth.toc.is_toc_symbol(&target)
                 {
-                    addresses
-                        .toc_base(file_index)
-                        .wrapping_add_signed(rel.addend)
+                    let owner = toc_owner(addresses, file_index, section_index, &rel);
+                    addresses.toc_base(owner).wrapping_add_signed(rel.addend)
                 } else {
                     let owner = Addresses::<F>::owner(&target, file_index, rel.symbol);
                     let (s, a) = target_value(addresses, &target, owner, rel.addend);
@@ -1578,6 +1577,21 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
         }
     });
     out
+}
+
+/// The file whose TOC pointer relocation `rel` of section `section` of
+/// `file` stands for: that file, or in the PowerPC64 ELFv1 ABI the one of a
+/// descriptor's function, which `--icf` can have folded into another's.
+fn toc_owner<F: crate::elf::read::ElfFormat>(
+    addresses: &Addresses<'_, '_, F>,
+    file: usize,
+    section: u32,
+    rel: &crate::elf::read::Relocation,
+) -> usize {
+    if addresses.synth.toc.is_empty() || addresses.synth.arch != Arch::Ppc64Be {
+        return file;
+    }
+    arch::ppc64_elfv1::descriptor_toc_file(&addresses.refs, file, section, rel)
 }
 
 /// The `st_other` that tells where the local entry point is from the
@@ -2188,7 +2202,9 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                                     refs,
                                     file_index,
                                     &target,
+                                    rel.addend,
                                 ),
+                            callee: &target,
                             owner,
                             width: class.width,
                         },
@@ -2274,7 +2290,14 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
             }
             Kind::GotRel => put(out, sa.wrapping_sub(got_base())),
             Kind::GotBasePc => put(out, got_base().wrapping_add_signed(a).wrapping_sub(place)),
-            Kind::GotBase => put(out, got_base().wrapping_add_signed(a)),
+            Kind::GotBase => {
+                let owner = if many_tocs {
+                    toc_owner(addresses, file_index, section_index, &rel)
+                } else {
+                    file_index
+                };
+                put(out, addresses.toc_base(owner).wrapping_add_signed(a))
+            }
             Kind::Size => {
                 let size = target.raw.map_or(0, |r| r.st_size);
                 put(out, size.wrapping_add_signed(a))
@@ -2381,7 +2404,16 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                         (None, Kind::GotRel) => field(sa.wrapping_sub(got_base())),
                         (None, _) => String::new(),
                     };
-                    format!("relocation {type_name} out of range{detail}; references '{name}'")
+                    let advice = if arch.toc_bias().is_some()
+                        && arch::ppc64_toc::is_small_offset(rel.r_type)
+                    {
+                        arch::ppc64_toc::out_of_reach_advice(input.options.multi_toc)
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "relocation {type_name} out of range{detail}; references '{name}'{advice}"
+                    )
                 }
                 ApplyError::OutOfBounds => {
                     format!("relocation {type_name} is outside its section; references '{name}'")
@@ -2394,8 +2426,24 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                             refs,
                             file_index,
                             &target,
+                            rel.addend,
                         ) =>
                 {
+                    let descriptor = arch != Arch::Ppc64Be
+                        || arch::ppc64_elfv1::callee_descriptor(
+                            refs,
+                            &|id| addresses.section_address(id),
+                            Some(&addresses.layout.relax),
+                            &target,
+                            rel.addend,
+                        )
+                        .is_some();
+                    if !descriptor {
+                        report(format!(
+                            "call to '{name}', which uses another TOC pointer and has no function descriptor to get it from; recompile with -mcmodel=medium"
+                        ));
+                        continue;
+                    }
                     format!(
                         "call to '{name}', which uses another TOC pointer, has no nop to restore the TOC pointer after it; recompile with -mcmodel=medium"
                     )
@@ -2473,7 +2521,8 @@ fn ppc64_opd_target<F: crate::elf::read::ElfFormat>(
 }
 
 /// What [`ppc64_branch`] needs to know about a call besides the relocation.
-struct PpcBranch {
+struct PpcBranch<'a> {
+    callee: &'a super::refs::Target,
     place: u64,
     /// `S + A`, or the stub's address.
     target: u64,
@@ -2495,11 +2544,19 @@ fn ppc64_branch<F: crate::elf::read::ElfFormat>(
     addresses: &Addresses<'_, '_, F>,
     id: SectionId,
     rel: &crate::elf::read::Relocation,
-    call: PpcBranch,
+    call: PpcBranch<'_>,
 ) -> std::result::Result<(), ApplyError> {
     let arch = addresses.synth.arch;
     let slot = if call.via_stub {
         super::values::plt_slot_address(addresses.synth, addresses.layout, call.owner)
+    } else if call.toc_switch && arch == Arch::Ppc64Be {
+        super::arch::ppc64_elfv1::callee_descriptor(
+            &addresses.refs,
+            &|id| addresses.section_address(id),
+            Some(&addresses.layout.relax),
+            call.callee,
+            rel.addend,
+        )
     } else {
         None
     };

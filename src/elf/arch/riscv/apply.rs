@@ -650,7 +650,7 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
                     }
                     continue;
                 }
-                Some(Rewrite::Retype(_)) | None => {}
+                Some(Rewrite::Retype(_) | Rewrite::Insert(_)) | None => {}
             }
             if let (class, Value::Write(value)) = self.value(rel, place, true) {
                 self.store(out, rel, at, class, value);

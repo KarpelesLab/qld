@@ -189,6 +189,10 @@ pub(crate) enum Action {
     /// `--merge-exidx-entries` / `--no-merge-exidx-entries`.
     MergeExidx(bool),
     NoOpdOptimize,
+    /// PowerPC64 `--non-overlapping-opd`.
+    NonOverlappingOpd,
+    /// PowerPC64 `--no-multi-toc`.
+    NoMultiToc,
     /// Arm `--be8`.
     Be8,
     /// m68k `--got=`.
@@ -1579,6 +1583,20 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         A::NoOpdOptimize,
         "",
         "PowerPC64 ELFv1: keep the descriptors of removed functions, zeroed",
+    ),
+    imp(
+        "non-overlapping-opd",
+        F,
+        A::NonOverlappingOpd,
+        "",
+        "PowerPC64 ELFv1: expand 16-byte function descriptors to 24 bytes",
+    ),
+    imp(
+        "no-multi-toc",
+        F,
+        A::NoMultiToc,
+        "",
+        "PowerPC64: one TOC pointer for the whole output",
     ),
     ign("toc-optimize", F),
     ign("no-toc-optimize", F),
