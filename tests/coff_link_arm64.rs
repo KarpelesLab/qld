@@ -1623,6 +1623,10 @@ fn arm64ec_import_library_needs_function_names() {
                 .output()
                 .unwrap();
             let text = String::from_utf8_lossy(&output.stderr).into_owned();
+            if text.contains("undefined symbol: __arm64x_native_entrypoint") {
+                skip("lld-link is too old to link for ARM64EC");
+                break;
+            }
             assert_eq!(output.status.success(), accepted, "{args:?}: {text}");
             if !accepted {
                 assert!(text.contains("Invalid ARM64EC function name"), "{text}");
