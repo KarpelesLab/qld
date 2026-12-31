@@ -317,7 +317,7 @@ mod unsupported {
         _diagnostics: &dyn DiagnosticSink,
     ) -> Result<()> {
         Err(Error::Unimplemented(format!(
-            "{}: LTO plugins on this host (M6)",
+            "{}: loading LTO plugins in this build of qld",
             path.display()
         )))
     }
