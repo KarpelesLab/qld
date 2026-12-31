@@ -203,7 +203,9 @@ knows its size, or at least an upper bound.
   simpler `elf::layout` path, and the default script is expressed in the same
   engine. `--enable-non-contiguous-regions` repeats the stages from
   placement to layout, with the sections that did not fit moved on
-  (`script_layout::refit`), until all of them do.
+  (`script_layout::refit`), until all of them do. `--section-order` rewrites
+  the default script's statements after placement and has its own segment
+  rules (`script_layout::order`).
 - **Sorting**: `SORT_BY_*`, init priorities, and `--symbol-ordering-file`.
 - **Address assignment**, then segment construction (`PT_LOAD` and friends,
   PE sections, Mach-O segments).

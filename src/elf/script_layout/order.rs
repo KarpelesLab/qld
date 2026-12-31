@@ -333,7 +333,13 @@ pub fn segment_flags(options: &crate::args::LinkOptions, flags: u64) -> u32 {
     let exec = flags & SHF_EXECINSTR != 0;
     let read = !(exec && options.execute_only);
     let write = flags & SHF_WRITE != 0;
-    u32::from(read) * PF_R | u32::from(write) * PF_W | u32::from(exec) * PF_X
+    let mut segment = 0;
+    for (wanted, flag) in [(read, PF_R), (write, PF_W), (exec, PF_X)] {
+        if wanted {
+            segment |= flag;
+        }
+    }
+    segment
 }
 
 /// What a load segment is made of, in address order.

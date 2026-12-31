@@ -129,6 +129,7 @@ pub fn stripped_sections(sections: &Sections, placement: &Placement<'_>) -> Sect
 /// makes them.
 pub fn to_debug_file(layout: &mut Layout<'_>) -> Result<()> {
     // `--section-order` may have put the program headers elsewhere.
+    let moved = layout.phoff != layout.kind.ehdr_size();
     layout.phoff = layout.kind.ehdr_size();
     let headers = layout.phoff.saturating_add(
         layout
@@ -245,9 +246,11 @@ pub fn to_debug_file(layout: &mut Layout<'_>) -> Result<()> {
             .max()
             .unwrap_or(0);
         let covered = if headers_too { last.max(headers) } else { last };
-        segment.filesz = covered
-            .saturating_sub(segment.offset)
-            .min(segment.memsz.max(headers));
+        segment.filesz = covered.saturating_sub(segment.offset).min(if moved {
+            segment.memsz
+        } else {
+            segment.memsz.max(headers)
+        });
         if !headers_too && with_bytes().next().is_none() {
             segment.filesz = 0;
         }

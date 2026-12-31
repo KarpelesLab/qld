@@ -3193,6 +3193,14 @@ fn section_order_places_sections_and_headers() {
         "{table:?}"
     );
 
+    // The debug file has its program headers behind the ELF header.
+    let debug = format!("-Wl,--separate-debug-file,--section-order={order}");
+    cc_link_ok(&dir, &[&shim, "-no-pie", "a.o", &debug, "-o", "split"]);
+    assert_eq!(stdout_of(&dir, "split"), " fn1 fn2 5 0 1 ELF\n");
+    let output = run(&dir, "readelf", &["-lW", "split.dbg"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("larger than its memory size"), "{stderr}");
+
     let order = "=0x200000 !ehdr_start EHDR %0x20 !rodata_start RODATA =0x300000 !phdr_start \
                  PHDR %4096 !phdr_end =0x400000 !text_start TEXT DATA BSS";
     link("-no-pie", "a.o", order, "exe3");
