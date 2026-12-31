@@ -52,7 +52,7 @@ SHIM = r'''#!/usr/bin/env python3
 import json, os, re, shlex, shutil, sys, tempfile
 spec = os.environ["QLD_BENCH_CAPTURE"]
 tmp = os.path.realpath(tempfile.gettempdir())
-copied = os.path.join(os.path.dirname(spec), "inputs")
+copied = os.path.dirname(spec)
 
 def expand(args):
     out = []
@@ -152,17 +152,55 @@ def main():
     a.add_argument("args", nargs=argparse.REMAINDER)
     o = p.parse_args()
 
+    if any("=" not in kv or kv.startswith("=") for kv in o.env):
+        p.error("--env requires KEY=VALUE")
     specdir = os.path.abspath(os.path.join(o.specs, o.name))
     os.makedirs(specdir, exist_ok=True)
-    shutil.rmtree(os.path.join(specdir, "inputs"), ignore_errors=True)
-    raw = os.path.join(specdir, "captured.json")
-    if os.path.exists(raw):
-        os.remove(raw)
+    inputs = os.path.join(specdir, "inputs")
+    os.makedirs(inputs, exist_ok=True)
+    destination = os.path.join(specdir, "link.json")
+    previous = None
+    if os.path.isfile(destination):
+        with open(destination) as f:
+            previous = json.load(f).get("capture_id")
 
+    # Each capture owns its input directory. Publish its manifest only
+    # after the driver has succeeded and all temporary inputs are safe.
+    stage = tempfile.mkdtemp(dir=inputs, prefix="capture-")
+    keep = False
+    try:
+        spec = capture(o, stage)
+        with os.scandir(stage) as entries:
+            for entry in entries:
+                if entry.is_dir() and not any(entry.path + os.sep in a for a in spec["args"]):
+                    shutil.rmtree(entry.path)
+        if os.listdir(stage):
+            spec["capture_id"] = os.path.basename(stage)
+        manifest = os.path.join(stage, "link.json")
+        with open(manifest, "w") as f:
+            json.dump(spec, f, indent=1)
+        os.replace(manifest, destination)
+        keep = "capture_id" in spec
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(str(error)) from None
+    finally:
+        if not keep:
+            shutil.rmtree(stage, ignore_errors=True)
+    # Never sweep arbitrary subdirectories of a user-supplied specs path.
+    if (isinstance(previous, str) and re.fullmatch(r"capture-[a-z0-9_]+", previous)
+            and previous != os.path.basename(stage)):
+        shutil.rmtree(os.path.join(inputs, previous), ignore_errors=True)
+    print(f"{o.name}: {len(spec['args'])} args, cwd {spec['cwd']}, output {spec['args'][spec['output_index']]}")
+
+
+def capture(o, stage):
+    raw = os.path.join(stage, "captured.json")
     if o.mode in ("argv", "live"):
         args = o.args[1:] if o.args[:1] == ["--"] else o.args
     if o.mode == "argv":
         idx = [i + 1 for i, x in enumerate(args[:-1]) if x == "-o"]
+        if not idx:
+            raise SystemExit("argv capture needs -o OUTPUT")
         with open(raw, "w") as f:
             json.dump({"cwd": os.path.abspath(o.cwd), "args": args, "output_index": idx[-1]}, f)
     else:
@@ -180,6 +218,8 @@ def main():
             elif o.mode == "ninja":
                 cmds = subprocess.run(["ninja", "-C", o.build, "-t", "commands", o.target],
                                       check=True, capture_output=True, text=True).stdout
+                if not cmds.strip():
+                    raise SystemExit(f"no command for Ninja target {o.target}")
                 cmd = cmds.strip().splitlines()[-1]
                 if re.search(r"-fuse-ld=\S+", cmd):
                     cmd = re.sub(r"-fuse-ld=\S+", f"-fuse-ld={shim}", cmd)
@@ -194,18 +234,10 @@ def main():
     with open(raw) as f:
         spec = json.load(f)
     os.remove(raw)
-    # Keep only the inputs of the last link of a multi-link build.
-    inputs = os.path.join(specdir, "inputs")
-    if os.path.isdir(inputs):
-        for entry in os.scandir(inputs):
-            if entry.is_dir() and not any(entry.path + os.sep in a for a in spec["args"]):
-                shutil.rmtree(entry.path)
     spec["name"] = o.name
     spec["smoke"] = o.smoke
     spec["env"] = dict(kv.split("=", 1) for kv in o.env)
-    with open(os.path.join(specdir, "link.json"), "w") as f:
-        json.dump(spec, f, indent=1)
-    print(f"{o.name}: {len(spec['args'])} args, cwd {spec['cwd']}, output {spec['args'][spec['output_index']]}")
+    return spec
 
 
 if __name__ == "__main__":

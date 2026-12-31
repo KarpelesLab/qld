@@ -38,6 +38,25 @@ class BenchTools(unittest.TestCase):
         self.assertEqual(Path(spec["args"][1].split("=", 1)[1]).read_bytes(), b"script")
         self.assertEqual(len(list((self.root / "specs/sample").rglob("*-old.so"))), 0)
 
+    def test_failed_recapture_preserves_previous_inputs(self):
+        obj = self.tree / "old.o"
+        obj.write_bytes(b"previous")
+        saved = self.capture("live", "--", "-o", "out", "old.o")
+        previous = Path(saved["args"][-1])
+        obj.unlink()
+        for args in [("argv", "--cwd", ".", "--", "input.o"),
+                     ("live", "--", "input.o"),
+                     ("cmd", "--", sys.executable, "-c", "pass")]:
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.capture(*args)
+            self.assertNotIn(b"Traceback", error.exception.stderr)
+            self.assertEqual(json.loads((self.root / "specs/sample/link.json").read_text()), saved)
+            self.assertEqual(previous.read_bytes(), b"previous")
+        obj.write_bytes(b"replacement")
+        current = self.capture("live", "--", "-o", "out", "old.o")
+        self.assertEqual(Path(current["args"][-1]).read_bytes(), b"replacement")
+        self.assertFalse(previous.exists())
+
     def test_relative_paths_and_strict_smoke_checks(self):
         self.capture("argv", "--cwd", ".", "--", "-o", "out")
         driver = self.root / "driver"

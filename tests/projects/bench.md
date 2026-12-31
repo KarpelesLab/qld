@@ -15,6 +15,10 @@ W24's (the first round, with GNU ld) follow from [Standing after W24](#standing-
 ## Capturing GNU gold and the Rust compiler
 
 Keep the build trees and the captured specs on disk until the last replay.
+Each capture stages its temporary inputs and publishes `link.json` when
+the driver succeeds. A failed recapture leaves the previous recording
+usable. A successful one retires the previous capture's private input
+directory. Finish any replay before refreshing its spec.
 For GNU gold, use a binutils distribution that includes it. These commands
 were tested with binutils 2.43, GCC 15 and GNU make on x86-64 Linux.
 
