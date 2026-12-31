@@ -669,7 +669,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             let Some(raw) = symbols.get_raw(index) else {
                 break;
             };
-            let name = symbols.name(index, &raw)?;
+            let (name, has_at) = symbols.name_with_at(index, &raw)?;
             slim |= has_lto_ir && name == GCC_LTO_SLIM_MARKER;
             let section = symbols.section(index, &raw)?;
             let binding = raw.binding();
@@ -706,7 +706,12 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             };
             // `redirect` may return a name owned by the wrap table, which
             // lives as long as the link.
-            let (base, version) = split_version(name);
+            // Wrapping only adds or removes a prefix without an `@`.
+            let (base, version) = if has_at {
+                split_version(name)
+            } else {
+                (name, None)
+            };
             has_default_versions |= version.is_none() && base.len() < name.len();
             if raw.kind() == STT_TLS {
                 tls.extend(u32::try_from(uses.len()));

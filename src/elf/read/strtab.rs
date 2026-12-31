@@ -39,6 +39,20 @@ impl<'a> StringTable<'a> {
         let len = find_nul(tail)?;
         tail.get(..len)
     }
+
+    /// Return a symbol name and whether it contains an `@`. Finding the
+    /// first NUL or `@` together avoids scanning unversioned names twice.
+    #[inline]
+    pub(super) fn symbol(&self, offset: u32) -> Option<(&'a [u8], bool)> {
+        let tail = self.data.get(usize::try_from(offset).ok()?..)?;
+        let end = find_terminator::<b'@'>(tail)?;
+        if *tail.get(end)? == 0 {
+            Some((tail.get(..end)?, false))
+        } else {
+            // An `@` does not guarantee a valid, terminated version.
+            self.get(offset).map(|name| (name, true))
+        }
+    }
 }
 
 /// Finds the first NUL byte, a word at a time.
@@ -50,14 +64,43 @@ pub(crate) fn find_nul(bytes: &[u8]) -> Option<usize> {
 /// Finds the first `needle` byte, a word at a time.
 #[inline]
 pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    find_masked(bytes, needle, 0)
+}
+
+/// Skip whole blocks of long strings using a reduction that LLVM can
+/// vectorize. Clearing bit 6 matches both NUL and `@` (0x40) in symbol
+/// names. For plain strings all eight bits matter.
+#[inline]
+fn find_terminator<const IGNORE: u8>(bytes: &[u8]) -> Option<usize> {
+    let (blocks, _) = bytes.as_chunks::<32>();
+    let mut base = 0usize;
+    for block in blocks {
+        if block.iter().fold(false, |hit, &b| hit | (b & !IGNORE == 0)) {
+            break;
+        }
+        base = base.wrapping_add(32);
+    }
+    let end = find_masked(bytes.get(base..)?, 0, IGNORE)?;
+    Some(base.wrapping_add(end))
+}
+
+/// Like `find_nul`, for merge sections known to contain long strings.
+#[inline]
+pub(crate) fn find_long_nul(bytes: &[u8]) -> Option<usize> {
+    find_terminator::<0>(bytes)
+}
+
+#[inline]
+fn find_masked(bytes: &[u8], needle: u8, ignore: u8) -> Option<usize> {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     // XOR turns the needle into zero bytes (a no-op for NUL).
     let spread = LO.wrapping_mul(u64::from(needle));
+    let mask = LO.wrapping_mul(u64::from(!ignore));
     let (words, _) = bytes.as_chunks::<8>();
     let mut base = 0usize;
     for word in words {
-        let w = u64::from_le_bytes(*word) ^ spread;
+        let w = (u64::from_le_bytes(*word) ^ spread) & mask;
         let zero = w.wrapping_sub(LO) & !w & HI;
         if zero != 0 {
             // The lowest set bit marks the first zero byte (bytes after it
@@ -69,7 +112,7 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     }
     let rest = bytes.get(base..)?;
     rest.iter()
-        .position(|&b| b == needle)
+        .position(|&b| (b ^ needle) & !ignore == 0)
         .map(|i| base.wrapping_add(i))
 }
 
@@ -116,6 +159,24 @@ mod tests {
         }
         assert_eq!(find_byte(b"_ZN4llvm3foo@@VERS_1", b'@'), Some(12));
         assert_eq!(find_byte(&[0x3f, 0xc0, 0x41, 0x40, 0x40], b'@'), Some(3));
+    }
+
+    #[test]
+    fn combined_terminator_and_version_search_matches_two_scans() {
+        for len in 0..132 {
+            for at in 0..=len {
+                let mut data = vec![0xc0; len + 4];
+                data[at] = b'@';
+                data[len] = 0;
+                data[len + 1] = b'@';
+                let table = StringTable::new(&data, 0);
+                for offset in [0, 1, 7, 15, 31, 32, len as u32, len as u32 + 1] {
+                    let expected = table.get(offset).map(|name| (name, name.contains(&b'@')));
+                    assert_eq!(table.symbol(offset), expected, "{len} {at} {offset}");
+                }
+                assert_eq!(find_long_nul(&data), Some(len));
+            }
+        }
     }
 
     #[test]

@@ -325,6 +325,15 @@ impl<'a, F: ElfFormat> SymbolTable<'a, F> {
             .ok_or_else(|| self.error(index, "symbol name offset"))
     }
 
+    /// Look up a global name and detect potential symbol versions during
+    /// the same scan.
+    #[inline]
+    pub(crate) fn name_with_at(&self, index: usize, raw: &RawSymbol) -> Result<(&'a [u8], bool)> {
+        self.strtab
+            .symbol(raw.st_name)
+            .ok_or_else(|| self.error(index, "symbol name offset"))
+    }
+
     /// Resolves the section index of a raw symbol read from entry `index`.
     ///
     /// # Errors

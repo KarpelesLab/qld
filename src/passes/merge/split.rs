@@ -465,6 +465,7 @@ fn count_pieces(kind: MergeKind, data: &[u8]) -> Result<usize, (u64, MergeProble
 /// `starts` and `hashes` have one slot per string; the section fits in u32.
 fn split_strings(data: &[u8], unit: usize, starts: &mut [u32], hashes: &mut [u64]) {
     let parallel = starts.len() > MIN_PIECES_PER_TASK;
+    let long = data.len() > starts.len().saturating_mul(128);
     let mut slots = starts.iter_mut().zip(hashes.iter_mut());
     let mut start = 0usize;
     let mut record = |end: usize| {
@@ -477,10 +478,18 @@ fn split_strings(data: &[u8], unit: usize, starts: &mut [u32], hashes: &mut [u64
         start = end;
     };
     if unit == 1 {
-        // A word at a time: strings average a few dozen bytes.
+        // Rust debug strings can average hundreds of bytes. Shorter
+        // strings benefit from going straight to the word search.
+        let find = |rest: &[u8]| {
+            if long {
+                crate::elf::read::strtab::find_long_nul(rest)
+            } else {
+                crate::elf::read::strtab::find_nul(rest)
+            }
+        };
         let mut position = 0usize;
         while let Some(rest) = data.get(position..)
-            && let Some(nul) = crate::elf::read::strtab::find_nul(rest)
+            && let Some(nul) = find(rest)
         {
             position += nul + 1;
             record(position);
