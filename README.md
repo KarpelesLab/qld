@@ -11,10 +11,10 @@ their command lines, so compiler drivers (`gcc`, `clang`, `rustc`) and build
 systems can use it with no other changes. It is also a Rust library, so tools
 can link programs in-process.
 
-> **Status: alpha.** Released as [0.1.0](https://crates.io/crates/qld).
-> The feature surface below is broad and checked in CI on every push, but
-> qld has had little use outside this repository, so expect rough edges and
-> report them.
+> **Alpha.** This checkout is version 0.2.1. See
+> [crates.io](https://crates.io/crates/qld) for the latest published
+> version and the [changelog](CHANGELOG.md) for changes since release.
+> Please report unexpected results with a reproducer and the target.
 >
 > **Formats:** ELF, PE/COFF (MinGW), Mach-O (`ld64` flavor), AmigaOS Hunk,
 > and raw `binary`/`ihex`/`srec`.
@@ -31,12 +31,13 @@ can link programs in-process.
 > `MEMORY`, `PHDRS`), and LTO through the compiler's plugin (`gcc -flto`,
 > `clang -flto`/`-flto=thin`) or `libLTO` on macOS.
 >
-> **Verified in CI on every push:** each architecture's output is compared
-> with GNU ld, lld or vlink, and the programs are run natively or under
-> qemu. A Linux kernel linked by qld boots in QEMU. Used as the system
-> linker it builds and passes the test suites of coreutils, curl, OpenSSL,
-> Python, LLVM/clang/lld and the Rust compiler; on macOS, of zlib, Lua,
-> SQLite and {fmt}. Output is byte-identical whatever the thread count.
+> **Verification.** [CI](.github/workflows/ci.yml) runs unit, integration,
+> differential, cross-target and packaging checks. The
+> [project test reports](tests/projects/README.md) also cover separate
+> builds of the Linux kernel, coreutils, curl, OpenSSL, CPython, LLVM and
+> Rust. The kernel harness compares the link layout with GNU ld and boots
+> the resulting image in QEMU. See each report for its configuration,
+> results and known test failures.
 >
 > Linking clang and `libclang-cpp.so` on a 32-core machine (minimum wall
 > time of interleaved runs, each linker at its own default thread count):
@@ -59,9 +60,9 @@ can link programs in-process.
   interface. Mach-O links use an `ld64`-compatible flavor. PE links use the
   MinGW GNU ld flavor.
 - **Speed.** Parallel at every stage: input parsing, symbol resolution, garbage
-  collection, string merging, relocation and output writing. Inputs are
-  memory-mapped and never copied. Output is written in place through a mapped
-  file.
+  collection, string merging, relocation and output writing. The linker
+  can map input files and write output with positional writes, a memory
+  mapping or an in-memory buffer.
 - **Deterministic output.** The output is byte-for-byte identical no matter how
   many threads are used or how they are scheduled.
 - **Many output formats.**
@@ -98,48 +99,42 @@ can link programs in-process.
 | [docs/compatibility.md](docs/compatibility.md) | Command-line flavors, option parsing rules, behavioral differences |
 | [docs/formats.md](docs/formats.md) | Input/output formats and architectures, per-format scope |
 | [docs/optimizations.md](docs/optimizations.md) | GC, ICF, merging, relaxation, LTO, symbol matching |
-| [docs/library-api.md](docs/library-api.md) | Planned Rust crate API |
+| [docs/library-api.md](docs/library-api.md) | Rust library API and in-memory linking |
+| [packaging/README.md](packaging/README.md) | Installation, distribution recipes and compiler drivers |
 | [docs/testing.md](docs/testing.md) | Test strategy, differential testing, benchmarks |
 | [docs/development.md](docs/development.md) | Toolchain, coding rules, dependency and `unsafe` policy |
 
 ## Usage
 
-Today (x86-64 Linux ELF):
+For a [packaged installation](packaging/README.md) under `/opt/qld` on
+x86-64 Linux, the following examples link `hello.c` and a Cargo project.
+Adjust the prefix for your installation.
 
 ```sh
-# gcc: -B points at a directory whose `ld` is qld (packages install
-# <prefix>/libexec/qld/ld; gcc has no -fuse-ld=qld)
-gcc -B/usr/libexec/qld hello.c -o hello
+gcc -B/opt/qld/libexec/qld hello.c -o hello
+clang --ld-path=/opt/qld/bin/ld.qld hello.c -o hello
 
-# clang: finds ld.qld (ld64.qld on macOS) in PATH
+# With /opt/qld/bin on PATH, Clang can also select qld by name.
 clang -fuse-ld=qld hello.c -o hello
 
-# clang
-clang --ld-path=/opt/qld/bin/ld hello.c -o hello
-
-# Rust (recent rustc uses its bundled rust-lld by default; turn that off)
-RUSTFLAGS="-C linker=gcc -C linker-features=-lld -C link-arg=-B/opt/qld/bin" \
+# On x86-64 Linux, disable rustc's bundled lld and use the packaged GCC shim.
+RUSTFLAGS="-C linker=gcc -C linker-features=-lld -C link-arg=-B/opt/qld/libexec/qld" \
   cargo build --release
 ```
 
-## Planned usage
+To verify the selection, check the path GCC reports and look for
+`Linker: qld` in the ELF output.
 
 ```sh
-# Directly, like GNU ld
-qld -o hello crt1.o crti.o hello.o -lc crtn.o
+gcc -B/opt/qld/libexec/qld -print-prog-name=ld
+readelf -p .comment hello | grep 'Linker: qld'
+```
 
-# Through clang
-clang -fuse-ld=qld hello.c            # finds `ld.qld` in PATH
-clang --ld-path=/path/to/qld hello.c
+To run a local build directly, try a partial link with two object files.
 
-# Through gcc: put a directory containing an `ld` symlink to qld first on the -B path
-gcc -B/opt/qld/bin hello.c
-
-# Through rustc / cargo (.cargo/config.toml). Recent rustc links with its
-# bundled rust-lld by default on x86-64 Linux; turn that off first.
-# [target.x86_64-unknown-linux-gnu]
-# linker = "clang"
-# rustflags = ["-C", "linker-features=-lld", "-C", "link-arg=--ld-path=/path/to/qld"]
+```sh
+cargo build --release --locked
+target/release/qld -r -Map=combined.map -o combined.o first.o second.o
 ```
 
 ## Requirements

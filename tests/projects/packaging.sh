@@ -16,6 +16,7 @@
 #   - Linux: `gcc -B LIBEXEC/qld` links a hello world with qld, which runs;
 #     `gcc -fuse-ld=qld` does too if this gcc accepts it (no gcc release
 #     does: gcc knows only bfd, gold, lld, mold and, from 16, wild);
+#   - Linux: when rustc is available, link a Rust program through gcc -B;
 #   - Linux: `clang -fuse-ld=qld` finds ld.qld on PATH, and with -B instead
 #     of PATH, and `clang --ld-path=` works; the program is linked by qld
 #     (`Linker: qld` in .comment) and runs;
@@ -157,6 +158,20 @@ check_linux() {
     rm -f "$work/hello-gcc-B"
     "$CC" -B"$libexec/qld" "$work/hello.c" -o "$work/hello-gcc-B" || true
     check_run "$label: $CC -B libexec/qld" "$work/hello-gcc-B"
+
+    if [ "$("$CC" -B"$libexec/qld" -print-prog-name=ld)" = "$libexec/qld/ld" ]; then
+      pass "$label: $CC reports the packaged ld"
+    else
+      fail "$label: $CC did not report the packaged ld"
+    fi
+
+    if have rustc && rustc -C help | grep -q 'linker-features'; then
+      echo 'fn main() { println!("hello from qld") }' > "$work/hello.rs"
+      rm -f "$work/hello-rust"
+      rustc -C "linker=$CC" -C linker-features=-lld -C "link-arg=-B$libexec/qld" \
+        "$work/hello.rs" -o "$work/hello-rust" || true
+      check_run "$label: rustc through $CC -B libexec/qld" "$work/hello-rust"
+    fi
 
     rm -f "$work/hello-gcc-fuse"
     if PATH=$bin:$PATH "$CC" -fuse-ld=qld "$work/hello.c" -o "$work/hello-gcc-fuse" \

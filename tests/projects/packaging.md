@@ -73,6 +73,10 @@ checks:
 - `ld64.qld` takes the ld64 command line (`-arch arm64`) and `ld.qld` does
   not;
 - `clang --target=arm64-apple-macos11 -fuse-ld=qld -###` runs `ld64.qld`;
+- On Linux, `gcc -B libexec/qld -print-prog-name=ld` reports the packaged
+  path. If rustc supports `-C linker-features`, a Rust program is also
+  linked through that GCC search directory with bundled lld disabled,
+  checked for the qld marker and executed.
 - Linux: `gcc -B libexec/qld`; `clang -fuse-ld=qld` with `bin` on `PATH`,
   and with `-B bin` instead; `clang --ld-path=bin/ld.qld`. Each links a
   hello world that must carry `Linker: qld` and run. `gcc -fuse-ld=qld` is

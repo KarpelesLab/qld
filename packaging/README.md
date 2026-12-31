@@ -18,6 +18,13 @@ run as: `ld64` and `ld64.*` select ld64, every other name GNU ld (see
 
 ## Files
 
+The distribution recipes below are examples. Their version numbers,
+including `0.1.0` in the Arch, Debian, Gentoo and Homebrew files, identify
+the example release. Before publishing a package, choose a tagged release,
+update its version and checksums, and regenerate the dependency list where
+the packaging system requires it. The source build and release workflow
+use the version in `Cargo.toml`.
+
 | File | What |
 | --- | --- |
 | `install.sh` | Installs a built binary and the three names (`--prefix`, `--destdir`, `--bindir`, `--libexecdir`, `--copy`). The recipes below and the release workflow use it. |

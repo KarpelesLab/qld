@@ -19,7 +19,7 @@ cargo test --all-features                    # unit + integration tests
 cargo +1.95 check --all-targets --all-features   # MSRV check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all --check
-cargo fuzz run elf_object                    # fuzz a parser (nightly)
+cargo test --locked --test corrupt           # seeded parser and linker corruption tests
 ```
 
 qld is a **single crate**: one library, one binary, modules per pipeline stage.

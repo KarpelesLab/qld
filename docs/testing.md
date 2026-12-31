@@ -267,7 +267,8 @@ the comparison looks at:
 | macOS arm64 / x86-64 | Mach-O fixtures (M8), host build of qld |
 | Windows x86-64 | PE fixtures (M7), host build of qld |
 
-MSRV (Rust 1.95) CI builds the crate and runs the unit tests.
+The MSRV job uses Rust 1.95 to check all targets and run the library unit
+tests with all features enabled and the checked-in lockfile.
 Integration tiers run on current stable.
 
 ## What CI runs, and when
