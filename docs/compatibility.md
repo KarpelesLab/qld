@@ -180,6 +180,18 @@ referenced weakly still binds to the shared library. The one remaining
 difference is the order-independence above: a member of an earlier archive
 is also extracted when only a later object refers to it.
 
+One visible effect: `libcoreutils.a -lgmp` puts gnulib's `obstack.o` in the
+output, because `libgmp.so` refers to `_obstack_newchunk`; GNU ld has passed
+the archive by then, and the reference binds to the C library.
+
+### `--as-needed` libraries under LTO
+
+When only LTO IR refers to a symbol that two shared libraries define, such as
+`modf` with `-lm -lc`, GNU ld does not count the reference for the first,
+`--as-needed` library and binds the symbol to the next one; without LTO it
+binds to the first and records it in `DT_NEEDED`. qld does the latter in both
+cases, so an LTO link of `find` keeps `libm.so.6`.
+
 ### Default library search paths
 
 GNU ld has built-in `SEARCH_DIR`s from its default linker script. qld, like

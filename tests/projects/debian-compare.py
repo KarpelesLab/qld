@@ -59,7 +59,7 @@ def files(root):
             p = os.path.join(base, n)
             # Ubuntu's builders move translations to language packs, and drop
             # changelogs that another package of the same source has.
-            if (n.endswith(".mo") and "/LC_MESSAGES" in base) or re.fullmatch(r"changelog(\.\d+)?(\.Debian)?\.gz", n):
+            if (n.endswith(".mo") and "/LC_MESSAGES" in base) or re.fullmatch(r"(?i)change(s|log)(\.\d+)?(\.html|\.Debian)?\.gz", n):
                 continue
             out[os.path.relpath(p, root)] = p
     return out
