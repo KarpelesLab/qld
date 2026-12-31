@@ -10,7 +10,9 @@
 //! arm64pe`, the linker llvm-mingw uses) when it is installed.
 //!
 //! The `arm64ec_*` tests do the same for ARM64EC images, with fixtures of
-//! that machine and `ld.lld -m arm64ecpe`.
+//! that machine and `ld.lld -m arm64ecpe`, and the `arm64x_*` tests for
+//! ARM64X images, which hold both programs: `lld-link /machine:arm64x` is
+//! what they are compared with.
 //!
 //! The fixtures marked `RUN ON WINDOWS` are what the `pe-windows-arm64` CI
 //! job executes on a Windows on ARM runner.
@@ -891,8 +893,7 @@ fn arm64ec_output_is_deterministic() {
 }
 
 /// What an ARM64EC link cannot do is refused by name: native ARM64 inputs,
-/// linker scripts, undefined ARM64EC functions (by their plain names), and
-/// ARM64X images altogether.
+/// linker scripts, and undefined ARM64EC functions (by their plain names).
 #[test]
 fn arm64ec_errors_and_refusals() {
     let dir = scratch("arm64ec-errors");
@@ -924,14 +925,27 @@ fn arm64ec_errors_and_refusals() {
 
     let script = dir.join("layout.ld");
     std::fs::write(&script, "SECTIONS { .text : { *(.text*) } }").unwrap();
-    let error = fails(&whole, PeHybrid::Arm64Ec, Some(script));
-    assert!(error.contains("linker scripts for ARM64EC"), "{error}");
+    for hybrid in [PeHybrid::Arm64Ec, PeHybrid::Arm64X] {
+        let error = fails(&whole, hybrid, Some(script.clone()));
+        assert!(error.contains("linker scripts for ARM64EC"), "{error}");
+    }
 
+    // An ARM64X image has two programs, and a symbol of one is none of the
+    // other's.
     let error = fails(&whole, PeHybrid::Arm64X, None);
     assert!(
-        error.contains("ARM64X") && error.contains("dynamic value relocations"),
+        error.contains("undefined symbol: mainCRTStartup (native symbol)"),
         "{error}"
     );
+    assert_eq!(error.matches("undefined symbol").count(), 1, "{error}");
+    let mut native = native_half();
+    native.push(fixture("arm64ec-crt.o"));
+    let error = fails(&native, PeHybrid::Arm64X, None);
+    assert!(
+        error.contains("undefined symbol: mainCRTStartup (EC symbol)"),
+        "{error}"
+    );
+    assert_eq!(error.matches("undefined symbol").count(), 1, "{error}");
 
     // An ARM64 link takes no ARM64EC object.
     let options = options(&whole, &dir.join("no.exe"));
@@ -972,4 +986,560 @@ fn arm64ec_corrupt_inputs() {
             link(name, damaged);
         }
     }
+}
+
+/// Link options for an ARM64X image, as `-m arm64xpe` sets them.
+fn hybrid_options(inputs: &[PathBuf], output: &Path) -> (LinkOptions, PeOptions) {
+    let mut options = options(inputs, output);
+    options.pe.hybrid = Some(PeHybrid::Arm64X);
+    let pe = PeOptions::from_link_options(&options);
+    (options, pe)
+}
+
+/// The native ARM64 program, with a load config directory.
+fn native_half() -> Vec<PathBuf> {
+    [
+        "arm64-main.o",
+        "arm64-near.o",
+        "arm64-far.o",
+        "arm64-tls.o",
+        "arm64x-config.o",
+        "libkernel32-arm64.a",
+    ]
+    .map(fixture)
+    .to_vec()
+}
+
+/// Links `inputs` with `lld-link /machine:arm64x`, which finds the entry
+/// point and the MinGW archives as `options` says.
+fn lld_hybrid_link(dir: &Path, inputs: &[PathBuf], options: &[&str]) -> bool {
+    if tool("lld-link").is_none() {
+        skip("lld-link not found");
+        return false;
+    }
+    let mut args = vec!["-lldmingw", "-machine:arm64x"];
+    args.extend_from_slice(options);
+    args.extend(inputs.iter().map(|path| path.to_str().unwrap()));
+    llvm("lld-link", &args, dir).is_some()
+}
+
+/// Both images in an ARM64X file: the native one, which the file is, and
+/// the one its dynamic relocations make of it.
+fn both_images(path: &Path) -> [Image; 2] {
+    let file = std::fs::read(path).unwrap();
+    let source = qld::coff::read::Source::new(path);
+    let other = qld::coff::ec::hybrid::ec_view(&file, source)
+        .unwrap()
+        .expect("the image has no ARM64X relocations");
+    [Image::parse(file), Image::parse(other)]
+}
+
+/// The entry point in the header of an image, and a data directory.
+fn entry_and_directory(image: &Image, index: usize) -> (u32, (u32, u32)) {
+    let header = Image::u32_at(&image.bytes, 0x3c) as usize;
+    let at = header + 24 + 112 + index * 8;
+    (
+        Image::u32_at(&image.bytes, header + 24 + 16),
+        (
+            Image::u32_at(&image.bytes, at),
+            Image::u32_at(&image.bytes, at + 4),
+        ),
+    )
+}
+
+/// The imports of the native image and of the other one, in table order.
+fn hybrid_imports(dir: &Path, file: &str) -> Option<[Vec<String>; 2]> {
+    let text = llvm("llvm-readobj", &["--coff-imports", file], dir)?;
+    let (native, ec) = text
+        .split_once("HybridObject {")
+        .unwrap_or_else(|| panic!("{file} is not ARM64X:\n{text}"));
+    Some([native, ec].map(|text| {
+        text.lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                line.strip_prefix("Symbol: ")
+                    .or_else(|| line.strip_prefix("Name: "))
+            })
+            .map(|name| name.split_whitespace().next().unwrap_or("").to_owned())
+            .collect()
+    }))
+}
+
+/// Two programs in one ARM64X image: the native ARM64 one the file is, and
+/// the ARM64EC and x86-64 one a loader makes of it for an x86-64 process.
+///
+/// RUN ON WINDOWS (ARM64): the image should print `hello from qld arm64`
+/// when it runs natively, `hello from qld arm64ec` when it is started as an
+/// x86-64 process, then `42 7 5 9 42`, and exit 0.
+#[test]
+fn arm64x_program() {
+    let dir = scratch("arm64x-program");
+    let mut inputs = native_half();
+    inputs.extend(ec_program(&[
+        fixture("arm64ec-twice.o"),
+        fixture("arm64ec-x64.o"),
+        fixture("arm64ec-tls.o"),
+    ]));
+    let (options, pe) = hybrid_options(&inputs, &dir.join("qld.exe"));
+    match qld_link(&options, &pe) {
+        Ok(messages) => assert_eq!(messages, "", "warnings"),
+        Err(error) => panic!("qld failed to link for ARM64X:\n{error}"),
+    }
+
+    let [native, ec] = both_images(&dir.join("qld.exe"));
+    for (image, machine) in [(&native, 0xaa64), (&ec, 0x8664)] {
+        let header = Image::u32_at(&image.bytes, 0x3c) as usize;
+        assert_eq!(Image::u16_at(&image.bytes, header + 4), machine);
+    }
+    // Each starts with its own function.
+    let metadata = native.symbol("__chpe_metadata");
+    let (native_entry, _) = entry_and_directory(&native, 0);
+    let (ec_entry, _) = entry_and_directory(&ec, 0);
+    let ec_main = native.symbol("#mainCRTStartup");
+    assert_eq!(native_entry, native.symbol("mainCRTStartup"));
+    assert_ne!(native_entry, ec_main);
+    assert_eq!(export_thunk_target(&ec, ec_entry), ec_main);
+    // The metadata has the entry point of the other image.
+    assert_eq!(native.insn(metadata + 0x28), ec_main);
+    assert_eq!(ec.insn(metadata + 0x28), native_entry);
+
+    // The exception directory of one is the extra table of the other.
+    let (_, arm) = entry_and_directory(&native, 3);
+    let (_, x64) = entry_and_directory(&ec, 3);
+    assert_eq!(arm.0 + arm.1, x64.0);
+    assert_eq!(arm.1 % 8, 0);
+    assert_eq!(x64.1 % 12, 0);
+    let extra = |image: &Image| (image.insn(metadata + 0x40), image.insn(metadata + 0x44));
+    assert_eq!(extra(&native), x64);
+    assert_eq!(extra(&ec), arm);
+
+    // Each has a load configuration, with the same metadata pointer, and a
+    // thread-local template.
+    let (_, native_config) = entry_and_directory(&native, 10);
+    let (_, ec_config) = entry_and_directory(&ec, 10);
+    assert_ne!(native_config.0, ec_config.0);
+    let pointer = |config: u32| (native.insn(config + 0xc8), native.insn(config + 0xcc));
+    assert_eq!(pointer(native_config.0), pointer(ec_config.0));
+    let mut templates = [&native, &ec].map(|image| {
+        let (_, tls) = entry_and_directory(image, 9);
+        assert_eq!(tls.1, 0x28);
+        let (start, end) = (image.insn(tls.0), image.insn(tls.0 + 8));
+        // The variable, whose initial value is 30, is the second word.
+        assert_eq!(end - start, 8);
+        assert_eq!(image.insn(start - 0x4000_0000 + 4), 30);
+        (start, end)
+    });
+    templates.sort_unstable();
+    assert!(templates[0].1 < templates[1].0, "{templates:x?}");
+
+    if !lld_hybrid_link(
+        &dir,
+        &inputs,
+        &[
+            "-subsystem:console",
+            "-entry:mainCRTStartup",
+            "-out:lld.exe",
+        ],
+    ) {
+        return;
+    }
+    // LLVM reads the image as an ARM64X one, and finds in it what it finds
+    // in lld's.
+    let expected = ["kernel32.dll", "ExitProcess", "GetStdHandle", "WriteFile"];
+    assert_eq!(
+        hybrid_imports(&dir, "qld.exe"),
+        Some([(); 2].map(|()| expected.map(str::to_owned).to_vec()))
+    );
+    assert_eq!(
+        hybrid_imports(&dir, "qld.exe"),
+        hybrid_imports(&dir, "lld.exe")
+    );
+    // Without the ARM64X relocations: lld 20 has none for the thread-local
+    // directory and the extra exception table, which later ones do have.
+    let metadata = |file: &str| {
+        let mut lines = chpe_metadata(&dir, file)?;
+        lines.retain(|line| {
+            !["Entry [", "RVA", "Type", "Size", "Value", "]"].contains(&line.as_str())
+        });
+        Some(lines)
+    };
+    assert_eq!(metadata("qld.exe"), metadata("lld.exe"));
+    let relocs = |file: &str| {
+        let text = llvm("llvm-readobj", &["--coff-basereloc", file], &dir)?;
+        Some(text.matches("DIR64").count())
+    };
+    assert_eq!(relocs("qld.exe"), relocs("lld.exe"));
+}
+
+/// An ARM64X DLL with a different set of functions in each half, its import
+/// library, and the DLL itself in its place, used by an ARM64 program, by
+/// an ARM64EC one and by an ARM64X one.
+///
+/// RUN ON WINDOWS (ARM64): each client, next to `half.dll`, should print
+/// `hello from qld arm64` (`client-arm64.exe`) or `hello from qld arm64ec`
+/// (`client-arm64ec.exe`), then `42 7 5 9 42`, and exit 0;
+/// `client-arm64x.exe` does either.
+#[test]
+fn arm64x_dll_and_import_library() {
+    let dir = scratch("arm64x-dll");
+    let inputs = [
+        "arm64-far.o",
+        "arm64x-config.o",
+        "arm64ec-twice.o",
+        "arm64ec-x64.o",
+        "arm64ec-crt.o",
+    ]
+    .map(fixture);
+    let native_def = dir.join("native.def");
+    std::fs::write(
+        &native_def,
+        "EXPORTS\n far_even\n far_function\n far_odd\n far_zero\n",
+    )
+    .unwrap();
+    let (mut options, _) = hybrid_options(&inputs, &dir.join("half.dll"));
+    options.kind = OutputKind::Shared;
+    options.pe.native_def = Some(native_def);
+    let ec_names = [
+        "ec_twice",
+        "x64_add",
+        "x64_apply",
+        "x64_calls_ec",
+        "x64_pointer",
+    ];
+    options.pe.exports = ec_names.map(str::to_owned).to_vec();
+    let mut pe = PeOptions::from_link_options(&options);
+    pe.out_implib = Some(dir.join("libhalf.dll.a"));
+    if let Err(error) = qld_link(&options, &pe) {
+        panic!("qld failed to link the ARM64X DLL:\n{error}");
+    }
+
+    if let Some(text) = llvm("llvm-readobj", &["--coff-exports", "half.dll"], &dir) {
+        let (native, ec) = text.split_once("HybridObject {").expect("an ARM64X DLL");
+        let names = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| line.trim().strip_prefix("Name: "))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(
+            names(native),
+            ["far_even", "far_function", "far_odd", "far_zero"]
+        );
+        assert_eq!(names(ec), ec_names);
+    }
+
+    // The clients of each kind, with the library and with the DLL.
+    let mut arm64 = native_half();
+    arm64.retain(|path| !path.ends_with("arm64-far.o"));
+    let ec_client = |library: &str| ec_program(&[dir.join(library)]);
+    let link = |inputs: &[PathBuf], hybrid: Option<PeHybrid>, name: &str| {
+        let mut options = self::options(inputs, &dir.join(name));
+        options.pe.hybrid = hybrid;
+        let pe = PeOptions::from_link_options(&options);
+        if let Err(error) = qld_link(&options, &pe) {
+            panic!("qld failed to link {name}:\n{error}");
+        }
+    };
+    for (library, suffix) in [("libhalf.dll.a", ""), ("half.dll", "-direct")] {
+        let mut native = arm64.clone();
+        native.push(dir.join(library));
+        link(&native, None, &format!("client-arm64{suffix}.exe"));
+        let ec = ec_client(library);
+        link(
+            &ec,
+            Some(PeHybrid::Arm64Ec),
+            &format!("client-arm64ec{suffix}.exe"),
+        );
+        native.extend(ec);
+        link(
+            &native,
+            Some(PeHybrid::Arm64X),
+            &format!("client-arm64x{suffix}.exe"),
+        );
+    }
+
+    let kernel32 = ["kernel32.dll", "ExitProcess", "GetStdHandle", "WriteFile"];
+    let native = [
+        "half.dll",
+        "far_even",
+        "far_function",
+        "far_odd",
+        "far_zero",
+    ];
+    let ec = [&["half.dll"][..], &ec_names].concat();
+    let Some(found) = hybrid_imports(&dir, "client-arm64x.exe") else {
+        return;
+    };
+    // The functions one half uses are not in the other's table.
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    let expected = |half: &[&str]| {
+        let names = half.iter().chain(&kernel32).map(|&name| name.to_owned());
+        sorted(names.collect())
+    };
+    assert_eq!(
+        found.clone().map(sorted),
+        [expected(&native), expected(&ec)]
+    );
+    assert_eq!(
+        hybrid_imports(&dir, "client-arm64x-direct.exe").map(|found| found.map(sorted)),
+        Some(found.map(sorted))
+    );
+    for name in ["client-arm64", "client-arm64ec"] {
+        assert_eq!(
+            imports(&dir, &format!("{name}.exe")),
+            imports(&dir, &format!("{name}-direct.exe"))
+        );
+    }
+
+    // lld must accept qld's import library in all three.
+    let mut inputs = arm64;
+    inputs.push(dir.join("libhalf.dll.a"));
+    if lld_link(&dir, &inputs, "lld-arm64.exe") {
+        assert_eq!(
+            imports(&dir, "lld-arm64.exe"),
+            imports(&dir, "client-arm64.exe")
+        );
+    }
+    let ec = ec_client("libhalf.dll.a");
+    if lld_ec_link(&dir, &ec, "lld-arm64ec.exe") {
+        assert_eq!(
+            imports(&dir, "lld-arm64ec.exe"),
+            imports(&dir, "client-arm64ec.exe")
+        );
+    }
+    inputs.extend(ec);
+    let options = [
+        "-subsystem:console",
+        "-entry:mainCRTStartup",
+        "-out:lld-arm64x.exe",
+    ];
+    if lld_hybrid_link(&dir, &inputs, &options) {
+        assert_eq!(
+            hybrid_imports(&dir, "lld-arm64x.exe").map(|found| found.map(sorted)),
+            hybrid_imports(&dir, "client-arm64x.exe").map(|found| found.map(sorted))
+        );
+    }
+}
+
+/// An ARM64X image does not depend on how many threads link it, and one
+/// whose halves lack what the loader needs says so.
+#[test]
+fn arm64x_determinism_and_warnings() {
+    let dir = scratch("arm64x-threads");
+    let mut inputs = native_half();
+    inputs.extend(ec_program(&[
+        fixture("arm64ec-twice.o"),
+        fixture("arm64ec-x64.o"),
+    ]));
+    let link = |inputs: &[PathBuf], threads: usize| {
+        let (mut options, _) = hybrid_options(inputs, &dir.join("unused.exe"));
+        options.threads = Some(threads);
+        let buffer = OutputBuffer::new();
+        options.output_buffer = Some(buffer.clone());
+        let messages = qld_link(&options, &PeOptions::from_link_options(&options)).unwrap();
+        (buffer.take().expect("the link fills the buffer"), messages)
+    };
+    assert!(
+        link(&inputs, 1) == link(&inputs, 2),
+        "the image depends on the thread count"
+    );
+    inputs.retain(|path| !path.ends_with("arm64x-config.o"));
+    let (_, messages) = link(&inputs, 2);
+    assert_eq!(
+        messages,
+        "warning: native version of '_load_config_used' is missing for ARM64X target"
+    );
+}
+
+/// Damaged ARM64X images, whose dynamic relocations the linker applies when
+/// it links with them, give errors or an image, but no panic.
+#[test]
+fn arm64x_corrupt_dll() {
+    let dir = scratch("arm64x-corrupt");
+    let mut inputs = native_half();
+    inputs.extend(ec_program(&[
+        fixture("arm64ec-twice.o"),
+        fixture("arm64ec-x64.o"),
+    ]));
+    let (options, pe) = hybrid_options(&inputs, &dir.join("qld.exe"));
+    qld_link(&options, &pe).unwrap();
+    let file = std::fs::read(dir.join("qld.exe")).unwrap();
+    let view = |data: &[u8]| {
+        let source = qld::coff::read::Source::new(Path::new("damaged.dll"));
+        let _ = qld::coff::ec::hybrid::ec_view(data, source);
+    };
+    for length in (0..file.len()).step_by(61) {
+        view(&file[..length]);
+    }
+    let table = file
+        .windows(16)
+        .position(|bytes| bytes[..4] == [1, 0, 0, 0] && bytes[8..] == [6, 0, 0, 0, 0, 0, 0, 0])
+        .expect("the dynamic relocation table");
+    for at in (table..file.len().min(table + 160)).chain(0x80..0x200) {
+        for value in [0, 1, 0x7f, 0xff] {
+            let mut damaged = file.clone();
+            damaged[at] = value;
+            view(&damaged);
+        }
+    }
+}
+
+/// `-entry:` in an object's `.drectve` names the entry point, as with lld's
+/// MinGW driver: `-e` goes first, and of two directives the last.
+#[test]
+fn arm64_entry_directive() {
+    let dir = scratch("arm64-entry-directive");
+    let object = |name: &str, function: &str, value: u32| {
+        let source = format!(
+            "\t.text\n\t.globl {function}\n{function}:\n\tmov w0, #{value}\n\tret\n\
+             \t.section .drectve,\"yn\"\n\t.ascii \" -entry:{function}\"\n"
+        );
+        std::fs::write(dir.join(format!("{name}.s")), source).unwrap();
+        let args = [
+            "-triple",
+            "aarch64-windows-gnu",
+            "-filetype=obj",
+            &format!("{name}.s"),
+            "-o",
+            &format!("{name}.o"),
+        ];
+        llvm("llvm-mc", &args, &dir)?;
+        Some(dir.join(format!("{name}.o")))
+    };
+    let (Some(first), Some(second)) = (object("a", "first", 1), object("b", "second", 2)) else {
+        return;
+    };
+    let cases: [(&[&PathBuf], Option<&str>, u32); 4] = [
+        (&[&first], None, 1),
+        (&[&first, &second], None, 2),
+        (&[&second, &first], None, 1),
+        (&[&first, &second], Some("first"), 1),
+    ];
+    // `mov w0, #value` where the image starts.
+    let started = |file: &str| {
+        let image = Image::parse(std::fs::read(dir.join(file)).unwrap());
+        let code = image.insn(entry_and_directory(&image, 0).0);
+        assert_eq!(code & !0x1f_ffe0, 0x5280_0000, "{code:#x}");
+        code >> 5 & 0xffff
+    };
+    for (inputs, entry, expected) in cases {
+        let inputs: Vec<PathBuf> = inputs.iter().map(|&path| path.clone()).collect();
+        let mut options = options(&inputs, &dir.join("qld.exe"));
+        options.entry = entry.map(str::to_owned);
+        if let Err(error) = qld_link(&options, &PeOptions::from_link_options(&options)) {
+            panic!("qld failed to link:\n{error}");
+        }
+        assert_eq!(started("qld.exe"), expected, "{inputs:?} {entry:?}");
+        let Some(lld) = lld() else {
+            continue;
+        };
+        let mut args = vec!["-m", "arm64pe", "-o", "lld.exe"];
+        args.extend(inputs.iter().map(|path| path.to_str().unwrap()));
+        args.extend(entry.iter().flat_map(|name| ["-e", name]));
+        if llvm(&lld, &args, &dir).is_some() {
+            assert_eq!(started("lld.exe"), expected, "lld, {inputs:?} {entry:?}");
+        }
+    }
+}
+
+/// Each half of an ARM64X image has its own constructor list, `.CRT$*`
+/// table and pseudo-relocations, of its own functions and references.
+#[test]
+fn arm64x_runtime_lists() {
+    let dir = scratch("arm64x-lists");
+    let assemble = |name: &str, triple: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.s")), source).unwrap();
+        let (input, output) = (format!("{name}.s"), format!("{name}.o"));
+        let args = ["-triple", triple, "-filetype=obj", &input, "-o", &output];
+        llvm("llvm-mc", &args, &dir)?;
+        Some(dir.join(output))
+    };
+    let (arm64, arm64ec) = ("aarch64-windows-gnu", "arm64ec-windows-gnu");
+    let functions = |names: [&str; 2]| {
+        let mut text = "\t.text\n".to_owned();
+        for name in names {
+            text += &format!(
+                "\t.globl {name}\n\t.def {name}\n\t.scl 2\n\t.type 32\n\t.endef\n\
+                 {name}:\n\tmov w0, #1\n\tret\n"
+            );
+        }
+        text
+    };
+    let lists = "\t.section .ctors,\"dw\"\n\t.p2align 3, 0\n\t.quad CTOR\n\
+         \t.section .CRT$XCU,\"dr\"\n\t.p2align 3, 0\n\t.quad CTOR\n\
+         \t.section .CRT$XCA,\"dr\"\n\t.p2align 3, 0\n\t.globl crt_start\ncrt_start:\n\t.quad 0\n\
+         \t.section .CRT$XCZ,\"dr\"\n\t.p2align 3, 0\n\t.globl crt_end\ncrt_end:\n\t.quad 0\n\
+         \t.data\n\t.p2align 3, 0\n\t.globl PREFIXlists\nPREFIXlists:\n\
+         \t.quad __CTOR_LIST__, crt_start, crt_end\n\
+         \t.quad __RUNTIME_PSEUDO_RELOC_LIST__, __RUNTIME_PSEUDO_RELOC_LIST_END__\n\
+         \t.globl PREFIXsite\nPREFIXsite:\n\t.quad shared_data\n";
+    let half = |prefix: &str, ctor: &str, entry: &str| {
+        functions([entry, ctor]) + &lists.replace("PREFIX", prefix).replace("CTOR", ctor)
+    };
+    let alias = "\t.weak_anti_dep mainCRTStartup\n.set mainCRTStartup, \"#mainCRTStartup\"\n";
+    let data = "\t.data\n\t.globl shared_data\nshared_data:\n\t.word 1\n\
+         \t.section .drectve,\"yn\"\n\t.ascii \" -export:shared_data,DATA\"\n";
+    let sources = [
+        ("data", arm64, data.to_owned()),
+        ("data-ec", arm64ec, data.to_owned()),
+        (
+            "lists",
+            arm64,
+            half("native_", "native_ctor", "mainCRTStartup"),
+        ),
+        (
+            "lists-ec",
+            arm64ec,
+            half("ec_", "\"#ec_ctor\"", "\"#mainCRTStartup\"") + alias,
+        ),
+    ];
+    let mut objects = Vec::new();
+    for (name, triple, source) in &sources {
+        let Some(object) = assemble(name, triple, source) else {
+            return;
+        };
+        objects.push(object);
+    }
+    let config = ["arm64x-config.o", "arm64ec-crt.o"].map(fixture);
+    let mut inputs = config.to_vec();
+    inputs.extend_from_slice(&objects[..2]);
+    let (mut options, _) = hybrid_options(&inputs, &dir.join("data.dll"));
+    options.kind = OutputKind::Shared;
+    options.entry = Some("shared_data".to_owned());
+    if let Err(error) = qld_link(&options, &PeOptions::from_link_options(&options)) {
+        panic!("qld failed to link the DLL:\n{error}");
+    }
+    let mut inputs = config.to_vec();
+    inputs.extend_from_slice(&objects[2..]);
+    inputs.push(dir.join("data.dll"));
+    let (options, pe) = hybrid_options(&inputs, &dir.join("qld.exe"));
+    if let Err(error) = qld_link(&options, &pe) {
+        panic!("qld failed to link the program:\n{error}");
+    }
+
+    const BASE: u32 = 0x4000_0000;
+    let [image, _] = both_images(&dir.join("qld.exe"));
+    let mut pseudo_lists = Vec::new();
+    for (prefix, ctor) in [("native_", "native_ctor"), ("ec_", "#ec_ctor")] {
+        let table = image.symbol(&format!("{prefix}lists"));
+        let list = |index: u32| image.insn(table + index * 8) - BASE;
+        let ctor = image.symbol(ctor) + BASE;
+        // -1, the constructors, 0.
+        assert_eq!(image.insn(list(0)), u32::MAX, "{prefix}");
+        assert_eq!(image.insn(list(0) + 8), ctor, "{prefix}");
+        assert_eq!(image.insn(list(0) + 16), 0, "{prefix}");
+        assert_eq!(list(2) - list(1), 16, "{prefix}");
+        assert_eq!(image.insn(list(1) + 8), ctor, "{prefix}");
+        // A header of twelve bytes and one relocation: the import address,
+        // the reference and its size.
+        assert_eq!(list(4) - list(3), 24, "{prefix}");
+        let site = image.symbol(&format!("{prefix}site"));
+        assert_eq!(image.insn(list(3) + 16), site, "{prefix}");
+        assert_eq!(image.insn(list(3) + 20), 64, "{prefix}");
+        pseudo_lists.push(list(3));
+    }
+    assert_ne!(pseudo_lists[0], pseudo_lists[1]);
 }

@@ -30,5 +30,10 @@ ${llvm}clang --target=x86_64-w64-windows-gnu $flags -c arm64ec-x64.c -o arm64ec-
 ${llvm}llvm-mc -triple arm64ec-windows-gnu -filetype=obj arm64ec-crt.s -o arm64ec-crt.o
 ${llvm}llvm-dlltool -m arm64ec -d kernel32-arm64.def -l libkernel32-arm64ec.a
 
+# ARM64X: the ARM64 and ARM64EC programs in one image, with thread-local
+# storage in both.
+${llvm}clang --target=arm64ec-w64-windows-gnu $flags -c arm64-tls.c -o arm64ec-tls.o
+${llvm}llvm-mc -triple aarch64-windows-gnu -filetype=obj arm64x-config.s -o arm64x-config.o
+
 # i386 native TLS (SECREL through `__tls_index`), linked with GCC's runtime.
 ${llvm}clang --target=i686-w64-mingw32 -O2 -c tls-native.c -o tls-native-i386.o

@@ -1668,6 +1668,21 @@ fn def_file_is_a_positional_input() {
     assert!(error(&["a.o", "one.def", "two.def"]).contains("only one .def file"));
 }
 
+/// The hybrid ARM64 emulations and the `.def` file of the native half.
+#[test]
+fn pe_hybrid_images() {
+    use qld::args::PeHybrid;
+    let o = link(&["-m", "arm64pe", "a.o"]);
+    assert_eq!((o.pe.hybrid, &o.pe.native_def), (None, &None));
+    let o = link(&["-m", "arm64ecpe", "a.o"]);
+    assert_eq!(o.pe.hybrid, Some(PeHybrid::Arm64Ec));
+    for args in [&["--native-def", "n.def"][..], &["--native-def=n.def"]] {
+        let o = link(&[&["-m", "arm64xpe"], args, &["a.o"]].concat());
+        assert_eq!(o.pe.hybrid, Some(PeHybrid::Arm64X));
+        assert_eq!(o.pe.native_def.as_deref(), Some(Path::new("n.def")));
+    }
+}
+
 /// PE options parse whatever the target is, and change nothing about an ELF
 /// link.
 #[test]
