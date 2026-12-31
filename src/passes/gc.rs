@@ -263,12 +263,18 @@ impl ReferenceTree {
     /// Searches the whole graph.
     #[must_use]
     pub fn new(graph: &SectionGraph) -> Self {
+        Self::search(graph, None).0
+    }
+
+    /// Keep the breadth-first discovery order for a backend that uses
+    /// the traversal both to mark sections and to explain its choices.
+    pub(crate) fn in_order(graph: &SectionGraph) -> (Self, Vec<SectionId>) {
         Self::search(graph, None)
     }
 
     /// Breadth-first search from the roots, stopping early once `target` is
     /// reached.
-    fn search(graph: &SectionGraph, target: Option<SectionId>) -> Self {
+    fn search(graph: &SectionGraph, target: Option<SectionId>) -> (Self, Vec<SectionId>) {
         let mut parent = vec![UNREACHED; graph.num_sections()];
         let mut queue: Vec<SectionId> = Vec::new();
         for &root in graph.roots() {
@@ -294,7 +300,7 @@ impl ReferenceTree {
                 }
             }
         }
-        Self { parent }
+        (Self { parent }, queue)
     }
 
     /// Returns the chain `[root, ..., section]` along which `section` is
@@ -333,7 +339,7 @@ impl ReferenceTree {
 /// through earlier roots and earlier edges wins.
 #[must_use]
 pub fn why_live(graph: &SectionGraph, section: SectionId) -> Option<Vec<SectionId>> {
-    ReferenceTree::search(graph, Some(section)).chain(section)
+    ReferenceTree::search(graph, Some(section)).0.chain(section)
 }
 
 #[cfg(test)]

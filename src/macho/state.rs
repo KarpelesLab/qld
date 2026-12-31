@@ -9,11 +9,12 @@ use rayon::prelude::*;
 use crate::args::darwin::{LoadMode, UndefinedTreatment};
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::error::{Error, Result};
-use crate::ids::{FileId, SymbolId};
+use crate::ids::{FileId, SectionId, SymbolId};
 use crate::macho::read::AtomKind;
 use crate::macho::read::consts::{
     N_ABS, N_SECT, S_MOD_INIT_FUNC_POINTERS, S_MOD_TERM_FUNC_POINTERS,
 };
+use crate::passes::{ReferenceTree, SectionGraph, collect_garbage};
 use crate::symbols::{DefinitionKind, Resolution, SymbolTable, SymbolUse};
 
 use super::config::Config;
@@ -791,50 +792,48 @@ impl<'a> Link<'a> {
     ///
     /// Malformed relocations.
     pub fn mark_live(&mut self, options: &crate::args::LinkOptions) -> Result<()> {
-        let mut live = vec![!self.config.dead_strip; self.atom_count];
-        // Atoms of files that never became live have no global numbers.
-        let coalesced = self.coalesced_atoms();
-        for &atom in &coalesced {
-            if let Some(slot) = live.get_mut(atom) {
+        let mut text = String::new();
+        self.mark_and_explain(options, &mut text)?;
+        if !text.is_empty() {
+            options.print_text(&text);
+        }
+        Ok(())
+    }
+
+    pub(super) fn mark_and_explain(
+        &mut self,
+        options: &crate::args::LinkOptions,
+        text: &mut String,
+    ) -> Result<()> {
+        let mut eligible = vec![true; self.atom_count];
+        for atom in self.coalesced_atoms() {
+            if let Some(slot) = eligible.get_mut(atom) {
                 *slot = false;
             }
         }
-        // Debug and compact unwind sections are consumed, not copied; they
-        // are marked live so that later passes can read them.
         if !self.config.dead_strip {
-            self.live = live;
+            self.live = eligible;
             return Ok(());
         }
-        let graph = self.edges()?;
-        let mut is_coalesced = vec![false; self.atom_count];
-        for &atom in &coalesced {
-            if let Some(slot) = is_coalesced.get_mut(atom) {
-                *slot = true;
-            }
-        }
-        let mut work: Vec<usize> = Vec::new();
-        let mark = |atom: usize, live: &mut Vec<bool>, work: &mut Vec<usize>| {
-            if is_coalesced.get(atom).copied().unwrap_or(true) {
-                return;
-            }
-            if let Some(slot) = live.get_mut(atom)
-                && !*slot
-            {
-                *slot = true;
-                work.push(atom);
-            }
-        };
-        for root in self.roots(options) {
-            mark(root, &mut live, &mut work);
-        }
-        while let Some(atom) = work.pop() {
-            if let Some(targets) = graph.get(atom) {
-                for &target in targets {
-                    mark(target, &mut live, &mut work);
+        let graph = self.graph(options, &eligible)?;
+        eligible.fill(false);
+        if options.why_live.is_empty() {
+            let live = collect_garbage(&graph);
+            for atom in live.live() {
+                if let Some(slot) = eligible.get_mut(atom.index()) {
+                    *slot = true;
                 }
             }
+        } else {
+            let (tree, order) = ReferenceTree::in_order(&graph);
+            for atom in &order {
+                if let Some(slot) = eligible.get_mut(atom.index()) {
+                    *slot = true;
+                }
+            }
+            super::liveness::render(text, self, &options.why_live, &tree, &order);
         }
-        self.live = live;
+        self.live = eligible;
         Ok(())
     }
 
@@ -900,11 +899,19 @@ impl<'a> Link<'a> {
     /// Reference edges between atoms, including the reverse edges that keep
     /// live-support atoms (compact unwind records, `S_ATTR_LIVE_SUPPORT`)
     /// alive with what they describe.
-    fn edges(&self) -> Result<Vec<Vec<usize>>> {
-        let per_file: Vec<Result<Vec<(usize, usize)>>> = (0..self.files.len())
+    fn graph(&self, options: &crate::args::LinkOptions, eligible: &[bool]) -> Result<SectionGraph> {
+        // Coalesced atoms never become live, so no edge through one
+        // can contribute to a root's reference chain.
+        let kept = |atom: usize| eligible.get(atom).copied().unwrap_or(false);
+        let per_file: Vec<Result<Vec<(SectionId, SectionId)>>> = (0..self.files.len())
             .into_par_iter()
             .map(|file| {
                 let mut edges = Vec::new();
+                let mut edge = |from, to| {
+                    if kept(from) && kept(to) {
+                        edges.push((SectionId::new(from), SectionId::new(to)));
+                    }
+                };
                 let Some(object) = self.object(file) else {
                     return Ok(edges);
                 };
@@ -935,9 +942,9 @@ impl<'a> Link<'a> {
                         let mut push = |target: Option<usize>| {
                             if let Some(to) = target {
                                 if reverse {
-                                    edges.push((to, from));
+                                    edge(to, from);
                                 }
-                                edges.push((from, to));
+                                edge(from, to);
                             }
                         };
                         let target = super::reloc::place(
@@ -978,7 +985,7 @@ impl<'a> Link<'a> {
                             continue;
                         };
                         if let Some(lsda) = fde.lsda.as_ref().and_then(target) {
-                            edges.push((function, lsda));
+                            edge(function, lsda);
                         }
                         let personality =
                             frame
@@ -991,22 +998,22 @@ impl<'a> Link<'a> {
                                     crate::macho::read::EhFrameKind::Fde(_) => None,
                                 });
                         if let Some(personality) = personality {
-                            edges.push((function, personality));
+                            edge(function, personality);
                         }
                     }
                 }
                 Ok(edges)
             })
             .collect();
-        let mut graph = vec![Vec::new(); self.atom_count];
-        for edges in per_file {
-            for (from, to) in edges? {
-                if let Some(list) = graph.get_mut(from) {
-                    list.push(to);
-                }
-            }
-        }
-        Ok(graph)
+        let batches = per_file.into_iter().collect::<Result<Vec<_>>>()?;
+        let roots = self
+            .roots(options)
+            .into_iter()
+            .filter(|&atom| kept(atom))
+            .map(SectionId::new)
+            .collect();
+        SectionGraph::from_batches(self.atom_count, batches, roots)
+            .map_err(|error| Error::Internal(format!("Mach-O atom graph: {error}")))
     }
 
     fn roots(&self, options: &crate::args::LinkOptions) -> Vec<usize> {

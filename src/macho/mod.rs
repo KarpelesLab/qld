@@ -47,6 +47,7 @@ pub mod fixups;
 pub mod inputs;
 pub mod layout;
 pub mod link;
+mod liveness;
 pub mod lto;
 mod map;
 pub mod objc;

@@ -209,7 +209,7 @@ side files. Members loaded by `--whole-archive`, `-force_load`,
 `-all_load` or `-ObjC` are live from the start. Mach-O reports the
 native resolution pass after LTO, in the requested architecture order.
 The `arch` field distinguishes slices and is absent for ELF and COFF.
-Darwin's `-t` and `-why_load` use the same `map_output` sink as ELF
+Darwin's `-t`, `-why_load` and `-why_live` use the same `map_output` sink as ELF
 and COFF traces.
 
 Dependencies follow the backend's dependency writer even when no

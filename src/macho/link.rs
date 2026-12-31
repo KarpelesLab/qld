@@ -76,6 +76,13 @@ use super::write::{self, Commands, DylibLoad, HeaderInput, Linkedit};
 /// error.
 pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     let timer = crate::output::timing::Timer::new(options);
+    if !options.why_live.is_empty()
+        && (!options.gc_sections || options.kind == crate::args::OutputKind::Relocatable)
+    {
+        diagnostics.emit(Diagnostic::warning(
+            "-why_live has no effect without -dead_strip, ignoring",
+        ));
+    }
     let search = inputs::SearchPaths::new(options);
     timer.stage("search paths");
     let mut reports = Reports::default();
@@ -482,11 +489,11 @@ fn link_arch_once(
             });
         }
     }
-    link.mark_live(options)?;
+    collected.trace(&mut reports.trace, options, &link);
+    link.mark_and_explain(options, &mut reports.trace)?;
     link.report_live_undefined(options, diagnostics)?;
     super::objc::plan(&mut link)?;
     options.check_cancelled()?;
-    collected.trace(&mut reports.trace, options, &link);
     crate::output::archive::record(
         options,
         &table,

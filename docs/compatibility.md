@@ -1862,6 +1862,11 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   `-why_load` (also `-whyload`) names the symbol or flag that loaded
   each archive member. Both describe the last native resolution pass,
   after any LTO, autolinking or Objective-C retries.
+- With `-dead_strip`, `-why_live NAME` prints each matching live symbol
+  and the referring symbols and file names on a shortest path back to
+  a root. Local symbols are eligible. Repeat the option or use shell-style
+  patterns to query several symbols in one traversal. Missing and stripped
+  symbols produce no output. The option warns without `-dead_strip`.
 - `--why-extract=FILE` and `--print-archive-stats=FILE` write the same
   tables as ELF. Only lazy native members of the selected architecture
   count. A universal link appends rows in requested slice order with

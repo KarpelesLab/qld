@@ -3444,3 +3444,59 @@ fn darwin_thin_archive_uses_container_names_and_external_dependencies() {
     assert!(virtual_report.dependencies.is_empty());
     assert_eq!(report.extractions, virtual_report.extractions);
 }
+
+#[test]
+fn darwin_why_live_explains_references_through_local_symbols() {
+    use std::sync::{Arc, Mutex};
+    if !clang_for("x86_64") {
+        skip("why-live", "no x86_64 Apple target");
+        return;
+    }
+    let object = compile("why-live", "dead_strip.c", "x86_64", &["-O0"]);
+    let path = object.to_str().unwrap();
+    let mut args = os(&["ld64.qld"]);
+    args.extend(base_args("x86_64").into_iter().map(OsString::from));
+    args.extend(os(&["-dead_strip", path, "-lSystem"]));
+    let ParseOutcome::Link(parsed) = parse_darwin(&args).unwrap() else {
+        panic!("expected a link");
+    };
+    let plain = qld::link_to_memory(parsed.options(), &Collect::new()).unwrap();
+    args.extend(os(&[
+        "-why_live",
+        "_used*",
+        "-why_live",
+        "_main",
+        "-why_live",
+        "_unused_function",
+        "-why_live",
+        "_used_data",
+        "-why_live",
+        "_missing",
+    ]));
+    let ParseOutcome::Link(parsed) = parse_darwin(&args).unwrap() else {
+        panic!("expected a link");
+    };
+    let text = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&text);
+    let mut options = parsed.into_options();
+    options.map_output = Some(qld::args::TextOutput::new(move |s| {
+        sink.lock().unwrap().push_str(s)
+    }));
+    let traced = qld::link_to_memory(&options, &Collect::new()).unwrap();
+    assert_eq!(plain, traced);
+    let expected = format!(
+        "_main from {path}\n_used_helper from {path}\n  _main from {path}\n_used_data from {path}\n  _used_helper from {path}\n    _main from {path}\n"
+    );
+    assert_eq!(*text.lock().unwrap(), expected);
+    options.gc_sections = false;
+    text.lock().unwrap().clear();
+    let messages = Collect::new();
+    qld::link_to_memory(&options, &messages).unwrap();
+    assert!(text.lock().unwrap().is_empty());
+    assert!(
+        messages
+            .take_sorted()
+            .iter()
+            .any(|d| d.message.contains("-why_live has no effect"))
+    );
+}

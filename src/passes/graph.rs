@@ -41,6 +41,56 @@ pub struct SectionGraph {
 }
 
 impl SectionGraph {
+    /// Combine independently produced edge lists in linear time, with
+    /// one flat allocation for the targets. Preserve the order of each
+    /// source's edges even when several batches point back to it.
+    pub(crate) fn from_batches(
+        count: usize,
+        batches: Vec<Vec<(SectionId, SectionId)>>,
+        roots: Vec<SectionId>,
+    ) -> Result<Self, InputError> {
+        if u32::try_from(count).is_err() {
+            return Err(InputError::TooLarge("section count"));
+        }
+        let mut offsets = vec![
+            0usize;
+            count
+                .checked_add(1)
+                .ok_or(InputError::TooLarge("section count"))?
+        ];
+        for &(source, _) in batches.iter().flatten() {
+            let slot = offsets
+                .get_mut(..count)
+                .and_then(|o| o.get_mut(source.index()))
+                .ok_or(InputError::OutOfRange {
+                    what: "edge source section",
+                    index: u64::from(source.as_u32()),
+                    len: count,
+                })?;
+            *slot = slot
+                .checked_add(1)
+                .ok_or(InputError::TooLarge("edge count"))?;
+        }
+        let mut end = 0usize;
+        for offset in &mut offsets {
+            end = end
+                .checked_add(*offset)
+                .ok_or(InputError::TooLarge("edge count"))?;
+            *offset = end;
+        }
+        // Each offset is now the end of its row. Fill backwards to turn
+        // those cursors into the start offsets the CSR needs.
+        let mut targets = vec![SectionId::from_u32(0); end];
+        for (source, target) in batches.into_iter().flatten().rev() {
+            let slot = offsets
+                .get_mut(source.index())
+                .ok_or(InputError::BadOffsets)?;
+            *slot = slot.checked_sub(1).ok_or(InputError::BadOffsets)?;
+            *targets.get_mut(*slot).ok_or(InputError::BadOffsets)? = target;
+        }
+        Self::new(Csr::from_parts(offsets, targets)?, roots)
+    }
+
     /// Wraps an edge table (row `i` = edges out of section `i`) and roots.
     ///
     /// # Errors
@@ -198,6 +248,27 @@ mod tests {
 
     fn id(index: usize) -> SectionId {
         SectionId::new(index)
+    }
+
+    #[test]
+    fn interleaved_batches_preserve_order_and_check_both_endpoints() {
+        let graph = SectionGraph::from_batches(
+            4,
+            vec![
+                vec![(id(2), id(3)), (id(0), id(1))],
+                vec![],
+                vec![(id(0), id(2)), (id(2), id(1)), (id(0), id(3))],
+            ],
+            vec![id(0)],
+        )
+        .unwrap();
+        assert_eq!(graph.edges(id(0)), [id(1), id(2), id(3)]);
+        assert!(graph.edges(id(1)).is_empty());
+        assert_eq!(graph.edges(id(2)), [id(3), id(1)]);
+        assert!(graph.edges(id(3)).is_empty());
+        for bad in [(id(1), id(0)), (id(0), id(1))] {
+            assert!(SectionGraph::from_batches(1, vec![vec![bad]], vec![]).is_err());
+        }
     }
 
     #[test]

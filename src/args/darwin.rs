@@ -373,6 +373,7 @@ enum Act {
     VersionMin(u32),
     SdkVersion,
     DeadStrip,
+    WhyLive,
     DeadStripDylibs,
     Undefined,
     DynamicLookupSymbol,
@@ -835,6 +836,12 @@ pub(crate) const DARWIN_OPTIONS: &[DarwinOption] = &[
         Flag,
         Act::DeadStripDylibs,
         "Drop dylibs nothing uses",
+    ),
+    opt(
+        "why_live",
+        V1,
+        Act::WhyLive,
+        "Explain why a symbol survives dead stripping",
     ),
     opt("no_dead_strip_inits_and_terms", Flag, Act::None, ""),
     opt(
@@ -1526,6 +1533,7 @@ impl Parser<'_> {
                 }
             }
             Act::DeadStrip => self.options.gc_sections = true,
+            Act::WhyLive => self.options.why_live.push(first.to_owned()),
             Act::DeadStripDylibs => darwin.dead_strip_dylibs = true,
             Act::Undefined => {
                 darwin.undefined = match first {
