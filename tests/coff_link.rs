@@ -1078,16 +1078,22 @@ fn import_libraries_with_the_same_member_names_stay_apart() {
     }
 }
 
-/// The `__nm_` symbols an import library defines.
-fn nm_symbols(dir: &Path, file: &str) -> Option<Vec<String>> {
+/// The global symbols a file defines.
+fn defined_symbols(dir: &Path, file: &str) -> Option<Vec<String>> {
     let output = run("llvm-nm", &["--defined-only", "--extern-only", file], dir)?;
     let mut names: Vec<String> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.split_whitespace().nth(2))
-        .filter(|name| name.starts_with("__nm_"))
         .map(str::to_owned)
         .collect();
     names.sort();
+    Some(names)
+}
+
+/// The `__nm_` symbols an import library defines.
+fn nm_symbols(dir: &Path, file: &str) -> Option<Vec<String>> {
+    let mut names = defined_symbols(dir, file)?;
+    names.retain(|name| name.starts_with("__nm_"));
     Some(names)
 }
 
@@ -1638,7 +1644,6 @@ fn unimplemented_options_are_refused() {
     };
     for (name, options) in [
         ("-r", with(|o| o.kind = qld::args::OutputKind::Relocatable)),
-        ("--gc-sections", with(|o| o.gc_sections = true)),
         ("--icf", with(|o| o.icf = qld::args::IcfMode::All)),
     ] {
         let pe = PeOptions::from_link_options(&options);
@@ -3531,5 +3536,539 @@ fn i386_default_script_gives_the_built_in_layout() {
     assert_eq!(names("plain.exe"), names("scripted.exe"));
     if gnu_script_is_ours() {
         assert!(images[0] == images[1]);
+    }
+}
+
+/// Runs a linked image and checks what it prints. On Windows it must run;
+/// elsewhere Wine runs a 64-bit one, where there is a Wine.
+fn check_output(dir: &Path, file: &str, is_64: bool, expected: &[&str]) {
+    let path = dir.join(file);
+    let mut command = if cfg!(windows) {
+        Command::new(&path)
+    } else {
+        let wine = Command::new("wine")
+            .arg("--version")
+            .env("WINEDEBUG", "-all")
+            .output();
+        if !is_64 || !wine.is_ok_and(|output| output.status.success()) {
+            println!("SKIPPED: {file} was linked but not run: there is no Wine for it");
+            return;
+        }
+        let mut command = Command::new("wine");
+        command.arg(&path).env("WINEDEBUG", "-all");
+        command
+    };
+    let output = command.current_dir(dir).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    assert_eq!(lines, expected, "{file}: {output:?}");
+    assert!(output.status.success(), "{file}: {output:?}");
+}
+
+/// The sections `--print-gc-sections` names, in a line of any linker, for
+/// input file `object`.
+fn removed_sections(messages: &str, object: &str) -> Vec<String> {
+    let mut names: Vec<String> = messages
+        .lines()
+        .filter(|line| line.contains(object))
+        .filter_map(|line| line.split_once("removing unused section '"))
+        .filter_map(|(_, rest)| Some(rest.split_once('\'')?.0.to_owned()))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Checks that every entry of the exception table is in order, and
+/// describes code with unwind data that is there.
+fn check_pdata(path: &Path) {
+    let sections = section_table(path);
+    // (name, characteristics..) of the tables: the header fields themselves.
+    let image = std::fs::read(path).unwrap();
+    let word = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
+    let header = word(0x3c) as usize;
+    let optional = usize::from(u16::from_le_bytes(
+        image[header + 20..header + 22].try_into().unwrap(),
+    ));
+    let place = |name: &str| {
+        let index = sections.iter().position(|section| section.0 == name)?;
+        let at = header + 24 + optional + index * 40;
+        Some((word(at + 12), word(at + 12) + word(at + 8)))
+    };
+    let (Some(text), Some(xdata)) = (place(".text"), place(".xdata")) else {
+        panic!("{sections:?}");
+    };
+    let table = section_bytes(path, ".pdata");
+    let (records, rest) = table.as_chunks::<12>();
+    assert!(rest.is_empty() && !records.is_empty());
+    let mut previous = 0;
+    for record in records {
+        let field = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+        let (begin, end, unwind) = (field(0), field(4), field(8));
+        assert!(begin >= previous, "{begin:#x} after {previous:#x}");
+        assert!(
+            text.0 <= begin && begin < end && end <= text.1,
+            "{begin:#x}"
+        );
+        assert!(xdata.0 <= unwind && unwind < xdata.1, "{unwind:#x}");
+        previous = end;
+    }
+}
+
+const GC_SOURCE: &str = r#"
+#include <stdio.h>
+__thread volatile int counter = 5;
+int unused_data = 3;
+int unused_bss;
+const char unused_rodata[] = "nobody reads this";
+volatile int used_data = 4;
+int unused_leaf(void) { return unused_data + unused_bss + unused_rodata[1]; }
+int unused_root(void) { puts("never"); return unused_leaf(); }
+static void __attribute__((constructor)) starts(void) { puts("constructor"); }
+static void __attribute__((destructor)) ends(void) { puts("destructor"); }
+extern const int *const list_start[], *const list_end[];
+static const int listed = 8;
+__attribute__((section("list$a"))) const int *const list_start[1] = { 0 };
+__attribute__((section("list$m"), used)) static const int *const item = &listed;
+__attribute__((section("list$z"))) const int *const list_end[1] = { 0 };
+int main(void) {
+    const int *const *volatile start = list_start, *const *volatile end = list_end;
+    int sum = 0;
+    for (const int *const *at = start; at != end; at++)
+        if (*at) sum += **at;
+    counter += used_data;
+    printf("%d %d\n", counter, sum);
+    fflush(stdout);
+    return 0;
+}
+"#;
+
+/// `--gc-sections`: what nothing refers to goes, with its unwind data and
+/// symbols, and what the runtime finds by its place stays: constructors,
+/// thread-local data and lists in sections of their own.
+///
+/// This runs the image on Windows, or with Wine.
+#[test]
+fn gc_sections_drops_what_nothing_needs() {
+    if tool(&mingw("gcc")).is_none() {
+        skip(&format!("{} not found", mingw("gcc")));
+        return;
+    }
+    let dir = scratch("gc-sections");
+    let flags = ["-O1", "-ffunction-sections", "-fdata-sections"];
+    let Some(object) = compile(&dir, "gc", GC_SOURCE, &flags) else {
+        return;
+    };
+    let arguments = |output: &'static str| {
+        [
+            object.clone(),
+            "-o".to_owned(),
+            output.to_owned(),
+            "-fno-lto".to_owned(),
+            "-static".to_owned(),
+            "-Wl,--gc-sections,--print-gc-sections".to_owned(),
+        ]
+    };
+    let words = arguments("gnu.exe");
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let argv = link_argv(&dir, &words).expect("the compiler's link line");
+    let options = options_from(&argv, &dir.join("qld.exe"));
+    assert!(options.gc_sections && options.print_gc_sections);
+    let pe = PeOptions::from_link_options(&options);
+    let messages = qld_link(&options, &pe).unwrap_or_else(|error| panic!("{error}"));
+    let removed = removed_sections(&messages, "gc.o");
+    for name in ["unused_leaf", "unused_root"] {
+        for prefix in [".text", ".pdata", ".xdata"] {
+            let section = format!("{prefix}${name}");
+            assert!(removed.contains(&section), "{section}: {messages}");
+        }
+    }
+    for name in ["unused_data", "unused_bss", "unused_rodata"] {
+        assert!(
+            removed.iter().any(|section| section.ends_with(name)),
+            "{name}: {messages}"
+        );
+    }
+    for name in ["main", "starts", "ends", "used_data", "list", ".ctors"] {
+        let kept = |section: &String| {
+            section.starts_with(name) || section.split_once('$').is_some_and(|(_, s)| s == name)
+        };
+        assert!(!removed.iter().any(kept), "{name}: {messages}");
+    }
+    check_pdata(&dir.join("qld.exe"));
+    let expected = ["constructor", "9 8", "destructor"];
+    check_output(&dir, "qld.exe", true, &expected);
+    let symbols = defined_symbols(&dir, "qld.exe").expect("nm");
+    assert!(symbols.iter().any(|name| name == "used_data"));
+    assert!(
+        !symbols.iter().any(|name| name.starts_with("unused_")),
+        "{symbols:?}"
+    );
+
+    // Without the option everything is there, whatever comes before it.
+    let mut whole = options.clone();
+    whole.gc_sections = false;
+    whole.output = Some(dir.join("whole.exe"));
+    let messages = qld_link(&whole, &pe).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(removed_sections(&messages, "gc.o"), [""; 0]);
+    let symbols = defined_symbols(&dir, "whole.exe").expect("nm");
+    assert!(symbols.iter().any(|name| name == "unused_leaf"));
+
+    // GNU ld removes less, as every function is in `.pdata`, but what it
+    // removes goes here too. It drops the program's own lists as well,
+    // which it finds no reference to.
+    let gnu = Command::new(mingw("gcc"))
+        .args(&words)
+        .current_dir(&dir)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(gnu.status.success(), "{gnu:?}");
+    let theirs = removed_sections(&String::from_utf8_lossy(&gnu.stderr), "gc.o");
+    assert!(!theirs.is_empty(), "{gnu:?}");
+    let own = |name: &&String| name.starts_with("list$") || name.ends_with("$listed");
+    for section in theirs.iter().filter(|name| !own(name)) {
+        assert!(removed.contains(section), "GNU ld removes {section}");
+    }
+}
+
+const GC_CXX: &str = r#"
+#include <stdio.h>
+#include <stdexcept>
+int unused_thrower(int x) { if (x) throw 5; return 1; }
+int unused_catcher(int x) { try { return unused_thrower(x); } catch (int) { return 2; } }
+template <class T> T unused_template(T a) { if (a > 3) throw a; return a; }
+int unused_user() { return unused_template(4); }
+template <class T> T used_template(T a) {
+    if (a > 3) throw std::runtime_error("boom");
+    return a;
+}
+struct Scope { ~Scope() { puts("unwound"); } };
+__attribute__((noinline)) int thrower(int a) { Scope scope; return used_template(a); }
+struct Global { Global() { puts("global"); } } global;
+int main() {
+    try { thrower(7); } catch (std::exception &error) { puts(error.what()); }
+    fflush(stdout);
+    return 0;
+}
+"#;
+
+/// C++ exceptions after `--gc-sections`: the unwind data of the functions
+/// that stay, their personality and the type information.
+///
+/// This runs the images on Windows, or the 64-bit one with Wine.
+#[test]
+fn gc_sections_keeps_unwind_data() {
+    for (gxx, target, is_64) in [
+        (mingw("g++"), pe_target(), true),
+        (mingw32("g++"), i386_target(), false),
+    ] {
+        if tool(&gxx).is_none() {
+            skip(&format!("{gxx} not found"));
+            continue;
+        }
+        let dir = scratch(if is_64 { "gc-cxx" } else { "gc-cxx-i386" });
+        std::fs::write(dir.join("gc.cpp"), GC_CXX).unwrap();
+        let compile = [
+            "-c",
+            "-O1",
+            "-fno-lto",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "gc.cpp",
+            "-o",
+            "gc.o",
+        ];
+        if run(&gxx, &compile, &dir).is_none() {
+            continue;
+        }
+        let object = dir.join("gc.o").to_str().unwrap().to_owned();
+        let link = [
+            &object,
+            "-o",
+            "gnu.exe",
+            "-fno-lto",
+            "-static",
+            "-Wl,--gc-sections,--print-gc-sections",
+        ];
+        let argv = link_argv_via(&gxx, &dir, &link).expect("the compiler's link line");
+        let options = options_for(&argv, &dir.join("qld.exe"), target);
+        let pe = PeOptions::from_link_options(&options);
+        let messages = qld_link(&options, &pe).unwrap_or_else(|error| panic!("{error}"));
+        let removed = removed_sections(&messages, "gc.o");
+        for name in ["unused_thrower", "unused_catcher", "unused_user"] {
+            let dropped = |section: &String| section.starts_with(".text") && section.contains(name);
+            assert!(removed.iter().any(dropped), "{name}: {messages}");
+        }
+        if is_64 {
+            check_pdata(&dir.join("qld.exe"));
+        }
+        check_output(&dir, "qld.exe", is_64, &["global", "unwound", "boom"]);
+    }
+}
+
+const GC_LIBRARY: &str = r#"
+#include <windows.h>
+static int hidden = 3;
+int unused_function(int x) { return x * (int)GetTickCount(); }
+__declspec(dllexport) int exported_function(int x) { return x + hidden; }
+__declspec(dllexport) int exported_data = 11;
+BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
+    hidden += reason == DLL_PROCESS_ATTACH;
+    return TRUE;
+}
+"#;
+
+const GC_CLIENT: &str = r#"
+#include <stdio.h>
+__declspec(dllimport) int exported_function(int);
+extern int exported_data;
+int unused_client(void) { return exported_data + 1; }
+int main(void) {
+    printf("%d %d\n", exported_function(1), exported_data);
+    fflush(stdout);
+    return 0;
+}
+"#;
+
+/// The exports of a DLL are what `--gc-sections` starts from, and its user
+/// reaches its data through runtime pseudo-relocations, of which code that
+/// is dropped leaves none.
+///
+/// This runs the client on Windows, or with Wine.
+#[test]
+fn gc_sections_in_a_dll_and_its_user() {
+    for (gcc, target, is_64) in [
+        (mingw("gcc"), pe_target(), true),
+        (mingw32("gcc"), i386_target(), false),
+    ] {
+        if tool(&gcc).is_none() {
+            skip(&format!("{gcc} not found"));
+            continue;
+        }
+        let dir = scratch(if is_64 { "gc-dll" } else { "gc-dll-i386" });
+        let flags = ["-O1", "-ffunction-sections", "-fdata-sections"];
+        let (Some(library), Some(client)) = (
+            compile_via(&gcc, &dir, "library", GC_LIBRARY, &flags),
+            compile_via(&gcc, &dir, "client", GC_CLIENT, &flags),
+        ) else {
+            continue;
+        };
+        let implib = dir.join("libsample.dll.a").to_str().unwrap().to_owned();
+        let link = |words: &[&str], output: &str| {
+            let mut full = words.to_vec();
+            let gc = "-Wl,--gc-sections,--print-gc-sections";
+            full.extend(["-o", output, "-fno-lto", "-static", gc]);
+            let argv = link_argv_via(&gcc, &dir, &full).expect("the compiler's link line");
+            let options = options_for(&argv, &dir.join(output), target);
+            let mut pe = PeOptions::from_link_options(&options);
+            if pe.dll {
+                pe.out_implib = Some(implib.clone().into());
+            }
+            qld_link(&options, &pe).unwrap_or_else(|error| panic!("{output}: {error}"))
+        };
+        let messages = link(&["-shared", &library], "sample.dll");
+        let removed = removed_sections(&messages, "library.o");
+        assert!(
+            removed.iter().any(|name| name.ends_with("unused_function")),
+            "{messages}"
+        );
+        assert!(!removed.iter().any(|name| name.contains("exported_")));
+        let exports = export_names(&dir, "sample.dll").expect("exports");
+        assert_eq!(exports, ["exported_data", "exported_function"]);
+
+        let messages = link(&[&client, &implib], "client.exe");
+        let removed = removed_sections(&messages, "client.o");
+        assert!(
+            removed.iter().any(|name| name.ends_with("unused_client")),
+            "{messages}"
+        );
+        // The list is the three words of its header and one entry of three
+        // for the reference that is left.
+        let nm = run("llvm-nm", &["client.exe"], &dir).expect("llvm-nm");
+        let nm = String::from_utf8_lossy(&nm.stdout).into_owned();
+        let bound = |name: &str| {
+            let underscore = if is_64 { "" } else { "_" };
+            let name = format!(" {underscore}{name}");
+            let line = nm.lines().find(|line| line.trim_end().ends_with(&name));
+            let value = line.and_then(|line| line.split_whitespace().next());
+            u64::from_str_radix(value.unwrap_or_else(|| panic!("{name}: {nm}")), 16).unwrap()
+        };
+        let start = bound("__RUNTIME_PSEUDO_RELOC_LIST__");
+        assert_eq!(bound("__RUNTIME_PSEUDO_RELOC_LIST_END__") - start, 24);
+        check_output(&dir, "client.exe", is_64, &["5 11"]);
+    }
+}
+
+/// `--gc-sections` with a script: `KEEP` makes roots, other sections the
+/// script names may go, and unwind data follows its code even in `KEEP`.
+#[test]
+fn gc_sections_with_a_script() {
+    let dir = scratch("gc-script");
+    let source = r#"
+__attribute__((section("keep"))) int kept = 1;
+__attribute__((section("place"))) int placed = 2;
+__attribute__((section("orphan"))) int orphaned = 3;
+int read_by_script = 4;
+int unused = 5;
+int helper(void) { return 6; }
+__attribute__((section("keep$f"))) int (*pointer)(void) = helper;
+int unused_function(void) { return unused; }
+int start(void) { return 0; }
+"#;
+    let flags = [
+        "-O1",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fno-ident",
+    ];
+    let Some(object) = compile(&dir, "a", source, &flags) else {
+        return;
+    };
+    let text = r#"
+ENTRY(start)
+SECTIONS {
+  .text __image_base__ + __section_alignment__ : { *(.text .text$*) }
+  .data ALIGN(__section_alignment__) : {
+    KEEP(*(keep keep$*)) *(place) *(.data .data$*) *(.bss)
+    LONG(read_by_script - __image_base__)
+  }
+  .pdata ALIGN(__section_alignment__) : { KEEP(*(.pdata*)) }
+  .xdata ALIGN(__section_alignment__) : { KEEP(*(.xdata*)) }
+}
+"#;
+    let gc = ["--gc-sections", "--print-gc-sections"];
+    let (path, result) = script_link(&dir, "gc", text, &[&object, gc[0], gc[1]]);
+    let messages = result.unwrap_or_else(|error| panic!("{error}"));
+    let removed = removed_sections(&messages, "a.o");
+    let mut expected = [
+        ".data$unused",
+        ".pdata$unused_function",
+        ".text$unused_function",
+        ".xdata$unused_function",
+        "place",
+    ];
+    expected.sort_unstable();
+    assert_eq!(removed, expected, "{messages}");
+    check_pdata(&path);
+
+    // The built-in layout as a script, which `--section-start` makes of it.
+    let output = dir.join("start.exe");
+    let argv = [
+        &object,
+        "-e",
+        "start",
+        "--section-start",
+        ".text=0x140001000",
+        gc[0],
+        gc[1],
+    ]
+    .map(str::to_owned);
+    let options = options_from(&argv, &output);
+    let pe = PeOptions::from_link_options(&options);
+    let messages = qld_link(&options, &pe).unwrap_or_else(|error| panic!("{error}"));
+    let removed = removed_sections(&messages, "a.o");
+    // Nothing reads the variable now, but `place` is a name nobody gave a
+    // meaning, and stays.
+    let expected = [
+        ".data$read_by_script",
+        ".data$unused",
+        ".pdata$unused_function",
+        ".text$unused_function",
+        ".xdata$unused_function",
+    ];
+    assert_eq!(removed, expected, "{messages}");
+    check_pdata(&output);
+
+    // An executable with no entry point starts at the first code there is,
+    // so all of it stays.
+    let argv = [&object, "-e", "missing", gc[0], gc[1]].map(str::to_owned);
+    let options = options_from(&argv, &dir.join("missing.exe"));
+    let pe = PeOptions::from_link_options(&options);
+    let error = qld_link(&options, &pe).unwrap_err();
+    assert!(error.contains("undefined symbol: missing"), "{error}");
+}
+
+/// DWARF call frame information on i386: one section describes every
+/// function of an object. The entries of those that are dropped get a null
+/// address, which the unwinder skips, and need nothing else.
+#[test]
+fn gc_sections_neutralizes_call_frame_information() {
+    let Some(gcc) = i386_gcc() else {
+        return;
+    };
+    let dir = scratch("gc-eh-frame");
+    let source = r#"
+    .section .text$start,"x"
+    .globl _start
+_start:
+    ret
+    .section .text$unused,"x"
+    .globl _unused
+_unused:
+    ret
+    .section .text$handler,"x"
+_personality:
+    ret
+    .section .rdata$unused_lsda,"dr"
+_lsda:
+    .long _other
+    .section .rdata$other,"dr"
+_other:
+    .long 0
+    .section .eh_frame,"dr"
+    .long 20, 0
+    .byte 1
+    .ascii "zP\0"
+    .byte 1, 0x7c, 8, 5, 0
+    .long _personality
+    .byte 0, 0, 0
+    .long 16, 28
+    .long _start, 1
+    .long 0
+    .long 16, 48
+    .long _unused, 1
+    .long _lsda
+"#;
+    std::fs::write(dir.join("frames.s"), source).unwrap();
+    if run(&gcc, &["-c", "frames.s", "-o", "frames.o"], &dir).is_none() {
+        return;
+    }
+    let object = dir.join("frames.o").to_str().unwrap().to_owned();
+    for gc in [false, true] {
+        let output = dir.join(if gc { "gc.exe" } else { "whole.exe" });
+        let mut argv = vec![object.clone(), "-e".to_owned(), "_start".to_owned()];
+        if gc {
+            argv.extend(["--gc-sections", "--print-gc-sections"].map(str::to_owned));
+        }
+        let options = options_for(&argv, &output, i386_target());
+        let pe = PeOptions::from_link_options(&options);
+        let messages = qld_link(&options, &pe).unwrap_or_else(|error| panic!("{error}"));
+        let frames = section_bytes(&output, ".eh_fram");
+        let word = |at: usize| u32::from_le_bytes(frames[at..at + 4].try_into().unwrap());
+        assert_ne!(word(17), 0, "the personality");
+        assert_ne!(word(32), 0, "the function that is used");
+        assert_eq!(word(52) == 0, gc, "the function that is not");
+        // One base relocation for each address: the personality, and those
+        // of the functions, and the other function's data and its data's.
+        let relocations = section_bytes(&output, ".reloc");
+        let mut blocks = &relocations[..];
+        let mut count = 0;
+        while let Some((header, _)) = blocks.split_first_chunk::<8>() {
+            let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+            let (block, rest) = blocks.split_at(size);
+            let entries = block[8..].as_chunks::<2>().0;
+            count += entries.iter().filter(|entry| entry[1] >> 4 == 3).count();
+            blocks = rest;
+        }
+        assert_eq!(count, if gc { 2 } else { 5 }, "{relocations:x?}");
+        let removed = removed_sections(&messages, "frames.o");
+        if gc {
+            assert_eq!(
+                removed,
+                [".rdata$other", ".rdata$unused_lsda", ".text$unused"]
+            );
+        } else {
+            assert_eq!(removed, [""; 0]);
+        }
     }
 }

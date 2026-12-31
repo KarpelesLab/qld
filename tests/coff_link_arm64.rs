@@ -745,10 +745,37 @@ fn export_thunk_target(image: &Image, rva: u32) -> u32 {
 /// arm64ec`, then `42 7 5 9 42`, and exit 0.
 #[test]
 fn arm64ec_program() {
-    let dir = scratch("arm64ec-program");
+    check_ec_program(false);
+}
+
+/// The same with `--gc-sections`, which must keep the entry thunks of the
+/// functions that stay, the exit thunks of the imports and the metadata,
+/// and drop those of `DllMainCRTStartup`, which the program does not use.
+#[test]
+fn arm64ec_program_gc_sections() {
+    check_ec_program(true);
+}
+
+/// The names of the functions `--print-gc-sections` says were dropped.
+fn dropped_functions(messages: &str) -> Vec<&str> {
+    let mut names: Vec<&str> = messages
+        .lines()
+        .filter_map(|line| line.split_once("removing unused section '.text$"))
+        .filter_map(|(_, rest)| Some(rest.split_once('\'')?.0))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+fn check_ec_program(gc: bool) {
+    let dir = scratch(if gc { "arm64ec-gc" } else { "arm64ec-program" });
     let inputs = ec_program(&[fixture("arm64ec-twice.o"), fixture("arm64ec-x64.o")]);
-    let (options, pe) = ec_options(&inputs, &dir.join("qld.exe"));
-    link_ec(&options, &pe);
+    let (mut options, pe) = ec_options(&inputs, &dir.join("qld.exe"));
+    options.gc_sections = gc;
+    options.print_gc_sections = true;
+    let messages = qld_link(&options, &pe).unwrap_or_else(|error| panic!("{error}"));
+    let expected: &[&str] = if gc { &["#DllMainCRTStartup"] } else { &[] };
+    assert_eq!(dropped_functions(&messages), expected);
 
     let bytes = std::fs::read(dir.join("qld.exe")).unwrap();
     let header = Image::u32_at(&bytes, 0x3c) as usize;
@@ -1073,14 +1100,25 @@ fn hybrid_imports(dir: &Path, file: &str) -> Option<[Vec<String>; 2]> {
 /// x86-64 process, then `42 7 5 9 42`, and exit 0.
 #[test]
 fn arm64x_program() {
-    let dir = scratch("arm64x-program");
+    check_hybrid_program(false);
+}
+
+/// The same with `--gc-sections`, which marks from both halves.
+#[test]
+fn arm64x_program_gc_sections() {
+    check_hybrid_program(true);
+}
+
+fn check_hybrid_program(gc: bool) {
+    let dir = scratch(if gc { "arm64x-gc" } else { "arm64x-program" });
     let mut inputs = native_half();
     inputs.extend(ec_program(&[
         fixture("arm64ec-twice.o"),
         fixture("arm64ec-x64.o"),
         fixture("arm64ec-tls.o"),
     ]));
-    let (options, pe) = hybrid_options(&inputs, &dir.join("qld.exe"));
+    let (mut options, pe) = hybrid_options(&inputs, &dir.join("qld.exe"));
+    options.gc_sections = gc;
     match qld_link(&options, &pe) {
         Ok(messages) => assert_eq!(messages, "", "warnings"),
         Err(error) => panic!("qld failed to link for ARM64X:\n{error}"),
