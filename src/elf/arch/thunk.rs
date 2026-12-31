@@ -73,7 +73,11 @@ use super::aarch64_errata::{self, Site};
 use super::{Arch, Branch};
 
 /// How many times layout may be repeated before giving up on a fixpoint.
-pub const MAX_ROUNDS: u32 = 8;
+///
+/// A round usually settles everything; what can take one round per pool is
+/// a set of patches that depends on page offsets, when a pool shifts the
+/// code behind it.
+pub const MAX_ROUNDS: u32 = 32;
 
 /// Where one thunk pool goes in its output section.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,26 +105,54 @@ impl Pool {
     /// again, and layout would never settle.
     #[must_use]
     pub fn nearest(pools: &[Self], output: u32, place: u64) -> Option<u32> {
-        let of_output = || pools.iter().filter(|pool| pool.output == output);
+        let pools = Self::of_output(pools, output);
         // No pool lies between `place` and the first pool after it, so
         // they are as far apart in content as in addresses.
-        let content = match of_output()
-            .filter(|pool| pool.address >= place)
-            .min_by_key(|pool| pool.address)
-        {
+        let at = pools.partition_point(|pool| pool.address < place);
+        let content = match pools.get(at) {
             Some(next) => next
                 .content
                 .saturating_sub(next.address.wrapping_sub(place)),
             // Past the last pool, which is at the end: nothing is.
             None => {
-                let last = of_output().max_by_key(|pool| pool.address)?;
+                let last = pools.last()?;
                 last.content
                     .saturating_add(place.wrapping_sub(last.address))
             }
         };
-        of_output()
+        let at = pools.partition_point(|pool| pool.content < content);
+        let from = at.saturating_sub(1);
+        // Pools with no content between them are equally near: the first
+        // is the one used.
+        let first = pools.get(from).map_or(from, |pool| {
+            pools.partition_point(|p| p.content < pool.content)
+        });
+        pools
+            .get(first..)?
+            .iter()
+            .take(at.saturating_sub(first).saturating_add(1))
             .min_by_key(|pool| (pool.content.abs_diff(content), pool.index))
             .map(|pool| pool.index)
+    }
+
+    /// The first pool of output section `output` after `place`, or the
+    /// last one when none is.
+    #[must_use]
+    pub fn after(pools: &[Self], output: u32, place: u64) -> Option<u32> {
+        let pools = Self::of_output(pools, output);
+        let at = pools.partition_point(|pool| pool.address <= place);
+        pools
+            .get(at)
+            .or_else(|| pools.last())
+            .map(|pool| pool.index)
+    }
+
+    /// The pools of output section `output` among `pools`, which is sorted
+    /// by output section and index, so by address within a section.
+    fn of_output(pools: &[Self], output: u32) -> &[Self] {
+        let from = pools.partition_point(|pool| pool.output < output);
+        let to = pools.partition_point(|pool| pool.output <= output);
+        pools.get(from..to).unwrap_or_default()
     }
 }
 
@@ -130,8 +162,38 @@ impl Pool {
 pub struct Spacing {
     /// [`Arch::thunk_pool_spacing`]; 0 when the section gets no pools.
     spacing: u64,
+    /// The size from which a member gets a pool right before it.
+    long: u64,
     /// How many multiples of `spacing` have their pool.
     boundaries: u64,
+}
+
+/// How far apart the pools of a link of `arch` are, given the Arm
+/// processor the output is for ([`super::arm::Isa`]) and
+/// `--stub-group-size`.
+#[must_use]
+pub fn spacing(
+    arch: Arch,
+    arm: Option<&super::arm::Prepared>,
+    options: &crate::args::LinkOptions,
+) -> Spacing {
+    let default = match arm {
+        // A Thumb `bl` reaches 4 MiB before ARMv6T2, a quarter of what it
+        // does since.
+        Some(arm) if !arm.isa.long_bl => arch.thunk_pool_spacing() / 4,
+        _ => arch.thunk_pool_spacing(),
+    };
+    // 1 and -1 are "a suitable default"; a group may always be smaller
+    // than the size asked for.
+    let spacing = match options.stub_group_size.map(i64::unsigned_abs) {
+        None | Some(1) => default,
+        Some(size) => size.clamp(default.min(1), default),
+    };
+    Spacing {
+        spacing,
+        long: default,
+        boundaries: 0,
+    }
 }
 
 impl Spacing {
@@ -140,6 +202,7 @@ impl Spacing {
     pub fn new(spacing: u64) -> Self {
         Self {
             spacing,
+            long: spacing,
             boundaries: 0,
         }
     }
@@ -168,7 +231,7 @@ impl Spacing {
         if crossed {
             self.boundaries = self.boundaries.saturating_add(1);
         }
-        crossed || size >= self.spacing
+        crossed || size >= self.long
     }
 }
 
@@ -207,6 +270,10 @@ pub struct Thunks {
     pub patches: Vec<Patch>,
     /// The architecture whose thunks these are.
     pub arch: Arch,
+    /// The last pool of each output section whose other pools take whole
+    /// pages, sorted: `(output, pool)`. Empty unless patches depend on
+    /// page offsets, which must then not change with what a pool holds.
+    pub paged: Vec<(u32, u32)>,
 }
 
 impl Thunks {
@@ -220,20 +287,40 @@ impl Thunks {
     /// `output` occupy, which is what layout reserves for it.
     #[must_use]
     pub fn size_of(&self, output: u32, pool: u32) -> u64 {
-        self.thunk_bytes(output, pool)
-            .saturating_add(self.patch_bytes(output, pool))
+        let bytes = self
+            .thunk_bytes(output, pool)
+            .saturating_add(self.patch_bytes(output, pool));
+        self.pool_size(output, pool, bytes)
     }
 
     /// The bytes the thunks of one pool occupy.
     fn thunk_bytes(&self, output: u32, pool: u32) -> u64 {
-        let count = self
+        let from = self
             .entries
+            .partition_point(|t| (t.output, t.pool) < (output, pool));
+        self.entries
+            .get(from..)
+            .unwrap_or_default()
             .iter()
-            .filter(|t| (t.output, t.pool) == (output, pool))
-            .count();
-        u64::try_from(count)
-            .unwrap_or(0)
-            .saturating_mul(self.arch.thunk_size())
+            .take_while(|t| (t.output, t.pool) == (output, pool))
+            .fold(0, |sum: u64, t| {
+                sum.saturating_add(self.arch.thunk_size_of(t.target))
+            })
+    }
+
+    /// The room a pool holding `bytes` bytes takes ([`Thunks::paged`]).
+    fn pool_size(&self, output: u32, pool: u32, bytes: u64) -> u64 {
+        let paged = self
+            .paged
+            .binary_search_by_key(&output, |&(output, _)| output)
+            .ok()
+            .and_then(|at| self.paged.get(at))
+            .is_some_and(|&(_, last)| pool < last);
+        if paged {
+            bytes.checked_next_multiple_of(0x1000).unwrap_or(bytes)
+        } else {
+            bytes
+        }
     }
 
     /// The bytes the erratum patches of one pool occupy.
@@ -292,9 +379,24 @@ impl Thunks {
             entries,
             patches: Vec::new(),
             arch,
+            paged: Vec::new(),
         };
         thunks.assign(content);
         thunks
+    }
+
+    /// Makes every pool but the last of each output section of `pools`
+    /// take whole pages.
+    #[must_use]
+    pub fn with_pages(mut self, pools: &[Pool], content: &dyn Fn(u32, u32) -> u64) -> Self {
+        self.paged = pools
+            .chunk_by(|a, b| a.output == b.output)
+            .filter_map(|of_output| of_output.last())
+            .filter(|last| last.index > 0)
+            .map(|last| (last.output, last.index))
+            .collect();
+        self.assign(content);
+        self
     }
 
     /// Adds patches for `sites` (sorted by output section and address),
@@ -324,7 +426,7 @@ impl Thunks {
     /// output section, thunks first, each pool starting where its content
     /// offset falls once the pools before it have been inserted.
     fn assign(&mut self, content: &dyn Fn(u32, u32) -> u64) {
-        let size = self.arch.thunk_size();
+        let arch = self.arch;
         let (mut thunk_at, mut patch_at) = (0usize, 0usize);
         let mut output = None;
         // What the pools of this output section have added to its offsets.
@@ -344,12 +446,13 @@ impl Thunks {
             }
             let at = content(key.0, key.1).saturating_add(extra);
             // Layout aligns a pool to 4 before reserving it.
-            let mut next = at.saturating_add(3) & !3;
+            let start = at.saturating_add(3) & !3;
+            let mut next = start;
             while let Some(thunk) = self.entries.get_mut(thunk_at)
                 && (thunk.output, thunk.pool) == key
             {
                 thunk.offset = next;
-                next = next.saturating_add(size);
+                next = next.saturating_add(arch.thunk_size_of(thunk.target));
                 thunk_at = thunk_at.saturating_add(1);
             }
             while let Some(patch) = self.patches.get_mut(patch_at)
@@ -359,7 +462,10 @@ impl Thunks {
                 next = next.saturating_add(aarch64::ERRATUM_PATCH_SIZE);
                 patch_at = patch_at.saturating_add(1);
             }
-            extra = extra.saturating_add(next.saturating_sub(at));
+            let used = self.pool_size(key.0, key.1, next.saturating_sub(start));
+            extra = extra
+                .saturating_add(used)
+                .saturating_add(start.saturating_sub(at));
         }
     }
 
@@ -368,8 +474,8 @@ impl Thunks {
     #[must_use]
     pub fn render(&self, output: u32, base: u64) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::new();
-        let size = usize::try_from(self.arch.thunk_size()).unwrap_or(0);
         for thunk in self.entries.iter().filter(|t| t.output == output) {
+            let size = usize::try_from(self.arch.thunk_size_of(thunk.target)).unwrap_or(0);
             let mut bytes = vec![0u8; size];
             let address = base.wrapping_add(thunk.offset);
             if self
@@ -803,8 +909,9 @@ pub fn pool_content(layout: &Layout<'_>) -> impl Fn(u32, u32) -> u64 {
     move |output: u32, pool: u32| -> u64 {
         layout
             .pools
-            .iter()
-            .find(|p| (p.output, p.index) == (output, pool))
+            .binary_search_by_key(&(output, pool), |p| (p.output, p.index))
+            .ok()
+            .and_then(|at| layout.pools.get(at))
             .map_or(0, |p| p.content)
     }
 }

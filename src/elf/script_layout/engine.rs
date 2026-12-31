@@ -778,8 +778,12 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
         } else {
             None
         };
-        let spacing = self.input.synth.arch.thunk_pool_spacing();
-        let mut pool_spacing = thunk::Spacing::new(if last_run.is_some() { spacing } else { 0 });
+        let mut pool_spacing = if last_run.is_some() {
+            let synth = self.input.synth;
+            thunk::spacing(synth.arch, synth.arm.as_deref(), self.input.options)
+        } else {
+            thunk::Spacing::new(0)
+        };
         let mut pools: Vec<(u32, u64, u64)> = Vec::new();
         let mut taken = 0u64;
         for (step_index, step) in program.into_iter().enumerate() {

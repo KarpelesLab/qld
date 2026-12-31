@@ -119,6 +119,10 @@ pub struct Output {
     /// Whether the merged `Tag_ABI_VFP_args` says floating-point
     /// arguments go in VFP registers.
     pub hard_float: bool,
+    /// The merged `Tag_CPU_arch`, if any object has one.
+    pub cpu_arch: Option<u64>,
+    /// The merged `Tag_CPU_arch_profile` (0 when none has one).
+    pub profile: u64,
 }
 
 fn uleb(data: &[u8], at: &mut usize) -> Option<u64> {
@@ -430,6 +434,11 @@ pub fn collect<F: crate::elf::read::ElfFormat>(refs: &Refs<'_, '_, F>) -> Option
     }
     let merged = merged?;
     result.hard_float = int(&merged, ABI_VFP_ARGS) == VFP_ARGS_VFP;
+    result.cpu_arch = merged
+        .iter()
+        .any(|(tag, _)| *tag == CPU_ARCH)
+        .then(|| int(&merged, CPU_ARCH));
+    result.profile = int(&merged, CPU_ARCH_PROFILE);
     result.bytes = encode(&merged, super::order_of::<F>());
     Some(result)
 }

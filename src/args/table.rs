@@ -195,6 +195,10 @@ pub(crate) enum Action {
     NoMultiToc,
     /// Arm `--be8`.
     Be8,
+    /// The other 32-bit Arm options.
+    Arm(ArmAction),
+    /// `--stub-group-size=`.
+    StubGroupSize,
     /// m68k `--got=`.
     Got,
     ImageBase,
@@ -261,6 +265,31 @@ pub(crate) enum Action {
     PluginSaveTemps,
     // PE/COFF (MinGW emulations).
     Pe(PeAction),
+}
+
+/// What a 32-bit Arm option does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmAction {
+    /// `--target1-rel` / `--target1-abs`.
+    Target1Rel(bool),
+    /// `--target2=`.
+    Target2,
+    /// `--long-plt`.
+    LongPlt,
+    /// `--pic-veneer`.
+    PicVeneer,
+    /// `--use-blx`.
+    UseBlx,
+    /// `--fix-arm1176` / `--no-fix-arm1176`.
+    FixArm1176(bool),
+    /// `--fix-cortex-a8` / `--no-fix-cortex-a8`.
+    FixCortexA8(bool),
+    /// `--thumb-entry=`.
+    ThumbEntry,
+    /// `--cmse-implib`.
+    CmseImplib,
+    /// `--in-implib=`.
+    InImplib,
 }
 
 /// What an implemented PE/COFF option does. Private to the parser.
@@ -1526,10 +1555,62 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Arm: big-endian output with little-endian code (BE8)",
     ),
-    uns("fix-cortex-a8", F, NOT_YET),
-    uns("fix-arm1176", F, NOT_YET),
-    uns("pic-veneer", F, NOT_YET),
-    uns("long-plt", F, NOT_YET),
+    imp(
+        "fix-cortex-a8",
+        F,
+        A::Arm(ArmAction::FixCortexA8(true)),
+        "",
+        "Arm: work around the Cortex-A8 branch erratum (default for ARMv7-A)",
+    ),
+    imp(
+        "no-fix-cortex-a8",
+        F,
+        A::Arm(ArmAction::FixCortexA8(false)),
+        "",
+        "Arm: do not work around the Cortex-A8 branch erratum",
+    ),
+    imp(
+        "fix-arm1176",
+        F,
+        A::Arm(ArmAction::FixArm1176(true)),
+        "",
+        "Arm: no blx to a label before ARMv6T2, for the ARM1176 (default)",
+    ),
+    imp(
+        "no-fix-arm1176",
+        F,
+        A::Arm(ArmAction::FixArm1176(false)),
+        "",
+        "Arm: use blx to a label from ARMv5T on",
+    ),
+    imp(
+        "use-blx",
+        F,
+        A::Arm(ArmAction::UseBlx),
+        "",
+        "Arm: use blx to a label whatever the build attributes say",
+    ),
+    imp(
+        "pic-veneer",
+        F,
+        A::Arm(ArmAction::PicVeneer),
+        "",
+        "Arm: position-independent thunks in every output",
+    ),
+    imp(
+        "long-plt",
+        F,
+        A::Arm(ArmAction::LongPlt),
+        "",
+        "Arm: PLT entries that reach the whole address space",
+    ),
+    imp(
+        "thumb-entry",
+        V,
+        A::Arm(ArmAction::ThumbEntry),
+        "SYMBOL",
+        "Arm: enter the program at SYMBOL in Thumb state",
+    ),
     imp(
         "got",
         V,
@@ -1572,12 +1653,48 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Arm: keep every .ARM.exidx entry",
     ),
-    ign("target1-abs", F),
-    uns("target1-rel", F, NOT_YET),
-    uns("target2", V, NOT_YET),
-    uns("cmse-implib", F, NOT_YET),
-    uns("in-implib", V, NOT_YET),
-    uns("stub-group-size", V, NOT_YET),
+    imp(
+        "target1-abs",
+        F,
+        A::Arm(ArmAction::Target1Rel(false)),
+        "",
+        "Arm: R_ARM_TARGET1 is an absolute address (default)",
+    ),
+    imp(
+        "target1-rel",
+        F,
+        A::Arm(ArmAction::Target1Rel(true)),
+        "",
+        "Arm: R_ARM_TARGET1 is relative to its place",
+    ),
+    imp(
+        "target2",
+        V,
+        A::Arm(ArmAction::Target2),
+        "TYPE",
+        "Arm: R_ARM_TARGET2 is rel, abs or got-rel",
+    ),
+    imp(
+        "cmse-implib",
+        F,
+        A::Arm(ArmAction::CmseImplib),
+        "",
+        "Arm: --out-implib writes a CMSE secure gateway import library",
+    ),
+    imp(
+        "in-implib",
+        V,
+        A::Arm(ArmAction::InImplib),
+        "FILE",
+        "Arm: keep the addresses of the secure gateway veneers in FILE",
+    ),
+    imp(
+        "stub-group-size",
+        V,
+        A::StubGroupSize,
+        "N",
+        "Bytes of code one pool of range-extension thunks serves at most",
+    ),
     ign("secure-plt", F),
     imp(
         "no-opd-optimize",
@@ -2446,7 +2563,6 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     uns("base-file", V, PE_BASE_FILE),
     uns("dll-search-prefix", V, PE_SEARCH_PREFIX),
     uns("support-old-code", F, PE_OLD_CODE),
-    uns("thumb-entry", V, NOT_YET),
     uns("compat-implib", F, PE_COMPAT_IMPLIB),
     uns("leading-underscore", F, PE_UNDERSCORE),
     uns("no-leading-underscore", F, PE_UNDERSCORE),

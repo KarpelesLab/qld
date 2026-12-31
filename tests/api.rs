@@ -588,6 +588,8 @@ const _: () = {
     send_sync::<qld::Target>();
     send_sync::<qld::TextOutput>();
     send_sync::<qld::args::Aarch64Features>();
+    send_sync::<qld::args::ArmOptions>();
+    send_sync::<qld::args::ArmTarget2>();
     send_sync::<qld::args::Arch>();
     send_sync::<qld::args::AutoImageBase>();
     send_sync::<qld::args::BuildId>();
@@ -659,6 +661,8 @@ const _: () = {
     clone::<qld::Target>();
     clone::<qld::TextOutput>();
     clone::<qld::args::Aarch64Features>();
+    clone::<qld::args::ArmOptions>();
+    clone::<qld::args::ArmTarget2>();
     clone::<qld::args::Arch>();
     clone::<qld::args::AutoImageBase>();
     clone::<qld::args::BuildId>();
@@ -710,6 +714,7 @@ const _: () = {
     copy::<qld::Severity>();
     copy::<qld::Target>();
     copy::<qld::args::Aarch64Features>();
+    copy::<qld::args::ArmTarget2>();
     copy::<qld::args::Arch>();
     copy::<qld::args::AutoImageBase>();
     copy::<qld::args::CallGraphSort>();
@@ -765,6 +770,8 @@ const _: () = {
     debug::<qld::Target>();
     debug::<qld::TextOutput>();
     debug::<qld::args::Aarch64Features>();
+    debug::<qld::args::ArmOptions>();
+    debug::<qld::args::ArmTarget2>();
     debug::<qld::args::Arch>();
     debug::<qld::args::AutoImageBase>();
     debug::<qld::args::BuildId>();
@@ -817,6 +824,7 @@ const _: () = {
     default::<qld::OutputKind>();
     default::<qld::Parsed>();
     default::<qld::args::Aarch64Features>();
+    default::<qld::args::ArmOptions>();
     default::<qld::args::AutoImageBase>();
     default::<qld::args::BuildId>();
     default::<qld::args::CallGraphSort>();
@@ -868,6 +876,8 @@ const _: () = {
     eq::<qld::Severity>();
     eq::<qld::Target>();
     eq::<qld::args::Aarch64Features>();
+    eq::<qld::args::ArmOptions>();
+    eq::<qld::args::ArmTarget2>();
     eq::<qld::args::Arch>();
     eq::<qld::args::AutoImageBase>();
     eq::<qld::args::BuildId>();

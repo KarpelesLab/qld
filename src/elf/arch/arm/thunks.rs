@@ -18,7 +18,73 @@ use crate::elf::refs::Def;
 use crate::elf::synth::Owner;
 use crate::symbols::SymbolFlags;
 
-use super::{Branch, Order, is_thunk_branch, pc_bias, thunk_key};
+use crate::arch::arm::{ThumbBranch, ThunkKind};
+use crate::elf::arch::thunk::Pool;
+use crate::elf::synth::Synth;
+
+use super::cortex_a8::{self, Site};
+use super::{Branch, Isa, Order, is_thunk_branch, pc_bias, thunk_key};
+
+/// What thunk planning and the writer have to agree on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Style {
+    /// Thunks are position-independent.
+    pub pic: bool,
+    /// The byte order the output's code is written in
+    /// ([`super::be8::code_order`]).
+    pub code: Order,
+    /// The byte order of its data.
+    pub data: Order,
+    /// What its processor can execute.
+    pub isa: Isa,
+    /// Thunks go after their callers (a negative `--stub-group-size`).
+    pub after: bool,
+}
+
+impl Style {
+    /// The style of a link with `options` and the synthetic sections
+    /// `synth`.
+    #[must_use]
+    pub fn of<F: crate::elf::read::ElfFormat>(
+        synth: &Synth,
+        options: &crate::args::LinkOptions,
+        pic: bool,
+    ) -> Self {
+        Self {
+            pic: pic || options.arm.pic_veneer,
+            code: super::be8::code_order::<F>(options),
+            data: super::order_of::<F>(),
+            isa: synth
+                .arm
+                .as_deref()
+                .map_or_else(Isa::default, |arm| arm.isa),
+            after: options.stub_group_size.is_some_and(|size| size < 0),
+        }
+    }
+
+    /// Whether the branch at `place` uses the next pool, not the nearest.
+    #[must_use]
+    pub fn uses_next(&self, place: u64) -> bool {
+        self.after || (self.isa.fix_cortex_a8 && cortex_a8::spans_pages(place))
+    }
+
+    /// The pool of output section `output` the branch at `place` uses.
+    fn pool(&self, pools: &[Pool], output: u32, place: u64) -> u32 {
+        if self.uses_next(place) {
+            Pool::after(pools, output, place)
+        } else {
+            Pool::nearest(pools, output, place)
+        }
+        .unwrap_or(0)
+    }
+
+    /// The key of the TLS descriptor trampoline for callers in Thumb state
+    /// when `thumb`.
+    #[must_use]
+    pub fn tls_trampoline(&self, thumb: bool) -> u64 {
+        super::tls_trampoline_key(thumb && !self.isa.blx, self.code)
+    }
+}
 
 /// Where a branch goes, before any thunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,11 +186,9 @@ pub fn destination<F: crate::elf::read::ElfFormat>(
     })
 }
 
-/// The thunk key of `branch`, if it needs one, given how it is resolved;
-/// `code` is the byte order the output's code is written in
-/// ([`super::be8::code_order`]).
+/// The thunk key of `branch`, if it needs one, given how it is resolved.
 #[must_use]
-pub fn key_of(branch: &Branch, pic: bool, code: Order) -> Option<u64> {
+pub fn key_of(branch: &Branch, style: &Style) -> Option<u64> {
     let plan = branch.plan();
     if !plan.thunk {
         return None;
@@ -132,7 +196,32 @@ pub fn key_of(branch: &Branch, pic: bool, code: Order) -> Option<u64> {
     // The thunk `bx`es to the destination, so bit 0 must say which state
     // it is in; it is itself in its callers' state.
     let destination = (branch.destination & !1) | u64::from(plan.thumb_target);
-    Some(thunk_key(destination, branch.thumb_caller(), pic, code))
+    let kind = ThunkKind {
+        thumb: branch.thumb_caller(),
+        pic: style.pic,
+        form: style.isa.thunk_form(),
+    };
+    Some(thunk_key(destination, kind, style.code, style.data))
+}
+
+/// The key of the Cortex-A8 stub the branch at `site` needs, where `place`
+/// is its address and `branch` its relocation, if it has one.
+fn erratum_key(site: &Site, place: u64, branch: Option<&Branch>, code: Order) -> Option<u64> {
+    let kind = ThumbBranch::of(site.insn)?;
+    let Some(branch) = branch else {
+        return cortex_a8::stub_key(kind, place, kind.target(site.insn, place), code);
+    };
+    let plan = branch.plan();
+    if plan.thunk {
+        // The thunk is in another page ([`Style::uses_next`]).
+        return None;
+    }
+    let kind = match kind {
+        ThumbBranch::Call | ThumbBranch::CallArm if plan.thumb_target => ThumbBranch::Call,
+        ThumbBranch::Call | ThumbBranch::CallArm => ThumbBranch::CallArm,
+        other => other,
+    };
+    cortex_a8::stub_key(kind, place, branch.destination & !1, code)
 }
 
 /// Plans the thunks the layout in `layout` needs; `layout` says where the
@@ -143,10 +232,14 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     layout: &Layout<'_>,
 ) -> Thunks {
     let refs = &input.refs;
-    let pic = input.mode.pic;
     let arch = input.synth.arch;
     let order = super::order_of::<F>();
-    let code = super::be8::code_order::<F>(input.options);
+    let style = Style::of::<F>(input.synth, input.options, input.mode.pic);
+    let erratum = input
+        .synth
+        .arm
+        .as_deref()
+        .and_then(super::Prepared::cortex_a8);
     // Descriptors are kept in a shared object only; an executable's
     // accesses are relaxed.
     let tls_trampolines = input.mode.dynamic && input.mode.shared;
@@ -158,7 +251,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
         for (section_index, section) in object.sections.iter().enumerate() {
             let section_index = u32::try_from(section_index).unwrap_or(u32::MAX);
             let flags = section.header.sh_flags;
-            if section.relocs == 0
+            if (section.relocs == 0 && erratum.is_none())
                 || flags & (SHF_ALLOC | SHF_EXECINSTR) != (SHF_ALLOC | SHF_EXECINSTR)
                 || section.kind == SectionKind::Ignored
                 || !refs.sections.is_live_in(file_index, section_index)
@@ -177,58 +270,113 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
             };
             let output = out.output;
             let base = layout.section_addr.get(id.index()).copied().unwrap_or(0);
-            let Some(Ok(Some(relocations))) = object
-                .section(section.relocs)
-                .map(|r| object.elf.relocation_section(section.relocs, &r.header))
-            else {
-                continue;
-            };
             let Ok(data) = object.section_data(section) else {
                 continue;
             };
-            crate::elf::arch::for_each_relocation!(arch, relocations.relocations, data, |rel| {
-                // An unrelaxed TLS descriptor call goes to the trampoline,
-                // which sits in a pool like a thunk.
-                if tls_trampolines && super::is_tls_call(rel.r_type) {
-                    let place = base.wrapping_add(rel.offset);
-                    let pool = crate::elf::arch::thunk::Pool::nearest(&layout.pools, output, place)
-                        .unwrap_or(0);
-                    needed.push((output, pool, super::tls_trampoline_key(code)));
-                    continue;
-                }
-                if !is_thunk_branch(rel.r_type) {
-                    continue;
-                }
-                let Some(destination) = destination(
-                    input, layout, file_index, rel.symbol, rel.addend, rel.r_type,
-                ) else {
-                    continue;
-                };
-                let at = usize::try_from(rel.offset).unwrap_or(usize::MAX);
-                let insn = match super::patch_of(rel.r_type) {
-                    super::Patch::Insn(field) => field.read_as(data, at, order).unwrap_or(0),
-                    _ => 0,
-                };
-                let place = base.wrapping_add(rel.offset);
-                let branch = Branch {
-                    r_type: rel.r_type,
-                    insn,
-                    place,
-                    destination: destination.address,
-                    function: destination.function,
-                    via_stub: destination.via_stub,
-                };
-                if let Some(key) = key_of(&branch, pic, code) {
-                    let pool = crate::elf::arch::thunk::Pool::nearest(&layout.pools, output, place)
-                        .unwrap_or(0);
-                    needed.push((output, pool, key));
-                }
+            let sites = erratum.map_or_else(Vec::new, |map| {
+                cortex_a8::sites(map, file_index, section_index, data, order, base)
             });
+            // What relocations say of each site: its branch, or that it is
+            // none, and that the branch before it is none.
+            let mut relocated: Vec<(Option<Option<Branch>>, bool)> =
+                vec![(None, false); sites.len()];
+            let mut note = |offset: u64, branch: Option<Branch>| {
+                if sites.is_empty() {
+                    return;
+                }
+                if let Ok(at) = sites.binary_search_by_key(&offset, |site| site.offset)
+                    && let Some(slot) = relocated.get_mut(at)
+                {
+                    slot.0 = Some(branch);
+                }
+                if branch.is_none()
+                    && let Ok(at) =
+                        sites.binary_search_by_key(&offset.saturating_add(4), |site| site.offset)
+                    && let Some(slot) = relocated.get_mut(at)
+                {
+                    slot.1 = true;
+                }
+            };
+            let relocations = match object.section(section.relocs) {
+                Some(r) if section.relocs != 0 => object
+                    .elf
+                    .relocation_section(section.relocs, &r.header)
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
+            if let Some(relocations) = relocations {
+                crate::elf::arch::for_each_relocation!(
+                    arch,
+                    relocations.relocations,
+                    data,
+                    |rel| {
+                        // An unrelaxed TLS descriptor call goes to the
+                        // trampoline, which sits in a pool like a thunk.
+                        if super::is_tls_call(rel.r_type) {
+                            note(rel.offset, None);
+                            if tls_trampolines {
+                                let place = base.wrapping_add(rel.offset);
+                                let pool = style.pool(&layout.pools, output, place);
+                                let thumb = rel.r_type == super::R_ARM_THM_TLS_CALL;
+                                needed.push((output, pool, style.tls_trampoline(thumb)));
+                            }
+                            continue;
+                        }
+                        if !is_thunk_branch(rel.r_type) {
+                            continue;
+                        }
+                        let Some(destination) = destination(
+                            input, layout, file_index, rel.symbol, rel.addend, rel.r_type,
+                        ) else {
+                            note(rel.offset, None);
+                            continue;
+                        };
+                        let at = usize::try_from(rel.offset).unwrap_or(usize::MAX);
+                        let insn = match super::patch_of(rel.r_type) {
+                            super::Patch::Insn(field) => {
+                                field.read_as(data, at, order).unwrap_or(0)
+                            }
+                            _ => 0,
+                        };
+                        let place = base.wrapping_add(rel.offset);
+                        let branch = Branch {
+                            r_type: rel.r_type,
+                            insn,
+                            place,
+                            destination: destination.address,
+                            function: destination.function,
+                            via_stub: destination.via_stub,
+                            isa: style.isa,
+                        };
+                        note(rel.offset, Some(branch));
+                        if let Some(key) = key_of(&branch, &style) {
+                            needed.push((output, style.pool(&layout.pools, output, place), key));
+                        }
+                    }
+                );
+            }
+            for (site, (branch, after_nop)) in sites.iter().zip(&relocated) {
+                if (site.after_branch && !after_nop) || matches!(branch, Some(None)) {
+                    continue;
+                }
+                let place = base.wrapping_add(site.offset);
+                let branch = branch.as_ref().and_then(Option::as_ref);
+                if let Some(key) = erratum_key(site, place, branch, style.code) {
+                    needed.push((output, style.pool(&layout.pools, output, place), key));
+                }
+            }
         }
     }
     if needed.is_empty() {
         return Thunks::default();
     }
     let content = crate::elf::arch::thunk::pool_content(layout);
-    Thunks::build_for(arch, needed, &content)
+    let thunks = Thunks::build_for(arch, needed, &content);
+    if style.isa.fix_cortex_a8 {
+        // What a pool holds must not change where pages end after it.
+        thunks.with_pages(&layout.pools, &content)
+    } else {
+        thunks
+    }
 }

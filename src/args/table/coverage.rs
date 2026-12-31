@@ -91,6 +91,8 @@ fn sample(name: &str) -> &'static str {
         "Ttext" | "Tdata" | "Tbss" | "Ttext-segment" | "Trodata-segment" | "Tldata-segment" => {
             "1000"
         }
+        "stub-group-size" => "4096",
+        "target2" => "got-rel",
         "section-start" => ".foo=0x1000",
         "defsym" => "sym=0x10",
         "unresolved-symbols" => "ignore-all",
@@ -177,6 +179,8 @@ const SETS_DEFAULT: &[&str] = &[
     "no-gdb-index",
     "no-debug-names",
     "no-separate-debug-file",
+    "fix-arm1176",
+    "target1-abs",
     // PE/COFF options whose value is the GNU ld `i386pep` default.
     "dynamicbase",
     "nxcompat",
@@ -461,4 +465,40 @@ fn random_command_lines_never_panic() {
         }
         let _ = parse_gnu_with(&argv, &reader);
     }
+}
+
+#[test]
+fn arm_options() {
+    use crate::args::ArmTarget2;
+    let arm = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.push("in.o");
+        link(&all).arm.clone()
+    };
+    assert_eq!(arm(&[]), crate::args::ArmOptions::default());
+    assert!(arm(&["--target1-rel"]).target1_rel);
+    assert!(!arm(&["--target1-rel", "--target1-abs"]).target1_rel);
+    for (value, target2) in [
+        ("rel", ArmTarget2::Rel),
+        ("abs", ArmTarget2::Abs),
+        ("got-rel", ArmTarget2::GotRel),
+    ] {
+        assert_eq!(arm(&["--target2", value]).target2, Some(target2));
+    }
+    assert!(error(&["--target2=pcrel", "in.o"]).contains("pcrel"));
+    assert_eq!(arm(&["--fix-cortex-a8"]).fix_cortex_a8, Some(true));
+    assert_eq!(arm(&["--no-fix-cortex-a8"]).fix_cortex_a8, Some(false));
+    assert!(!arm(&["--no-fix-arm1176"]).fix_arm1176);
+    // The Thumb entry point replaces `-e`, with GNU ld's warning.
+    let entry = link(&["-e", "start", "--thumb-entry=begin", "in.o"]);
+    assert_eq!(entry.entry.as_deref(), Some("begin"));
+    assert_eq!(
+        entry.warnings(),
+        ["'--thumb-entry begin' is overriding '-e start'"]
+    );
+    for (value, size) in [("-1", -1), ("0x1000", 0x1000), ("-4096", -4096)] {
+        let option = format!("--stub-group-size={value}");
+        assert_eq!(link(&[&option, "in.o"]).stub_group_size, Some(size));
+    }
+    assert!(error(&["--stub-group-size=many", "in.o"]).contains("many"));
 }

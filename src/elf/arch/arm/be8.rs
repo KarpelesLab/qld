@@ -150,7 +150,7 @@ mod tests {
         // shared writer leaves them: little-endian.
         let mut out = vec![0u8; 32];
         super::super::write_plt_header(&mut out, 0x1000, 0x2000).unwrap();
-        super::super::write_plt_entry(&mut out[20..], 0x1014, 0x200c).unwrap();
+        super::super::write_plt_entry(&mut out[20..], 0x1014, 0x200c, false).unwrap();
         out
     }
 

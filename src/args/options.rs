@@ -281,6 +281,73 @@ pub struct Aarch64Features {
     pub fix_cortex_a53_835769: bool,
 }
 
+/// `--target2=`: what the Arm relocation `R_ARM_TARGET2` means, which the
+/// platform's C++ exception tables define.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmTarget2 {
+    /// `rel`: `R_ARM_REL32`.
+    Rel,
+    /// `abs`: `R_ARM_ABS32`.
+    Abs,
+    /// `got-rel`: `R_ARM_GOT_PREL`.
+    GotRel,
+}
+
+/// Options of 32-bit Arm links.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArmOptions {
+    /// `--target1-rel`: `R_ARM_TARGET1` is `R_ARM_REL32`, not
+    /// `R_ARM_ABS32` (`--target1-abs`, the default).
+    pub target1_rel: bool,
+    /// `--target2=`. `None` is `rel` for the bare-metal emulations
+    /// (`-m armelf`, `-m armelfb`) and `got-rel` for every other link.
+    pub target2: Option<ArmTarget2>,
+    /// `--long-plt`: 16-byte PLT entries, which reach a `.got.plt` more
+    /// than 256 MiB away.
+    pub long_plt: bool,
+    /// `--pic-veneer`: thunks are position-independent in every output.
+    pub pic_veneer: bool,
+    /// `--use-blx`: `blx <label>` may be used whatever the build
+    /// attributes say.
+    pub use_blx: bool,
+    /// `--fix-arm1176` (default) / `--no-fix-arm1176`: no `blx <label>` in
+    /// an output for a processor before ARMv6T2, where the ARM1176
+    /// mispredicts it.
+    pub fix_arm1176: bool,
+    /// `--fix-cortex-a8` / `--no-fix-cortex-a8`: route 32-bit Thumb
+    /// branches that span two pages around the Cortex-A8 erratum. `None`
+    /// does so for an ARMv7-A output.
+    pub fix_cortex_a8: Option<bool>,
+    /// `--thumb-entry=SYMBOL`: the entry point, entered in Thumb state. It
+    /// is also in [`LinkOptions::entry`].
+    pub thumb_entry: Option<String>,
+    /// `--cmse-implib`: the `--out-implib` file is a CMSE secure gateway
+    /// import library.
+    pub cmse_implib: bool,
+    /// `--in-implib=FILE`: the import library of an earlier link, whose
+    /// secure gateway veneers keep their addresses.
+    pub in_implib: Option<PathBuf>,
+}
+
+impl Default for ArmOptions {
+    fn default() -> Self {
+        Self {
+            target1_rel: false,
+            target2: None,
+            long_plt: false,
+            pic_veneer: false,
+            use_blx: false,
+            fix_arm1176: true,
+            fix_cortex_a8: None,
+            thumb_entry: None,
+            cmse_implib: false,
+            in_implib: None,
+        }
+    }
+}
+
 /// Severity for the `-z *-report=` keywords.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1396,6 +1463,13 @@ pub struct LinkOptions {
     pub fix_cortex_a53_843419: bool,
     /// AArch64 BTI, PAC and erratum options.
     pub aarch64: Aarch64Features,
+    /// 32-bit Arm options.
+    pub arm: ArmOptions,
+    /// `--stub-group-size=N`: how much code one pool of range-extension
+    /// thunks serves, at most. A negative value also puts the thunks of
+    /// 32-bit Arm after their callers. `None` (and 1 and -1) is the
+    /// default of the architecture, which larger values do not exceed.
+    pub stub_group_size: Option<i64>,
     /// `--spare-dynamic-tags`.
     pub spare_dynamic_tags: Option<u64>,
     /// `-q` / `--emit-relocs`: keep relocations in the output.
@@ -1753,6 +1827,8 @@ impl LinkOptions {
             x86: Default::default(),
             fix_cortex_a53_843419: Default::default(),
             aarch64: Default::default(),
+            arm: Default::default(),
+            stub_group_size: Default::default(),
             spare_dynamic_tags: Default::default(),
             emit_relocs: Default::default(),
             define_common: Default::default(),

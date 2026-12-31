@@ -504,6 +504,8 @@ pub struct PltFlags {
     pub pc_relative: bool,
     /// m68k: the form the output's processor executes.
     pub m68k: m68k::PltForm,
+    /// Arm `--long-plt`: four-instruction entries.
+    pub long: bool,
 }
 
 /// The m68k objects of `files`, with their `e_flags`.
@@ -1211,6 +1213,16 @@ impl Arch {
         }
     }
 
+    /// Number of bytes the thunk of key `key` ([`Arch::branch_thunk`])
+    /// occupies: [`Arch::thunk_size`] but for a few of Arm's.
+    #[must_use]
+    pub fn thunk_size_of(self, key: u64) -> u64 {
+        match self {
+            Self::Arm | Self::ArmBe => arm::thunk_size(key),
+            _ => self.thunk_size(),
+        }
+    }
+
     /// Writes the range-extension thunk at address `address` for thunk key
     /// `key` ([`Arch::branch_thunk`]) into `out` at `at`.
     ///
@@ -1854,7 +1866,7 @@ impl Arch {
     pub fn plt_entry_size(self, flags: PltFlags) -> u64 {
         match self {
             Self::I386 => i386::PLT_ENTRY_SIZE,
-            Self::Arm | Self::ArmBe => arm::PLT_ENTRY_SIZE,
+            Self::Arm | Self::ArmBe => arm::plt_entry_size(flags),
             Self::X86_64 | Self::X32 => 16,
             Self::AArch64 => aarch64::plt_entry_size(flags),
             Self::RiscV64 | Self::RiscV32 => riscv::PLT_ENTRY_SIZE,
@@ -1878,7 +1890,7 @@ impl Arch {
                     i386::PLT_GOT_ENTRY_SIZE
                 }
             }
-            Self::Arm | Self::ArmBe => arm::PLT_ENTRY_SIZE,
+            Self::Arm | Self::ArmBe => arm::plt_entry_size(flags),
             Self::X86_64 | Self::X32 if flags.landing_pad => 16,
             Self::X86_64 | Self::X32 => 8,
             Self::AArch64 => aarch64::plt_entry_size(aarch64::plt_got_flags(flags)),
@@ -1921,7 +1933,7 @@ impl Arch {
     pub fn iplt_entry_size(self, flags: PltFlags) -> u64 {
         match self {
             Self::I386 => i386::IPLT_ENTRY_SIZE,
-            Self::Arm | Self::ArmBe => arm::PLT_ENTRY_SIZE,
+            Self::Arm | Self::ArmBe => arm::plt_entry_size(flags),
             Self::X86_64 | Self::X32 => 16,
             Self::AArch64 => aarch64::plt_entry_size(flags),
             Self::RiscV64 | Self::RiscV32 => riscv::PLT_ENTRY_SIZE,
@@ -2030,7 +2042,7 @@ impl Arch {
                     flags.landing_pad,
                 )
             }
-            Self::Arm | Self::ArmBe => arm::write_plt_entry(out, entry, slot),
+            Self::Arm | Self::ArmBe => arm::write_plt_entry(out, entry, slot, flags.long),
             Self::X86_64 | Self::X32 => {
                 x86_64::write_plt_entry(out, entry, slot, index, plt, flags.landing_pad)
             }
@@ -2064,7 +2076,7 @@ impl Arch {
     ) -> Result<(), ApplyError> {
         match self {
             Self::I386 => i386::write_plt_jump(out, slot, got_base, flags.pic, flags.landing_pad),
-            Self::Arm | Self::ArmBe => arm::write_plt_entry(out, entry, slot),
+            Self::Arm | Self::ArmBe => arm::write_plt_entry(out, entry, slot, flags.long),
             Self::X86_64 | Self::X32 => x86_64::write_plt_jump(out, entry, slot, flags.landing_pad),
             Self::AArch64 => {
                 aarch64::write_plt_entry(out, entry, slot, aarch64::plt_got_flags(flags))
@@ -2098,7 +2110,7 @@ impl Arch {
     ) -> Result<(), ApplyError> {
         match self {
             Self::I386 => i386::write_iplt(out, slot_address, got_base, flags.pic),
-            Self::Arm | Self::ArmBe => arm::write_plt_entry(out, stub, slot_address),
+            Self::Arm | Self::ArmBe => arm::write_plt_entry(out, stub, slot_address, flags.long),
             Self::X86_64 | Self::X32 => x86_64::write_iplt(out, stub, slot_address),
             // GNU ld writes IFUNC stubs as ordinary PLT entries, landing
             // pad and authentication included.

@@ -33,6 +33,16 @@ pub const THUMB_ADD_IP_PC: u16 = 0x44fc;
 pub const BX_IP: u32 = 0xe12f_ff1c;
 /// A32 `add ip, ip, pc`.
 pub const ADD_IP_IP_PC: u32 = 0xe08c_c00f;
+/// A32 `add ip, pc, ip`.
+pub const ADD_IP_PC_IP: u32 = 0xe08f_c00c;
+/// Thumb `bx pc`, which continues in A32 code at the next word.
+pub const THUMB_BX_PC: u16 = 0x4778;
+/// Thumb `b.w .+4`, with a zero offset.
+pub const THUMB_B_W: u32 = 0xf000_9000;
+/// A32 `b .+8`, with a zero offset.
+pub const ARM_B: u32 = 0xea00_0000;
+/// Thumb `b .-2`, which GNU ld puts after `bx pc`.
+pub const THUMB_B_BACK: u16 = 0xe7fd;
 /// A32 `mov r0, r0`, the `nop` GNU ld writes over a relaxed TLS
 /// descriptor call (valid on every architecture version).
 pub const MOV_R0_R0: u32 = 0xe1a0_0000;
@@ -851,6 +861,20 @@ pub fn thumb_movt_ip(value: u32) -> u32 {
     thumb_mov(0xf2c0_0c00, value >> 16)
 }
 
+/// How a thunk loads its destination, which depends on the processor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThunkForm {
+    /// `movw` and `movt` (ARMv6T2 and later).
+    #[default]
+    MovwMovt,
+    /// A32 code and a literal; a Thumb thunk changes state first (GNU
+    /// ld's ARMv4T stubs).
+    Literal,
+    /// Thumb code and a literal, for processors without A32 or `movw`
+    /// (ARMv6-M; GNU ld's `long_branch_thumb_only` stubs).
+    ThumbLiteral,
+}
+
 /// What a thunk's code needs to know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThunkKind {
@@ -859,6 +883,31 @@ pub struct ThunkKind {
     /// The output is position-independent: the destination is computed
     /// from the PC rather than loaded as an absolute address.
     pub pic: bool,
+    /// The instructions it is made of.
+    pub form: ThunkForm,
+}
+
+impl ThunkKind {
+    /// The bytes the thunk occupies, a multiple of 4.
+    #[must_use]
+    pub fn size(self) -> u64 {
+        match (self.form, self.thumb, self.pic) {
+            // `bx pc; b .-2` and the A32 thunk.
+            (ThunkForm::Literal, true, true) => 20,
+            _ => THUNK_SIZE,
+        }
+    }
+
+    /// Where the thunk's literal is.
+    #[must_use]
+    pub fn literal(self) -> Option<u64> {
+        match (self.form, self.thumb, self.pic) {
+            (ThunkForm::MovwMovt, ..) => None,
+            (ThunkForm::Literal, false, false) => Some(8),
+            (ThunkForm::Literal, true, true) => Some(16),
+            _ => Some(12),
+        }
+    }
 }
 
 /// Writes the thunk at `address`, which branches to `destination` (bit 0
@@ -868,6 +917,12 @@ pub struct ThunkKind {
 /// `movw ip; movt ip; add ip, ip, pc; bx ip` from the PC of the `add`.
 /// Thumb: the same with Thumb-2 `movw`/`movt` and 16-bit `add`/`bx`.
 /// The rest of the 16 bytes is zero.
+///
+/// [`ThunkForm::Literal`]: `ldr ip, 1f; bx ip; 1: .word destination`, or
+/// with `pic` `ldr ip, 1f; add ip, pc, ip; bx ip; 1: .word offset`, after
+/// `bx pc; b .-2` in Thumb; to an A32 destination `ldr pc, 1f` or
+/// `add pc, pc, ip` branch without the `bx`. [`ThunkForm::ThumbLiteral`]: `push {r0};
+/// ldr r0, 1f; mov ip, r0; pop {r0}; bx ip; nop; 1: .word destination`.
 ///
 /// # Errors
 ///
@@ -881,11 +936,60 @@ pub fn write_thunk(
 ) -> Result<(), Overflow> {
     let destination = u32::try_from(destination).map_err(|_| Overflow)?;
     let address = u32::try_from(address).map_err(|_| Overflow)?;
-    if out.len() < 16 {
-        return Err(Overflow);
-    }
-    out.iter_mut().take(16).for_each(|b| *b = 0);
+    let size = usize::try_from(kind.size()).map_err(|_| Overflow)?;
+    let out = out.get_mut(..size).ok_or(Overflow)?;
+    out.fill(0);
     let fail = |r: Option<()>| r.ok_or(Overflow);
+    match kind.form {
+        ThunkForm::MovwMovt => {}
+        ThunkForm::Literal => {
+            let start: u32 = if kind.thumb {
+                fail(write16(out, 0, THUMB_BX_PC))?;
+                fail(write16(out, 2, THUMB_B_BACK))?;
+                4
+            } else {
+                0
+            };
+            let address = address.wrapping_add(start);
+            // The `add` at +4 reads the PC as +12.
+            let words = if kind.pic {
+                let value = destination.wrapping_sub(address.wrapping_add(12));
+                if value & 1 == 0 {
+                    [0xe59f_c004, 0xe08f_f00c, MOV_R0_R0, value]
+                } else {
+                    [0xe59f_c004, ADD_IP_PC_IP, BX_IP, value]
+                }
+            } else if destination & 1 == 0 {
+                // `ldr pc` does without `bx`, which ARMv4 does not have.
+                [0xe59f_f000, MOV_R0_R0, destination, 0]
+            } else {
+                [0xe59f_c000, BX_IP, destination, 0]
+            };
+            for (word, at) in words.into_iter().zip((start as usize..size).step_by(4)) {
+                fail(write32(out, at, word))?;
+            }
+            return Ok(());
+        }
+        ThunkForm::ThumbLiteral => {
+            // The literal is at +12, and `mov ip, pc` at +4 reads +8.
+            let (code, value): ([u16; 6], u32) = if kind.pic {
+                (
+                    [0xb401, 0x4802, 0x46fc, 0x4484, 0xbc01, THUMB_BX_IP],
+                    destination.wrapping_sub(address.wrapping_add(8)),
+                )
+            } else {
+                (
+                    [0xb401, 0x4802, 0x4684, 0xbc01, THUMB_BX_IP, 0xbf00],
+                    destination,
+                )
+            };
+            for (half, at) in code.into_iter().zip((0..12).step_by(2)) {
+                fail(write16(out, at, half))?;
+            }
+            fail(write32(out, 12, value))?;
+            return Ok(());
+        }
+    }
     match (kind.thumb, kind.pic) {
         (false, false) => {
             fail(write32(out, 0, movw_ip(destination)))?;
@@ -957,6 +1061,123 @@ pub fn plt_entry(entry: u64, slot: u64) -> Result<[u32; 3], Overflow> {
         0xe28c_ca00 | ((offset >> 12) & 0xff),
         0xe5bc_f000 | (offset & 0xfff),
     ])
+}
+
+/// The long form of [`plt_entry`] (GNU ld's `elf32_arm_plt_entry_long`,
+/// `--long-plt`), which reaches a slot anywhere:
+///
+/// ```text
+/// add ip, pc, #0xN0000000
+/// add ip, ip, #0xNN00000
+/// add ip, ip, #0xNN000
+/// ldr pc, [ip, #0xNNN]!
+/// ```
+#[must_use]
+pub fn plt_entry_long(entry: u64, slot: u64) -> [u32; 4] {
+    let offset = slot.wrapping_sub(entry.wrapping_add(8)) as u32;
+    [
+        0xe28f_c200 | (offset >> 28),
+        0xe28c_c600 | ((offset >> 20) & 0xff),
+        0xe28c_ca00 | ((offset >> 12) & 0xff),
+        0xe5bc_f000 | (offset & 0xfff),
+    ]
+}
+
+/// Whether the halfword `half` starts a 32-bit Thumb instruction.
+#[must_use]
+pub fn is_wide_thumb(half: u16) -> bool {
+    half & 0xe000 == 0xe000 && half & 0x1800 != 0
+}
+
+/// A 32-bit Thumb branch to a label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbBranch {
+    /// `b.w`.
+    Jump,
+    /// `bl`.
+    Call,
+    /// `blx`, to A32 code.
+    CallArm,
+    /// `b<cond>.w`, with its condition.
+    Conditional(u8),
+}
+
+impl ThumbBranch {
+    /// What branch the 32-bit Thumb instruction `insn` is, if it is one,
+    /// told apart as GNU ld's Cortex-A8 scan does.
+    #[must_use]
+    pub fn of(insn: u32) -> Option<Self> {
+        match insn & 0xf800_d000 {
+            0xf000_9000 => Some(Self::Jump),
+            0xf000_d000 => Some(Self::Call),
+            0xf000_c000 => Some(Self::CallArm),
+            // Conditions 14 and 15 are other instructions (`msr`, `dsb`).
+            0xf000_8000 if insn & 0x0380_0000 != 0x0380_0000 => {
+                Some(Self::Conditional(((insn >> 22) & 0xf) as u8))
+            }
+            _ => None,
+        }
+    }
+
+    /// The address `insn` at `place` branches to, bit 0 clear.
+    #[must_use]
+    pub fn target(self, insn: u32, place: u64) -> u64 {
+        let pc = place.wrapping_add(THUMB_PC_BIAS);
+        let (pc, field) = match self {
+            Self::Conditional(_) => (pc, Field::ThumbBranch19),
+            Self::CallArm => (pc & !3, Field::ThumbBranch24),
+            Self::Jump | Self::Call => (pc, Field::ThumbBranch24),
+        };
+        pc.wrapping_add_signed(field.decode(insn)) & 0xffff_fffe
+    }
+}
+
+/// Finds the branches the Cortex-A8 erratum 657417 concerns in the Thumb
+/// code at `start..end` of a section whose contents are `code`, at address
+/// `base`: 32-bit branches whose two halfwords are in different 4 KiB
+/// pages, right after a 32-bit instruction. Each is passed to `found` as
+/// its offset, the instruction and whether the one before is a branch,
+/// which avoids the erratum; whether it goes to its own first page, which
+/// is what makes the processor fetch the wrong address, is for the caller
+/// to tell.
+pub fn scan_cortex_a8(
+    code: &[u8],
+    order: Order,
+    base: u64,
+    start: usize,
+    end: usize,
+    found: &mut dyn FnMut(usize, u32, bool),
+) {
+    let end = end.min(code.len());
+    // Where instructions start is known only from the start of the run,
+    // but few pages end in what could be such a branch at all.
+    let into_page = usize::try_from(base.wrapping_add(start as u64) & 0xfff).unwrap_or(0);
+    let mut page_end = start.saturating_add(0xffe_usize.wrapping_sub(into_page) & 0xfff);
+    let (mut at, mut last_wide, mut last_branch) = (start, false, false);
+    while page_end.saturating_add(4) <= end {
+        let site = page_end;
+        page_end = page_end.saturating_add(0x1000);
+        let Some(insn) = order.read_thumb32(code, site) else {
+            return;
+        };
+        if ThumbBranch::of(insn).is_none() {
+            continue;
+        }
+        while at < site {
+            let Some(half) = order.read16(code, at) else {
+                return;
+            };
+            last_wide = is_wide_thumb(half);
+            last_branch = last_wide
+                && order
+                    .read_thumb32(code, at)
+                    .is_some_and(|insn| ThumbBranch::of(insn).is_some());
+            at = at.saturating_add(if last_wide { 4 } else { 2 });
+        }
+        if at == site && last_wide {
+            found(site, insn, last_branch);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1253,6 +1474,7 @@ mod tests {
             ThunkKind {
                 thumb: false,
                 pic: false,
+                form: ThunkForm::MovwMovt,
             },
         )
         .unwrap();
@@ -1266,6 +1488,7 @@ mod tests {
             ThunkKind {
                 thumb: true,
                 pic: true,
+                form: ThunkForm::MovwMovt,
             },
         )
         .unwrap();

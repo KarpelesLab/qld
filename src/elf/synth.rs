@@ -182,6 +182,8 @@ pub struct Synth {
     pub m68k_got: Option<Box<super::arch::m68k_got::Plan>>,
     /// m68k: the PLT form of the output's processor.
     pub m68k_plt: super::arch::m68k::PltForm,
+    /// Arm `--long-plt`.
+    pub long_plt: bool,
     /// Dynamic relocations in `.rela.dyn` that come from GOT entries and
     /// copy relocations, `(relative, other)`.
     pub got_dyn_relocs: (u64, u64),
@@ -268,6 +270,7 @@ impl Synth {
             pic: self.mode.is_some_and(|m| m.pic),
             pc_relative: !self.toc.is_empty(),
             m68k: self.m68k_plt,
+            long: self.long_plt,
         }
     }
 

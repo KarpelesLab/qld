@@ -124,6 +124,8 @@ pub struct Context {
     /// The symbol whose GOT relocations name the GOT itself
     /// ([`Arch::got_pointer_symbol`]): `None` except on m68k.
     pub got_pointer: Option<crate::ids::SymbolId>,
+    /// What the platform-defined Arm relocations stand for.
+    pub arm_targets: super::arch::arm::Targets,
 }
 
 impl Context {
@@ -266,9 +268,15 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
     if F::WORD_SIZE == 4 && context.weak_zero {
         relax_weak_zero(context, target, &mut classify);
     }
+    // Arm has the only relocations whose meaning options choose.
+    let r_type = if F::WORD_SIZE == 4 && context.arch.is_arm() {
+        context.arm_targets.resolve(rel.r_type)
+    } else {
+        rel.r_type
+    };
     let mut class = context
         .arch
-        .classify(rel.r_type, rel.addend, data, rel.offset, classify)?;
+        .classify(r_type, rel.addend, data, rel.offset, classify)?;
     if context.got_pointer.is_some() && target.global == context.got_pointer {
         class = super::arch::m68k::got_pointer(class);
     }

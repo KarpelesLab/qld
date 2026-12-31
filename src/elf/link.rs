@@ -660,6 +660,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         arch,
         weak_zero: reloc::Context::weak_zero(arch, mode),
         got_pointer: arch.got_pointer_symbol(&symbols),
+        arm_targets: super::arch::arm::Targets::new(options),
     };
     // Section merging needs neither the scan's results nor anything it
     // changes (symbol flags), and neither stage keeps every thread busy on
@@ -772,6 +773,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         bind_now: options.bind_now,
         got_type: options.got_type,
         m68k_plt: arch.plt_form(files),
+        long_plt: options.arm.long_plt,
         ..Synth::default()
     };
     // The live `.eh_frame` records, the GOT/PLT entries and the non-empty
@@ -818,7 +820,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
             &refs,
             &placement,
             default_order && options.merge_exidx_entries,
-            options.be8,
+            options,
         )));
     }
     // DT_RELR is for position-independent output; GNU ld ignores the
@@ -1669,14 +1671,17 @@ fn entry_address<F: crate::elf::read::ElfFormat>(
             )
         })
         .and_then(|id| addresses.globals.get(id.index()).copied());
+    // Arm `--thumb-entry`: bit 0 of the entry point is the Thumb state.
+    let thumb = addresses.synth.arch.is_arm() && options.arm.thumb_entry.is_some();
     match found {
-        Some(value) => value,
+        Some(value) => value | u64::from(thumb),
         // AmigaDOS starts the first hunk, whatever its symbols are called.
         None if options.entry.is_none() && crate::hunk::wanted(options) => 0,
         None => {
             let text = addresses.layout.by_name(b".text").map_or(0, |s| s.addr);
             diagnostics.emit(Diagnostic::warning(format!(
-                "cannot find entry symbol {name}; defaulting to {text:#x}"
+                "cannot find {}entry symbol {name}; defaulting to {text:#x}",
+                if thumb { "Thumb " } else { "" }
             )));
             text
         }

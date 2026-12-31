@@ -16,10 +16,10 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use crate::arch::arm::THUNK_SIZE;
+use crate::arch::arm::{THUNK_SIZE, ThunkForm};
 use crate::elf::arch::thunk::Thunks;
 
-use super::PLT_HEADER_SIZE;
+use super::{PLT_HEADER_SIZE, ThunkUse, thunk_use};
 
 /// The names every mapping symbol qld writes points into, in one block.
 pub const NAMES: &[u8] = b"$a\0$t\0$d\0";
@@ -88,26 +88,37 @@ pub fn plt(dynamic: bool) -> &'static [(u64, u32)] {
     }
 }
 
-/// The marks of the thunk of key `key` at offset 0: its instruction set,
-/// and `$d` for the zeros after its instructions, since every thunk
-/// occupies `THUNK_SIZE` bytes and only the position-independent A32
-/// form fills them.
+/// The marks of the thunk of key `key` at offset 0: its instruction sets,
+/// and `$d` for its literal or for the zeros after its instructions.
 pub fn thunk(key: u64) -> impl Iterator<Item = (u64, u32)> {
-    let thumb = key & (1 << 32) != 0;
-    let pic = key & (1 << 33) != 0;
-    // `movw`, `movt`, an `add` in the position-independent forms, and the
-    // `bx`, which is two bytes in Thumb. The TLS descriptor trampoline
-    // is three A32 instructions.
-    let used = match (thumb, pic) {
-        _ if super::is_tls_trampoline(key) => 12,
-        (false, false) => 12,
-        (false, true) => 16,
-        (true, false) => 10,
-        (true, true) => 12,
+    let one = |a| [Some((0, a)), None, None];
+    let two = |a, at, b| [Some((0, a)), (at < THUNK_SIZE).then_some((at, b)), None];
+    let marks = match thunk_use(key) {
+        ThunkUse::Branch(kind) => match (kind.form, kind.thumb, kind.pic) {
+            // `movw`, `movt`, an `add` in the position-independent forms,
+            // and the `bx`, which is two bytes in Thumb.
+            (ThunkForm::MovwMovt, false, false) => two(A, 12, D),
+            (ThunkForm::MovwMovt, false, true) => one(A),
+            (ThunkForm::MovwMovt, true, false) => two(T, 10, D),
+            (ThunkForm::MovwMovt, true, true) => two(T, 12, D),
+            (ThunkForm::Literal, thumb, _) => {
+                let literal = kind.literal().map(|at| (at, D));
+                if thumb {
+                    // `bx pc` changes state after four bytes.
+                    [Some((0, T)), Some((4, A)), literal]
+                } else {
+                    [Some((0, A)), literal, None]
+                }
+            }
+            (ThunkForm::ThumbLiteral, ..) => two(T, 12, D),
+        },
+        ThunkUse::TlsTrampoline => two(A, 12, D),
+        ThunkUse::ThumbTlsTrampoline => two(T, 4, A),
+        ThunkUse::Jump => one(T),
+        ThunkUse::ArmJump => one(A),
+        ThunkUse::Conditional(_) => two(T, 10, D),
     };
-    let start = Some((0, if thumb { T } else { A }));
-    let padding = (used < THUNK_SIZE).then_some((used, D));
-    [start, padding].into_iter().flatten()
+    marks.into_iter().flatten()
 }
 
 /// The mapping symbols of a link, sorted.
@@ -145,8 +156,18 @@ pub fn symbols(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arch::arm::ThunkKind;
     use crate::elf::arch::Arch;
     use crate::elf::arch::arm::{Order, thunk_key};
+
+    fn key(destination: u64, thumb: bool, pic: bool) -> u64 {
+        let kind = ThunkKind {
+            thumb,
+            pic,
+            form: ThunkForm::MovwMovt,
+        };
+        thunk_key(destination, kind, Order::Little, Order::Little)
+    }
 
     fn thunks(keys: &[u64]) -> Thunks {
         let needed = keys.iter().map(|&key| (0u32, 0u32, key)).collect();
@@ -163,16 +184,16 @@ mod tests {
 
     #[test]
     fn a_thunk_is_marked_with_its_state_and_its_padding() {
-        let marks: Vec<_> = thunk(thunk_key(0x2_0000, false, false, Order::Little)).collect();
+        let marks: Vec<_> = thunk(key(0x2_0000, false, false)).collect();
         assert_eq!(marks, [(0, A), (12, D)]);
-        let marks: Vec<_> = thunk(thunk_key(0x2_0000, false, true, Order::Little)).collect();
+        let marks: Vec<_> = thunk(key(0x2_0000, false, true)).collect();
         assert_eq!(marks, [(0, A)]);
-        let marks: Vec<_> = thunk(thunk_key(0x2_0001, true, false, Order::Little)).collect();
+        let marks: Vec<_> = thunk(key(0x2_0001, true, false)).collect();
         assert_eq!(marks, [(0, T), (10, D)]);
-        let marks: Vec<_> = thunk(thunk_key(0x2_0001, true, true, Order::Little)).collect();
+        let marks: Vec<_> = thunk(key(0x2_0001, true, true)).collect();
         assert_eq!(marks, [(0, T), (12, D)]);
-        let key = crate::elf::arch::arm::tls_trampoline_key(Order::Big);
-        assert_eq!(thunk(key).collect::<Vec<_>>(), [(0, A), (12, D)]);
+        let trampoline = crate::elf::arch::arm::tls_trampoline_key(false, Order::Big);
+        assert_eq!(thunk(trampoline).collect::<Vec<_>>(), [(0, A), (12, D)]);
     }
 
     #[test]
@@ -193,10 +214,7 @@ mod tests {
 
     #[test]
     fn counting_and_writing_agree() {
-        let table = thunks(&[
-            thunk_key(0x2_0000, false, false, Order::Little),
-            thunk_key(0x2_0001, true, true, Order::Little),
-        ]);
+        let table = thunks(&[key(0x2_0000, false, false), key(0x2_0001, true, true)]);
         let counted = symbols(Some((0, 0)), true, &table, &|_| Some((0, 0)));
         let written = symbols(Some((0x1000, 2)), true, &table, &|_| Some((0x8000, 1)));
         assert_eq!(counted.len(), written.len());

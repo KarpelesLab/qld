@@ -25,7 +25,7 @@ use crate::diag::Diagnostic;
 use crate::elf::export::PREEMPTIBLE;
 use crate::elf::object::InputSection;
 use crate::elf::read::Relocation;
-use crate::elf::read::consts::{SHF_ALLOC, STT_FUNC, STT_GNU_IFUNC};
+use crate::elf::read::consts::{SHF_ALLOC, SHF_EXECINSTR, STT_FUNC, STT_GNU_IFUNC};
 use crate::elf::refs::{Def, Target};
 use crate::elf::reloc::{self, Dynamic};
 use crate::elf::scan::location;
@@ -67,20 +67,93 @@ pub fn write_section<F: crate::elf::read::ElfFormat>(
 ) -> Result<()> {
     let (file, index) = (section.file, section.index);
     let replaced = is_replaced(section.section.header.sh_type);
+    let (id, base, data, name_of) = (section.id, section.base, section.data, section.section);
+    let exec = SHF_ALLOC | SHF_EXECINSTR;
+    let code = name_of.header.sh_flags & exec == exec;
     relocate_section(input, section, out)?;
+    let arm = input.addresses.synth.arm.as_deref();
+    if code
+        && !replaced
+        && let Some(map) = arm.and_then(super::Prepared::cortex_a8)
+    {
+        for site in super::cortex_a8::sites(map, file, index, data, super::order_of::<F>(), base) {
+            fix_cortex_a8(input, id, base, &site, out);
+        }
+    }
     // BE8: the section was linked big-endian, as its object has it; its
     // code becomes little-endian now that every field is patched.
-    if !replaced
-        && let Some(code) = input
-            .addresses
-            .synth
-            .arm
-            .as_deref()
-            .and_then(|arm| arm.code.as_ref())
-    {
+    if !replaced && let Some(code) = arm.filter(|arm| arm.be8).and_then(|arm| arm.code.as_ref()) {
         code.swap_section(file, index, out);
     }
     Ok(())
+}
+
+/// Sends the relocated branch at `site` of section `id`, which starts at
+/// `base`, through its Cortex-A8 stub ([`super::cortex_a8`]) if layout
+/// planned one for it: if it goes to its own page and the instruction
+/// before it is not a branch.
+fn fix_cortex_a8<F: crate::elf::read::ElfFormat>(
+    input: &WriteInput<'_, '_, '_, F>,
+    id: SectionId,
+    base: u64,
+    site: &super::cortex_a8::Site,
+    out: &mut [u8],
+) {
+    let order = super::order_of::<F>();
+    let field = Field::ThumbBranch24;
+    let at = usize::try_from(site.offset).unwrap_or(usize::MAX);
+    let is_branch = |at: Option<usize>| {
+        at.and_then(|at| order.read_thumb32(out, at))
+            .and_then(insn::ThumbBranch::of)
+    };
+    let Some(insn) = order.read_thumb32(out, at) else {
+        return;
+    };
+    let Some(branch) = is_branch(Some(at)) else {
+        return;
+    };
+    // A branch before it that relocation left one avoids the erratum.
+    if site.after_branch && is_branch(at.checked_sub(4)).is_some() {
+        return;
+    }
+    let place = base.wrapping_add(site.offset);
+    let code = super::be8::code_order::<F>(input.options);
+    let Some(key) = super::cortex_a8::stub_key(branch, place, branch.target(insn, place), code)
+    else {
+        return;
+    };
+    let layout = input.addresses.layout;
+    let stub = layout
+        .section_shndx
+        .get(id.index())
+        .and_then(|&shndx| layout.output_of_shndx(shndx))
+        .and_then(|output| layout.thunk_after(output, key, place));
+    let word = stub.and_then(|stub| {
+        let pc = place.wrapping_add(insn::THUMB_PC_BIAS);
+        let (insn, pc) = match branch {
+            insn::ThumbBranch::Jump | insn::ThumbBranch::Conditional(_) => (insn::THUMB_B_W, pc),
+            insn::ThumbBranch::Call => (insn, pc),
+            insn::ThumbBranch::CallArm => (insn, pc & !3),
+        };
+        let offset = stub.wrapping_sub(pc) as u32 as i32;
+        field.encode(insn, i64::from(offset)).ok()
+    });
+    if let Some(word) = word {
+        let _ = field.write_as(out, at, word, order);
+        return;
+    }
+    let refs = &input.addresses.refs;
+    if let Some((file, index)) = refs.sections.locate(id) {
+        input.diagnostics.emit(
+            Diagnostic::error(
+                "no stub within reach for a branch that needs the Cortex-A8 workaround \
+                 (see --no-fix-cortex-a8)"
+                    .to_owned(),
+            )
+            .at(location(refs, file, index, site.offset))
+            .order(refs.files.get(file).map_or(0, |f| f.position.raw())),
+        );
+    }
 }
 
 /// Copies one Arm input section into `out` and applies its relocations,
@@ -542,12 +615,22 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             return;
         };
         // A branch to an undefined weak symbol without a PLT entry has
-        // nowhere to go: GNU ld writes a `nop`.
-        if undefined && sa == 0 {
-            let nop = if super::is_thumb_branch(rel.r_type) {
-                insn::THUMB_NOP_W
-            } else {
-                (insn & 0xf000_0000) | insn::NOP
+        // nowhere to go: GNU ld writes a `nop`. The addend, usually minus
+        // the PC bias, does not matter.
+        if undefined && (matches!(target.def, Def::Undefined { weak: true }) || sa == 0) {
+            let isa = self.style().isa;
+            let nop = match (super::is_thumb_branch(rel.r_type), isa) {
+                (true, isa) if isa.movw => insn::THUMB_NOP_W,
+                // `b .+4; nop`, before Thumb-2.
+                (true, _) => 0xe000_bf00,
+                (false, isa) => {
+                    let nop = if isa.arm_nop {
+                        insn::NOP
+                    } else {
+                        insn::MOV_R0_R0
+                    };
+                    (insn & 0xf000_0000) | (nop & 0x0fff_ffff)
+                }
             };
             if field.write_as(out, at, nop, order).is_none() {
                 self.report_apply(rel, ApplyError::OutOfBounds);
@@ -572,6 +655,7 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             destination: sa.wrapping_add(super::pc_bias(rel.r_type)),
             function,
             via_stub,
+            isa: self.style().isa,
         };
         let plan = branch.plan();
         let caller_thumb = branch.thumb_caller();
@@ -895,12 +979,18 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             self.report_apply(rel, ApplyError::OutOfBounds);
             return;
         };
-        let key = super::tls_trampoline_key(super::be8::code_order::<F>(self.input.options));
+        let key = self.style().tls_trampoline(thumb);
         let Some(trampoline) = self.thunk_at(key, place) else {
             self.report_apply(rel, ApplyError::Overflow);
             return;
         };
-        let (insn, value) = if thumb {
+        let (insn, value) = if thumb && !self.style().isa.blx {
+            let source = place.wrapping_add(insn::THUMB_PC_BIAS);
+            (
+                insn::thumb_set_blx(insn, false),
+                trampoline.wrapping_sub(source),
+            )
+        } else if thumb {
             let source = place.wrapping_add(insn::THUMB_PC_BIAS) & !3;
             (
                 insn::thumb_set_blx(insn, true),
@@ -930,16 +1020,21 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
 
     /// The address of the thunk `branch` goes through.
     fn thunk_address(&self, branch: &Branch) -> Option<u64> {
-        let key = super::thunks::key_of(
-            branch,
-            self.input.context.mode.pic,
-            super::be8::code_order::<F>(self.input.options),
-        )?;
+        let key = super::thunks::key_of(branch, &self.style())?;
         self.thunk_at(key, branch.place)
     }
 
-    /// The address of the thunk of key `key` nearest to `place`, in the
-    /// output section of the section being written.
+    /// What this section and thunk planning agree on.
+    fn style(&self) -> super::thunks::Style {
+        super::thunks::Style::of::<F>(
+            self.addresses().synth,
+            self.input.options,
+            self.input.context.mode.pic,
+        )
+    }
+
+    /// The address of the thunk of key `key` the branch at `place` uses,
+    /// in the output section of the section being written.
     fn thunk_at(&self, key: u64, place: u64) -> Option<u64> {
         let layout = self.addresses().layout;
         let shndx = layout
@@ -948,7 +1043,11 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
             .copied()
             .unwrap_or(0);
         let output = layout.output_of_shndx(shndx)?;
-        layout.thunk_for(output, key, place)
+        if self.style().uses_next(place) {
+            layout.thunk_after(output, key, place)
+        } else {
+            layout.thunk_for(output, key, place)
+        }
     }
 }
 

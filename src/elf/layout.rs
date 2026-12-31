@@ -357,16 +357,32 @@ impl Layout<'_> {
     /// ([`thunk::Pool`]).
     #[must_use]
     pub fn thunk_for(&self, output: u32, target: u64, place: u64) -> Option<u64> {
+        self.thunks_to(output, target)
+            .min_by_key(|t| t.address.abs_diff(place))
+            .map(|t| t.address)
+    }
+
+    /// The same, but the first of them after `place`, or the last one when
+    /// none is ([`thunk::Pool::after`]).
+    #[must_use]
+    pub fn thunk_after(&self, output: u32, target: u64, place: u64) -> Option<u64> {
+        self.thunks_to(output, target)
+            .map(|t| t.address)
+            .min_by_key(|&address| (address <= place, address.abs_diff(place)))
+    }
+
+    /// The range-extension thunks of output section `output` that reach
+    /// `target`.
+    fn thunks_to(&self, output: u32, target: u64) -> impl Iterator<Item = &thunk::Placed> {
         let at = self
             .thunks
             .partition_point(|t| (t.output, t.target) < (output, target));
         self.thunks
-            .get(at..)?
+            .get(at..)
+            .unwrap_or_default()
             .iter()
-            .take_while(|t| (t.output, t.target) == (output, target))
+            .take_while(move |t| (t.output, t.target) == (output, target))
             .filter(|t| t.patch.is_none())
-            .min_by_key(|t| t.address.abs_diff(place))
-            .map(|t| t.address)
     }
 
     /// The output section (its index in `Placement::outputs`) that holds
@@ -643,7 +659,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     // `spacing` bytes of content in a section too large for a branch to
     // reach the end ([`thunk::Pool`]).
     let pooled = input.synth.arch.needs_thunks();
-    let spacing = input.synth.arch.thunk_pool_spacing();
+    let spacing = thunk::spacing(input.synth.arch, input.synth.arm.as_deref(), input.options);
     let sized: Vec<Result<Sized<'_>>> = members
         .into_par_iter()
         .enumerate()
@@ -763,7 +779,11 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             // is the same in every round ([`thunk::Pool`]).
             let mut pools: Vec<(u32, u64, u64)> = Vec::new();
             let mut taken = 0u64;
-            let mut pool_spacing = thunk::Spacing::new(if pooled { spacing } else { 0 });
+            let mut pool_spacing = if pooled {
+                spacing
+            } else {
+                thunk::Spacing::new(0)
+            };
             for (member, size) in list.into_iter().zip(sizes) {
                 let (size, member_align) = match size {
                     Some(size) => size,

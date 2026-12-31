@@ -807,6 +807,7 @@ fn relax_pass<'a, F: crate::elf::read::ElfFormat>(
             arch,
             weak_zero: Context::weak_zero(arch, input.mode),
             got_pointer: None,
+            arm_targets: super::arm::Targets::new(input.options),
         },
         relax: input.options.relax,
         tp: layout.tls.map(|tls| tls.tp(arch)),

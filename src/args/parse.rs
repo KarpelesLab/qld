@@ -13,16 +13,16 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::args::emulation;
+use crate::args::options::{ArmOptions, ArmTarget2, CallGraphSort, Flavor};
 use crate::args::options::{
     AutoImageBase, BuildId, ColorChoice, DebugCompression, GotType, HashStyle, IcfMode, InputAttrs,
     InputFormat, InputKind, LinkOptions, OrphanHandling, OutputFormat, OutputKind, ReportLevel,
     SortSection, UnresolvedSymbols, Visibility,
 };
-use crate::args::options::{CallGraphSort, Flavor};
 use crate::args::print::{self, PrintRequest};
 use crate::args::response::{self, FileReader, FsReader};
 use crate::args::table::{
-    self, Action, ArgKind, DynFlag, OptionDef, PeAction, PeFlag, Status, ZAction, ZArg,
+    self, Action, ArgKind, ArmAction, DynFlag, OptionDef, PeAction, PeFlag, Status, ZAction, ZArg,
 };
 use crate::error::{Error, Result};
 
@@ -737,6 +737,13 @@ impl GnuParser {
                 "--no-define-common may not be used without -shared".into(),
             ));
         }
+        if let Some(symbol) = &self.options.arm.thumb_entry {
+            if let Some(entry) = self.options.entry.replace(symbol.clone()) {
+                self.warnings.push(format!(
+                    "'--thumb-entry {symbol}' is overriding '-e {entry}'"
+                ));
+            }
+        }
         // `--oformat pe-i386` and its relatives select PE output when no
         // `-m` chose an emulation; with one, the PE driver checks that the
         // two agree.
@@ -1004,6 +1011,18 @@ impl GnuParser {
             Action::NonOverlappingOpd => o.non_overlapping_opd = true,
             Action::NoMultiToc => o.multi_toc = false,
             Action::Be8 => o.be8 = true,
+            Action::Arm(action) => apply_arm(&mut o.arm, action, m)?,
+            Action::StubGroupSize => {
+                let value = text(m)?;
+                let (sign, digits) = match value.strip_prefix('-') {
+                    Some(digits) => (-1, digits),
+                    None => (1, value.as_str()),
+                };
+                let size = parse_int(digits)
+                    .and_then(|size| i64::try_from(size).ok())
+                    .ok_or_else(|| bad_value(m, &value))?;
+                o.stub_group_size = Some(size.saturating_mul(sign));
+            }
             Action::Got => {
                 let value = text(m)?;
                 o.got_type = match value.as_str() {
@@ -1562,6 +1581,30 @@ fn integer(m: &Matched) -> Result<u64> {
 fn hex(m: &Matched) -> Result<u64> {
     let value = text(m)?;
     parse_hex(&value).ok_or_else(|| bad_value(m, &value))
+}
+
+/// Applies a 32-bit Arm option.
+fn apply_arm(arm: &mut ArmOptions, action: ArmAction, m: &Matched) -> Result<()> {
+    match action {
+        ArmAction::Target1Rel(on) => arm.target1_rel = on,
+        ArmAction::Target2 => {
+            arm.target2 = Some(match text(m)?.as_str() {
+                "rel" => ArmTarget2::Rel,
+                "abs" => ArmTarget2::Abs,
+                "got-rel" => ArmTarget2::GotRel,
+                other => return Err(bad_value(m, other)),
+            });
+        }
+        ArmAction::LongPlt => arm.long_plt = true,
+        ArmAction::PicVeneer => arm.pic_veneer = true,
+        ArmAction::UseBlx => arm.use_blx = true,
+        ArmAction::FixArm1176(on) => arm.fix_arm1176 = on,
+        ArmAction::FixCortexA8(on) => arm.fix_cortex_a8 = Some(on),
+        ArmAction::ThumbEntry => arm.thumb_entry = Some(text(m)?),
+        ArmAction::CmseImplib => arm.cmse_implib = true,
+        ArmAction::InImplib => arm.in_implib = Some(path(m)?),
+    }
+    Ok(())
 }
 
 /// A PE alignment: a `strtoul`-style integer that fits in 32 bits.
