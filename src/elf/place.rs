@@ -449,9 +449,12 @@ impl Placement<'_> {
                     }
                     let output = out.get(id.index()).copied().unwrap_or(NONE);
                     let fold = FlagFold::of(object, index, &section.header);
-                    // Files usually list an output's sections together, and
-                    // a file touches few outputs: a short list suffices.
-                    match folds.iter_mut().rev().find(|(o, _)| *o == output) {
+                    // Most inputs revisit one of a few recent outputs.
+                    // Bound this search for -r and --unique, where a single
+                    // object may have tens of thousands of distinct outputs.
+                    // Earlier runs for the same output are combined below
+                    // in input order, just like runs from different files.
+                    match folds.iter_mut().rev().take(8).find(|(o, _)| *o == output) {
                         Some((_, existing)) => *existing = existing.then(fold),
                         None => folds.push((output, fold)),
                     }
