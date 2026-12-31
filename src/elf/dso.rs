@@ -18,6 +18,10 @@
 //! (as GNU ld decides). Symbols that bound to an unneeded library are bound
 //! again to a needed one, or become undefined.
 //!
+//! With `--copy-dt-needed-entries`, the dependencies of a library, and
+//! theirs, are inputs too ([`copied_dependencies`]), after every other one;
+//! those that a regular object uses get a `DT_NEEDED` entry of their own.
+//!
 //! [`check_shlib_undefined`] implements `--no-allow-shlib-undefined` (the
 //! default for executables): undefined references of the needed libraries
 //! must be defined by the link or by the libraries' own dependencies, which
@@ -68,6 +72,14 @@ pub struct SharedInput<'a, F: ElfFormat = Elf64Le> {
     pub needed_name: Vec<u8>,
     /// `--as-needed` was in effect.
     pub as_needed: bool,
+    /// The dependencies of this library take part in resolution
+    /// (`--copy-dt-needed-entries` was in effect).
+    pub copy_needed: bool,
+    /// The library was not named, only found through the `DT_NEEDED` of
+    /// the libraries at these file indices, which have
+    /// [`copy_needed`](Self::copy_needed). Empty for libraries of the
+    /// command line.
+    pub needed_by: Vec<usize>,
     /// Names offered to resolution (see the module documentation).
     pub names: Vec<SymbolName<'a>>,
     /// How each name takes part in resolution.
@@ -103,6 +115,8 @@ impl<'a, F: ElfFormat> SharedInput<'a, F> {
             elf,
             needed_name,
             as_needed,
+            copy_needed: false,
+            needed_by: Vec::new(),
             names: Vec::new(),
             uses: Vec::new(),
             tls: Vec::new(),
@@ -139,8 +153,10 @@ impl<'a, F: ElfFormat> SharedInput<'a, F> {
                 .map_err(|_| Error::Limit("too many dynamic symbols".into()))?;
             if raw.st_shndx == SHN_UNDEF {
                 names.push(SymbolName::new(name));
+                // GNU ld reads the dependencies of libraries after every
+                // archive: what they refer to extracts no member.
                 uses.push(SymbolUse::Reference {
-                    weak: raw.binding() == STB_WEAK,
+                    weak: raw.binding() == STB_WEAK || self.is_indirect(),
                 });
                 indices.push(index32);
                 continue;
@@ -178,6 +194,13 @@ impl<'a, F: ElfFormat> SharedInput<'a, F> {
         self.tls = tls;
         self.symbols = indices;
         Ok(())
+    }
+
+    /// Whether the library is only in the link as a dependency of another
+    /// (`--copy-dt-needed-entries`).
+    #[must_use]
+    pub fn is_indirect(&self) -> bool {
+        !self.needed_by.is_empty()
     }
 
     /// The `DT_RUNPATH` (or, without one, `DT_RPATH`) of the library.
@@ -292,7 +315,19 @@ pub fn plan_needed_with<F: crate::elf::read::ElfFormat>(
             owners
         })
         .collect();
-    for owner in from_objects.into_iter().flatten() {
+    // Dependencies of libraries are decided on once their parents are.
+    let indirect: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.shared.as_ref().is_some_and(SharedInput::is_indirect))
+        .map(|(index, _)| index)
+        .collect();
+    let is_indirect = |file: &usize| indirect.binary_search(file).is_ok();
+    for owner in from_objects
+        .into_iter()
+        .flatten()
+        .filter(|file| !is_indirect(file))
+    {
         if let Some(slot) = needed.get_mut(owner) {
             *slot = true;
         }
@@ -329,7 +364,7 @@ pub fn plan_needed_with<F: crate::elf::read::ElfFormat>(
                         .get(owner)
                         .and_then(|f| f.shared.as_ref())
                         .is_some_and(|o| own_needed.contains(&o.needed_name.as_slice()));
-                    if !listed {
+                    if !listed && !is_indirect(&owner) {
                         owners.push(owner);
                     }
                 }
@@ -350,6 +385,9 @@ pub fn plan_needed_with<F: crate::elf::read::ElfFormat>(
         }
     }
 
+    if !indirect.is_empty() {
+        need_indirect(files, symbols, rules, resolution, &indirect, &mut needed);
+    }
     rebind_unneeded(files, symbols, rules, resolution, &needed);
 
     // References from needed libraries.
@@ -370,6 +408,52 @@ pub fn plan_needed_with<F: crate::elf::read::ElfFormat>(
         });
 
     Needed { needed }
+}
+
+/// Decides which of the `indirect` libraries (`--copy-dt-needed-entries`)
+/// are needed: those of a needed library, or of another dependency of one,
+/// that define what a regular object refers to and nothing else does. What
+/// shared libraries refer to does not count, as in GNU ld.
+fn need_indirect<F: crate::elf::read::ElfFormat>(
+    files: &[ElfInput<'_, F>],
+    symbols: &SymbolTable<'_>,
+    rules: &ElfRules,
+    resolution: &Resolution<'_>,
+    indirect: &[usize],
+    needed: &mut [bool],
+) {
+    // Dependencies come after the first library that needs them, but a
+    // later one may be the first that is needed itself.
+    let mut usable = needed.to_vec();
+    loop {
+        let mut changed = false;
+        for &index in indirect {
+            let parents = files
+                .get(index)
+                .and_then(|f| f.shared.as_ref())
+                .map_or(&[][..], |s| s.needed_by.as_slice());
+            if usable.get(index) == Some(&false)
+                && parents.iter().any(|&p| usable.get(p) == Some(&true))
+                && let Some(slot) = usable.get_mut(index)
+            {
+                *slot = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    rebind_unneeded(files, symbols, rules, resolution, &usable);
+    for id in symbols.ids() {
+        if symbols.flags(id).contains(REF_REGULAR_STRONG)
+            && let Some(owner) = shared_owner(symbols, id)
+            && indirect.binary_search(&owner).is_ok()
+            && let Some(slot) = needed.get_mut(owner)
+        {
+            *slot = true;
+        }
+    }
 }
 
 /// Binds symbols whose best definition after resolution is an unextracted
@@ -553,6 +637,126 @@ struct Dependency {
     needed_by: PathBuf,
 }
 
+/// Finds and maps the library that `requester` calls `name` in its
+/// `DT_NEEDED` list, in the run path of `requester` and then `base_dirs`
+/// ([`dependency_dirs`]).
+fn find_dependency<F: ElfFormat>(
+    name: &str,
+    requester: &Path,
+    run_path: Option<&[u8]>,
+    base_dirs: &[PathBuf],
+    table: &FileTable,
+) -> Option<(FileId, PathBuf)> {
+    if name.contains('/') {
+        let path = PathBuf::from(name);
+        return table.load_path(&path).ok().map(|id| (id, path));
+    }
+    let own_dirs = run_path.map(String::from_utf8_lossy).unwrap_or_default();
+    own_dirs
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| expand_origin(entry, requester))
+        .chain(base_dirs.iter().cloned())
+        .find_map(|dir| {
+            let path = dir.join(name);
+            if !path.is_file() {
+                return None;
+            }
+            let id = table.load_path(&path).ok()?;
+            let ok =
+                SharedObject::<F>::parse(table.data(id), ElfSource::new(&path)).is_ok_and(|so| {
+                    crate::elf::arch::Arch::from_machine(so.elf().header().e_machine).is_some()
+                });
+            ok.then_some((id, path))
+        })
+}
+
+/// A library that [`copied_dependencies`] found.
+pub(super) struct CopiedDependency {
+    /// The mapped file.
+    pub file: FileId,
+    /// Its name in the `DT_NEEDED` list.
+    pub name: Vec<u8>,
+    /// Which library needs it: an index into the libraries given, or past
+    /// them into the dependencies found.
+    pub needed_by: Vec<usize>,
+}
+
+/// `--copy-dt-needed-entries`: the dependencies of `libraries` and theirs
+/// in turn, in the order GNU ld reads them, without those named in `known`.
+/// One that is not found is left out; what it would have defined is
+/// reported later.
+pub(super) fn copied_dependencies<F: ElfFormat>(
+    libraries: &[(PathBuf, &SharedInput<'_, F>)],
+    known: &[Vec<u8>],
+    options: &LinkOptions,
+    table: &FileTable,
+) -> Vec<CopiedDependency> {
+    let base_dirs = dependency_dirs(options);
+    let mut found: Vec<CopiedDependency> = Vec::new();
+    // Name in a `DT_NEEDED` list, or `DT_SONAME`, to index in `found`
+    // (`None`: named in the link itself, or not found).
+    let mut seen: hashbrown::HashMap<Vec<u8>, Option<usize>, foldhash::fast::FixedState> =
+        hashbrown::HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x636f_7079));
+    seen.extend(known.iter().map(|name| (name.clone(), None)));
+    type Request = (Vec<u8>, PathBuf, Option<Vec<u8>>, usize);
+    let requests = |so: &SharedObject<'_, F>, path: &Path, by: usize| -> Vec<Request> {
+        let run_path = SharedInputView(so).search_path().map(<[u8]>::to_vec);
+        so.needed()
+            .filter_map(|n| n.ok())
+            .map(|name| (name.to_vec(), path.to_path_buf(), run_path.clone(), by))
+            .collect()
+    };
+    let mut queue: Vec<Request> = libraries
+        .iter()
+        .enumerate()
+        .flat_map(|(index, (path, shared))| requests(&shared.elf, path, index))
+        .collect();
+    let mut cursor = 0usize;
+    while let Some((name, requester, run_path, by)) = queue.get(cursor).cloned() {
+        cursor = cursor.saturating_add(1);
+        if let Some(&slot) = seen.get(&name) {
+            if let Some(dependency) = slot.and_then(|slot| found.get_mut(slot)) {
+                dependency.needed_by.push(by);
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(&name);
+        let hit = find_dependency::<F>(&text, &requester, run_path.as_deref(), &base_dirs, table)
+            .and_then(|(file, _)| {
+                let path = table.get(file)?.path();
+                let so = SharedObject::<F>::parse(table.data(file), ElfSource::new(path)).ok()?;
+                Some((file, path, so))
+            });
+        let Some((file, path, so)) = hit else {
+            seen.insert(name, None);
+            continue;
+        };
+        // The same library under another name.
+        if let Some(soname) = so.soname()
+            && let Some(&slot) = seen.get(soname)
+        {
+            seen.insert(name, slot);
+            if let Some(dependency) = slot.and_then(|slot| found.get_mut(slot)) {
+                dependency.needed_by.push(by);
+            }
+            continue;
+        }
+        let slot = found.len();
+        if let Some(soname) = so.soname() {
+            seen.insert(soname.to_vec(), Some(slot));
+        }
+        seen.insert(name.clone(), Some(slot));
+        queue.extend(requests(&so, path, libraries.len().saturating_add(slot)));
+        found.push(CopiedDependency {
+            file,
+            name,
+            needed_by: vec![by],
+        });
+    }
+    found
+}
+
 /// Loads the transitive dependencies of the needed libraries that are not
 /// in the link. Returns them, and the libraries whose dependencies could
 /// not all be found.
@@ -565,8 +769,10 @@ fn load_dependencies<F: crate::elf::read::ElfFormat>(
 ) -> (Vec<Dependency>, Vec<usize>) {
     let mut known: HashSet<Vec<u8>, foldhash::fast::FixedState> =
         HashSet::with_hasher(foldhash::fast::FixedState::with_seed(0x6465_7073));
-    for file in files {
-        if let Some(shared) = &file.shared {
+    for (index, file) in files.iter().enumerate() {
+        if let Some(shared) = &file.shared
+            && (!shared.is_indirect() || needed.is_needed(index))
+        {
             known.insert(shared.needed_name.clone());
         }
     }
@@ -600,33 +806,7 @@ fn load_dependencies<F: crate::elf::read::ElfFormat>(
             continue;
         }
         let text = String::from_utf8_lossy(&name).into_owned();
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(run_path) = &run_path {
-            for entry in String::from_utf8_lossy(run_path).split(':') {
-                if !entry.is_empty() {
-                    dirs.push(expand_origin(entry, &requester));
-                }
-            }
-        }
-        dirs.extend(base_dirs.iter().cloned());
-        let found = if text.contains('/') {
-            let path = PathBuf::from(&text);
-            table.load_path(&path).ok().map(|id| (id, path))
-        } else {
-            dirs.iter().find_map(|dir| {
-                let path = dir.join(&text);
-                if !path.is_file() {
-                    return None;
-                }
-                let id = table.load_path(&path).ok()?;
-                let ok = SharedObject::<F>::parse(table.data(id), ElfSource::new(&path)).is_ok_and(
-                    |so| {
-                        crate::elf::arch::Arch::from_machine(so.elf().header().e_machine).is_some()
-                    },
-                );
-                ok.then_some((id, path))
-            })
-        };
+        let found = find_dependency::<F>(&text, &requester, run_path.as_deref(), &base_dirs, table);
         let Some((id, path)) = found else {
             diagnostics.emit(Diagnostic::warning(format!(
                 "{text}, needed by {}, not found (try using -rpath or -rpath-link)",

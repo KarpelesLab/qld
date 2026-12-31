@@ -739,6 +739,14 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         }
     }
     walker.finish()?;
+    if options
+        .inputs
+        .iter()
+        .any(|input| input.attrs.copy_dt_needed)
+        && options.kind != crate::args::OutputKind::Relocatable
+    {
+        walker.add_dependencies(options)?;
+    }
     let target = walker.target.unwrap_or_else(super::target::default_target);
     if super::arch::Arch::from_target(target).is_none() {
         return Err(Error::Unimplemented(format!(
@@ -1281,7 +1289,23 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
             found_as,
             attrs.as_needed,
         )?;
+        let mut shared = shared;
+        shared.copy_needed = attrs.copy_dt_needed;
         if self.sonames.contains(&shared.needed_name) {
+            // `--copy-dt-needed-entries` counts if any mention has it.
+            // A library so far found only as a dependency is now named.
+            if let Some(known) = self
+                .files
+                .iter_mut()
+                .filter_map(|f| f.shared.as_mut())
+                .find(|known| known.needed_name == shared.needed_name)
+            {
+                known.copy_needed |= shared.copy_needed;
+                if known.is_indirect() {
+                    known.needed_by.clear();
+                    known.as_needed = shared.as_needed;
+                }
+            }
             return Ok(());
         }
         self.sonames.push(shared.needed_name.clone());
@@ -1291,6 +1315,54 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
         input.live_at_start = true;
         input.shared = Some(shared);
         self.files.push(input);
+        Ok(())
+    }
+
+    /// `--copy-dt-needed-entries`: adds the dependencies of the shared
+    /// libraries it was given for, after every other input.
+    fn add_dependencies(&mut self, options: &LinkOptions) -> Result<()> {
+        let parents: Vec<(usize, PathBuf, &SharedInput<'a, F>)> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(index, file)| Some((index, file.path(), file.shared.as_ref()?)))
+            .filter(|(_, _, shared)| shared.copy_needed)
+            .collect();
+        let parent_files: Vec<usize> = parents.iter().map(|&(index, ..)| index).collect();
+        let libraries: Vec<(PathBuf, &SharedInput<'a, F>)> = parents
+            .into_iter()
+            .map(|(_, path, shared)| (path, shared))
+            .collect();
+        let found =
+            super::dso::copied_dependencies::<F>(&libraries, &self.sonames, options, self.table);
+        let first = self.files.len();
+        for dependency in found {
+            let Some(file) = self.table.get(dependency.file) else {
+                return Err(Error::Internal("loaded file missing from table".into()));
+            };
+            let mut shared = SharedInput::parse(
+                file.data(),
+                ElfSource::new(file.path()),
+                &dependency.name,
+                true,
+            )?;
+            shared.copy_needed = true;
+            shared.needed_by = dependency
+                .needed_by
+                .iter()
+                .filter_map(|&by| match by.checked_sub(parent_files.len()) {
+                    None => parent_files.get(by).copied(),
+                    Some(slot) => first.checked_add(slot),
+                })
+                .collect();
+            self.sonames.push(shared.needed_name.clone());
+            let input_number = self.next_position()?;
+            let mut input = self.input(InputPosition::new(input_number, 0), InputRole::Shared);
+            input.file = Some(file);
+            input.live_at_start = true;
+            input.shared = Some(shared);
+            self.files.push(input);
+        }
         Ok(())
     }
 

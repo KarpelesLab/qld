@@ -136,7 +136,6 @@ above `--warn-*` are in `qld --help` too.
 
 | Option | What qld does instead |
 | --- | --- |
-| `--copy-dt-needed-entries` | A symbol found only in a library that another library needs stays undefined, as with `--no-copy-dt-needed-entries` |
 | `--dependent-libraries` | Library names in `.deplibs` sections (Clang's `#pragma comment(lib, …)`) are not linked; name them with `-l` |
 | `--warn-backrefs`, `--warn-backrefs-exclude` | No warning |
 | `--ignore-data-address-equality`, `--ignore-function-address-equality` | `--icf=safe` folds no more than without them |
@@ -336,6 +335,11 @@ succeed. The error message names the missing search path.
 
 ### Dynamic linking and `-r`
 
+- **`--copy-dt-needed-entries`** makes the dependencies of the libraries
+  after it, and their dependencies in turn, inputs that come after every
+  other one, found as GNU ld finds them (`-rpath-link`, `-rpath`, the
+  libraries' run paths, …). A dependency gets a `DT_NEEDED` entry when a
+  regular object uses what only it defines.
 - **COMDAT selection** takes the earliest resolution round, then the lowest
   input position. GNU ld keeps the first copy it loads; the two differ only
   when an archive member extracted for a later file's reference carries the
