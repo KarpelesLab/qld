@@ -38,6 +38,12 @@ complete key list, environment variables (`QLD_FIXTURE`,
 `QLD_FIXTURE_LINKER`, `QLD_TEST_*`) and skip rules are in
 [`tests/README.md`](../tests/README.md).
 
+When running cross-compiled C++ fixtures under QEMU, the harness asks
+the target compiler for `libstdc++.so.6` and `libgcc_s.so.1`. It passes
+runtime directories outside the target sysroot to the guest via `-E`.
+A fixture's explicit `LD_LIBRARY_PATH` or a user-supplied `QEMU_SET_ENV`
+takes precedence.
+
 Every fixture is validated against GNU ld:
 `cargo test --test fixtures -- --ignored` runs them all with it. A fixture
 where qld intentionally differs from GNU ld is marked `gnu_ld = "fail"`.

@@ -724,6 +724,43 @@ impl TargetEnv {
         }
     }
 
+    /// Some cross compilers install the C++ runtime alongside GCC,
+    /// outside QEMU_LD_PREFIX. Query the same driver that linked the
+    /// fixture. Only the emulated process should search these directories.
+    fn guest_runtime(&self, fixture: &Fixture) -> Option<String> {
+        if !matches!(fixture.driver.as_deref(), Some("c++" | "g++"))
+            || std::env::var_os("QEMU_SET_ENV").is_some()
+        {
+            return None;
+        }
+        let driver = self.cxx.as_ref()?;
+        let mut paths = Vec::new();
+        for library in ["libstdc++.so.6", "libgcc_s.so.1"] {
+            let mut command = Command::new(driver);
+            command.arg(format!("-print-file-name={library}"));
+            let Ok(output) = process::run(&mut command, fixture.timeout) else {
+                continue;
+            };
+            let path = PathBuf::from(output.stdout_text().trim());
+            if output.status.success()
+                && path.is_absolute()
+                && path.is_file()
+                && let Some(dir) = path.parent().and_then(|dir| dir.canonicalize().ok())
+                && !self
+                    .qemu_sysroot
+                    .as_ref()
+                    .is_some_and(|root| dir.starts_with(root))
+                && !paths.contains(&dir)
+            {
+                paths.push(dir);
+            }
+        }
+        if paths.is_empty() {
+            return None;
+        }
+        std::env::join_paths(paths).ok()?.into_string().ok()
+    }
+
     fn apply_env(&self, command: &mut Command) {
         let set = |command: &mut Command, var: &str, tool: &Option<PathBuf>| {
             if let Some(tool) = tool {
@@ -951,7 +988,12 @@ pub fn run_program(
     };
     let sh = tools().sh.clone().ok_or_else(|| Status::missing("sh"))?;
     let script = match &env.qemu {
-        Some(qemu) => qemu_script(run, &qemu.to_string_lossy()).map_err(Status::Fail)?,
+        Some(qemu) => qemu_script(
+            run,
+            &qemu.to_string_lossy(),
+            env.guest_runtime(fixture).as_deref(),
+        )
+        .map_err(Status::Fail)?,
         None => run.clone(),
     };
     let mut command = process::shell(&sh, &script, dir);
@@ -965,18 +1007,27 @@ pub fn run_program(
 /// Rewrites `run` so that every program of it runs under `qemu`: in each
 /// command of a `&&`, `||` or `;` chain, qemu goes after any leading
 /// `VAR=value` assignments.
-pub fn qemu_script(run: &str, qemu: &str) -> Result<String, String> {
+pub fn qemu_script(run: &str, qemu: &str, runtime: Option<&str>) -> Result<String, String> {
     let words = process::split_words(run)?;
     let mut script: Vec<String> = Vec::new();
     let mut command_start = true;
+    let mut explicit_path = false;
     for word in &words {
         if matches!(word.as_str(), "&&" | "||" | ";") {
             script.push(word.clone());
             command_start = true;
+            explicit_path = false;
             continue;
+        }
+        if command_start && word.starts_with("LD_LIBRARY_PATH=") {
+            explicit_path = true;
         }
         if command_start && !word.contains('=') {
             script.push(process::shell_quote(qemu));
+            if !explicit_path && let Some(paths) = runtime {
+                script.push("-E".to_owned());
+                script.push(process::shell_quote(&format!("LD_LIBRARY_PATH={paths}")));
+            }
             command_start = false;
         }
         script.push(process::shell_quote(word));

@@ -147,15 +147,29 @@ fn word_splitting() {
 #[test]
 fn qemu_runs_every_program_of_a_chain() {
     assert_eq!(
-        fixture::qemu_script("./out", "/usr/bin/qemu-aarch64").unwrap(),
+        fixture::qemu_script("./out", "/usr/bin/qemu-aarch64", None).unwrap(),
         "/usr/bin/qemu-aarch64 ./out"
     );
     assert_eq!(
-        fixture::qemu_script("./out && LD_LIBRARY_PATH=. ./b arg || ./c ; ./d", "/q/qemu").unwrap(),
+        fixture::qemu_script(
+            "./out && LD_LIBRARY_PATH=. ./b arg || ./c ; ./d",
+            "/q/qemu",
+            None
+        )
+        .unwrap(),
         "/q/qemu ./out && LD_LIBRARY_PATH=. /q/qemu ./b arg || /q/qemu ./c ; /q/qemu ./d"
     );
+    assert_eq!(
+        fixture::qemu_script(
+            "LD_LIBRARY_PATH=. ./a && ./b",
+            "/q/qemu",
+            Some("/path with spaces")
+        )
+        .unwrap(),
+        "LD_LIBRARY_PATH=. /q/qemu ./a && /q/qemu -E 'LD_LIBRARY_PATH=/path with spaces' ./b"
+    );
     // `;` needs spaces around it to separate commands, as `&&` does.
-    assert!(fixture::qemu_script("'open", "q").is_err());
+    assert!(fixture::qemu_script("'open", "q", None).is_err());
 }
 
 /// `expect.readelf_arch.<arch>` is parsed per architecture.
