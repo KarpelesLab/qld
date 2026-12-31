@@ -85,6 +85,10 @@ enum Assigned<'a> {
     Orphan(&'a [u8], OrphanClass, bool),
 }
 
+/// An orphan of one file: its section index, name and class, and whether it
+/// is unique, as in [`Assigned::Orphan`].
+type Orphan<'a> = (u32, &'a [u8], OrphanClass, bool);
+
 /// The input sections `--unique` gives an output section of their own.
 #[derive(Clone, Debug, Default)]
 pub struct UniqueSections {
@@ -144,7 +148,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
 
     // Parallel: match rules, and collect orphans per file.
     let unique = &UniqueSections::new(options);
-    let orphans: Vec<Vec<(u32, &'a [u8], OrphanClass, bool)>> = {
+    let orphans: Vec<Vec<Orphan<'a>>> = {
         let outs = split_per_file(&sections.count, &mut out);
         let subs = split_per_file(&sections.count, &mut sub);
         let keeps = split_per_file(&sections.count, &mut keep);

@@ -70,11 +70,11 @@ pub fn range<E: Endian>(out: &[u8], offset: u64, width: Width) -> Option<Range> 
         write_value_as::<E>(&mut bytes, 0, width, value as u64).is_ok()
     };
     // Powers of two find the field's size, whatever its alignment.
-    let above = (0..63).filter(|&k| accepts(1 << k));
-    let below = (0..64).filter(|&k| accepts(i64::MIN >> (63u32.saturating_sub(k))));
+    let mut above = (0..63).filter(|&k| accepts(1 << k));
+    let mut below = (0..64).filter(|&k| accepts(i64::MIN >> (63u32.saturating_sub(k))));
     let align = above.clone().chain(below.clone()).min()?;
     let step = 1i64.checked_shl(align).filter(|&step| step > 0)?;
-    let max = match above.last() {
+    let max = match above.next_back() {
         None => 0,
         Some(62) => i64::MAX,
         Some(k) => {
@@ -90,7 +90,7 @@ pub fn range<E: Endian>(out: &[u8], offset: u64, width: Width) -> Option<Range> 
             low.saturating_add(step.saturating_sub(1))
         }
     };
-    let min = match below.last() {
+    let min = match below.next_back() {
         None => 0,
         Some(63) => i64::MIN,
         Some(k) => {
