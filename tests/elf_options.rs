@@ -140,8 +140,10 @@ impl Image {
     fn words(&self, name: &str) -> Vec<u64> {
         let &(_, _, offset, size) = self.section(name).unwrap_or_else(|| panic!("no {name}"));
         self.bytes[offset as usize..(offset + size) as usize]
-            .chunks_exact(8)
-            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| u64::from_le_bytes(*word))
             .collect()
     }
 
@@ -338,7 +340,9 @@ fn relocation_places(dir: &Path, file: &str) -> Vec<(u32, i64, u64)> {
     let elf = Image::read(dir, file);
     let mut places: Vec<(u32, i64, u64)> = elf
         .words(".rela.dyn")
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|entry| (entry[1] as u32, entry[2] as i64, elf.word(entry[0])))
         .collect();
     places.sort_unstable();
@@ -484,7 +488,12 @@ fn marked_plt() {
             let image = link(&["-zmark-plt"]);
             let tag = |tag: u64| {
                 let entries = image.words(".dynamic");
-                entries.chunks_exact(2).find(|e| e[0] == tag).map(|e| e[1])
+                entries
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .find(|e| e[0] == tag)
+                    .map(|e| e[1])
             };
             let plt = image.section(name).unwrap().1;
             assert_eq!(tag(0x7000_0000), Some(plt), "{linker} {args:?}");
@@ -492,7 +501,12 @@ fn marked_plt() {
             assert_eq!(tag(0x7000_0003), Some(16), "{linker} {args:?}");
             let addends = |image: &Image| -> Vec<u64> {
                 let relocs = image.words(".rela.plt");
-                relocs.chunks_exact(3).map(|entry| entry[2]).collect()
+                relocs
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|entry| entry[2])
+                    .collect()
             };
             assert_eq!(
                 addends(&image),

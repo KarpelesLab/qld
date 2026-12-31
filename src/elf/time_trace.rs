@@ -65,10 +65,10 @@ impl<'o> TimeTrace<'o> {
                 event(name, *begin, *duration);
             }
         }
-        let _ = write!(
+        let _ = writeln!(
             text,
             "{{\"pid\":{pid},\"tid\":{pid},\"ts\":0,\"ph\":\"M\",\"name\":\"process_name\",\
-             \"args\":{{\"name\":\"qld\"}}}}]}}\n"
+             \"args\":{{\"name\":\"qld\"}}}}]}}"
         );
         let path = match &self.options.path {
             Some(path) if path.as_os_str() == "-" => {

@@ -63,12 +63,12 @@ pub enum ParseOutcome {
 /// ```
 /// use qld::args::{NoFiles, ParseOutcome, parse_gnu_with};
 ///
-/// let argv = ["ld", "-z", "no-such-keyword", "--no-warn-rwx-segments", "a.o"];
+/// let argv = ["ld", "-z", "no-such-keyword", "--no-keep-memory", "a.o"];
 /// let ParseOutcome::Link(parsed) = parse_gnu_with(&argv, &NoFiles)? else {
 ///     unreachable!("a link command line");
 /// };
 /// assert_eq!(parsed.warnings(), ["-z no-such-keyword ignored"]);
-/// assert_eq!(parsed.ignored(), ["--no-warn-rwx-segments"]);
+/// assert_eq!(parsed.ignored(), ["--no-keep-memory"]);
 /// assert_eq!(parsed.options().inputs.len(), 1);
 /// let options = parsed.into_options();
 /// # let _ = options;

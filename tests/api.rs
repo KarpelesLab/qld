@@ -1066,20 +1066,12 @@ fn errors_are_built_with_constructors() {
 fn parse_results_are_beside_the_options() {
     use qld::args::{NoFiles, ParseOutcome, Parsed, parse_gnu_with};
 
-    let argv = [
-        "ld",
-        "-z",
-        "bogus",
-        "--no-warn-rwx-segments",
-        "-o",
-        "out",
-        "a.o",
-    ];
+    let argv = ["ld", "-z", "bogus", "--no-keep-memory", "-o", "out", "a.o"];
     let Ok(ParseOutcome::Link(parsed)) = parse_gnu_with(&argv, &NoFiles) else {
         panic!("a link");
     };
     assert_eq!(parsed.warnings(), ["-z bogus ignored"]);
-    assert_eq!(parsed.ignored(), ["--no-warn-rwx-segments"]);
+    assert_eq!(parsed.ignored(), ["--no-keep-memory"]);
     assert_eq!(parsed.options().output.as_deref(), Some(Path::new("out")));
     let mut parsed = *parsed;
     parsed.options_mut().gc_sections = true;

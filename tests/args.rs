@@ -1176,7 +1176,8 @@ fn linux_kernel() {
     );
     assert!(attrs_of(&o, &file("vmlinux.a")).whole_archive);
     assert!(!attrs_of(&o, &file(".tmp_vmlinux.kallsyms2.o")).whole_archive);
-    assert_eq!(o.ignored(), [OsString::from("--no-warn-rwx-segments")]);
+    assert_eq!(o.warn_rwx_segments, Some(false));
+    assert!(o.ignored().is_empty());
 }
 
 #[test]

@@ -19,7 +19,7 @@
 //! again to a needed one, or become undefined.
 //!
 //! With `--copy-dt-needed-entries`, the dependencies of a library, and
-//! theirs, are inputs too ([`copied_dependencies`]), after every other one;
+//! theirs, are inputs too (`copied_dependencies`), after every other one;
 //! those that a regular object uses get a `DT_NEEDED` entry of their own.
 //!
 //! [`check_shlib_undefined`] implements `--no-allow-shlib-undefined` (the
