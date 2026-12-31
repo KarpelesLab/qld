@@ -49,6 +49,8 @@ mod common;
 mod input;
 #[path = "hunk/objects.rs"]
 mod objects;
+#[path = "hunk/small_data.rs"]
+mod small_data;
 
 use std::fs;
 use std::path::{Path, PathBuf};

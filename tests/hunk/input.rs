@@ -19,17 +19,18 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
         ("main.o", objects::main_unit().0),
         ("units.lib", objects::library().0),
         ("indexed.lib", objects::indexed_library().0),
+        ("smalldata.o", objects::small_unit().0),
     ]
 }
 
-fn write(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
+pub fn write(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, data).unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
     path
 }
 
 /// Runs qld with Hunk output; the output file, or the diagnostics.
-fn link(out: &Path, args: &[&str], inputs: &[&Path]) -> Result<Vec<u8>, String> {
+pub fn link(out: &Path, args: &[&str], inputs: &[&Path]) -> Result<Vec<u8>, String> {
     let output = Command::new(env!("CARGO_BIN_EXE_qld"))
         .args(["--oformat", "amigahunk", "--threads=2", "-o"])
         .arg(out)
@@ -46,7 +47,7 @@ fn link(out: &Path, args: &[&str], inputs: &[&Path]) -> Result<Vec<u8>, String> 
     Ok(fs::read(out).unwrap_or_else(|e| panic!("cannot read {}: {e}", out.display())))
 }
 
-fn load_file(bytes: &[u8]) -> LoadFile {
+pub fn load_file(bytes: &[u8]) -> LoadFile {
     format::read(bytes, Path::new("out.hunk")).unwrap_or_else(|e| panic!("bad load file: {e}"))
 }
 
@@ -500,9 +501,8 @@ fn refuses_what_it_does_not_link() {
         let message = link(&out, args, inputs).expect_err(what);
         assert!(message.contains(what), "expected {what:?}:\n{message}");
     };
-    // Base-relative data: only when the module is linked.
+    // Base-relative data has no place in an ELF object.
     let small = write(&dir, "small.o", &objects::small_data_unit().0);
-    expect(&[], &[&small], "R_HUNK_DREL16");
     let output = Command::new(env!("CARGO_BIN_EXE_qld"))
         .args(["-r", "-o"])
         .arg(&out)

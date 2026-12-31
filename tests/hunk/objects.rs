@@ -8,7 +8,9 @@ pub const CODE: u32 = 1001;
 pub const DATA: u32 = 1002;
 pub const BSS: u32 = 1003;
 pub const RELOC32: u32 = 1004;
+pub const DREL32: u32 = 1015;
 pub const DREL16: u32 = 1016;
+pub const DREL8: u32 = 1017;
 pub const CHIP: u32 = 1 << 30;
 
 pub const EXT_DEF: u32 = 1;
@@ -17,6 +19,11 @@ pub const EXT_REF32: u32 = 129;
 pub const EXT_COMMON: u32 = 130;
 pub const EXT_REF16: u32 = 131;
 pub const EXT_REF8: u32 = 132;
+pub const EXT_REL32: u32 = 136;
+pub const EXT_DEXT32: u32 = 133;
+pub const EXT_DEXT16: u32 = 134;
+pub const EXT_DEXT8: u32 = 135;
+pub const EXT_ABS16: u32 = 138;
 
 /// A file being built.
 #[derive(Clone, Default)]
@@ -186,8 +193,83 @@ pub fn twelve_unit() -> File {
     file
 }
 
-/// A module no program here uses, with base-relative data, which qld does
-/// not link.
+/// A program that exits with 42 through small data: startup code that
+/// points `a4` at it and clears its uninitialized part, 10 of its own data,
+/// `twenty` of another module and the 12 that `helper` there adds to
+/// `count`, which is in its bss.
+pub fn small_program() -> File {
+    let mut file = File::default();
+    file.unit("main.o")
+        .hunk(
+            "CODE",
+            CODE,
+            &[
+                0x2f0c, //          move.l a4,-(sp)
+                0x49f9, 0, 0, // lea _LinkerDB,a4
+                0x41f9, 0, 0, // lea ___BSSBAS,a0
+                0x303c, 0,      // move.w #__BSS_LEN,d0
+                0x5340, //          subq.w #1,d0
+                0x4298, //          clr.l (a0)+
+                0x51c8, 0xfffc, // dbf d0,.-2
+                0x203c, 0, 0, // move.l #ten-_LinkerDB,d0
+                0x2034, 0x0800, // move.l 0(a4,d0.l),d0
+                0xd0ac, 0, // add.l twenty(a4),d0
+                0x4eb9, 0, 0, // jsr helper
+                0xd1ac, 4, // add.l d0,count(a4)
+                0x202c, 4,      // move.l count(a4),d0
+                0x285f, //          movea.l (sp)+,a4
+                0x4e75, //          rts
+            ],
+        )
+        .relocs(DREL32, 1, &[28])
+        .relocs(DREL16, 2, &[48, 52])
+        .ext(&[
+            (EXT_REF32, "_LinkerDB", &[4]),
+            (EXT_REF32, "___BSSBAS", &[10]),
+            (EXT_ABS16, "__BSS_LEN", &[16]),
+            (EXT_DEXT16, "twenty", &[38]),
+            (EXT_REF32, "helper", &[42]),
+        ])
+        .end()
+        .hunk("__MERGED", DATA, &[0, 10])
+        .end()
+        .bss("__MERGED", 0, 2)
+        .ext(&[(EXT_DEF, "count", &[4])])
+        .end();
+    file
+}
+
+/// Everything about small data in one module that links on its own, for
+/// `tests/corrupt.rs`.
+pub fn small_unit() -> File {
+    let mut file = File::default();
+    file.unit("smalldata.o")
+        .hunk(
+            "CODE",
+            CODE,
+            &[0x49f9, 0, 0, 0x202c, 0, 0x202c, 0, 0x202c, 0, 0, 0, 0x4e75],
+        )
+        .relocs(DREL16, 1, &[8])
+        .relocs(DREL32, 2, &[18])
+        .ext(&[
+            (EXT_DEF, "small", &[0]),
+            (EXT_REF32, "_LinkerDB", &[2]),
+            (EXT_DEXT16, "space", &[12]),
+            (EXT_DEXT16, "named", &[16]),
+        ])
+        .end()
+        .hunk("__MERGED", DATA, &[0, 1])
+        .end()
+        .bss("__MERGED", 0, 2)
+        .ext(&[(EXT_DEF, "space", &[4])])
+        .end()
+        .hunk("data", DATA, &[0, 2])
+        .ext(&[(EXT_DEF, "named", &[0])])
+        .end();
+    file
+}
+
+/// A module no program here uses, with base-relative data.
 pub fn small_data_unit() -> File {
     let mut file = File::default();
     file.unit("small.o")
