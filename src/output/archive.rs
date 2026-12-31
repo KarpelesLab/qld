@@ -1,4 +1,4 @@
-//! lld-style archive reports for ELF and COFF.
+//! lld-style archive reports.
 //!
 //! Resolver file IDs last for one pass. Record each pass before LTO
 //! replaces IR or a dependent library triggers another resolution. Count
@@ -11,7 +11,7 @@ use std::path::Path;
 
 use hashbrown::HashMap;
 
-use crate::args::{ArchiveExtraction, ArchiveStats, LinkOptions};
+use crate::args::{Arch, ArchiveExtraction, ArchiveStats, LinkOptions};
 use crate::error::{Error, Result};
 use crate::ids::{FileId, SymbolId};
 use crate::input::{FileTable, InputFile};
@@ -116,6 +116,7 @@ pub(crate) fn record<'a, F: ResolveFile<'a>>(
             entries.push((
                 member,
                 ArchiveExtraction {
+                    arch: None,
                     reference: display(table, reference),
                     extracted: display(table, file),
                     symbol: spelling,
@@ -146,52 +147,79 @@ fn emit(options: &LinkOptions, path: &Path, text: &str) -> Result<()> {
     }
 }
 
+/// Keep results local to one architecture until the workers have
+/// completed. Universal links append slices in command-line order.
+#[derive(Default)]
+pub(crate) struct Summary {
+    archives: Vec<ArchiveStats>,
+    reasons: Vec<ArchiveExtraction>,
+}
+
+impl Summary {
+    pub(crate) fn collect(&mut self, table: &FileTable, arch: Option<Arch>) {
+        let Some(records) = &table.archives else {
+            return;
+        };
+        let records = std::mem::take(&mut *records.lock().unwrap_or_else(|e| e.into_inner()));
+        self.archives
+            .extend(records.members.into_iter().filter_map(|(id, members)| {
+                Some(ArchiveStats {
+                    arch,
+                    path: table.get(id)?.path().to_owned(),
+                    members,
+                    extracted: records.counts.get(&id).copied().unwrap_or_default(),
+                })
+            }));
+        self.reasons
+            .extend(records.reasons.into_iter().map(|mut reason| {
+                reason.arch = arch;
+                reason
+            }));
+    }
+
+    pub(crate) fn append(&mut self, other: Self) {
+        self.archives.extend(other.archives);
+        self.reasons.extend(other.reasons);
+    }
+
+    pub(crate) fn write(self, options: &LinkOptions) -> Result<()> {
+        if let Some(path) = &options.print_archive_stats {
+            let mut text = String::from("members\textracted\tarchive\n");
+            for archive in &self.archives {
+                let _ = writeln!(
+                    text,
+                    "{}\t{}\t{}",
+                    archive.members,
+                    archive.extracted,
+                    archive.path.display()
+                );
+            }
+            emit(options, path, &text)?;
+        }
+        if let Some(path) = &options.why_extract {
+            let mut text = String::from("reference\textracted\tsymbol\n");
+            for reason in &self.reasons {
+                let _ = writeln!(
+                    text,
+                    "{}\t{}\t{}",
+                    reason.reference,
+                    reason.extracted,
+                    String::from_utf8_lossy(&reason.symbol)
+                );
+            }
+            emit(options, path, &text)?;
+        }
+        if let Some(report) = &options.report {
+            report.archives(self.archives, self.reasons);
+        }
+        Ok(())
+    }
+}
+
 /// Flush side files before committing the main output. Do not hold the
 /// table lock when calling a caller-provided writer.
 pub(crate) fn write(options: &LinkOptions, table: &FileTable) -> Result<()> {
-    let Some(records) = &table.archives else {
-        return Ok(());
-    };
-    let records = std::mem::take(&mut *records.lock().unwrap_or_else(|e| e.into_inner()));
-    let archives: Vec<_> = records
-        .members
-        .into_iter()
-        .filter_map(|(id, members)| {
-            Some(ArchiveStats {
-                path: table.get(id)?.path().to_owned(),
-                members,
-                extracted: records.counts.get(&id).copied().unwrap_or_default(),
-            })
-        })
-        .collect();
-    if let Some(path) = &options.print_archive_stats {
-        let mut text = String::from("members\textracted\tarchive\n");
-        for archive in &archives {
-            let _ = writeln!(
-                text,
-                "{}\t{}\t{}",
-                archive.members,
-                archive.extracted,
-                archive.path.display()
-            );
-        }
-        emit(options, path, &text)?;
-    }
-    if let Some(path) = &options.why_extract {
-        let mut text = String::from("reference\textracted\tsymbol\n");
-        for reason in &records.reasons {
-            let _ = writeln!(
-                text,
-                "{}\t{}\t{}",
-                reason.reference,
-                reason.extracted,
-                String::from_utf8_lossy(&reason.symbol)
-            );
-        }
-        emit(options, path, &text)?;
-    }
-    if let Some(report) = &options.report {
-        report.archives(archives, records.reasons);
-    }
-    Ok(())
+    let mut summary = Summary::default();
+    summary.collect(table, None);
+    summary.write(options)
 }

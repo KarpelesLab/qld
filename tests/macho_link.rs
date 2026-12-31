@@ -3222,3 +3222,146 @@ fn darwin_time_trace_and_granularity() {
     assert!(matches!(error, qld::Error::Io { .. }), "{error}");
     assert_eq!(std::fs::read(out).unwrap(), b"previous");
 }
+
+/// ld64 reports loaded members (including the reason for forced loads),
+/// in contrast to the dependency file which records the archive itself.
+#[test]
+fn darwin_archive_load_reports() {
+    use std::sync::{Arc, Mutex};
+    if !clang_for("x86_64") {
+        skip("why-load", "no x86_64 Apple target");
+        return;
+    }
+    let dir = scratch("why-load");
+    let main = compile("why-load", "far_main.c", "x86_64", &[]);
+    let object = compile("why-load", "far.c", "x86_64", &[]);
+    let archive = dir.join("libfar.a");
+    if !make_archive(&archive, &[&object]) {
+        skip("why-load", "no Darwin archive tool");
+        return;
+    }
+    let path = archive.to_str().unwrap();
+    let member = format!("{path}(far-x86_64.o)");
+    let invoke = |args: &[&str]| {
+        let mut argv = os(&[
+            "ld64.qld",
+            "-arch",
+            "x86_64",
+            "-platform_version",
+            "macos",
+            "13",
+            "13",
+            "-r",
+        ]);
+        argv.extend(os(args));
+        let ParseOutcome::Link(parsed) = parse_darwin(&argv).unwrap() else {
+            panic!("expected link");
+        };
+        let mut options = parsed.into_options();
+        let text = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&text);
+        options.map_output = Some(qld::args::TextOutput::new(move |s| {
+            sink.lock().unwrap().push_str(s)
+        }));
+        let (_, report) = options.link_to_memory_with_report(&Collect::new()).unwrap();
+        let text = text.lock().unwrap().clone();
+        (text, report)
+    };
+    let main = main.to_str().unwrap();
+    let (trace, report) = invoke(&["-t", "-why_load", main, path]);
+    assert_eq!(
+        trace,
+        format!("{main}\n{member}\n_far_function forced load of {member}\n")
+    );
+    assert_eq!(report.archives.len(), 1);
+    let stats = &report.archives[0];
+    assert_eq!(stats.arch, Some(qld::args::Arch::X86_64));
+    assert_eq!(stats.path, archive);
+    assert_eq!((stats.members, stats.extracted), (1, 1));
+    assert_eq!(report.extractions.len(), 1);
+    let reason = &report.extractions[0];
+    assert_eq!(reason.arch, stats.arch);
+    assert_eq!(reason.reference, main);
+    assert_eq!(reason.extracted, member);
+    assert_eq!(reason.symbol, b"_far_function");
+    let (tables, _) = invoke(&["--why-extract=-", "--print-archive-stats=-", main, path]);
+    assert!(tables.contains(&format!("1\t1\t{path}\n")), "{tables}");
+    assert!(
+        tables.contains(&format!("{main}\t{member}\t_far_function\n")),
+        "{tables}"
+    );
+    for flag in ["-all_load", "-force_load"] {
+        let (text, report) = invoke(&["-whyload", flag, path]);
+        assert_eq!(text, format!("{flag} forced load of {member}\n"));
+        assert!(report.extractions.is_empty());
+        assert!(report.archives.is_empty());
+    }
+    let (text, report) = invoke(&["-t", "-why_load", path]);
+    assert!(text.is_empty(), "{text}");
+    assert_eq!(report.archives[0].extracted, 0);
+    assert!(report.extractions.is_empty());
+    let (text, report) = invoke(&["-why_load", "-u", "_far_function", path]);
+    assert_eq!(text, format!("_far_function forced load of {member}\n"));
+    assert_eq!(report.extractions[0].reference, "<internal>");
+}
+
+#[test]
+fn darwin_archive_reports_follow_requested_slice_order() {
+    use qld::args::Arch;
+    use std::sync::{Arc, Mutex};
+    if !clang_for("x86_64") || !clang_for("arm64") {
+        skip("archive-slices", "need clang for x86_64 and arm64");
+        return;
+    }
+    let dir = scratch("archive-slices");
+    let arm = compile("archive-slices", "far.c", "arm64", &[]);
+    let x86 = compile("archive-slices", "far.c", "x86_64", &[]);
+    let archive = dir.join("both.a");
+    if !make_archive(&archive, &[&arm, &x86]) {
+        skip("archive-slices", "no Darwin archive tool");
+        return;
+    }
+    for (a, b) in [(Arch::ARM64, Arch::X86_64), (Arch::X86_64, Arch::ARM64)] {
+        let argv = os(&[
+            "ld64.qld",
+            "-arch",
+            a.name().unwrap(),
+            "-arch",
+            b.name().unwrap(),
+            "-platform_version",
+            "macos",
+            "13",
+            "13",
+            "-r",
+            "-t",
+            "-u",
+            "_far_function",
+            archive.to_str().unwrap(),
+        ]);
+        let ParseOutcome::Link(parsed) = parse_darwin(&argv).unwrap() else {
+            panic!("expected link");
+        };
+        let mut options = parsed.into_options();
+        let text = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&text);
+        options.map_output = Some(qld::args::TextOutput::new(move |s| {
+            sink.lock().unwrap().push_str(s)
+        }));
+        let (_, report) = options.link_to_memory_with_report(&Collect::new()).unwrap();
+        assert_eq!(report.archives.len(), 2);
+        assert_eq!(report.extractions.len(), 2);
+        let mut expected = String::new();
+        for (i, arch) in [a, b].into_iter().enumerate() {
+            let stats = &report.archives[i];
+            let reason = &report.extractions[i];
+            let member = format!("{}(far-{}.o)", archive.display(), arch.name().unwrap());
+            assert_eq!(stats.arch, Some(arch));
+            assert_eq!((stats.members, stats.extracted), (1, 1));
+            assert_eq!(reason.arch, stats.arch);
+            assert_eq!(reason.extracted, member);
+            expected.push_str(&member);
+            expected.push('\n');
+        }
+        assert_eq!(*text.lock().unwrap(), expected);
+    }
+}

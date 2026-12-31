@@ -174,7 +174,7 @@ for diagnostic in diagnostics.take_sorted() {
 | `Error` | Non-exhaustive enum. Fatal errors only; warnings go to the sink |
 | `args::LinkReport` | Output name and byte count, wall time, stage timings, dependencies and section map |
 | `args::StageTiming` | Stage name and elapsed wall time |
-| `args::ArchiveStats` | Member and extraction counts per occurrence of a lazy ELF or COFF archive |
+| `args::ArchiveStats` | Member and extraction counts per occurrence of a lazy archive |
 | `args::ArchiveExtraction` | Referring file, activated member and symbol name bytes |
 | `args::LinkSection` | Section name, address, size, byte alignment and Mach-O slice and segment where applicable |
 
@@ -202,10 +202,15 @@ output only. In universal Mach-O links, sections follow the requested
 architecture order. The slice work runs in parallel and is timed as one
 interval. Stage names and boundaries vary by link and release.
 
-For ELF and COFF, `report.archives` includes even an unused archive, and
-`report.extractions` explains each lazy input that became live. Both are
-collected without requesting side files. Explicit `--whole-archive`
-members are live from the start. Both lists are empty on Mach-O.
+`report.archives` includes even an unused lazy archive. Each entry in
+`report.extractions` names a referencing input, the member it brought in
+and the triggering symbol. Both lists are collected without requesting
+side files. Members loaded by `--whole-archive`, `-force_load`,
+`-all_load` or `-ObjC` are live from the start. Mach-O reports the
+native resolution pass after LTO, in the requested architecture order.
+The `arch` field distinguishes slices and is absent for ELF and COFF.
+Darwin's `-t` and `-why_load` use the same `map_output` sink as ELF
+and COFF traces.
 
 Dependencies follow the backend's dependency writer even when no
 dependency file was requested. They are paths without make escaping.

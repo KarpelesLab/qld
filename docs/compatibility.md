@@ -1852,6 +1852,14 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   symbols of an image or relocatable object in ld64 text format.
   Dead-stripped symbols appear separately. A universal binary writes a
   complete map per slice in command-line architecture order to one file.
+- `-t` prints loaded objects, archive members and dylibs in input order.
+  `-why_load` (also `-whyload`) names the symbol or flag that loaded
+  each archive member. Both describe the last native resolution pass,
+  after any LTO, autolinking or Objective-C retries.
+- `--why-extract=FILE` and `--print-archive-stats=FILE` write the same
+  tables as ELF. Only lazy native members of the selected architecture
+  count. A universal link appends rows in requested slice order with
+  one header. The library report also tags each row with its architecture.
 - `--time-trace[=FILE]` writes a JSON trace in the same format as ELF.
   The default name appends `.time-trace` to the output path.
   `--time-trace-granularity=US` sets a minimum stage length. The

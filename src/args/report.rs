@@ -28,9 +28,9 @@ pub struct LinkReport {
     /// Output sections in layout order, grouped by requested architecture
     /// for a universal Mach-O image. Includes zero-fill sections.
     pub sections: Vec<LinkSection>,
-    /// ELF and COFF lazy archives, in input order.
+    /// Lazy archives, in input order within each architecture.
     pub archives: Vec<ArchiveStats>,
-    /// Why ELF and COFF lazy inputs became live, including `--start-lib`.
+    /// Why lazy inputs became live, including `--start-lib`.
     pub extractions: Vec<ArchiveExtraction>,
 }
 
@@ -38,6 +38,8 @@ pub struct LinkReport {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveStats {
+    /// Mach-O slice, absent for other formats.
+    pub arch: Option<Arch>,
     /// Archive path or supplied name.
     pub path: PathBuf,
     /// Number of members, excluding archive metadata.
@@ -46,10 +48,12 @@ pub struct ArchiveStats {
     pub extracted: usize,
 }
 
-/// A lazy input brought into an ELF or COFF link by symbol resolution.
+/// A lazy input brought into the link by symbol resolution.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveExtraction {
+    /// Mach-O slice, absent for other formats.
+    pub arch: Option<Arch>,
     /// Display name of the referring input, or `<internal>` for linker roots.
     pub reference: String,
     /// Display name of the member, e.g. `lib.a(member.o)`.

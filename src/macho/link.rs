@@ -81,14 +81,18 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
     let timer = crate::output::timing::Timer::new(options);
     let search = inputs::SearchPaths::new(options);
     timer.stage("search paths");
-    let mut map = String::new();
-    let bytes = link_to_bytes(options, diagnostics, &search, &mut map)?;
+    let mut reports = Reports::default();
+    let bytes = link_to_bytes(options, diagnostics, &search, &mut reports)?;
     timer.stage("link slices");
     options.report_output(to_u64(bytes.len()));
     crate::diag::check_errors(options, diagnostics)?;
     options.check_cancelled()?;
     search.dependencies.write(options)?;
-    crate::output::map::write(options, None, || map)?;
+    if !reports.trace.is_empty() {
+        options.print_text(&reports.trace);
+    }
+    reports.archives.write(options)?;
+    crate::output::map::write(options, None, || reports.map)?;
     timer.stage("reports");
     timer.write()?;
     options.check_cancelled()?;
@@ -130,17 +134,25 @@ fn print_version(options: &LinkOptions, search: &inputs::SearchPaths) {
     output.write(&text);
 }
 
+/// Each worker fills its own buffers and never opens the shared files.
+#[derive(Default)]
+struct Reports {
+    map: String,
+    trace: String,
+    archives: crate::output::archive::Summary,
+}
+
 /// Links and returns the output bytes instead of writing a file: a thin
 /// Mach-O image for one architecture, or a universal binary for several.
 ///
 /// # Errors
 ///
 /// As for [`link`].
-pub(crate) fn link_to_bytes(
+fn link_to_bytes(
     options: &LinkOptions,
     diagnostics: &dyn DiagnosticSink,
     search: &inputs::SearchPaths,
-    map: &mut String,
+    reports: &mut Reports,
 ) -> Result<Vec<u8>> {
     if options.darwin.print_version {
         print_version(options, search);
@@ -151,13 +163,13 @@ pub(crate) fn link_to_bytes(
     };
     if archs.len() == 1 {
         let arch = archs.first().copied().unwrap_or(Arch::ARM64);
-        return link_arch(options, arch, diagnostics, search, map);
+        return link_arch(options, arch, diagnostics, search, reports);
     }
-    let slices: Vec<Result<(Slice, String)>> = archs
+    let slices: Vec<Result<(Slice, Reports)>> = archs
         .par_iter()
         .map(|&arch| {
-            let mut slice_map = String::new();
-            let data = link_arch(options, arch, diagnostics, search, &mut slice_map)?;
+            let mut slice_reports = Reports::default();
+            let data = link_arch(options, arch, diagnostics, search, &mut slice_reports)?;
             let cpu_subtype = MachOFile::parse(&data, Source::new(&options.output_path()))
                 .map_or(0, |f| f.header().cpu_subtype);
             Ok((
@@ -166,7 +178,7 @@ pub(crate) fn link_to_bytes(
                     cpu_subtype,
                     data,
                 },
-                slice_map,
+                slice_reports,
             ))
         })
         .collect();
@@ -175,8 +187,10 @@ pub(crate) fn link_to_bytes(
     let slices = slices
         .into_iter()
         .map(|slice| {
-            let (slice, text) = slice?;
-            map.push_str(&text);
+            let (slice, part) = slice?;
+            reports.map.push_str(&part.map);
+            reports.trace.push_str(&part.trace);
+            reports.archives.append(part.archives);
             Ok(slice)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -255,7 +269,7 @@ fn link_arch(
     arch: Arch,
     diagnostics: &dyn DiagnosticSink,
     search: &inputs::SearchPaths,
-    map: &mut String,
+    reports: &mut Reports,
 ) -> Result<Vec<u8>> {
     // Archive members extracted during resolution may ask for more
     // libraries with LC_LINKER_OPTION; link again with them.
@@ -288,7 +302,7 @@ fn link_arch(
             &generated,
             &selrefs,
             search,
-            map,
+            reports,
         )? {
             Attempt::Done(bytes) => return Ok(bytes),
             Attempt::MoreInputs(more) => {
@@ -353,7 +367,7 @@ fn link_arch_once(
     generated: &[(std::path::PathBuf, std::sync::Arc<[u8]>)],
     requested_selrefs: &[Vec<u8>],
     search: &inputs::SearchPaths,
-    map: &mut String,
+    reports: &mut Reports,
 ) -> Result<Attempt> {
     let config = Config::new(options, arch, infer_platform(options, arch))?;
     let table = FileTable::for_link(options);
@@ -445,8 +459,18 @@ fn link_arch_once(
     link.report_live_undefined(options, diagnostics)?;
     super::objc::plan(&mut link)?;
     options.check_cancelled()?;
+    collected.trace(&mut reports.trace, options, &link);
+    crate::output::archive::record(
+        options,
+        &table,
+        &link.files,
+        &link.symbols,
+        &link.resolution,
+        |input| input.file,
+    );
+    reports.archives.collect(&table, Some(arch));
     if config.is_relocatable() {
-        return super::relocatable::write(&link, options, map).map(Attempt::Done);
+        return super::relocatable::write(&link, options, &mut reports.map).map(Attempt::Done);
     }
     let filter = &internal.filter;
     let synthetic = scan::scan(&link, options, filter)?;
@@ -755,7 +779,7 @@ fn link_arch_once(
             },
         )?;
     }
-    super::map::render(map, options, &link, &layout, Some(&synthetic));
+    super::map::render(&mut reports.map, options, &link, &layout, Some(&synthetic));
     Ok(Attempt::Done(image))
 }
 

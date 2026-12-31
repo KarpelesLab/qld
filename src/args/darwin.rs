@@ -142,6 +142,8 @@ pub struct DarwinArgs {
     pub search_dylibs_first: bool,
     /// `-all_load`: load every member of every archive.
     pub all_load: bool,
+    /// `-why_load`: explain why each archive member is linked.
+    pub why_load: bool,
     /// `-ObjC`: load archive members that define Objective-C classes or
     /// categories.
     pub objc: bool,
@@ -243,6 +245,7 @@ impl Default for DarwinArgs {
             no_default_search_paths: false,
             search_dylibs_first: false,
             all_load: false,
+            why_load: false,
             objc: false,
             current_version: None,
             compatibility_version: None,
@@ -423,6 +426,9 @@ enum Act {
     FatalWarnings,
     BundleLoader,
     Trace,
+    WhyLoad,
+    WhyExtract,
+    ArchiveStats,
 }
 
 const fn opt(name: &'static str, arg: DarwinArg, action: Act, help: &'static str) -> DarwinOption {
@@ -963,7 +969,25 @@ pub(crate) const DARWIN_OPTIONS: &[DarwinOption] = &[
     ),
     opt("t", Flag, Act::Trace, "Print each input file"),
     opt("map", V1, Act::MapFile, "Write an ld64 link map"),
-    ignored("why_load", Flag),
+    opt(
+        "why_load",
+        Flag,
+        Act::WhyLoad,
+        "Explain each archive member load",
+    ),
+    opt("whyload", Flag, Act::WhyLoad, "Alias for -why_load"),
+    opt(
+        "-why-extract=",
+        Joined,
+        Act::WhyExtract,
+        "Write archive extraction reasons",
+    ),
+    opt(
+        "-print-archive-stats=",
+        Joined,
+        Act::ArchiveStats,
+        "Write archive member counts",
+    ),
     ignored("print_statistics", Flag),
     opt(
         "-time-trace",
@@ -1591,6 +1615,9 @@ impl Parser<'_> {
             Act::FatalWarnings => self.options.fatal_warnings = true,
             Act::BundleLoader => darwin.bundle_loader = Some(PathBuf::from(first)),
             Act::Trace => self.options.trace = true,
+            Act::WhyLoad => darwin.why_load = true,
+            Act::WhyExtract => self.options.why_extract = Some(PathBuf::from(first)),
+            Act::ArchiveStats => self.options.print_archive_stats = Some(PathBuf::from(first)),
         }
         Ok(())
     }

@@ -177,12 +177,22 @@ pub fn source_of(file: &InputFile) -> MachSource<'_> {
     }
 }
 
+/// Keep the distinction between command line roots for `-why_load`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Load {
+    Direct,
+    Lazy,
+    Force,
+    All,
+    Objc,
+}
+
 /// An object or member found by [`collect`].
 #[derive(Debug)]
 struct ObjectEntry {
     id: FileId,
     position: InputPosition,
-    live: bool,
+    load: Load,
     hidden: bool,
     mtime: u64,
 }
@@ -305,6 +315,67 @@ impl std::fmt::Debug for Collected<'_> {
 }
 
 impl<'t> Collected<'t> {
+    /// Trace only the accepted resolution pass. Do not repeat objects
+    /// when more linker options or selector references cause a retry.
+    pub(super) fn trace(
+        &self,
+        text: &mut String,
+        options: &LinkOptions,
+        link: &super::state::Link<'_>,
+    ) {
+        use std::fmt::Write as _;
+        if !options.trace && !options.darwin.why_load {
+            return;
+        }
+        let mut triggers = hashbrown::HashMap::new();
+        if options.darwin.why_load {
+            triggers.extend(link.resolution.extractions().flatten());
+        }
+        // As in files(), file zero is the internal input.
+        for (i, entry) in self.entries.iter().enumerate() {
+            let id = FileId::new(i.saturating_add(1));
+            if !link.resolution.is_live(id) {
+                continue;
+            }
+            let object = match entry {
+                Entry::Dylib(index, _) => {
+                    if options.trace
+                        && let Some(dylib) = self.dylibs.get(*index)
+                    {
+                        let _ = writeln!(text, "{}", dylib.path.display());
+                    }
+                    continue;
+                }
+                Entry::Object(object) => object,
+            };
+            let Some(file) = link.files.get(id.index()) else {
+                continue;
+            };
+            if !options.trace && object.load == Load::Direct {
+                continue;
+            }
+            let display = file.display();
+            if options.trace {
+                let _ = writeln!(text, "{display}");
+            }
+            if options.darwin.why_load {
+                let reason = match object.load {
+                    Load::Direct => continue,
+                    Load::Force => "-force_load".into(),
+                    Load::All => "-all_load".into(),
+                    Load::Objc => "-ObjC".into(),
+                    Load::Lazy => {
+                        let Some(&symbol) = triggers.get(&id) else {
+                            continue;
+                        };
+                        String::from_utf8_lossy(link.symbols.name(symbol).bytes())
+                    }
+                };
+                let _ = writeln!(text, "{reason} forced load of {display}");
+            }
+        }
+    }
+
     /// Builds the resolution file list. File 0 is the internal file.
     ///
     /// # Errors
@@ -338,7 +409,7 @@ impl<'t> Collected<'t> {
                     let Some(file) = self.table.get(object.id) else {
                         return Err(Error::Internal("input file missing from table".into()));
                     };
-                    let lazy_names = if object.live {
+                    let lazy_names = if object.load != Load::Lazy {
                         Vec::new()
                     } else {
                         let parsed = ObjectFile::parse(file.data(), source_of(file))?;
@@ -348,7 +419,7 @@ impl<'t> Collected<'t> {
                         position: object.position,
                         kind: InputKind::Object,
                         file: Some(file),
-                        live_at_start: object.live,
+                        live_at_start: object.load != Load::Lazy,
                         lazy_names,
                         object: None,
                         names: Vec::new(),
@@ -869,7 +940,7 @@ impl<'t> Walker<'_, 't> {
                         self.entries.push(Entry::Object(ObjectEntry {
                             id,
                             position: InputPosition::new(position, 0),
-                            live: true,
+                            load: Load::Direct,
                             hidden: false,
                             mtime: file_mtime(file.path(), self.options.zero_ar_date),
                         }));
@@ -972,7 +1043,7 @@ impl<'t> Walker<'_, 't> {
         let file = self.file(id)?;
         let archive = file.archive()?;
         let position = self.next_position()?;
-        let force = input.force_load || self.options.darwin.all_load;
+        let mut lazy = 0usize;
         let hidden = input.mode == LoadMode::Hidden;
         let mut members = Vec::new();
         for member in archive.members() {
@@ -1000,8 +1071,17 @@ impl<'t> Walker<'_, 't> {
             {
                 continue;
             }
-            let live = force || (self.options.darwin.objc && defines_objc(member_file)?);
-            if live {
+            let load = if input.force_load {
+                Load::Force
+            } else if self.options.darwin.all_load {
+                Load::All
+            } else if self.options.darwin.objc && defines_objc(member_file)? {
+                Load::Objc
+            } else {
+                lazy = lazy.saturating_add(1);
+                Load::Lazy
+            };
+            if load != Load::Lazy {
                 self.note_object(member_file)?;
             }
             // The member's modification time, from its `ar` header, for the
@@ -1015,10 +1095,13 @@ impl<'t> Walker<'_, 't> {
             self.entries.push(Entry::Object(ObjectEntry {
                 id: member_id,
                 position: InputPosition::new(position, ordinal),
-                live,
+                load,
                 hidden,
                 mtime: if self.options.zero_ar_date { 0 } else { date },
             }));
+        }
+        if !input.force_load && !self.options.darwin.all_load {
+            self.table.record_archive(id, lazy);
         }
         Ok(())
     }
