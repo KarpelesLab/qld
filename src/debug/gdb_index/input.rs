@@ -125,32 +125,47 @@ impl<F: crate::elf::read::ElfFormat> Relocs<'_, F> {
     }
 }
 
+/// The one of `sections` (in section order) that a relocation points into:
+/// the one with index `target`, else the last.
+pub(crate) fn pick<'s, 'a, F: crate::elf::read::ElfFormat>(
+    sections: &'s [Section<'a, F>],
+    target: Option<u32>,
+) -> Option<&'s Section<'a, F>> {
+    target
+        .and_then(|target| sections.binary_search_by_key(&target, |s| s.index).ok())
+        .and_then(|at| sections.get(at))
+        .or_else(|| sections.last())
+}
+
 /// The debug sections of an object that the index builders read.
 pub struct DebugObject<'o, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le> {
     /// The object.
     pub object: &'o ObjectInput<'a, F>,
-    /// The `.debug_info` section outside section groups (the last one, as
-    /// lld picks it); groups hold DWARF 5 type units.
-    pub info: Option<Section<'a, F>>,
-    /// `.debug_abbrev`.
+    /// The live `.debug_info` sections outside section groups, in section
+    /// order; groups hold DWARF 5 type units. Compilers write one, but
+    /// `ld.lld -r --unique` keeps its inputs' apart, and so does a tool that
+    /// removes the groups. The other debug sections may then also be there
+    /// several times: relocations tell which one is meant (`pick`).
+    pub info: Vec<Section<'a, F>>,
+    /// `.debug_abbrev` (the last one), for offsets without a relocation.
     pub abbrev: Option<Section<'a, F>>,
-    /// `.debug_str`.
+    /// `.debug_str` (the last one), for offsets without a relocation.
     pub str: Option<Section<'a, F>>,
-    /// `.debug_line_str`.
+    /// `.debug_line_str` (the last one), for offsets without a relocation.
     pub line_str: Option<Section<'a, F>>,
-    /// `.debug_str_offsets`.
-    pub str_offsets: Option<Section<'a, F>>,
-    /// `.debug_addr`.
-    pub addr: Option<Section<'a, F>>,
-    /// `.debug_ranges`.
-    pub ranges: Option<Section<'a, F>>,
-    /// `.debug_rnglists`.
-    pub rnglists: Option<Section<'a, F>>,
-    /// `.debug_gnu_pubnames`.
-    pub gnu_pubnames: Option<Section<'a, F>>,
-    /// `.debug_gnu_pubtypes`.
-    pub gnu_pubtypes: Option<Section<'a, F>>,
-    /// `.debug_names` sections (live ones), in section order.
+    /// `.debug_str_offsets` sections.
+    pub str_offsets: Vec<Section<'a, F>>,
+    /// `.debug_addr` sections.
+    pub addr: Vec<Section<'a, F>>,
+    /// `.debug_ranges` sections.
+    pub ranges: Vec<Section<'a, F>>,
+    /// `.debug_rnglists` sections.
+    pub rnglists: Vec<Section<'a, F>>,
+    /// `.debug_gnu_pubnames` sections.
+    pub gnu_pubnames: Vec<Section<'a, F>>,
+    /// `.debug_gnu_pubtypes` sections.
+    pub gnu_pubtypes: Vec<Section<'a, F>>,
+    /// Live `.debug_names` sections.
     pub names: Vec<Section<'a, F>>,
     /// Sections that hold type units: live `.debug_info` sections in
     /// groups (DWARF 5) and live `.debug_types` sections (DWARF 4), with
@@ -172,16 +187,16 @@ impl<'o, 'a, F: crate::elf::read::ElfFormat> DebugObject<'o, 'a, F> {
     pub fn new(object: &'o ObjectInput<'a, F>, live: &dyn Fn(u32) -> bool) -> Result<Self> {
         let mut this = Self {
             object,
-            info: None,
+            info: Vec::new(),
             abbrev: None,
             str: None,
             line_str: None,
-            str_offsets: None,
-            addr: None,
-            ranges: None,
-            rnglists: None,
-            gnu_pubnames: None,
-            gnu_pubtypes: None,
+            str_offsets: Vec::new(),
+            addr: Vec::new(),
+            ranges: Vec::new(),
+            rnglists: Vec::new(),
+            gnu_pubnames: Vec::new(),
+            gnu_pubtypes: Vec::new(),
             names: Vec::new(),
             type_units: Vec::new(),
             has_info: false,
@@ -193,14 +208,24 @@ impl<'o, 'a, F: crate::elf::read::ElfFormat> DebugObject<'o, 'a, F> {
             if !section.name.starts_with(b".debug_") || section.is_alloc() {
                 continue;
             }
-            let slot = match section.name {
+            let single = match section.name {
+                b".debug_abbrev" => Some(&mut this.abbrev),
+                b".debug_str" => Some(&mut this.str),
+                b".debug_line_str" => Some(&mut this.line_str),
+                _ => None,
+            };
+            if let Some(single) = single {
+                *single = Some(Self::load_from(object, index)?);
+                continue;
+            }
+            let list = match section.name {
                 b".debug_info" => {
                     if !live(index) {
                         continue;
                     }
                     this.has_info = true;
                     if section.header.sh_flags & SHF_GROUP != 0 {
-                        let loaded = this.load(index)?;
+                        let loaded = Self::load_from(object, index)?;
                         this.type_units.push((loaded, false));
                         continue;
                     }
@@ -208,43 +233,21 @@ impl<'o, 'a, F: crate::elf::read::ElfFormat> DebugObject<'o, 'a, F> {
                 }
                 b".debug_types" => {
                     if live(index) {
-                        let loaded = this.load(index)?;
+                        let loaded = Self::load_from(object, index)?;
                         this.type_units.push((loaded, true));
                     }
                     continue;
                 }
-                b".debug_abbrev" => &mut this.abbrev,
-                b".debug_str" => &mut this.str,
-                b".debug_line_str" => &mut this.line_str,
                 b".debug_str_offsets" => &mut this.str_offsets,
                 b".debug_addr" => &mut this.addr,
                 b".debug_ranges" => &mut this.ranges,
                 b".debug_rnglists" => &mut this.rnglists,
                 b".debug_gnu_pubnames" => &mut this.gnu_pubnames,
                 b".debug_gnu_pubtypes" => &mut this.gnu_pubtypes,
-                b".debug_names" => {
-                    if live(index) {
-                        let loaded = this.load(index)?;
-                        this.names.push(loaded);
-                    }
-                    continue;
-                }
+                b".debug_names" if live(index) => &mut this.names,
                 _ => continue,
             };
-            *slot = None;
-            let loaded = Self::load_from(object, index)?;
-            match section.name {
-                b".debug_info" => this.info = Some(loaded),
-                b".debug_abbrev" => this.abbrev = Some(loaded),
-                b".debug_str" => this.str = Some(loaded),
-                b".debug_line_str" => this.line_str = Some(loaded),
-                b".debug_str_offsets" => this.str_offsets = Some(loaded),
-                b".debug_addr" => this.addr = Some(loaded),
-                b".debug_ranges" => this.ranges = Some(loaded),
-                b".debug_rnglists" => this.rnglists = Some(loaded),
-                b".debug_gnu_pubnames" => this.gnu_pubnames = Some(loaded),
-                _ => this.gnu_pubtypes = Some(loaded),
-            }
+            list.push(Self::load_from(object, index)?);
         }
         Ok(this)
     }

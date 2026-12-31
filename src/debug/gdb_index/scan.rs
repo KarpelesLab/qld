@@ -139,7 +139,9 @@ impl<'a> DieRecord<'a> for Die<'a> {
                     .ok()
                     .and_then(|o| unit.offset.checked_add(o));
             }
-            (DW_AT_SPECIFICATION, Value::RefAddr(o, _)) => {
+            (DW_AT_SPECIFICATION, Value::RefAddr(o, section))
+                if section.is_none_or(|s| s == unit.section) =>
+            {
                 self.spec = usize::try_from(o).ok();
             }
             (DW_AT_SIGNATURE, Value::Signature(s)) => self.signature = Some(s),
@@ -194,9 +196,19 @@ impl<'a> TypeUnits<'a> {
         let mut this = Self::default();
         // (unit header, section, its DIEs, unit DIE) of every type unit.
         let mut read: Vec<(UnitHeader, &Section<'a, F>, Dies<Die<'a>>, UnitInfo)> = Vec::new();
-        for (section, types) in &obj.type_units {
-            let (headers, error) = unit::unit_headers(obj, section, *types);
-            if let Some(error) = error {
+        // A `.debug_info` outside groups has some when the groups are gone
+        // (`ld -r --force-group-allocation`). Its own problems are reported
+        // with its compilation units.
+        let sections = obj
+            .type_units
+            .iter()
+            .map(|(section, types)| (section, *types, true))
+            .chain(obj.info.iter().map(|section| (section, false, false)));
+        for (section, types, report) in sections {
+            let (headers, error) = unit::unit_headers(obj, section, types);
+            if let Some(error) = error
+                && report
+            {
                 problems.push((section.index, error));
             }
             for header in headers.into_iter().filter(UnitHeader::is_type_unit) {

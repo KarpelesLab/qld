@@ -11,8 +11,8 @@
 //! # How it is built
 //!
 //! 1. [`GdbIndex::build`], before layout, in parallel per object: the
-//!    compilation units of the object's `.debug_info` (the one outside
-//!    section groups), the address ranges of each unit DIE
+//!    compilation units of the object's `.debug_info` (any outside section
+//!    groups), the address ranges of each unit DIE
 //!    (`unit::unit_info`) that fall in live sections, and the names of
 //!    `.debug_gnu_pubnames` and `.debug_gnu_pubtypes`. An object without
 //!    those sections has its DIEs scanned instead ([`scan`]), which gives the
@@ -44,7 +44,7 @@ use rayon::prelude::*;
 use crate::elf::object::ObjectInput;
 use crate::error::{Error, Result};
 
-use input::{DebugObject, Malformed};
+use input::{DebugObject, Malformed, Section};
 use names::NameEntry;
 use unit::{Abbrevs, UnitHeader};
 
@@ -63,15 +63,24 @@ pub fn is_consumed(name: &[u8]) -> bool {
     name == b".debug_gnu_pubnames" || name == b".debug_gnu_pubtypes"
 }
 
+/// A compilation unit of an object.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Unit {
+    /// Its `.debug_info` section.
+    section: u32,
+    /// Its offset in the section.
+    offset: u64,
+    /// Its size.
+    size: u64,
+}
+
 /// One object's contribution.
 #[derive(Debug, Default)]
 struct Chunk {
     /// The object, by index in the caller's file list.
     file: usize,
-    /// Its `.debug_info` section.
-    info: Option<u32>,
-    /// Compilation units: offset in the section and size.
-    units: Vec<(u64, u64)>,
+    /// Compilation units, in section and offset order.
+    units: Vec<Unit>,
     /// Address areas: section, low and high offsets in it, and unit index
     /// in the object.
     areas: Vec<(u32, u64, u64, u32)>,
@@ -181,13 +190,15 @@ impl<'a> GdbIndex<'a> {
         out.resize(HEADER_SIZE as usize, 0);
         let cu_list = out.len();
         for chunk in &self.chunks {
-            let base = chunk
-                .info
-                .and_then(|s| info_offset(chunk.file, s))
-                .unwrap_or(0);
-            for &(offset, length) in &chunk.units {
-                out.extend_from_slice(&base.wrapping_add(offset).to_le_bytes());
-                out.extend_from_slice(&length.to_le_bytes());
+            for units in chunk.units.chunk_by(|a, b| a.section == b.section) {
+                let base = units
+                    .first()
+                    .and_then(|u| info_offset(chunk.file, u.section))
+                    .unwrap_or(0);
+                for unit in units {
+                    out.extend_from_slice(&base.wrapping_add(unit.offset).to_le_bytes());
+                    out.extend_from_slice(&unit.size.to_le_bytes());
+                }
             }
         }
         let areas = out.len();
@@ -282,79 +293,81 @@ fn read_object<'a, F: crate::elf::read::ElfFormat>(
     }
     let mut chunk = Chunk {
         file,
-        info: obj.info.as_ref().map(|s| s.index),
         ..Chunk::default()
     };
     let mut names = Vec::new();
-    let Some(info) = obj.info.as_ref() else {
-        return Ok((Some(chunk), names, problems));
-    };
-    let (headers, error) = unit::unit_headers(&obj, info, false);
-    if let Some(error) = error {
-        problems.push((info.index, error));
+    // The units of each section, with the index of the first.
+    let mut sections: Vec<(&Section<'a, F>, usize, Vec<UnitHeader>)> = Vec::new();
+    for info in &obj.info {
+        let (mut headers, error) = unit::unit_headers(&obj, info, false);
+        if let Some(error) = error {
+            problems.push((info.index, error));
+        }
+        headers.retain(|u| !u.is_type_unit());
+        let first = chunk.units.len();
+        chunk.units.extend(headers.iter().map(|u| Unit {
+            section: info.index,
+            offset: u.offset as u64,
+            // lld records the unit length plus 4 (the DWARF 32 size).
+            size: u.length.saturating_add(4),
+        }));
+        sections.push((info, first, headers));
     }
-    let units: Vec<&UnitHeader> = headers.iter().filter(|u| !u.is_type_unit()).collect();
-    chunk.units = units
-        .iter()
-        // lld records the unit length plus 4 (the DWARF 32 size).
-        .map(|u| (u.offset as u64, u.length.saturating_add(4)))
-        .collect();
+    if sections.is_empty() {
+        return Ok((Some(chunk), names, problems));
+    }
+    // The sections whose names come from the DIEs: all without any pubnames,
+    // else those of a merged object that came without.
+    let covered = names::pub_sections(&obj, &chunk.units, &mut names, &mut problems);
+    let no_names = obj.gnu_pubnames.is_empty() && obj.gnu_pubtypes.is_empty();
+    let several = sections.len() > 1;
+    let scanned = |section: u32| no_names || (several && covered.binary_search(&section).is_err());
     let mut abbrevs = Abbrevs::default();
-    let scan = obj.gnu_pubnames.is_none() && obj.gnu_pubtypes.is_none();
-    let type_units = if scan {
+    let type_units = if obj.info.iter().any(|s| scanned(s.index)) {
         scan::TypeUnits::read(&obj, &mut abbrevs, &mut problems)
     } else {
         scan::TypeUnits::default()
     };
-    let mut failed = false;
-    for (index, unit) in units.iter().enumerate() {
-        let index = u32::try_from(index).unwrap_or(u32::MAX);
-        let table = match abbrevs.get(&obj, unit) {
-            Ok(table) => table,
-            Err(e) => {
-                problems.push((info.index, e));
-                failed = true;
-                break;
+    for (info, first, units) in sections {
+        let scan = scanned(info.index);
+        let first_area = chunk.areas.len();
+        for (at, unit) in units.iter().enumerate() {
+            let index = u32::try_from(first.saturating_add(at)).unwrap_or(u32::MAX);
+            let read = abbrevs
+                .get(&obj, unit)
+                .and_then(|table| Ok((table, unit::unit_info(&obj, info, unit, table)?)));
+            let (table, info_die) = match read {
+                Ok((table, Some(die))) => (table, die),
+                Ok((_, None)) => continue,
+                Err(e) => {
+                    problems.push((info.index, e));
+                    // lld gives up on the address areas of an object whose
+                    // units it cannot read.
+                    chunk.areas.truncate(first_area);
+                    break;
+                }
+            };
+            for &(section, low, high) in &info_die.ranges {
+                // Empty ranges have no effect; ranges of removed sections go.
+                if low != high && live(file, section) {
+                    chunk.areas.push((section, low, high, index));
+                }
             }
-        };
-        let info_die = match unit::unit_info(&obj, info, unit, table) {
-            Ok(Some(die)) => die,
-            Ok(None) => continue,
-            Err(e) => {
+            if scan
+                && let Err(e) = scan::names(
+                    &obj,
+                    info,
+                    unit,
+                    table,
+                    &info_die,
+                    index,
+                    &type_units,
+                    &mut names,
+                )
+            {
                 problems.push((info.index, e));
-                failed = true;
-                break;
-            }
-        };
-        for &(section, low, high) in &info_die.ranges {
-            // Empty ranges have no effect; ranges of removed sections go.
-            if low != high && live(file, section) {
-                chunk.areas.push((section, low, high, index));
             }
         }
-        if scan
-            && let Err(e) = scan::names(
-                &obj,
-                info,
-                unit,
-                table,
-                &info_die,
-                index,
-                &type_units,
-                &mut names,
-            )
-        {
-            problems.push((info.index, e));
-        }
-    }
-    if failed {
-        // lld gives up on the address areas of an object whose units it
-        // cannot read.
-        chunk.areas.clear();
-    }
-    if !scan {
-        let offsets: Vec<u64> = chunk.units.iter().map(|&(o, _)| o).collect();
-        names::pub_sections(&obj, &offsets, &mut names, &mut problems);
     }
     Ok((Some(chunk), names, problems))
 }

@@ -1571,6 +1571,149 @@ fn debug_names_follow_references_to_other_objects() {
     );
 }
 
+/// An object with several `.debug_info` sections outside groups, and one
+/// of each other debug section, has all its units in both indexes. A
+/// problem in one of them does not hide the others.
+#[test]
+fn indexes_read_every_debug_info_section() {
+    let Some((cc, _)) = compilers() else { return };
+    let dir = scratch("several-infos");
+    let unit = |id: u32, name: &str| {
+        asm_unit(&format!(
+            ".uleb128 4, 8\n.asciz \"{name}\"\n.uleb128 9\n.byte 3\n.quad 0"
+        ))
+        .replace(
+            ".debug_info,\"\",@progbits",
+            &format!(".debug_info,\"\",@progbits,unique,{id}"),
+        )
+        .replace(".L", &format!(".L{id}_"))
+    };
+    let good = [unit(1, "one"), unit(2, "two"), unit(3, "three")].concat();
+    assemble(&dir, &cc, "several", &good);
+    let bad = [
+        unit(1, "one"),
+        unit(2, "two").replace(".uleb128 4, 8", ".uleb128 99"),
+        unit(3, "three"),
+    ]
+    .concat();
+    assemble(&dir, &cc, "bad", &bad);
+    for (object, expected, units) in [
+        ("several.o", &["one", "three", "two"][..], 3),
+        ("bad.o", &["one", "three"][..], 2),
+    ] {
+        let output = qld(&dir, &[object, "-e", "0", "--gdb-index", "-o", "g.out"]);
+        let index = read_gdb_index(&dir.join("g.out")).expect("no .gdb_index");
+        let gdb_err = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(index.names.keys().collect::<Vec<_>>(), expected, "{object}");
+        assert_eq!(index.units.len(), 3, "{object}");
+        let info = section_bytes(&dir.join("g.out"), b".debug_info").unwrap();
+        let mut end = 0;
+        for &(offset, size) in &index.units {
+            assert_eq!(offset, end, "{object}");
+            assert_eq!(u64::from(u32_at(&info, offset as usize)) + 4, size);
+            end = offset + size;
+        }
+        assert_eq!(end, info.len() as u64, "{object}");
+        for (name, unit) in [("one", 0), ("three", 2)] {
+            assert_eq!(index.names[name][0] & 0xff_ffff, unit, "{object}: {name}");
+        }
+        let (index, names_err) = link_names(&dir, &[object], &["-e", "0"], "n.out");
+        assert_eq!(index.names.keys().collect::<Vec<_>>(), expected, "{object}");
+        assert_eq!(index.units, units, "{object}");
+        for stderr in [gdb_err, names_err] {
+            assert_eq!(stderr.contains("malformed DWARF"), units == 2, "{stderr}");
+        }
+    }
+}
+
+/// `ld.lld -r --unique` keeps the debug sections of its inputs apart, all
+/// of them. Linking its output gives the indexes the inputs give.
+#[test]
+fn indexes_match_after_a_relocatable_link_that_keeps_sections_apart() {
+    let Some(compilers) = compilers() else { return };
+    let Some(lld) = &tools().lld else {
+        skip("no lld");
+        return;
+    };
+    let mut sets = vec![("host", compilers.clone())];
+    if !driver_is_clang(&compilers.0)
+        && let Some(clang) = clang()
+    {
+        sets.push(("clang", clang));
+    }
+    for (set, compilers) in sets {
+        for (name, first, second) in [
+            ("dwarf4", &["-gdwarf-4", "-O2"][..], &[][..]),
+            ("dwarf5", &["-gdwarf-5", "-O1", "-ffunction-sections"], &[]),
+            ("pubnames", &["-gdwarf-5", "-O1"], &["-ggnu-pubnames"]),
+            ("types", &["-gdwarf-5", "-fdebug-types-section"], &[]),
+        ] {
+            let dir = scratch(&format!("unique-{set}-{name}"));
+            let flags = |extra: &[&'static str]| [&["-g"], first, extra].concat();
+            let plain = compile_names(&dir, &compilers, "plain", &flags(&[]));
+            let other = compile_names(&dir, &compilers, "other", &flags(second));
+            for (case, objects) in [
+                ("both", [&other[0], &other[1]]),
+                ("first", [&other[0], &plain[1]]),
+                ("second", [&plain[0], &other[1]]),
+            ] {
+                let what = format!("{set} {name} {case}");
+                let args = ["-r", "--unique", objects[0], objects[1], "-o", "all.o"];
+                run_ok(&dir, lld, &args);
+                let infos = section_list(&dir.join("all.o"));
+                let infos = infos.iter().filter(|s| s.0 == ".debug_info");
+                assert!(infos.count() >= 2, "{what}: --unique merged .debug_info");
+
+                let link = |objects: &[&str], out: &str| {
+                    let mut args = link_args(objects);
+                    args.extend(["-o", out]);
+                    let stderr = qld(&dir, &args).stderr;
+                    assert_eq!(String::from_utf8_lossy(&stderr), "", "{what}");
+                    canonical(&dir.join(out))
+                };
+                let direct = link(&[objects[0], objects[1]], "g1.out");
+                assert_eq!(direct.2, 2, "{what}");
+                assert_eq!(link(&["all.o"], "g2.out"), direct, "{what}");
+
+                let (direct, _) = link_names(&dir, &[objects[0], objects[1]], &[], "n1.out");
+                let (all, stderr) = link_names(&dir, &["all.o"], &[], "n2.out");
+                assert_eq!(stderr, "", "{what}");
+                assert_same_names(&all, &direct, &what);
+            }
+        }
+    }
+}
+
+/// Type units whose group was removed are in `.debug_info` sections outside
+/// groups: they give the names they give in a group.
+#[test]
+fn indexes_read_type_units_without_groups() {
+    let Some(compilers) = compilers() else { return };
+    let Some(objcopy) = find_program("objcopy") else {
+        skip("no objcopy");
+        return;
+    };
+    let dir = scratch("ungrouped-types");
+    let flags = ["-g", "-gdwarf-5", "-fdebug-types-section"];
+    let objects = compile_names(&dir, &compilers, "g", &flags);
+    // One object only: without groups, common units are not shared.
+    run_ok(&dir, &objcopy, &["-R", ".group", &objects[0], "u.1.o"]);
+    let sections = section_list(&dir.join("u.1.o"));
+    assert!(sections.iter().filter(|s| s.0 == ".debug_info").count() > 1);
+    let gdb = |first: &str, out: &str| {
+        let mut args = link_args(&[first, &objects[1]]);
+        args.extend(["-o", out]);
+        assert_eq!(String::from_utf8_lossy(&qld(&dir, &args).stderr), "");
+        canonical(&dir.join(out))
+    };
+    assert_eq!(gdb("u.1.o", "u.out"), gdb(&objects[0], "g.out"));
+    let (grouped, _) = link_names(&dir, &[&objects[0], &objects[1]], &[], "gn.out");
+    let (ungrouped, stderr) = link_names(&dir, &["u.1.o", &objects[1]], &[], "un.out");
+    assert_eq!(stderr, "");
+    assert!(grouped.local_types > 0);
+    assert_same_names(&ungrouped, &grouped, "ungrouped");
+}
+
 /// A unit that cannot be read is reported and left out; the others stay.
 #[test]
 fn debug_names_leave_malformed_units_out() {

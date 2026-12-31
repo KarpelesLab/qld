@@ -4,7 +4,7 @@
 //! `DW_AT_high_pc`, or its `DW_AT_ranges` list in `.debug_ranges` or
 //! `.debug_rnglists`).
 
-use super::input::{DebugObject, Malformed, Parsed, Reader, Section, string_at};
+use super::input::{DebugObject, Malformed, Parsed, Reader, Section, pick, string_at};
 
 // Attribute forms (DWARF 5 section 7.5.6, plus GNU extensions).
 pub(crate) const DW_FORM_ADDR: u64 = 0x01;
@@ -91,6 +91,8 @@ const DW_RLE_START_LENGTH: u8 = 0x07;
 /// A unit header of `.debug_info`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UnitHeader {
+    /// Index of the section the unit is in.
+    pub section: u32,
     /// Offset of the unit in the section.
     pub offset: usize,
     /// The unit's `unit_length` field.
@@ -186,6 +188,7 @@ pub(crate) fn unit_header<F: crate::elf::read::ElfFormat>(
         return Err(r.error("address size"));
     }
     Ok(UnitHeader {
+        section: section.index,
         offset,
         length,
         version,
@@ -627,7 +630,7 @@ pub(crate) fn str_offset<F: crate::elf::read::ElfFormat>(
     unit: &UnitHeader,
     bases: &Bases,
 ) -> Option<(u64, Option<u32>)> {
-    let section = obj.str_offsets.as_ref()?;
+    let section = pick(&obj.str_offsets, bases.str_offsets.and_then(|(_, t)| t))?;
     // Without DW_AT_str_offsets_base, the table starts after its header.
     let base = bases
         .str_offsets
@@ -648,7 +651,7 @@ fn addrx<F: crate::elf::read::ElfFormat>(
     unit: &UnitHeader,
     bases: &Bases,
 ) -> Option<(u64, Option<u32>)> {
-    let section = obj.addr.as_ref()?;
+    let section = pick(&obj.addr, bases.addr.and_then(|(_, t)| t))?;
     let base = bases.addr.map_or(8, |(b, _)| b);
     let entry = index
         .checked_mul(unit.address_size as u64)
@@ -826,13 +829,13 @@ fn address_ranges<F: crate::elf::read::ElfFormat>(
         .and_then(|v| address(obj, v, unit, bases));
     let mut out = Vec::new();
     if unit.version <= 4 {
-        if let Value::Unsigned(offset, _) = ranges {
-            debug_ranges(obj, unit, offset, base, &mut out);
+        if let Value::Unsigned(offset, target) = ranges {
+            debug_ranges(obj, unit, (offset, target), base, &mut out);
         }
         return out;
     }
     let offset = match ranges {
-        Value::Unsigned(offset, _) => Some(offset),
+        Value::Unsigned(offset, target) => Some((offset, target)),
         Value::Rnglistx(index) => rnglist_offset(obj, index, unit, bases),
         _ => None,
     };
@@ -847,11 +850,11 @@ fn address_ranges<F: crate::elf::read::ElfFormat>(
 fn debug_ranges<F: crate::elf::read::ElfFormat>(
     obj: &DebugObject<'_, '_, F>,
     unit: &UnitHeader,
-    offset: u64,
+    (offset, target): (u64, Option<u32>),
     mut base: Option<(u64, Option<u32>)>,
     out: &mut Vec<AddressRange>,
 ) {
-    let Some(section) = obj.ranges.as_ref() else {
+    let Some(section) = pick(&obj.ranges, target) else {
         return;
     };
     let size = unit.address_size;
@@ -905,21 +908,21 @@ fn max_address(size: usize) -> u64 {
     }
 }
 
-/// The offset of range list `index` (`DW_FORM_rnglistx`).
+/// The offset of range list `index` (`DW_FORM_rnglistx`), and its section.
 fn rnglist_offset<F: crate::elf::read::ElfFormat>(
     obj: &DebugObject<'_, '_, F>,
     index: u64,
     unit: &UnitHeader,
     bases: &Bases,
-) -> Option<u64> {
-    let section = obj.rnglists.as_ref()?;
-    let base = bases.rnglists.map_or(0, |(b, _)| b);
+) -> Option<(u64, Option<u32>)> {
+    let (base, target) = bases.rnglists.unwrap_or((0, None));
+    let section = pick(&obj.rnglists, target)?;
     let entry = index
         .checked_mul(unit.offset_size as u64)
         .and_then(|o| o.checked_add(base))?;
     let mut r = section.reader(usize::try_from(entry).ok()?);
     let relative = r.uint(unit.offset_size).ok()?;
-    relative.checked_add(base)
+    Some((relative.checked_add(base)?, target))
 }
 
 /// A `.debug_rnglists` list, LLVM's `DWARFDebugRnglist::getAbsoluteRanges`.
@@ -927,11 +930,11 @@ fn rnglist<F: crate::elf::read::ElfFormat>(
     obj: &DebugObject<'_, '_, F>,
     unit: &UnitHeader,
     bases: &Bases,
-    offset: u64,
+    (offset, target): (u64, Option<u32>),
     mut base: Option<(u64, Option<u32>)>,
     out: &mut Vec<AddressRange>,
 ) {
-    let Some(section) = obj.rnglists.as_ref() else {
+    let Some(section) = pick(&obj.rnglists, target) else {
         return;
     };
     let size = unit.address_size;

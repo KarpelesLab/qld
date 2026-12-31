@@ -643,6 +643,10 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
 - **`--gdb-index`** writes version 8 (lld writes 7) and is otherwise
   byte-identical to lld's. Objects without `.debug_gnu_pub*` have their DIEs
   scanned, so the index covers them too.
+- **Objects with several `.debug_info` sections outside groups**
+  (`ld.lld -r --unique`, or groups removed by `objcopy`) have all their units
+  in both indexes, `--gdb-index` and `--debug-names`. lld reads the last
+  section only and leaves the other units out silently.
 - **`--debug-names`** merges the inputs' DWARF 5 indexes as lld 18+ does. It
   also merges type unit lists, which lld drops with a warning (entries of a
   type unit whose group was discarded go with it), and it is

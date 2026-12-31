@@ -4,7 +4,8 @@
 
 use std::borrow::Cow;
 
-use super::input::{DebugObject, Malformed, Section};
+use super::Unit;
+use super::input::{DebugObject, Malformed, Section, pick};
 
 /// A name with its GDB hash and its CU vector value within its object:
 /// `(kind and static bits) << 24 | CU index in the object`.
@@ -33,29 +34,35 @@ pub(crate) fn gdb_hash(name: &[u8]) -> u32 {
 }
 
 /// Reads `.debug_gnu_pubnames` and `.debug_gnu_pubtypes` (LLVM's
-/// `DWARFDebugPubTable` in GNU style). `cu_offsets` are the offsets of the
-/// object's compilation units, in order; a set names its unit by offset.
+/// `DWARFDebugPubTable` in GNU style). `units` are the object's compilation
+/// units, in order; a set names its unit by offset. Returns the
+/// `.debug_info` sections the sets are for.
 ///
 /// A malformed set keeps the entries read before the problem and ends the
 /// section, which is reported.
 pub(crate) fn pub_sections<'a, F: crate::elf::read::ElfFormat>(
     obj: &DebugObject<'_, 'a, F>,
-    cu_offsets: &[u64],
+    units: &[Unit],
     out: &mut Vec<NameEntry<'a>>,
     problems: &mut Vec<(u32, Malformed)>,
-) {
-    for section in [&obj.gnu_pubnames, &obj.gnu_pubtypes].into_iter().flatten() {
-        if let Err(e) = pub_section(obj, section, cu_offsets, out) {
+) -> Vec<u32> {
+    let mut covered = Vec::new();
+    for section in obj.gnu_pubnames.iter().chain(&obj.gnu_pubtypes) {
+        if let Err(e) = pub_section(obj, section, units, out, &mut covered) {
             problems.push((section.index, e));
         }
     }
+    covered.sort_unstable();
+    covered.dedup();
+    covered
 }
 
 fn pub_section<'a, F: crate::elf::read::ElfFormat>(
     obj: &DebugObject<'_, 'a, F>,
     section: &Section<'a, F>,
-    cu_offsets: &[u64],
+    units: &[Unit],
     out: &mut Vec<NameEntry<'a>>,
+    covered: &mut Vec<u32>,
 ) -> Result<(), Malformed> {
     let data = section.data;
     let mut offset = 0usize;
@@ -71,9 +78,13 @@ fn pub_section<'a, F: crate::elf::read::ElfFormat>(
         let _version = r.u16()?;
         let pos = r.pos();
         let raw = r.uint(offset_size)?;
-        let (unit_offset, _) = obj.relocate(section, pos, raw);
+        let (unit_offset, target) = obj.relocate(section, pos, raw);
+        let info = pick(&obj.info, target).map_or(u32::MAX, |s| s.index);
+        if covered.last() != Some(&info) {
+            covered.push(info);
+        }
         let _unit_size = r.uint(offset_size)?;
-        let cu = cu_offsets.partition_point(|&o| o < unit_offset);
+        let cu = units.partition_point(|u| (u.section, u.offset) < (info, unit_offset));
         let cu = u32::try_from(cu).unwrap_or(u32::MAX) & 0x00ff_ffff;
         loop {
             let die = r.uint(offset_size)?;
