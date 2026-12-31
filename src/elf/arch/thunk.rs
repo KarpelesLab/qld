@@ -565,7 +565,9 @@ fn branch_target<F: crate::elf::read::ElfFormat>(
             section,
             value,
         } => {
+            // `--icf` folds a function into one that may be far away.
             let id = refs.sections.id(file, section)?;
+            let id = refs.sections.resolve(id)?;
             if layout.section_shndx.get(id.index()).copied().unwrap_or(0) == 0 {
                 return None;
             }

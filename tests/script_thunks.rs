@@ -1284,6 +1284,43 @@ fn aarch64_calls_to_linker_defined_symbols_match_lld_and_gnu_ld() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A call to a function that `--icf` folded into one out of reach goes
+/// through a thunk to that one.
+#[test]
+fn aarch64_calls_to_folded_functions_reach_the_kept_copy() {
+    let tools = require!();
+    let dir = scratch("aarch64-folded");
+    let function = |name: &str| {
+        format!(
+            "\t.section .text.{name}, \"ax\", @progbits\n\t.globl {name}\n\
+             \t.type {name}, %function\n{name}:\n\tmov w0, #7\n\tret\n\t.size {name}, .-{name}\n"
+        )
+    };
+    let start = "\t.section .far, \"ax\", @progbits\n\t.globl _start\n\
+                 \t.type _start, %function\n_start:\n\tbl folded\n\tret\n\t.size _start, .-_start\n";
+    assemble(&tools, &dir, Arch::AArch64, "kept", &function("kept"));
+    assemble(&tools, &dir, Arch::AArch64, "folded", &function("folded"));
+    assemble(&tools, &dir, Arch::AArch64, "start", start);
+    qld_ok(
+        &dir,
+        &[
+            "--icf=all",
+            "--section-start=.far=0x40000000",
+            "kept.o",
+            "folded.o",
+            "start.o",
+            "-o",
+            "out",
+        ],
+    );
+    let image = Image::load(&dir, "out");
+    let address = |name: &str| image.symbols[name].value;
+    assert_eq!(address("kept"), address("folded"), "folded");
+    let (reached, _) = branch(&image, Arch::AArch64, address("_start"));
+    let reached = reached.expect("a call");
+    assert_eq!(thunk(&image, Arch::AArch64, reached), Some(address("kept")));
+}
+
 /// ARM and Thumb callers: a `--defsym` or an assignment that names a
 /// function is that function, so a branch to it interworks as one to the
 /// function does; a number is not a function, so the branch keeps its
