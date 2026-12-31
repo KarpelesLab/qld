@@ -1410,8 +1410,10 @@ macro_rules! require_cross {
 /// dynamic TLS models, a weak reference, a common symbol, static data and
 /// a function pointer in data.
 ///
-/// The pointer is in `.data` by name: GCC would give it a `.data.rel`
-/// section, which moves data in a link through `-r`
+/// The pointer is in `.data` by name, and `loc` is volatile, which keeps it
+/// out of `.rodata`: GCC would give the first a `.data.rel` section and has
+/// a `.rodata.cst8` before the second, and two such sections change places
+/// in a link through `-r`
 /// (`relocatable_output_moves_data_as_the_reference_does`).
 const OBJECT_A: &str = r#"
 __thread int tls_a = 5;
@@ -1419,7 +1421,7 @@ static __thread int tls_s;
 extern __thread int tls_ext;
 int g = 3;
 extern int ext_data;
-static int loc[4] = { 1, 2, 3, 4 };
+static volatile int loc[4] = { 1, 2, 3, 4 };
 int common_qld;
 int ext_fn(int);
 __attribute__((weak)) int weak_fn(int);
@@ -1528,11 +1530,19 @@ fn relocatable_output_matches() {
 /// the pointer and not after it, and fills what was alignment padding. That
 /// is what `-r` means, not a difference of qld: the reference linker moves
 /// the same symbols by the same distances.
+///
+/// So does a `.rodata.*` section before the `.rodata` of an object: GNU
+/// ld's `-r` script names `.rodata`, and the other is an orphan behind it.
+/// lld has no script, and keeps their order.
 #[test]
 fn relocatable_output_moves_data_as_the_reference_does() {
     let cross = require_cross!();
     let dir = scratch("relocatable-data-rel");
-    let source = OBJECT_A.replace("section(\".data\")", "section(\".data.rel\")");
+    // (`loc` back in `.rodata`, so that only `g`, `fp` and `ext_data` are
+    // in the data sections, with every compiler.)
+    let source = OBJECT_A
+        .replace("section(\".data\")", "section(\".data.rel\")")
+        .replace("static volatile int", "static int");
     assert_ne!(source, OBJECT_A);
     cross.compile(&dir, "a.c", &source, OBJECT_FLAGS);
     cross.compile(&dir, "b.c", OBJECT_B, OBJECT_FLAGS);
@@ -1562,6 +1572,35 @@ fn relocatable_output_moves_data_as_the_reference_does() {
             "{linker}"
         );
         assert_eq!(places(&format!("{linker}/r.so")), [0, 8, 4], "{linker}");
+    }
+
+    let source = "\t.section .rodata.lit,\"a\",@progbits\n\t.balign 8\n\
+                  \t.globl lit\nlit:\t.quad 7\n\
+                  \t.section .rodata,\"a\",@progbits\n\t.balign 4\n\
+                  \t.globl loc\nloc:\t.long 1, 2, 3, 4\n";
+    cross.compile(&dir, "c.s", source, &[]);
+    let gnu_reference = common::fixture::binutils_version(&cross.ld).is_some();
+    for (linker, program) in [
+        ("gnu", cross.ld.as_path()),
+        ("qld", Path::new(env!("CARGO_BIN_EXE_qld"))),
+    ] {
+        if linker == "gnu" && !gnu_reference {
+            continue;
+        }
+        let link = |output: &str, args: &[&str]| {
+            let common = ["-m", "elf64_s390", "-o", output];
+            run_ok(&dir, program, &[&common[..], args].concat());
+        };
+        let name = |file: &str| format!("{linker}/{file}");
+        link(&name("c.r.o"), &["-r", "c.o"]);
+        link(&name("c.so"), &["-shared", "c.o"]);
+        link(&name("c.r.so"), &["-shared", &name("c.r.o")]);
+        let distance = |file: &str| {
+            let all = cross.addresses(&dir, &name(file), &["lit", "loc"]);
+            all[1].wrapping_sub(all[0]).cast_signed()
+        };
+        assert_eq!(distance("c.so"), 8, "{linker}");
+        assert_eq!(distance("c.r.so"), -16, "{linker}");
     }
 }
 

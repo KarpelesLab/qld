@@ -1683,7 +1683,14 @@ fn relocatable_output_orders_arm_sections_as_gnu_ld_does() {
     run_ok(&dir, &ld, &[&link[..], &["g.o"]].concat());
     qld(&dir, &[&link[..], &["q.o"]].concat());
     let ours = section_list(&dir, &gnu, "q.o");
-    assert_eq!(ours, section_list(&dir, &gnu, "g.o"));
+    let mut theirs = section_list(&dir, &gnu, "g.o");
+    let mut compared = ours.clone();
+    if common::fixture::binutils_version(&ld) < Some((2, 47)) {
+        // GNU ld 2.42 has no statement for `.ARM.attributes` either.
+        keep_stable_sections(&dir, &ld, emulation, [&mut compared, &mut theirs]);
+        assert!(compared.len() > 15, "{compared:?}");
+    }
+    assert_eq!(compared, theirs, "GNU ld (right)");
     let at = |name: &str| {
         ours.iter()
             .position(|s| s.starts_with(name))
@@ -1783,7 +1790,6 @@ const PPC64_SECTIONS: &[&str] = &[
     ".toc",
     ".branch_lt",
     ".toc1",
-    ".opd",
     ".sbss2",
     ".sdata2",
 ];
@@ -1824,6 +1830,32 @@ const MOVED_SINCE_2_42: &[&str] = &[
     ".got.plt",
 ];
 
+/// Drops from the section lists of two `-r` links what a `ld` older than
+/// 2.47 places differently: the sections that the scripts of qld and `ld`
+/// do not both name (`ld` 2.42 puts orphans next to similar sections, qld at
+/// the end) and [`MOVED_SINCE_2_42`]. A relocation section goes with the
+/// section it applies to.
+fn keep_stable_sections(dir: &Path, ld: &Path, emulation: &str, lists: [&mut Vec<String>; 2]) {
+    let named = |program: &Path| {
+        statement_names(&verbose_script(dir, program, emulation).expect("a script"))
+    };
+    let ours = named(Path::new(env!("CARGO_BIN_EXE_qld")));
+    let theirs = named(ld);
+    for list in lists {
+        list.retain(|line| {
+            let mut fields = line.split(' ');
+            let (name, kind) = (fields.next().unwrap_or(""), fields.next());
+            let name = match kind {
+                Some("RELA") => name.strip_prefix(".rela").unwrap_or(name),
+                Some("REL") => name.strip_prefix(".rel").unwrap_or(name),
+                _ => name,
+            };
+            let has = |script: &[String]| script.iter().any(|s| s == name);
+            has(&ours) && has(&theirs) && !MOVED_SINCE_2_42.contains(&name)
+        });
+    }
+}
+
 /// The `-r` output of the architectures with no GNU ld on most machines
 /// has its sections in GNU ld's order: an object that names its sections in
 /// about the reverse of it, and compiled C++. An older GNU ld is compared
@@ -1859,6 +1891,14 @@ fn relocatable_output_orders_cross_sections_as_gnu_ld_does() {
         };
         let dir = scratch(&format!("order-{}", target.emulation));
         let mut asm = String::from("\t.section .note.GNU-stack,\"\",@progbits\n");
+        if target.emulation == "elf64lppc" {
+            // GNU ld takes the output's ABI version from the first object.
+            asm.push_str("\t.abiversion 2\n");
+        }
+        if target.emulation == "elf64ppc" {
+            // Function descriptors, which ELFv2 does not allow.
+            asm.push_str("\t.section .opd,\"aw\",@progbits\n\t.balign 8\n\t.space 24\n");
+        }
         for name in [".mine"].iter().chain(target.own).chain(&named) {
             let (flags, kind) = match *name {
                 ".text" | ".init" | ".fini" => ("ax", "@progbits"),
@@ -1891,16 +1931,8 @@ fn relocatable_output_orders_cross_sections_as_gnu_ld_does() {
             let mut ours = section_list(&dir, &gnu, "q.o");
             let mut theirs = section_list(&dir, &gnu, "g.o");
             if version < (2, 47) {
-                let script =
-                    verbose_script(&dir, Path::new(env!("CARGO_BIN_EXE_qld")), target.emulation);
-                let script = statement_names(&script.expect("a script"));
-                let stable = |line: &String| {
-                    let name = line.split(' ').next().unwrap_or("");
-                    script.iter().any(|s| s == name) && !MOVED_SINCE_2_42.contains(&name)
-                };
-                ours.retain(stable);
-                theirs.retain(stable);
-                assert!(ours.len() > named.len(), "{ours:?}");
+                keep_stable_sections(&dir, &ld, target.emulation, [&mut ours, &mut theirs]);
+                assert!(ours.len() >= named.len(), "{ours:?}");
             }
             assert_eq!(ours, theirs, "{} {what} (GNU ld right)", target.emulation);
         }

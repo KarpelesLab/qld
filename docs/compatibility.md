@@ -296,7 +296,9 @@ succeed. The error message names the missing search path.
 - **`-r` and `.data.rel`:** a section such as `.data.rel`, which GCC gives
   position-independent data, stays apart from `.data`, so that a link of
   the combined object places data in another order than a link of the
-  original objects, a few bytes away. GNU ld and lld do the same.
+  original objects, a few bytes away. GNU ld and lld do the same. The
+  `.rodata.cst8` and `.rodata` of one object change places too, as with
+  GNU ld.
 - **`-r` and section groups:** groups that are not COMDAT are kept, one
   per input, as in GNU ld and lld, and `--gc-sections` keeps or drops a
   group as a whole (in final links too). Under a `-T` script no group
