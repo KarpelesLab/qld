@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `LinkOptions::link_with_report` and `link_to_memory_with_report` return
+  timings, section layouts, input dependencies, archive extractions and
+  symbol counts. Callers can capture separate debug and PE side outputs.
+- ELF, PE/COFF and Mach-O support `--why-extract`, `--print-archive-stats`,
+  `--print-symbol-counts` and `--print-dependencies`. PE and Mach-O also
+  support timing traces, statistics and cross-reference tables.
+- Maps for ELF partial links, PE/COFF and Mach-O, Make dependencies for
+  PE/COFF and ld64 dependency records for Mach-O, including universal links.
+- PE/COFF and Mach-O read thin archives. COFF supports `-r --gc-sections`,
+  `--why-live`, `--undefined-glob` and unique sections in partial links.
+  Darwin supports `-t`, `-why_load` and `-why_live`.
+- Benchmark capture for GNU gold and the Rust compiler driver, Linux CI
+  benchmarks, scaling tests and cross-target differential comparisons.
+
+### Fixed
+
+- In-memory ELF links keep the main image separate from its debug file.
+  ELF waits for side outputs and fatal warning checks before publishing
+  the executable. Library time traces respect the caller's output sink.
+- ELF preserves the largest COMMON size and alignment independently,
+  retains unconditional requests for repeated shared libraries, parses
+  GNU export lists and preserves script library attributes on LTO replay.
+- Target inference follows input providers, scripts and thin archives.
+  Control files use the configured provider and appear in dependencies.
+  Orphan placement preserves trailing location-counter assignments before
+  `/DISCARD/`, including the kernel's `_end`.
+- Required definitions, garbage collection roots, unreachable references
+  and Darwin export lists are checked consistently across link modes.
+
+### Performance
+
+- Cache ELF orphan positions and avoid repeated scans of output sections.
+  Reduce work in debug relocations, symbol names and garbage collection.
+- Index PE imports, ARM64X pairs and unwind entries, and stream COFF
+  relocations. Borrow universal Mach-O slices and compact the graph used
+  by dead stripping. See the [measurements](tests/projects/bench.md).
+
 ## [0.2.1](https://github.com/KarpelesLab/qld/compare/v0.2.0...v0.2.1) - 2026-12-31
 
 ### Added
