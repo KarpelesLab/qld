@@ -1051,6 +1051,9 @@ pub fn build_def(exports: &Exports) -> Vec<u8> {
         if export.noname {
             text.extend_from_slice(b" NONAME");
         }
+        if export.private {
+            text.extend_from_slice(b" PRIVATE");
+        }
         if export.data {
             text.extend_from_slice(b" DATA");
         }
@@ -1081,6 +1084,7 @@ mod tests {
             entries: vec![
                 Export {
                     given: Vec::new(),
+                    renamed: false,
                     name: b"exported_function".to_vec(),
                     symbol: Some(b"exported_function".to_vec()),
                     forwarder: None,
@@ -1091,6 +1095,7 @@ mod tests {
                 },
                 Export {
                     given: Vec::new(),
+                    renamed: false,
                     name: b"exported_data".to_vec(),
                     symbol: Some(b"exported_data".to_vec()),
                     forwarder: None,
@@ -1169,6 +1174,7 @@ mod tests {
         let mut exports = sample();
         let entry = |name: &[u8], noname: bool, private: bool| Export {
             given: Vec::new(),
+            renamed: false,
             name: name.to_vec(),
             symbol: Some(name.to_vec()),
             forwarder: None,

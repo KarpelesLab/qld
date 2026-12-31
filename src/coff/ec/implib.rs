@@ -56,7 +56,8 @@ struct Member {
 /// # Errors
 ///
 /// Returns [`Error::Limit`] if there are more members than the archive's
-/// 16-bit indexes can name, or the library is too large.
+/// 16-bit indexes can name, or the library is too large, and
+/// [`Error::Option`] for a function whose name has no ARM64EC form.
 pub fn build(exports: &Exports, native: Option<&Exports>) -> Result<Vec<u8>> {
     let dll = exports.dll_name.as_slice();
     let mut members = Vec::from(descriptors(dll)?);
@@ -131,6 +132,12 @@ const DATA: u32 = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SC
 fn import(dll: &[u8], export: &Export) -> Result<Member> {
     let name = export.name.as_slice();
     let mangled = mangle::mangle(name).filter(|_| !export.data);
+    if mangled.is_none() && !export.data && !export.noname && !export.renamed {
+        return Err(Error::Option(format!(
+            "invalid ARM64EC function name '{}' in the import library",
+            String::from_utf8_lossy(name)
+        )));
+    }
     let name_type = match (&mangled, export.noname) {
         (_, true) => 0,
         (Some(_), false) => NAME_EXPORTAS,
@@ -311,6 +318,7 @@ mod tests {
         let export = |name: &[u8], data, noname| Export {
             name: name.to_vec(),
             given: name.to_vec(),
+            renamed: false,
             symbol: Some(name.to_vec()),
             forwarder: None,
             ordinal: 5,
@@ -329,6 +337,35 @@ mod tests {
             ordinal_base: 1,
             native: false,
         }
+    }
+
+    /// `lld-link` 20 refuses and accepts the same ones.
+    #[test]
+    fn functions_need_an_arm64ec_name() {
+        let accepts = |name: &[u8], renamed, data, noname| {
+            let mut exports = exports();
+            exports.entries.truncate(1);
+            let export = &mut exports.entries[0];
+            export.name = name.to_vec();
+            (export.renamed, export.data, export.noname) = (renamed, data, noname);
+            match build(&exports, None) {
+                Ok(_) => true,
+                Err(error) => {
+                    let text = error.to_string();
+                    assert!(
+                        text.contains("invalid ARM64EC function name '?func'"),
+                        "{text}"
+                    );
+                    false
+                }
+            }
+        };
+        assert!(!accepts(b"?func", false, false, false));
+        assert!(accepts(b"?func", true, false, false));
+        assert!(accepts(b"?func", false, true, false));
+        assert!(accepts(b"?func", false, false, true));
+        assert!(accepts(b"func", false, false, false));
+        assert!(accepts(b"?gunc@@YAXXZ", false, false, false));
     }
 
     /// The names, members and import objects `llvm-lib` 22 writes for the

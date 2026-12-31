@@ -36,6 +36,9 @@ pub struct Export {
     /// The name the export was asked for under, from which an ARM64EC
     /// function's export thunk is named.
     pub given: Vec<u8>,
+    /// Whether it gives a C function another name. `lld-link` makes the
+    /// ARM64EC name from the function's then, so any new name will do.
+    pub renamed: bool,
     /// The symbol it refers to, unless it is a forwarder.
     pub symbol: Option<Vec<u8>>,
     /// `name=dll.function`: the loader resolves it in another DLL.
@@ -46,7 +49,7 @@ pub struct Export {
     pub noname: bool,
     /// `DATA`: the import library gives it no thunk.
     pub data: bool,
-    /// `PRIVATE`: not listed in the import library.
+    /// `PRIVATE`: exported, but not listed in the import library.
     pub private: bool,
 }
 
@@ -238,9 +241,6 @@ pub fn plan(
     let mut entries: Vec<Export> = Vec::new();
     let mut fixups = Fixups::default();
     for request in requests {
-        if request.private {
-            continue;
-        }
         let symbol = request.forwarder.is_none().then(|| {
             let wanted = machine.decorate(request.symbol());
             fixups.resolve(symbols, pe, wanted, diagnostics)
@@ -253,6 +253,10 @@ pub fn plan(
         let export = Export {
             name,
             given: request.given.clone(),
+            renamed: request.forwarder.is_none()
+                && request.symbol() != request.name
+                && !request.symbol().starts_with(b"#")
+                && !request.symbol().starts_with(b"?"),
             symbol,
             forwarder: request.forwarder.clone(),
             ordinal: request.ordinal.unwrap_or(0),
@@ -329,6 +333,7 @@ pub fn plan(
             let export = Export {
                 name: maybe_kill_at(name, pe.kill_at),
                 given: symbol.to_vec(),
+                renamed: false,
                 symbol: Some(symbol.to_vec()),
                 forwarder: None,
                 ordinal: 0,
@@ -645,6 +650,7 @@ mod tests {
     fn export(name: &[u8], ordinal: u16) -> Export {
         Export {
             given: Vec::new(),
+            renamed: false,
             name: name.to_vec(),
             symbol: Some(name.to_vec()),
             forwarder: None,
