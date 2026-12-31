@@ -2822,3 +2822,42 @@ fn page_sizes_follow_the_target() {
     }
     assert!(linked > 0);
 }
+
+/// Linux's x86 setup.ld ends .bss with an alignment, _end and /DISCARD/.
+/// An orphan .comment between .bss and the alignment would reset dot to 0.
+#[test]
+fn trailing_discard_keeps_orphans_after_end_assignment() {
+    require_tools!();
+    let dir = scratch("discard-end");
+    fs::write(
+        dir.join("setup.s"),
+        ".globl _start\n_start: .long _end\n.bss\n.space 8979\n.ident \"test-it\"\n",
+    )
+    .unwrap();
+    stdout_ok(&dir, "as", &["--32", "-o", "setup.o", "setup.s"]);
+    fs::write(
+        dir.join("setup.ld"),
+        r#"SECTIONS {
+            . = 0;
+            .text : { *(.text) }
+            . = ALIGN(16);
+            .bss : { __bss_start = .; *(.bss) __bss_end = .; }
+            . = ALIGN(16);
+            _end = .;
+            /DISCARD/ : { *(.note*) }
+            . = ASSERT(_end < 0x8000, "too big");
+        }"#,
+    )
+    .unwrap();
+    let args = ["-m", "elf_i386", "-T", "setup.ld", "setup.o"];
+    let (ok, stderr) = qld_only(&dir, &args);
+    assert!(ok, "{stderr}");
+    let symbols = stdout_ok(&dir, "nm", &["a.out"]);
+    assert!(
+        symbols
+            .lines()
+            .any(|l| l.starts_with("00002330 ") && l.ends_with(" _end")),
+        "{symbols}"
+    );
+    compare(&dir, &args);
+}

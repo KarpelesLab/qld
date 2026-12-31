@@ -650,6 +650,10 @@ impl<'a> Placer<'_, 'a> {
                     }
                 }
                 Statement::Assert { .. } => {}
+                // /DISCARD/ has no address. Look past it when deciding
+                // whether a dot assignment belongs to a following section.
+                Statement::Output(next) if self.stmt(*next).is_some_and(OutputStmt::is_discard) => {
+                }
                 Statement::Output(next) => {
                     if let Some(at) = assign {
                         let next = *next as usize;
