@@ -33,7 +33,10 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::BTreeSet;
+use std::hash::BuildHasher as _;
 use std::sync::Arc;
+
+use hashbrown::{HashMap, HashSet, HashTable};
 
 use crate::error::{Error, Result};
 use crate::input::FileTable;
@@ -83,6 +86,16 @@ impl DllGroup {
 #[derive(Debug, Default)]
 pub struct Groups {
     groups: Vec<DllGroup>,
+    by_dll: HashMap<Vec<u8>, GroupIndex>,
+}
+
+/// Only the ordered vectors drive output. These tables store indices
+/// into them so symbol names do not need a second allocation.
+#[derive(Debug, Default)]
+struct GroupIndex {
+    group: usize,
+    imports: HashTable<(u64, usize)>,
+    native: HashTable<(u64, usize)>,
 }
 
 impl Groups {
@@ -115,14 +128,11 @@ impl Groups {
     /// [`add`](Self::add), for the native half of an ARM64X image if
     /// `native`.
     fn add_for(&mut self, dll: &[u8], position: u32, import: Import, native: bool) {
-        let key = dll.to_ascii_lowercase();
-        let at = match self
-            .groups
-            .iter()
-            .position(|group| group.dll.to_ascii_lowercase() == key)
-        {
-            Some(at) => at,
-            None => {
+        let index = self
+            .by_dll
+            .entry(dll.to_ascii_lowercase())
+            .or_insert_with(|| {
+                let group = self.groups.len();
                 self.groups.push(DllGroup {
                     dll: dll.to_vec(),
                     position,
@@ -130,28 +140,36 @@ impl Groups {
                     imports: Vec::new(),
                     native: Vec::new(),
                 });
-                self.groups.len().saturating_sub(1)
-            }
-        };
-        let Some(group) = self.groups.get_mut(at) else {
+                GroupIndex {
+                    group,
+                    ..GroupIndex::default()
+                }
+            });
+        let Some(group) = self.groups.get_mut(index.group) else {
             return;
         };
-        let imports = if native {
-            &mut group.native
+        let (imports, seen) = if native {
+            (&mut group.native, &mut index.native)
         } else {
-            &mut group.imports
+            (&mut group.imports, &mut index.imports)
         };
         if import.direct && group.direct_position == u32::MAX {
             group.direct_position = u32::MAX.saturating_sub(position);
         }
-        match imports
-            .iter_mut()
-            .find(|existing| existing.symbol == import.symbol)
-        {
+        let hash = foldhash::fast::FixedState::with_seed(0x636f_6666).hash_one(&import.symbol);
+        let found = seen.find(hash, |&(_, slot)| {
+            imports
+                .get(slot)
+                .is_some_and(|item| item.symbol == import.symbol)
+        });
+        if let Some(existing) = found.and_then(|&(_, slot)| imports.get_mut(slot)) {
             // The import library's version goes before the DLL's own.
-            Some(existing) if existing.direct && !import.direct => *existing = import,
-            Some(_) => {}
-            None => imports.push(import),
+            if existing.direct && !import.direct {
+                *existing = import;
+            }
+        } else {
+            seen.insert_unique(hash, (hash, imports.len()), |&(h, _)| h);
+            imports.push(import);
         }
     }
 
@@ -307,34 +325,54 @@ pub struct Uses {
 /// The entries of a group's tables: the import in the native half, in the
 /// ARM64EC half, or in both, when they name the same export.
 fn merge<'g>(group: &'g DllGroup, uses: &Uses) -> Vec<(Option<&'g Import>, Option<&'g Import>)> {
+    // The loader's hint is not part of the exported name. Different
+    // symbols in one half may import the same name or ordinal.
+    #[derive(PartialEq, Eq, Hash)]
+    enum Export<'a> {
+        Name(&'a [u8]),
+        Ordinal(u16),
+    }
+    fn export(import: &Import) -> Export<'_> {
+        match &import.name {
+            ImportName::Name { name, .. } => Export::Name(name),
+            ImportName::Ordinal(n) => Export::Ordinal(*n),
+        }
+    }
+
+    fn used<'a>(set: &'a BTreeSet<(Vec<u8>, Vec<u8>)>, dll: &[u8]) -> HashSet<&'a [u8]> {
+        set.range((dll.to_vec(), Vec::new())..)
+            .take_while(|(name, _)| name == dll)
+            .map(|(_, symbol)| symbol.as_slice())
+            .collect()
+    }
+
     let dll = group.dll.to_ascii_lowercase();
-    let used = |set: &BTreeSet<(Vec<u8>, Vec<u8>)>, import: &Import| {
-        set.contains(&(dll.clone(), import.symbol.clone()))
-    };
+    let native_used = used(&uses.native, &dll);
+    let ec_used = used(&uses.ec, &dll);
     let mut natives = Vec::new();
     let mut both = Vec::new();
     let mut unused = Vec::new();
     let mut taken = vec![false; group.imports.len()];
+    // Pop in original input order, matching the first available twin.
+    let mut twins: HashMap<Export<'_>, Vec<usize>> = HashMap::new();
+    for (i, ec) in group.imports.iter().enumerate().rev() {
+        if ec_used.contains(ec.symbol.as_slice()) {
+            twins.entry(export(ec)).or_default().push(i);
+        }
+    }
     for native in &group.native {
-        if !used(&uses.native, native) {
+        if !native_used.contains(native.symbol.as_slice()) {
             unused.push((Some(native), None));
             continue;
         }
-        let twin = group.imports.iter().zip(&mut taken).find(|(ec, taken)| {
-            let same = match (&ec.name, &native.name) {
-                (ImportName::Name { name, .. }, ImportName::Name { name: other, .. }) => {
-                    name == other
-                }
-                (name, other) => name == other,
-            };
-            same && !**taken && used(&uses.ec, ec)
-        });
-        match twin {
-            Some((ec, taken)) => {
-                *taken = true;
-                both.push((Some(native), Some(ec)));
-            }
-            None => natives.push((Some(native), None)),
+        if let Some(i) = twins.get_mut(&export(native)).and_then(Vec::pop)
+            && let Some(ec) = group.imports.get(i)
+            && let Some(slot) = taken.get_mut(i)
+        {
+            *slot = true;
+            both.push((Some(native), Some(ec)));
+        } else {
+            natives.push((Some(native), None));
         }
     }
     let mut ecs = Vec::new();
@@ -342,7 +380,7 @@ fn merge<'g>(group: &'g DllGroup, uses: &Uses) -> Vec<(Option<&'g Import>, Optio
         if taken {
             continue;
         }
-        if used(&uses.ec, ec) {
+        if ec_used.contains(ec.symbol.as_slice()) {
             ecs.push((None, Some(ec)));
         } else {
             unused.push((None, Some(ec)));
@@ -611,6 +649,60 @@ mod tests {
         assert_eq!(groups.groups()[0].position, 3, "the first sighting wins");
         assert_eq!(groups.groups()[0].imports.len(), 2, "duplicates are folded");
         assert_eq!(groups.groups()[0].id(), b"KERNEL32_dll");
+    }
+
+    #[test]
+    fn hybrid_twins_ignore_hints_and_match_in_input_order() {
+        let mut groups = Groups::new();
+        let mut uses = Uses::default();
+        for native in [true, false] {
+            for i in 0..5u16 {
+                let symbol = format!("{}-{i}", if native { "native" } else { "ec" }).into_bytes();
+                let name = if i == 3 {
+                    ImportName::Ordinal(3)
+                } else {
+                    ImportName::Name {
+                        hint: i.wrapping_add(u16::from(native)),
+                        name: b"same".to_vec(),
+                    }
+                };
+                if i != u16::from(native) {
+                    let set = if native {
+                        &mut uses.native
+                    } else {
+                        &mut uses.ec
+                    };
+                    set.insert((b"test.dll".to_vec(), symbol.clone()));
+                }
+                let item = Import {
+                    name,
+                    ..import(&symbol)
+                };
+                groups.add_for(b"Test.dll", 1, item.clone(), native);
+                groups.add_for(b"TEST.DLL", 2, item, native);
+            }
+        }
+        let group = groups.groups().first().unwrap();
+        let pairs = merge(group, &uses);
+        let name = |i: &Import| String::from_utf8_lossy(&i.symbol).into_owned();
+        let merged: Vec<_> = pairs
+            .into_iter()
+            .map(|(a, b)| {
+                (
+                    a.map(name).unwrap_or_default(),
+                    b.map(name).unwrap_or_default(),
+                )
+            })
+            .collect();
+        let expected = [
+            ("native-0", "ec-1"),
+            ("native-2", "ec-2"),
+            ("native-3", "ec-3"),
+            ("native-4", "ec-4"),
+            ("native-1", ""),
+            ("", "ec-0"),
+        ];
+        assert_eq!(merged, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
     }
 
     #[test]

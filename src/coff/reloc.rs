@@ -534,9 +534,10 @@ fn location(addresses: &Addresses<'_, '_>, file: usize, section: &[u8], offset: 
     let input = addresses.files.get(file);
     Location {
         relation: crate::diag::Relation::ReferencedBy,
-        file: input
-            .and_then(|input| input.file)
-            .map_or_else(|| "<internal>".into(), |file| file.path().to_path_buf()),
+        file: input.and_then(|input| input.file).map_or_else(
+            || "<internal>".into(),
+            |file| file.container_path().to_path_buf(),
+        ),
         member: input
             .and_then(|input| input.file)
             .and_then(|file| file.member())

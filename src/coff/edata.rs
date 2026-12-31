@@ -507,7 +507,7 @@ fn is_runtime_input(input: &CoffInput<'_>) -> bool {
         return false;
     };
     let base = file
-        .path()
+        .container_path()
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();

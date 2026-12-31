@@ -807,6 +807,12 @@ Diagnostics, map files and `--print-*` output demangle names unless
 - `--dependency-file` writes a make rule for objects, archives, scripts,
   included scripts and module definitions read during the link.
 - `--why-extract` and `--print-archive-stats` use the same tables as ELF.
+- Thin COFF archives work with and without a symbol index. qld reads
+  member headers up front to recognize import libraries, including
+  delay-load helpers. All referenced files must therefore be available,
+  even if their sections are ultimately unused. The dependency writer
+  lists external member paths, while the map and extraction reports
+  use `archive(member)`.
   A COFF short import contributes to the archive size. qld generates its
   import tables separately, so only lazy object extractions count.
 - Input sections are ordered inside an output section by archive-member

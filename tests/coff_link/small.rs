@@ -712,3 +712,76 @@ fn lazy_coff_archive_reports() {
         assert_eq!(stats, "members\textracted\tarchive\n1\t1\tlibrary.a\n");
     }
 }
+
+#[test]
+fn thin_coff_archives_and_external_dependencies() {
+    let dir = scratch("coff-thin-archive");
+    let Some(member) = map_input(&dir) else {
+        return;
+    };
+    let Some(ar) = tool("llvm-ar").or_else(|| tool("ar")) else {
+        skip("no archiver");
+        return;
+    };
+    let out = dir.join("out");
+    for (kind, flags) in [("indexed", "crsT"), ("unindexed", "crST")] {
+        let archive = dir.join(format!("lib{kind}.a"));
+        let result = Command::new(&ar)
+            .current_dir(&dir)
+            .arg(flags)
+            .arg(&archive)
+            .arg("simple.o")
+            .output()
+            .unwrap();
+        if !result.status.success() {
+            skip("ar does not support thin archives");
+            return;
+        }
+        for mode in [&["-r", "-u", "start"][..], &["-e", "start"]] {
+            let mut args = words(&["-m", "i386pep", "-L", dir.to_str().unwrap()]);
+            args.extend(words(mode));
+            args.push(format!("-l{kind}"));
+            let options = options_from(&args, &out);
+            let (image, report) = options.link_to_memory_with_report(&Collect::new()).unwrap();
+            assert_eq!(report.archives.len(), 1);
+            assert_eq!(report.archives[0].path, archive);
+            assert_eq!(report.extractions.len(), 1);
+            assert_eq!(
+                report.extractions[0].extracted,
+                format!("{}(simple.o)", archive.display())
+            );
+            assert_eq!(report.extractions[0].symbol, b"start");
+            assert!(report.dependencies.contains(&archive));
+            assert!(report.dependencies.contains(&member));
+            let mut direct = words(&["-m", "i386pep"]);
+            direct.extend(words(mode));
+            direct.push(archive.to_str().unwrap().to_owned());
+            let mut virtual_options = options_from(&direct, &out);
+            let files = qld::MemoryFiles::new()
+                .with(&archive, std::fs::read(&archive).unwrap())
+                .with(&member, std::fs::read(&member).unwrap());
+            virtual_options.input_provider = Some(Arc::new(files));
+            let (virtual_image, virtual_report) = virtual_options
+                .link_to_memory_with_report(&Collect::new())
+                .unwrap();
+            assert_eq!(image, virtual_image);
+            assert!(virtual_report.dependencies.is_empty());
+            assert_eq!(virtual_report.extractions, report.extractions);
+        }
+    }
+    std::fs::remove_file(&member).unwrap();
+    let opts = options_from(
+        &words(&[
+            "-m",
+            "i386pep",
+            "-e",
+            "start",
+            dir.join("libindexed.a").to_str().unwrap(),
+        ]),
+        &out,
+    );
+    let error = qld::link_to_memory(&opts, &Collect::new())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("simple.o"), "{error}");
+}

@@ -180,7 +180,7 @@ impl<'a> CoffInput<'a> {
             None if self.role == InputRole::Internal => "<internal>".to_string(),
             None => "<unloaded>".to_string(),
             Some(file) => match file.member() {
-                Some(member) => format!("{}({member})", file.path().display()),
+                Some(member) => format!("{}({member})", file.container_path().display()),
                 None => file.path().display().to_string(),
             },
         }
@@ -194,7 +194,7 @@ impl<'a> CoffInput<'a> {
     pub fn sort_name(&self) -> (&[u8], &[u8]) {
         self.file.map_or((b"", b""), |file| {
             (
-                file.path().as_os_str().as_encoded_bytes(),
+                file.container_path().as_os_str().as_encoded_bytes(),
                 file.member().map_or(b"", |member| member.as_bytes()),
             )
         })
@@ -275,7 +275,7 @@ impl<'a> ResolveFile<'a> for CoffInput<'a> {
 #[must_use]
 pub fn source_of(file: &InputFile) -> CoffSource<'_> {
     match file.member() {
-        Some(member) => CoffSource::member(file.path(), member),
+        Some(member) => CoffSource::member(file.container_path(), member),
         None => CoffSource::new(file.path()),
     }
 }
@@ -423,6 +423,17 @@ pub fn collect<'a>(
     })
 }
 
+/// One entry per member, in archive order. A member that becomes an
+/// import or is skipped has no resolver slot, but is still a valid
+/// target of a symbol index. This avoids a second, linear search through
+/// all the imports for every symbol of a large import library.
+struct ArchiveInput<'a> {
+    offset: u64,
+    file: &'a InputFile,
+    delayed: bool,
+    slot: Option<usize>,
+}
+
 struct Walker<'a, 's> {
     table: &'a FileTable,
     /// The library search path, for skipping an incompatible `-l` match.
@@ -508,18 +519,20 @@ impl<'a> Walker<'a, '_> {
             // As GNU `ld` does, the first member speaks for the archive. An
             // ARM64EC library starts with native ARM64 members, so there
             // any member that fits will do.
-            FileFormat::Archive => file.archive().ok().is_some_and(|archive| {
-                let mut machines = archive
-                    .members()
-                    .filter_map(core::result::Result::ok)
-                    .filter_map(|member| machine(crate::input::identify(member.bytes()?)));
-                if Machine::or_default(self.machine).is_ec() {
-                    let mut machines = machines.peekable();
-                    return machines.peek().is_some()
-                        && !machines.any(|found| self.compatible(found));
-                }
-                machines.next().is_some_and(|found| !self.compatible(found))
-            }),
+            FileFormat::Archive | FileFormat::ThinArchive => {
+                file.archive().ok().is_some_and(|archive| {
+                    let mut machines = archive
+                        .members()
+                        .filter_map(core::result::Result::ok)
+                        .filter_map(|member| machine(self.table.member_format(&member).ok()?));
+                    if Machine::or_default(self.machine).is_ec() {
+                        let mut machines = machines.peekable();
+                        return machines.peek().is_some()
+                            && !machines.any(|found| self.compatible(found));
+                    }
+                    machines.next().is_some_and(|found| !self.compatible(found))
+                })
+            }
             format => {
                 machine(format).is_some_and(|found| !self.compatible(found))
                     && !(matches!(format, FileFormat::Pe(_))
@@ -713,80 +726,74 @@ impl<'a> Walker<'a, '_> {
             })
     }
 
-    /// Adds the imports the objects of an archive make from delay-loaded
-    /// DLLs, and returns where those members are.
-    fn add_delayed(
-        &mut self,
-        archive: &crate::input::Archive<'a>,
-        file: &'a InputFile,
-        number: u32,
-    ) -> Result<Vec<u64>> {
-        let mut consumed = Vec::new();
+    /// Delay loading needs a first pass over the same members. Reuse the
+    /// mappings, including the external files of a thin archive.
+    fn add_delayed(&mut self, members: &mut [ArchiveInput<'a>], number: u32) -> Result<()> {
         if self.delay_load.is_empty() {
-            return Ok(consumed);
+            return Ok(());
         }
         let mut objects = Vec::new();
-        for member in archive.members() {
-            let member = member?;
-            if let Some(data) = member.bytes()
-                && let FileFormat::Coff(ident) = crate::input::identify(data)
+        let mut positions = Vec::new();
+        for (index, member) in members.iter().enumerate() {
+            let file = member.file;
+            if let FileFormat::Coff(ident) = file.format()
                 && self.compatible(ident.machine)
             {
-                objects.push(CoffObject::parse(data, source_of(file))?);
-                consumed.push(member.header_offset);
+                objects.push(CoffObject::parse(file.data(), source_of(file))?);
+                positions.push(index);
             }
         }
-        let mut taken = Vec::new();
         for (index, dll, imports) in delay::library_imports(&objects, self.delay_load)? {
-            taken.extend(consumed.get(index));
+            if let Some(member) = positions.get(index).and_then(|&i| members.get_mut(i)) {
+                member.delayed = true;
+            }
             for import in imports {
                 self.groups.add(dll, number, import);
             }
         }
-        Ok(taken)
+        Ok(())
     }
 
     fn add_archive(&mut self, id: FileId, file: &'a InputFile, attrs: InputAttrs) -> Result<()> {
         let archive = file.archive()?;
-        if archive.is_thin() {
-            return Err(Error::Unimplemented(format!(
-                "thin archive {} for PE/COFF",
-                file.path().display()
-            )));
-        }
         let number = self.next_position()?;
         let first = self.files.len();
-        let mut by_offset: Vec<(u64, usize)> = Vec::new();
-        // Members that became imports rather than link inputs; the symbol
-        // index still names them.
-        let mut consumed: Vec<u64> = self.add_delayed(&archive, file, number)?;
-        for (ordinal, member) in archive.members().enumerate() {
+        let mut members = Vec::new();
+        for member in archive.members() {
             let member = member?;
-            if consumed.contains(&member.header_offset) {
+            let member_id = self.table.add_member(id, &member)?;
+            let member_file = self
+                .table
+                .get(member_id)
+                .ok_or_else(|| Error::Internal("archive member missing from file table".into()))?;
+            members.push(ArchiveInput {
+                offset: member.header_offset,
+                file: member_file,
+                delayed: false,
+                slot: None,
+            });
+        }
+        self.add_delayed(&mut members, number)?;
+        for (ordinal, member) in members.iter_mut().enumerate() {
+            if member.delayed {
                 continue;
             }
             let ordinal = u32::try_from(ordinal)
                 .map_err(|_| Error::Limit("too many archive members".into()))?;
-            let member_id = self.table.add_member(id, &member)?;
-            let Some(member_file) = self.table.get(member_id) else {
-                continue;
-            };
+            let member_file = member.file;
             // A short import member becomes a generated `.idata$N` object,
             // not a link input of its own.
             if let FileFormat::CoffImport(ident) = member_file.format() {
                 if !self.compatible(ident.machine) {
-                    consumed.push(member.header_offset);
                     continue;
                 }
                 let import = ShortImport::parse(member_file.data(), source_of(member_file))?;
                 self.groups
                     .add_short_import(&import, number, Machine::or_default(self.machine));
-                consumed.push(member.header_offset);
                 continue;
             }
             if let FileFormat::Coff(ident) = member_file.format() {
                 if !self.compatible(ident.machine) {
-                    consumed.push(member.header_offset);
                     continue;
                 }
                 // The helper objects an MSVC-style import library carries
@@ -795,7 +802,6 @@ impl<'a> Walker<'a, '_> {
                 // qld generates from the short import objects, so they are
                 // dropped rather than linked twice.
                 if is_import_helper(member_file)? {
-                    consumed.push(member.header_offset);
                     continue;
                 }
             }
@@ -804,28 +810,31 @@ impl<'a> Walker<'a, '_> {
             input.native = matches!(member_file.format(), FileFormat::Coff(ident)
                 if self.is_native(ident.machine));
             input.live_at_start = attrs.whole_archive;
-            by_offset.push((member.header_offset, self.files.len()));
+            member.slot = Some(self.files.len());
             self.files.push(input);
         }
         if attrs.whole_archive {
             return Ok(());
         }
-        self.table
-            .record_archive(id, by_offset.len().saturating_add(consumed.len()));
+        self.table.record_archive(id, members.len());
+        let lookup = |offset| {
+            members
+                .binary_search_by_key(&offset, |member| member.offset)
+                .ok()
+                .and_then(|index| members.get(index))
+        };
         // An archive with an ARM64EC index names in it all that an ARM64EC
         // image may link, but for the native half of an ARM64X image. For
         // that, and in any other archive, the ordinary index has the names.
-        let ec_index = if Machine::or_default(self.machine).is_ec() {
+        let ec_index = if !archive.is_thin() && Machine::or_default(self.machine).is_ec() {
             super::read::ecsymbols::ec_symbols(file.data(), source_of(file))?
         } else {
             None
         };
-        by_offset.sort_unstable();
         let has_ec_index = ec_index.is_some();
         if let Some(index) = ec_index {
             for (name, offset) in index {
-                if let Ok(at) = by_offset.binary_search_by_key(&offset, |&(offset, _)| offset)
-                    && let Some(&(_, slot)) = by_offset.get(at)
+                if let Some(slot) = lookup(offset).and_then(|member| member.slot)
                     && let Some(input) = self.files.get_mut(slot)
                     && !input.native
                 {
@@ -840,24 +849,19 @@ impl<'a> Walker<'a, '_> {
             Some(index) => {
                 for symbol in index.iter() {
                     let symbol = symbol?;
-                    let found = by_offset
-                        .binary_search_by_key(&symbol.member_offset, |&(offset, _)| offset)
-                        .ok()
-                        .and_then(|at| by_offset.get(at))
-                        .and_then(|&(_, slot)| self.files.get_mut(slot));
-                    match found {
-                        Some(input) if has_ec_index && !input.native => {}
-                        Some(input) => input
+                    let member = lookup(symbol.member_offset).ok_or_else(|| {
+                        Error::malformed(
+                            file.path(),
+                            symbol.member_offset,
+                            "archive symbol index (member offset)",
+                        )
+                    })?;
+                    if let Some(input) = member.slot.and_then(|slot| self.files.get_mut(slot))
+                        && (!has_ec_index || input.native)
+                    {
+                        input
                             .lazy_names
-                            .push(ec::hybrid::symbol(symbol.name, input.native)),
-                        None if consumed.contains(&symbol.member_offset) => {}
-                        None => {
-                            return Err(Error::malformed(
-                                file.path(),
-                                symbol.member_offset,
-                                "archive symbol index (member offset)",
-                            ));
-                        }
+                            .push(ec::hybrid::symbol(symbol.name, input.native));
                     }
                 }
             }
