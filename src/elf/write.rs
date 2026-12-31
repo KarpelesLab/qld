@@ -56,6 +56,8 @@ enum Chunk {
     PaddedInput(SectionId, u32),
     Merge(u32),
     Synthetic(Synthetic),
+    /// The GOT entries of a PowerPC64 TOC group's own.
+    TocGot(u32),
     Symtab,
     Strtab,
     Shstrtab,
@@ -287,6 +289,7 @@ pub fn write<F: crate::elf::read::ElfFormat>(input: &WriteInput<'_, '_, '_, F>) 
                         Member::Merge(group) => Chunk::Merge(group),
                         Member::Synthetic(Synthetic::DynBss | Synthetic::Common) => continue,
                         Member::Synthetic(kind) => Chunk::Synthetic(kind),
+                        Member::TocGot(group) => Chunk::TocGot(group),
                     };
                     let range =
                         ChunkRange::new(section.offset.saturating_add(placed.offset), placed.size);
@@ -452,6 +455,7 @@ pub fn prerender_debug_sections<F: crate::elf::read::ElfFormat>(
                 Member::Input(id) => Chunk::Input(id),
                 Member::Merge(group) => Chunk::Merge(group),
                 Member::Synthetic(kind) => Chunk::Synthetic(kind),
+                Member::TocGot(group) => Chunk::TocGot(group),
             };
             chunks.push((ChunkRange::new(placed.offset, placed.size), chunk));
         }
@@ -517,6 +521,10 @@ fn write_chunk<F: crate::elf::read::ElfFormat>(
             .write_group(group as usize, out)
             .map_err(Error::from),
         Chunk::Synthetic(kind) => write_synthetic(input, kind, out),
+        Chunk::TocGot(group) => {
+            write_toc_got(input, group, out);
+            Ok(())
+        }
         Chunk::EmitRelocs(target) => super::emit::write(input, target, out),
         Chunk::Prerendered(index) => {
             if let Some(prerendered) = input.prerendered.get(index) {
@@ -864,15 +872,113 @@ fn put_got_word<F: ElfFormat>(slot: &mut [u8], value: u64) {
     }
 }
 
+/// The words of `owner`'s GOT entry of `kind`: two, or one and `None`.
+fn got_words<F: ElfFormat>(
+    addresses: &Addresses<'_, '_, F>,
+    owner: Owner,
+    kind: GotKind,
+) -> [Option<u64>; 2] {
+    let synth = addresses.synth;
+    let tls = addresses.layout.tls.unwrap_or_default();
+    let mode = synth.mode;
+    let rel = synth.arch.uses_rel();
+    let dtv_offset = synth.arch.dtv_offset();
+    let relocs = match mode {
+        Some(mode) => got_slot_relocs(&addresses.refs, mode, owner, kind),
+        None => [SlotReloc::None; 2],
+    };
+    let value = owner_value(addresses, owner);
+    match kind {
+        GotKind::Address => {
+            let word = match relocs[0] {
+                SlotReloc::Symbolic(_) => 0,
+                _ => value,
+            };
+            [Some(word), None]
+        }
+        GotKind::TpOff => {
+            let word = match relocs[0] {
+                SlotReloc::None => value.wrapping_sub(tls.tp(synth.arch)),
+                // `SHT_REL`: the offset in the module's block is the
+                // addend, so it is in the word.
+                SlotReloc::Module(_) if rel => value.wrapping_sub(tls.start),
+                _ => 0,
+            };
+            [Some(word), None]
+        }
+        GotKind::TlsGd => {
+            let dtpoff = value.wrapping_sub(tls.start).wrapping_sub(dtv_offset);
+            let (module, offset) = match relocs {
+                [SlotReloc::None, SlotReloc::None] => (1, dtpoff),
+                [_, SlotReloc::None] => (0, dtpoff),
+                [_, SlotReloc::Module(_)] if rel => (0, dtpoff),
+                _ => (0, 0),
+            };
+            [Some(module), Some(offset)]
+        }
+        GotKind::TlsDesc => {
+            // `SHT_REL`: the descriptor's argument word holds the
+            // addend, the offset of a local variable in its block.
+            let argument = match relocs[0] {
+                SlotReloc::Module(_) if rel => value.wrapping_sub(tls.start),
+                _ => 0,
+            };
+            let (first, second) = if synth.arch.tlsdesc_argument_first() {
+                (argument, 0)
+            } else {
+                (0, argument)
+            };
+            [Some(first), Some(second)]
+        }
+        GotKind::DtpOff => {
+            let word = match relocs[0] {
+                SlotReloc::None => value.wrapping_sub(tls.start).wrapping_sub(dtv_offset),
+                _ => 0,
+            };
+            [Some(word), None]
+        }
+        // The module-local pair (`R_ARM_TLS_LDM32` and the other
+        // architectures' local-dynamic accesses): the module ID and a zero
+        // offset. An executable is module 1, so only a shared object needs a
+        // relocation to fill the first word, as in GNU ld and lld; qld does not
+        // relax local-dynamic accesses on Arm, so an executable really reaches
+        // this.
+        GotKind::TlsLd => [
+            Some(u64::from(!mode.is_some_and(|mode| mode.shared))),
+            Some(0),
+        ],
+    }
+}
+
+/// Writes the GOT entries that PowerPC64 TOC group `number` has of its own.
+fn write_toc_got<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, number: u32, out: &mut [u8]) {
+    let addresses = input.addresses;
+    let Some(group) = addresses.synth.toc.group(number) else {
+        return;
+    };
+    let size = F::WORD_SIZE;
+    for (kind, owner, offset) in group.entries() {
+        let Some(slots) = usize::try_from(offset)
+            .ok()
+            .and_then(|at| out.get_mut(at..))
+        else {
+            break;
+        };
+        for (slot, value) in slots
+            .chunks_exact_mut(size)
+            .zip(got_words(addresses, owner, kind).into_iter().flatten())
+        {
+            put_got_word::<F>(slot, value);
+        }
+    }
+}
+
 fn write_got<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]) {
     let addresses = input.addresses;
     let synth = addresses.synth;
     let Some((base, ..)) = addresses.layout.synthetic(Synthetic::Got) else {
         return;
     };
-    let tls = addresses.layout.tls.unwrap_or_default();
-    let mode = synth.mode;
-    let rel = synth.arch.uses_rel();
     let size64 = synth.arch.got_entry_size().max(1);
     let size = usize::try_from(size64).unwrap_or(8);
     let mut put = |address: u64, value: u64| {
@@ -884,7 +990,6 @@ fn write_got<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]) {
             put_got_word::<F>(word, value);
         }
     };
-    let refs = &addresses.refs;
     // PowerPC64 keeps the TOC pointer's link-time value in the first
     // reserved word; s390x's three hold `_DYNAMIC` and the dynamic
     // linker's own words, which it fills in itself.
@@ -899,7 +1004,20 @@ fn write_got<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]) {
         };
         put(base, first);
     }
-    let dtv_offset = synth.arch.dtv_offset();
+    let mut entry = |owner: Owner, kind: GotKind| {
+        let Some(address) = addresses.got_entry_address(owner, kind) else {
+            return;
+        };
+        let words = got_words(addresses, owner, kind);
+        for (address, value) in [address, address.wrapping_add(size64)]
+            .into_iter()
+            .zip(words)
+        {
+            if let Some(value) = value {
+                put(address, value);
+            }
+        }
+    };
     for (list, kind) in [
         (&synth.got, GotKind::Address),
         (&synth.tlsgd, GotKind::TlsGd),
@@ -908,84 +1026,11 @@ fn write_got<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]) {
         (&synth.gotdtpoff, GotKind::DtpOff),
     ] {
         for owner in list.iter() {
-            let Some(address) = addresses.got_entry_address(owner, kind) else {
-                continue;
-            };
-            let relocs = match mode {
-                Some(mode) => got_slot_relocs(refs, mode, owner, kind),
-                None => [SlotReloc::None; 2],
-            };
-            let value = owner_value(addresses, owner);
-            match kind {
-                GotKind::Address => {
-                    let word = match relocs[0] {
-                        SlotReloc::Symbolic(_) => 0,
-                        _ => value,
-                    };
-                    put(address, word);
-                }
-                GotKind::TpOff => {
-                    let word = match relocs[0] {
-                        SlotReloc::None => value.wrapping_sub(tls.tp(synth.arch)),
-                        // `SHT_REL`: the offset in the module's block is the
-                        // addend, so it is in the word.
-                        SlotReloc::Module(_) if rel => value.wrapping_sub(tls.start),
-                        _ => 0,
-                    };
-                    put(address, word);
-                }
-                GotKind::TlsGd => {
-                    let dtpoff = value.wrapping_sub(tls.start).wrapping_sub(dtv_offset);
-                    let (module, offset) = match relocs {
-                        [SlotReloc::None, SlotReloc::None] => (1, dtpoff),
-                        [_, SlotReloc::None] => (0, dtpoff),
-                        [_, SlotReloc::Module(_)] if rel => (0, dtpoff),
-                        _ => (0, 0),
-                    };
-                    put(address, module);
-                    put(address.wrapping_add(size64), offset);
-                }
-                GotKind::TlsDesc => {
-                    // `SHT_REL`: the descriptor's argument word holds the
-                    // addend, the offset of a local variable in its block.
-                    let argument = match relocs[0] {
-                        SlotReloc::Module(_) if rel => value.wrapping_sub(tls.start),
-                        _ => 0,
-                    };
-                    let (first, second) = if synth.arch.tlsdesc_argument_first() {
-                        (argument, 0)
-                    } else {
-                        (0, argument)
-                    };
-                    put(address, first);
-                    put(address.wrapping_add(size64), second);
-                }
-                GotKind::DtpOff => {
-                    let word = match relocs[0] {
-                        SlotReloc::None => value.wrapping_sub(tls.start).wrapping_sub(dtv_offset),
-                        _ => 0,
-                    };
-                    put(address, word);
-                }
-                // The module-local pair is not in any of these lists; it
-                // is written below.
-                GotKind::TlsLd => {}
-            }
+            entry(owner, kind);
         }
     }
-    // The module-local TLS pair (`R_ARM_TLS_LDM32` and the other
-    // architectures' local-dynamic accesses): the module ID and a zero
-    // offset. An executable is module 1, so only a shared object needs a
-    // relocation to fill the first word, as in GNU ld and lld; qld does
-    // not relax local-dynamic accesses on Arm, so an executable really
-    // reaches this.
-    if synth.tlsld
-        && let Some(address) =
-            addresses.got_entry_address(Owner::Local { file: 0, symbol: 0 }, GotKind::TlsLd)
-    {
-        let module = u64::from(!mode.is_some_and(|mode| mode.shared));
-        put(address, module);
-        put(address.wrapping_add(size64), 0);
+    if synth.tlsld {
+        entry(Owner::Local { file: 0, symbol: 0 }, GotKind::TlsLd);
     }
 }
 
@@ -1234,6 +1279,38 @@ fn collect_dyn_relocs<F: crate::elf::read::ElfFormat>(
     let arch = context.arch;
     let tls = addresses.layout.tls.unwrap_or_default();
     let mut relocs: Vec<DynReloc> = Vec::new();
+    let mut entry = |owner: Owner, kind: GotKind, address: u64| {
+        let symbol = match owner {
+            Owner::Global(id) => plan.index_of(id),
+            Owner::Local { .. } => 0,
+        };
+        let value = owner_value(addresses, owner);
+        for (word, reloc) in got_slot_relocs(refs, mode, owner, kind)
+            .into_iter()
+            .enumerate()
+        {
+            let at = address.wrapping_add(if word == 0 { 0 } else { arch.got_entry_size() });
+            match reloc {
+                SlotReloc::None => {}
+                SlotReloc::Relative => {
+                    let mut reloc = dyn_reloc(arch, at, 0, DynKind::Relative, value as i64);
+                    reloc.packable = true;
+                    relocs.push(reloc);
+                }
+                SlotReloc::Symbolic(dyn_kind) => {
+                    relocs.push(dyn_reloc(arch, at, symbol, dyn_kind, 0));
+                }
+                SlotReloc::Module(dyn_kind) => {
+                    let addend = if dyn_kind == DynKind::DtpMod {
+                        0
+                    } else {
+                        value.wrapping_sub(tls.start) as i64
+                    };
+                    relocs.push(dyn_reloc(arch, at, 0, dyn_kind, addend));
+                }
+            }
+        }
+    };
     for (list, kind) in [
         (&synth.got, GotKind::Address),
         (&synth.tlsgd, GotKind::TlsGd),
@@ -1242,50 +1319,26 @@ fn collect_dyn_relocs<F: crate::elf::read::ElfFormat>(
         (&synth.gotdtpoff, GotKind::DtpOff),
     ] {
         for owner in list.iter() {
-            let Some(address) = addresses.got_entry_address(owner, kind) else {
-                continue;
-            };
-            let symbol = match owner {
-                Owner::Global(id) => plan.index_of(id),
-                Owner::Local { .. } => 0,
-            };
-            let value = owner_value(addresses, owner);
-            for (word, reloc) in got_slot_relocs(refs, mode, owner, kind)
-                .into_iter()
-                .enumerate()
-            {
-                let at = address.wrapping_add(if word == 0 { 0 } else { arch.got_entry_size() });
-                match reloc {
-                    SlotReloc::None => {}
-                    SlotReloc::Relative => {
-                        let mut reloc = dyn_reloc(arch, at, 0, DynKind::Relative, value as i64);
-                        reloc.packable = true;
-                        relocs.push(reloc);
-                    }
-                    SlotReloc::Symbolic(dyn_kind) => {
-                        relocs.push(dyn_reloc(arch, at, symbol, dyn_kind, 0));
-                    }
-                    SlotReloc::Module(dyn_kind) => {
-                        let addend = if dyn_kind == DynKind::DtpMod {
-                            0
-                        } else {
-                            value.wrapping_sub(tls.start) as i64
-                        };
-                        relocs.push(dyn_reloc(arch, at, 0, dyn_kind, addend));
-                    }
-                }
+            if let Some(address) = addresses.got_entry_address(owner, kind) {
+                entry(owner, kind, address);
             }
         }
     }
-    // The module-local TLS pair needs a relocation only in a shared
+    // The module-local TLS pair, which needs a relocation only in a shared
     // object: an executable is module 1, which the writer puts there
     // (GNU ld and lld do the same).
+    let module = Owner::Local { file: 0, symbol: 0 };
     if synth.tlsld
-        && synth.mode.is_some_and(|mode| mode.shared)
-        && let Some(address) =
-            addresses.got_entry_address(Owner::Local { file: 0, symbol: 0 }, GotKind::TlsLd)
+        && let Some(address) = addresses.got_entry_address(module, GotKind::TlsLd)
     {
-        relocs.push(dyn_reloc(arch, address, 0, DynKind::DtpMod, 0));
+        entry(module, GotKind::TlsLd, address);
+    }
+    // The copies a PowerPC64 TOC group has of its own.
+    for (number, group) in synth.toc.iter() {
+        let start = addresses.toc_got_address(number).unwrap_or(0);
+        for (kind, owner, offset) in group.entries() {
+            entry(owner, kind, start.wrapping_add(offset));
+        }
     }
     if !arch.irelative_in_rela_plt() {
         let first = synth.plt.len();
@@ -1487,8 +1540,12 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
         match decision.dynamic {
             Dynamic::None => {}
             Dynamic::Relative => {
-                let value = if decision.class.kind == Kind::GotBase {
-                    addresses.got_base().wrapping_add_signed(rel.addend)
+                let value = if decision.class.kind == Kind::GotBase
+                    || addresses.synth.toc.is_toc_symbol(&target)
+                {
+                    addresses
+                        .toc_base(file_index)
+                        .wrapping_add_signed(rel.addend)
                 } else {
                     let owner = Addresses::<F>::owner(&target, file_index, rel.symbol);
                     let (s, a) = target_value(addresses, &target, owner, rel.addend);
@@ -1851,6 +1908,10 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
     let Some(targets) = refs.for_file(file_index) else {
         return Ok(());
     };
+    // The GOT base; in a PowerPC64 link with several TOC pointers, this
+    // file's.
+    let got_base = || addresses.toc_base(file_index);
+    let many_tocs = !addresses.synth.toc.is_empty();
     let mut skip = false;
     let mut index = 0u32;
     // Only an architecture whose loop is the annotating one has edits, so
@@ -1958,6 +2019,9 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 continue;
             }
         };
+        if many_tocs && addresses.synth.toc.is_toc_symbol(&target) {
+            s = got_base();
+        }
         if alloc {
             if target.is_ifunc()
                 && let Some(stub) = addresses.iplt_address(owner)
@@ -1983,7 +2047,7 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
         let sa = s.wrapping_add_signed(a);
         let slot_address = || -> Result<u64, ApplyError> {
             addresses
-                .got_entry_address(owner, class.slot)
+                .got_entry_of_file(file_index, owner, class.slot)
                 .ok_or(ApplyError::BadInstruction)
         };
         // What did not fit, for the message.
@@ -2097,6 +2161,13 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                             target: call_target,
                             st_other: target.raw.map_or(0, |raw| raw.st_other),
                             via_stub,
+                            toc_switch: many_tocs
+                                && arch::ppc64_toc::switches_toc(
+                                    &addresses.synth.toc,
+                                    refs,
+                                    file_index,
+                                    &target,
+                                ),
                             owner,
                             width: class.width,
                         },
@@ -2126,30 +2197,21 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                     RelaxValues {
                         got: g.wrapping_add_signed(a),
                         place,
-                        got_base: addresses.got_base(),
+                        got_base: got_base(),
                         ..RelaxValues::default()
                     },
                 )
             }),
             Kind::GotAbs => slot_address().and_then(|g| put(out, g.wrapping_add_signed(a))),
-            Kind::GotPageOff => slot_address().and_then(|g| {
-                put(
-                    out,
-                    g.wrapping_add_signed(a)
-                        .wrapping_sub(page(addresses.got_base())),
-                )
-            }),
-            Kind::GotSlotRel => slot_address().and_then(|g| {
-                put(
-                    out,
-                    g.wrapping_sub(addresses.got_base()).wrapping_add_signed(a),
-                )
-            }),
+            Kind::GotPageOff => slot_address()
+                .and_then(|g| put(out, g.wrapping_add_signed(a).wrapping_sub(page(got_base())))),
+            Kind::GotSlotRel => slot_address()
+                .and_then(|g| put(out, g.wrapping_sub(got_base()).wrapping_add_signed(a))),
             // The relaxed sequence loads the thread pointer offset, so it
             // reads the TpOff entry the scan reserved (see reloc.rs), not the
             // slot the classification names for its unrelaxed form.
             Kind::GdToIe | Kind::DescToIe => addresses
-                .got_entry_address(owner, GotKind::TpOff)
+                .got_entry_of_file(file_index, owner, GotKind::TpOff)
                 .ok_or(ApplyError::BadInstruction)
                 .and_then(|g| {
                     relax_tls(
@@ -2159,13 +2221,13 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                             got: g,
                             got_pc: g.wrapping_add_signed(a).wrapping_sub(place) as i64,
                             place,
-                            got_base: addresses.got_base(),
+                            got_base: got_base(),
                         },
                     )
                 }),
             Kind::RelaxGotPc => relax_got(out, sa.wrapping_sub(place) as i64),
             Kind::RelaxGotPcNoPic => relax_got(out, sa as i64),
-            Kind::RelaxGotOff => relax_got(out, sa.wrapping_sub(addresses.got_base()) as i64),
+            Kind::RelaxGotOff => relax_got(out, sa.wrapping_sub(got_base()) as i64),
             // PowerPC64: a load through a `.toc` entry becomes the
             // TOC-relative address of the symbol the entry holds.
             Kind::GotRel
@@ -2189,15 +2251,9 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                     class.width,
                 )
             }
-            Kind::GotRel => put(out, sa.wrapping_sub(addresses.got_base())),
-            Kind::GotBasePc => put(
-                out,
-                addresses
-                    .got_base()
-                    .wrapping_add_signed(a)
-                    .wrapping_sub(place),
-            ),
-            Kind::GotBase => put(out, addresses.got_base().wrapping_add_signed(a)),
+            Kind::GotRel => put(out, sa.wrapping_sub(got_base())),
+            Kind::GotBasePc => put(out, got_base().wrapping_add_signed(a).wrapping_sub(place)),
+            Kind::GotBase => put(out, got_base().wrapping_add_signed(a)),
             Kind::Size => {
                 let size = target.raw.map_or(0, |r| r.st_size);
                 put(out, size.wrapping_add_signed(a))
@@ -2210,7 +2266,7 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                         let base = if class.kind == Kind::PltSlot {
                             place
                         } else {
-                            addresses.got_base()
+                            got_base()
                         };
                         put(out, slot.wrapping_add_signed(a).wrapping_sub(base))
                     })
@@ -2284,6 +2340,20 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 }
                 ApplyError::OutOfBounds => {
                     format!("relocation {type_name} is outside its section; references '{name}'")
+                }
+                ApplyError::BadInstruction
+                    if many_tocs
+                        && arch.is_thunk_branch(rel.r_type)
+                        && arch::ppc64_toc::switches_toc(
+                            &addresses.synth.toc,
+                            refs,
+                            file_index,
+                            &target,
+                        ) =>
+                {
+                    format!(
+                        "call to '{name}', which uses another TOC pointer, has no nop to restore the TOC pointer after it; recompile with -mcmodel=medium"
+                    )
                 }
                 ApplyError::BadInstruction => format!(
                     "relocation {type_name} cannot be applied to this instruction; references '{name}'"
@@ -2364,6 +2434,8 @@ struct PpcBranch {
     target: u64,
     st_other: u8,
     via_stub: bool,
+    /// The callee is in another TOC group ([`arch::ppc64_toc`]).
+    toc_switch: bool,
     owner: Owner,
     width: Width,
 }
@@ -2393,6 +2465,7 @@ fn ppc64_branch<F: crate::elf::read::ElfFormat>(
         st_other: call.st_other,
         via_stub: call.via_stub,
         slot,
+        toc_switch: call.toc_switch,
     };
     let mut sa = arch.branch_destination(branch);
     if let Some(destination) = arch.branch_thunk(branch)
@@ -2427,20 +2500,17 @@ fn ppc64_toc_access<F: crate::elf::read::ElfFormat>(
     sa: u64,
     width: Width,
 ) -> std::result::Result<(), ApplyError> {
+    let toc_base = addresses.toc_base(file_index);
     let pinned = pinned.get_or_init(|| {
         super::arch::ppc64::pinned_toc_entries(&addresses.refs, file_index, relocations)
     });
-    let (sa, width) =
-        match super::arch::ppc64::toc_indirection(addresses, file_index, rel, pinned, pic) {
-            Some((address, field)) => (address, Width::Ppc(field)),
-            None => (sa, width),
-        };
-    arch::write_value_as::<F::Endian>(
-        out,
-        rel.offset,
-        width,
-        sa.wrapping_sub(addresses.got_base()),
-    )
+    let (sa, width) = match super::arch::ppc64::toc_indirection(
+        addresses, file_index, rel, pinned, pic, toc_base,
+    ) {
+        Some((address, field)) => (address, Width::Ppc(field)),
+        None => (sa, width),
+    };
+    arch::write_value_as::<F::Endian>(out, rel.offset, width, sa.wrapping_sub(toc_base))
 }
 
 /// The output section names of a reference from input section `from` to

@@ -705,8 +705,10 @@ still compared byte for byte.
   output is compared with GNU ld's (`tests/ppc64be.rs`) and run under qemu
   (the `ppc64-*` fixtures) by CI's `ppc64be` job.
 
-- **W52/W59 (PowerPC64 LE):** inline PLT calls are in (`tests/ppc64.rs`,
-  the `ppc64le-inline-plt` fixture). Still open: multi-TOC.
+- **W52/W59 (PowerPC64 LE):** done: inline PLT calls (`tests/ppc64.rs`, the
+  `ppc64le-inline-plt` fixture) and several TOC pointers
+  (`arch/ppc64_toc.rs`, the `ppc64le-multi-toc` fixture; `tests/ppc64.rs`
+  runs the code in a small interpreter). ELFv1 multi-TOC is not planned.
 
 - **W44 (RV32):** 
   `tests/riscv32.rs` duplicates ~600 lines of the RV64 symbolizer.

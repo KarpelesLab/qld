@@ -76,6 +76,9 @@ pub enum Member {
     Merge(u32),
     /// Synthetic content.
     Synthetic(Synthetic),
+    /// The GOT entries of a PowerPC64 TOC group's own, by its number
+    /// ([`super::arch::ppc64_toc`]).
+    TocGot(u32),
 }
 
 /// A member with its position.
@@ -268,6 +271,8 @@ pub struct Layout<'a> {
     pub section_shndx: Vec<u32>,
     /// Address and header index of every merge group.
     pub merge_place: Vec<(u64, u32)>,
+    /// Address of the GOT entries of each PowerPC64 TOC group from 1 on.
+    pub toc_got: Vec<u64>,
     /// Address, file offset and size of each synthetic part that exists.
     pub synthetic: Vec<(Synthetic, u64, u64, u64)>,
     /// Program headers.
@@ -697,6 +702,16 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             list.extend(keys.iter().map(|k| k.member));
             if synthetic_goes_last(synthetic) {
                 list.push(Member::Synthetic(synthetic));
+            }
+            if synthetic == Synthetic::Got && !input.synth.toc.is_empty() {
+                list = input.synth.toc.place(
+                    list,
+                    |member| match member {
+                        Member::Input(id) => Some(*id),
+                        _ => None,
+                    },
+                    |_, group, _| Member::TocGot(group),
+                );
             }
             if synthetic == Synthetic::DynBss {
                 list.push(Member::Synthetic(Synthetic::Common));
@@ -1601,6 +1616,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     let mut section_addr = vec![0u64; sections.len()];
     let mut section_shndx = vec![0u32; sections.len()];
     let mut merge_place = vec![(0u64, 0u32); input.merged.groups.len()];
+    let mut toc_got = vec![0u64; input.synth.toc.iter().count()];
     for (position, section) in out_sections.iter().enumerate() {
         let shndx = u32::try_from(position.saturating_add(1)).unwrap_or(0);
         for placed in &section.members {
@@ -1620,6 +1636,11 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
                     }
                 }
                 Member::Synthetic(_) => {}
+                Member::TocGot(group) => {
+                    if let Some(slot) = toc_got.get_mut((group as usize).wrapping_sub(1)) {
+                        *slot = address;
+                    }
+                }
             }
         }
     }
@@ -1664,6 +1685,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         section_addr,
         section_shndx,
         merge_place,
+        toc_got,
         synthetic: synthetic_places,
         segments,
         tls,
@@ -2359,6 +2381,10 @@ pub(crate) fn member_size<F: crate::elf::read::ElfFormat>(
             (merged.size(), merged.alignment())
         }
         Member::Synthetic(kind) => input.synth.size_align(kind),
+        Member::TocGot(group) => (
+            input.synth.toc.group(group).map_or(0, |g| g.got_size()),
+            input.synth.arch.got_entry_size(),
+        ),
     })
 }
 
@@ -2414,7 +2440,7 @@ pub(crate) fn entsize_of<F: crate::elf::read::ElfFormat>(
                 input.synth.arch.dyn_reloc_size()
             }
             Member::Synthetic(Synthetic::DynSym) => input.kind().sym_size(),
-            Member::Synthetic(Synthetic::Got | Synthetic::GotPlt) => {
+            Member::Synthetic(Synthetic::Got | Synthetic::GotPlt) | Member::TocGot(_) => {
                 input.synth.arch.got_entry_size()
             }
             Member::Synthetic(Synthetic::RelrDyn) => input.kind().word_size(),

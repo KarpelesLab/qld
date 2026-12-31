@@ -36,6 +36,9 @@
 //! function gets its own PLT slot (no `.plt.got`), and a dynamic output's
 //! `IRELATIVE` relocations go to `.rela.dyn`, as with GNU ld.
 //!
+//! **Several TOC pointers** serve small-model code whose entries are out of
+//! reach of one; see [`super::ppc64_toc`].
+//!
 //! **Inline PLT calls.** `-fno-plt` and `-mlongcall` code saves `r2`, loads
 //! the function's PLT word itself and calls through `ctr`; relocations on
 //! each instruction say so ([`is_inline_plt`]). The sequence stays for a
@@ -637,11 +640,21 @@ pub const fn call_type(r_type: u32) -> u32 {
     }
 }
 
+/// Whether `branch` is a call from code with one TOC pointer to a function
+/// that needs another ([`super::ppc64_toc`]). (Code without one always
+/// calls such functions at their global entry point.)
+fn switches_toc(branch: Branch) -> bool {
+    branch.toc_switch
+        && !branch.via_stub
+        && call_type(branch.r_type) == R_PPC64_REL24
+        && insn::local_entry_offset(branch.st_other) != 0
+}
+
 /// The address a direct branch jumps to: a `bl` from code that keeps the
 /// TOC pointer enters a function of this output at its local entry point.
 #[must_use]
 pub fn branch_destination(branch: Branch) -> u64 {
-    if call_type(branch.r_type) == R_PPC64_REL24 && !branch.via_stub {
+    if call_type(branch.r_type) == R_PPC64_REL24 && !branch.via_stub && !switches_toc(branch) {
         return branch
             .target
             .wrapping_add(insn::local_entry_offset(branch.st_other));
@@ -709,7 +722,7 @@ pub fn branch_thunk(branch: Branch) -> Option<u64> {
         return branch.slot.map(|slot| slot | insn::THUNK_VIA_SLOT);
     }
     let destination = branch_destination(branch);
-    if !notoc && !branch.via_stub && insn::clobbers_toc(branch.st_other) {
+    if switches_toc(branch) || (!notoc && !branch.via_stub && insn::clobbers_toc(branch.st_other)) {
         return Some(destination | insn::THUNK_SAVE_TOC);
     }
     let needs_toc = notoc && !branch.via_stub && insn::local_entry_offset(branch.st_other) != 0;
@@ -726,7 +739,7 @@ pub fn branch_thunk(branch: Branch) -> Option<u64> {
 /// the same).
 ///
 /// An inline PLT call to a function of this output becomes a direct one
-/// first ([`direct_call`]).
+/// first (`direct_call`).
 ///
 /// # Errors
 ///
@@ -740,6 +753,17 @@ pub fn finish_call<E: Endian>(
 ) -> Result<(), ApplyError> {
     if is_inline_plt(branch.r_type) {
         direct_call::<E>(out, offset, branch.r_type)?;
+    }
+    if switches_toc(branch) {
+        // `r2` has to be restored; a tail call has no place to do that, nor
+        // does a call the compiler took for a local one. GNU ld refuses
+        // them too ("lacks nop, can't restore toc").
+        let next = offset.wrapping_add(4);
+        let call = get::<E>(out, offset)? & 1 != 0;
+        if !call || !matches!(get::<E>(out, next).ok(), Some(NOP | LD_R2_24_R1)) {
+            return Err(ApplyError::BadInstruction);
+        }
+        return put::<E>(out, next, LD_R2_24_R1);
     }
     match call_type(branch.r_type) {
         R_PPC64_REL24 if branch.via_stub || insn::clobbers_toc(branch.st_other) => {
@@ -775,7 +799,7 @@ fn direct_call<E: Endian>(out: &mut [u8], offset: u64, r_type: u32) -> Result<()
 }
 
 /// Turns the instruction relocation `r_type` marks in an inline PLT call
-/// into a `nop`: the call is direct ([`direct_call`]).
+/// into a `nop`: the call is direct (`direct_call`).
 ///
 /// # Errors
 ///
@@ -866,6 +890,18 @@ pub fn write_call_stub<E: Endian>(out: &mut [u8], slot: u64, toc: u64) -> Result
     insn::write_words::<E>(out, 0, &words).map_err(encode_error)
 }
 
+/// Writes the PLT call stub at `address` that jumps through `slot` in a
+/// link with several TOC pointers ([`super::ppc64_toc`]): it saves `r2` too,
+/// but finds the slot from its own address, in the words of a thunk.
+///
+/// # Errors
+///
+/// [`ApplyError::Overflow`] when the slot is out of reach.
+pub fn write_pcrel_stub(out: &mut [u8], address: u64, slot: u64) -> Result<(), ApplyError> {
+    let key = slot | insn::THUNK_VIA_SLOT | insn::THUNK_SAVE_TOC;
+    insn::write_thunk::<crate::elf::read::Little>(out, 0, address, key).map_err(encode_error)
+}
+
 /// The TOC entries a section addresses with `R_PPC64_TOC16_LO` (an `addi`
 /// taking the entry's address rather than loading it): the `addis` of such
 /// a pair must keep addressing the entry, so accesses to these entries are
@@ -928,6 +964,7 @@ pub fn toc_indirection<F: crate::elf::read::ElfFormat>(
     rel: &Relocation,
     pinned: &[(u32, u64)],
     pic: bool,
+    toc_base: u64,
 ) -> Option<(u64, Field)> {
     use crate::elf::refs::Def;
     let field = match rel.r_type {
@@ -988,7 +1025,7 @@ pub fn toc_indirection<F: crate::elf::read::ElfFormat>(
     }
     let (s, a) = addresses.symbol_address(&target, slot.addend)?;
     let address = s.wrapping_add_signed(a);
-    let relative = address.wrapping_sub(addresses.got_base()) as i64;
+    let relative = address.wrapping_sub(toc_base) as i64;
     insn::fits_signed(relative, 32).then_some((address, field))
 }
 
@@ -1386,6 +1423,7 @@ mod tests {
             st_other: 3 << 5,
             via_stub: false,
             slot: None,
+            toc_switch: false,
         };
         assert_eq!(branch_destination(call), 0x1000_0108);
         assert_eq!(branch_thunk(call), None);

@@ -1,0 +1,18 @@
+# M4: small-model code (-mcmodel=small) whose TOC entries do not fit the
+# 64 KiB one TOC pointer reaches: each object gets a TOC pointer of its own,
+# and the calls between them, into the C library and through a pointer keep
+# r2 right.
+description = "PowerPC64 LE small-model objects with several TOC pointers"
+compile = [
+  "cc -O2 -fPIE -mcmodel=small -DPART=0 -c part.c -o part0.o",
+  "cc -O2 -fPIE -mcmodel=small -DPART=1 -c part.c -o part1.o",
+  "cc -O2 -fPIE -mcmodel=small -DPART=2 -c part.c -o part2.o",
+  "cc -O2 -fPIE -c main.c",
+]
+driver = "cc"
+link = "-pie -o out main.o part0.o part1.o part2.o"
+run = "./out"
+expect.stdout = "part 0: 101\npart 1: 301\npart 2: 601\nresult 2803, depth 3\n"
+expect.readelf = ["PowerPC64", "DYN (", "R_PPC64_JMP_SLOT"]
+targets = ["powerpc64le-linux-gnu"]
+determinism = true

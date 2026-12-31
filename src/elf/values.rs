@@ -461,6 +461,49 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
             .map_or(self.layout.got_place, |(addr, ..)| addr)
     }
 
+    /// The TOC pointer the code of `file` runs with: `.TOC.` in that file.
+    /// This is [`Addresses::got_base`] unless a PowerPC64 link has several
+    /// TOC groups ([`super::arch::ppc64_toc`]).
+    #[inline]
+    #[must_use]
+    pub fn toc_base(&self, file: usize) -> u64 {
+        let toc = &self.synth.toc;
+        if toc.is_empty() {
+            return self.got_base();
+        }
+        let number = toc.group_of(file);
+        let Some(group) = toc.group(number) else {
+            return self.got_base();
+        };
+        let start = if group.got_size() != 0 {
+            self.toc_got_address(number)
+        } else {
+            group.anchor.and_then(|id| self.section_address(id))
+        };
+        let bias = self.synth.arch.toc_bias().unwrap_or(0);
+        start.unwrap_or(0).wrapping_add(bias)
+    }
+
+    /// The address of the GOT entries of TOC group `number`.
+    #[must_use]
+    pub fn toc_got_address(&self, number: u32) -> Option<u64> {
+        let index = (number as usize).checked_sub(1)?;
+        self.layout.toc_got.get(index).copied()
+    }
+
+    /// The address of the GOT entry of `kind` that the code of `file` uses
+    /// for `owner`: its TOC group's own, or [`Self::got_entry_address`].
+    #[must_use]
+    pub fn got_entry_of_file(&self, file: usize, owner: Owner, kind: GotKind) -> Option<u64> {
+        let toc = &self.synth.toc;
+        if !toc.is_empty()
+            && let Some((number, offset)) = toc.entry(file, owner, kind)
+        {
+            return self.toc_got_address(number)?.checked_add(offset);
+        }
+        self.got_entry_address(owner, kind)
+    }
+
     /// The owner key of a relocation target in `file`.
     #[must_use]
     pub fn owner(target: &Target, file: usize, symbol: u32) -> Owner {

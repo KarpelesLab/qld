@@ -33,6 +33,7 @@ pub mod overflow;
 pub mod ppc64;
 pub mod ppc64_attributes;
 pub mod ppc64_elfv1;
+pub mod ppc64_toc;
 pub mod riscv;
 pub mod s390x;
 pub mod shrink;
@@ -183,7 +184,7 @@ pub enum Kind {
 }
 
 /// What a GOT entry holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GotKind {
     /// The symbol's address (one word).
     #[default]
@@ -466,6 +467,9 @@ pub struct Branch {
     /// The GOT word that stub jumps through, for calls that need a stub of
     /// their own (PowerPC64 code without a TOC pointer).
     pub slot: Option<u64>,
+    /// The callee is in another TOC group than the caller, so it needs its
+    /// own `r2` ([`ppc64_toc`]).
+    pub toc_switch: bool,
 }
 
 /// Options that change the shape of PLT entries.
@@ -487,6 +491,9 @@ pub struct PltFlags {
     /// The output is position-independent: i386 PLT entries address the
     /// GOT through `%ebx` rather than absolutely.
     pub pic: bool,
+    /// PowerPC64 ELFv2 with several TOC groups ([`ppc64_toc`]): call stubs
+    /// address their slot PC-relatively, not from the caller's `r2`.
+    pub pc_relative: bool,
 }
 
 impl Arch {
@@ -1437,6 +1444,7 @@ impl Arch {
     #[must_use]
     pub fn plt_sec_entry_size(self, flags: PltFlags) -> u64 {
         match self {
+            Self::Ppc64 if flags.pc_relative => crate::arch::ppc64::THUNK_SIZE,
             Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
             Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
             _ => self.plt_entry_size(flags),
@@ -1823,6 +1831,7 @@ impl Arch {
             Self::AArch64 => aarch64::plt_entry_size(aarch64::plt_got_flags(flags)),
             Self::RiscV64 | Self::RiscV32 => riscv::PLT_ENTRY_SIZE,
             Self::LoongArch64 => loongarch::PLT_ENTRY_SIZE,
+            Self::Ppc64 if flags.pc_relative => crate::arch::ppc64::THUNK_SIZE,
             Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
             Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
             // No `.plt.got` (see `uses_plt_got`).
@@ -1863,6 +1872,7 @@ impl Arch {
             Self::AArch64 => aarch64::plt_entry_size(flags),
             Self::RiscV64 | Self::RiscV32 => riscv::PLT_ENTRY_SIZE,
             Self::LoongArch64 => loongarch::PLT_ENTRY_SIZE,
+            Self::Ppc64 if flags.pc_relative => crate::arch::ppc64::THUNK_SIZE,
             Self::Ppc64 => crate::arch::ppc64::PLT_CALL_STUB_SIZE,
             Self::Ppc64Be => ppc64_elfv1::CALL_STUB_SIZE,
             Self::S390x => s390x::PLT_ENTRY_SIZE,
@@ -2008,6 +2018,7 @@ impl Arch {
                 riscv::write_plt_entry(out, entry, slot, self.kind().word_size())
             }
             Self::LoongArch64 => loongarch::write_plt_entry(out, entry, slot),
+            Self::Ppc64 if flags.pc_relative => ppc64::write_pcrel_stub(out, entry, slot),
             Self::Ppc64 => ppc64::write_call_stub::<Little>(out, slot, got_base),
             Self::Ppc64Be => ppc64_elfv1::write_call_stub(out, slot, got_base),
             // No `.plt.sec` or `.plt.got`.
@@ -2040,6 +2051,7 @@ impl Arch {
                 riscv::write_plt_entry(out, stub, slot_address, self.kind().word_size())
             }
             Self::LoongArch64 => loongarch::write_plt_entry(out, stub, slot_address),
+            Self::Ppc64 if flags.pc_relative => ppc64::write_pcrel_stub(out, stub, slot_address),
             Self::Ppc64 => ppc64::write_call_stub::<Little>(out, slot_address, got_base),
             Self::Ppc64Be => ppc64_elfv1::write_call_stub(out, slot_address, got_base),
             Self::S390x => s390x::write_iplt(out, stub, slot_address),

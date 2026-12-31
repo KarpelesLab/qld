@@ -826,7 +826,7 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
                                     *slot = offset;
                                 }
                             }
-                            Member::Synthetic(_) => {}
+                            Member::Synthetic(_) | Member::TocGot(_) => {}
                         }
                         self.dot = self.dot.wrapping_add(size);
                     }
@@ -1818,7 +1818,17 @@ fn build_entries<F: crate::elf::read::ElfFormat>(
                     member: b"",
                     name: b"",
                     align: align.max(1),
-                    id: if class == 2 { u32::MAX } else { synthetic_id },
+                    id: match class {
+                        2 => u32::MAX,
+                        // PowerPC64: the TOC pointer counts from the GOT
+                        // entries, and reaches no `.toc` before them.
+                        _ if place.kind == Synthetic::Got
+                            && input.synth.arch.toc_bias().is_some() =>
+                        {
+                            0
+                        }
+                        _ => synthetic_id,
+                    },
                 },
             ));
         }
@@ -1894,7 +1904,29 @@ fn build_entries<F: crate::elf::read::ElfFormat>(
                 .then(sa.id.cmp(&sb.id))
                 .then(sa.class.cmp(&sb.class))
         });
-        result.push(list.into_iter().map(|(e, _)| e).collect());
+        let mut entries: Vec<Entry> = list.into_iter().map(|(e, _)| e).collect();
+        // The GOT entries of PowerPC64 TOC groups, before their sections.
+        if !input.synth.toc.is_empty()
+            && entries
+                .iter()
+                .any(|e| e.member == Member::Synthetic(Synthetic::Got))
+        {
+            entries = input.synth.toc.place(
+                entries,
+                |entry| match entry.member {
+                    Member::Input(id) => Some(id),
+                    _ => None,
+                },
+                |next, group, size| Entry {
+                    member: Member::TocGot(group),
+                    sub: next.sub,
+                    size,
+                    align: input.synth.arch.got_entry_size(),
+                    offset: 0,
+                },
+            );
+        }
+        result.push(entries);
     }
     Ok(result)
 }
@@ -2967,6 +2999,7 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
     let mut section_addr = vec![0u64; sections.len()];
     let mut section_shndx = vec![0u32; sections.len()];
     let mut merge_place = vec![(0u64, 0u32); input.merged.groups.len()];
+    let mut toc_got = vec![0u64; input.synth.toc.iter().count()];
     for (index, list) in engine.entries.iter().enumerate() {
         let Some(&(vma, _, position)) = output_places.get(index) else {
             continue;
@@ -2997,6 +3030,11 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
                     }
                 }
                 Member::Synthetic(_) => {}
+                Member::TocGot(group) => {
+                    if let Some(slot) = toc_got.get_mut((group as usize).wrapping_sub(1)) {
+                        *slot = address;
+                    }
+                }
             }
         }
     }
@@ -3101,6 +3139,7 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         section_addr,
         section_shndx,
         merge_place,
+        toc_got,
         synthetic: synthetic_places,
         segments: result.segments,
         tls,

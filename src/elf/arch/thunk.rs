@@ -742,6 +742,17 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                     st_other,
                     via_stub: stub_slot.is_some(),
                     slot: stub_slot,
+                    toc_switch: !input.synth.toc.is_empty()
+                        && refs
+                            .target(file_index, rel.symbol as usize)
+                            .is_some_and(|target| {
+                                super::ppc64_toc::switches_toc(
+                                    &input.synth.toc,
+                                    refs,
+                                    file_index,
+                                    &target,
+                                )
+                            }),
                 };
                 if let Some(key) = arch.branch_thunk(branch) {
                     let pool = Pool::nearest(&layout.pools, output, place).unwrap_or(0);

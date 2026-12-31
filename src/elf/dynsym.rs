@@ -1477,7 +1477,7 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
     // when built without `.opd` relocations, which no distribution does.
     // lld writes `DT_PPC64_OPT` into every ELFv2 output.
     if synth.arch == crate::elf::arch::Arch::Ppc64 {
-        let options = if input.scan.multi_toc() {
+        let options = if input.scan.multi_toc() || !synth.toc.is_empty() {
             crate::elf::read::consts::ppc64::PPC64_OPT_MULTI_TOC
         } else {
             0

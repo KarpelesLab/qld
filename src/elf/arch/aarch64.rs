@@ -1263,6 +1263,7 @@ mod tests {
                 entry_landing_pad: true,
                 authenticate: false,
                 pic: false,
+                pc_relative: false,
             },
         )
         .unwrap();
@@ -1313,6 +1314,7 @@ mod tests {
                 entry_landing_pad: landing,
                 authenticate: true,
                 pic: false,
+                pc_relative: false,
             };
             assert_eq!(plt_entry_size(flags), 24);
             let mut entry = [0u8; 24];

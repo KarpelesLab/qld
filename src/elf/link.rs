@@ -759,6 +759,9 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         nonempty
     });
     narrow.run(|| synth.plan_entries(&refs, &scan, mode));
+    if context.arch == super::arch::Arch::Ppc64 {
+        narrow.run(|| synth.plan_toc(&refs, &context, &placement));
+    }
     {
         use super::rules::Synthetic::{Got, GotPlt, Plt};
         defined::drop_unused_got_base(

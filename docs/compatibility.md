@@ -1105,6 +1105,24 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 - A `bl` to an undefined weak symbol becomes a `nop`, as in GNU ld (lld
   branches to itself).
 - Thunks never use Power10 instructions (no `--power10-stubs`).
+- **Several TOC pointers.** Small-model objects (`-mcmodel=small`) whose
+  16-bit TOC offsets do not all reach from one TOC pointer are split into
+  groups of at most 64 KiB, each with its own `.TOC.`, as in GNU ld; lld
+  reports the overflow. Links that one TOC pointer serves, which are all
+  those without small-model code, are not affected.
+  - Medium-model objects always use the first TOC pointer; GNU ld puts
+    them in the group of their neighbors in link order.
+  - Calls between groups go through range-extension thunks that save `r2`
+    and enter the callee at its global entry point, not GNU ld's
+    TOC-adjusting stubs, and PLT call stubs address their slot
+    PC-relatively. As in GNU ld, a call without a `nop` after it (a tail
+    call) cannot reach another group.
+  - A single object with more than 64 KiB of small-model TOC entries
+    (such as `ld -r` output) is an error, and ELFv1 (big-endian) links
+    always have one TOC pointer, with an error when it does not reach.
+- Under a linker script the linker's GOT entries, from which the TOC
+  pointer counts, come before the first object's `.toc`, as the pointer
+  could not reach it otherwise.
 - Inline PLT calls (`-fno-plt`, `-mlongcall`) to a function of the output
   always become a `bl`, through a range-extension thunk when it is far;
   GNU ld keeps the indirect call when a `bl` may not reach. ELFv1 objects
@@ -1133,7 +1151,8 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 - `R_PPC64_TOC` in position-independent output becomes a relative
   relocation of `.TOC.`; lld 20 writes `.TOC. + 0x8000`.
 - `DT_PPC64_OPT` is in every dynamic output, as lld writes it, with
-  `PPC64_OPT_MULTI_TOC` when PC-relative code calls through the PLT or a
+  `PPC64_OPT_MULTI_TOC` when there are several TOC pointers, or when
+  PC-relative code calls through the PLT or a
   function that needs its TOC pointer; lld also sets it for PC-relative
   calls that only need a range-extension thunk. `PPC64_OPT_TLS` and
   `PPC64_OPT_LOCALENTRY` (GNU ld's `__tls_get_addr_opt` and

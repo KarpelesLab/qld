@@ -74,6 +74,7 @@ pub fn render<F: crate::elf::read::ElfFormat>(
                 Member::Input(id) => describe(addresses, id),
                 Member::Merge(_) => "<merged sections>".to_string(),
                 Member::Synthetic(kind) => format!("<internal>:({kind:?})"),
+                Member::TocGot(group) => format!("<internal>:(Got, TOC group {group})"),
             };
             let _ = writeln!(
                 text,

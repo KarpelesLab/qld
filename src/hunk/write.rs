@@ -193,7 +193,8 @@ fn collect_relocations<F: crate::elf::read::ElfFormat>(
             let id = match placed.member {
                 Member::Input(id) => id,
                 // Merged string and constant pools hold no relocations.
-                Member::Merge(_) => continue,
+                // (Nor is there a PowerPC64 load file.)
+                Member::Merge(_) | Member::TocGot(_) => continue,
                 Member::Synthetic(Synthetic::Common | Synthetic::None) => continue,
                 Member::Synthetic(kind) => {
                     return Err(Error::Unimplemented(format!(

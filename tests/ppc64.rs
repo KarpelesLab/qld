@@ -2408,3 +2408,387 @@ fn inline_plt_calls_load_the_plt_slot() {
     );
     assert!(words_of(&elf, "calls_ifunc").contains(&PPC_BCTRL));
 }
+
+/// Runs the little PowerPC code the multi-TOC tests need, without qemu:
+/// integer loads and stores, calls and the prologues around them.
+struct Machine<'e> {
+    elf: &'e elf::Elf,
+    memory: BTreeMap<u64, u64>,
+    gpr: [u64; 32],
+    lr: u64,
+    ctr: u64,
+    /// Functions of other modules, by the address given to them.
+    imports: BTreeMap<u64, String>,
+    /// Where the thread's TLS block is.
+    tls: u64,
+}
+
+impl<'e> Machine<'e> {
+    /// The module `elf`, loaded where it was linked, with its dynamic
+    /// relocations applied.
+    fn new(elf: &'e elf::Elf) -> Self {
+        let mut machine = Self {
+            elf,
+            memory: BTreeMap::new(),
+            gpr: [0; 32],
+            lr: 0,
+            ctr: 0,
+            imports: BTreeMap::new(),
+            tls: 0x7f00_0000,
+        };
+        let value = |name: &str| {
+            elf.symbols
+                .iter()
+                .find(|s| s.name == name && s.shndx != 0)
+                .map(|s| s.value)
+        };
+        for (index, reloc) in elf.relocs.iter().enumerate() {
+            let name = reloc.symbol.as_deref();
+            let symbol = name.map_or(Some(0), value);
+            let word = match reloc.r_type {
+                // DTPMOD64: the module's number.
+                68 => 1,
+                // DTPREL64, TPREL64.
+                78 => symbol
+                    .unwrap()
+                    .wrapping_add_signed(reloc.addend)
+                    .wrapping_sub(0x8000),
+                73 => symbol
+                    .unwrap()
+                    .wrapping_add_signed(reloc.addend)
+                    .wrapping_sub(0x7000),
+                // ADDR64, GLOB_DAT, JMP_SLOT, RELATIVE.
+                38 | 20 | 21 | 22 => symbol
+                    .unwrap_or_else(|| {
+                        let address = 0x6600_0000 + index as u64 * 16;
+                        machine.imports.insert(address, name.unwrap().to_string());
+                        address
+                    })
+                    .wrapping_add_signed(reloc.addend),
+                other => panic!("relocation {other}"),
+            };
+            machine.memory.insert(reloc.offset, word);
+        }
+        machine
+    }
+
+    fn load(&self, address: u64) -> u64 {
+        assert_eq!(address % 8, 0, "unaligned load at {address:#x}");
+        let stored = self.memory.get(&address).copied();
+        stored
+            .or_else(|| self.elf.dword(address))
+            .unwrap_or_else(|| panic!("load of unmapped {address:#x}"))
+    }
+
+    /// Calls the function `name` with `argument`, and returns its result.
+    fn call(&mut self, name: &str, argument: u64) -> u64 {
+        const RETURN: u64 = 0x5500_0000;
+        let symbol = self.elf.symbols.iter().find(|s| s.name == name).unwrap();
+        self.gpr[1] = 0x7000_0000;
+        self.gpr[2] = 0xdead_0000;
+        self.gpr[3] = argument;
+        self.gpr[12] = symbol.value;
+        self.gpr[13] = self.tls + 0x7000;
+        self.lr = RETURN;
+        let mut pc = symbol.value;
+        for _ in 0..10_000 {
+            if pc == RETURN {
+                assert_eq!(self.gpr[1], 0x7000_0000, "the stack pointer");
+                return self.gpr[3];
+            }
+            if let Some(name) = self.imports.get(&pc) {
+                assert_eq!(self.gpr[12], pc, "{name}: r12 at a global entry point");
+                if name == "__tls_get_addr" {
+                    let index = self.gpr[3];
+                    assert_eq!(self.load(index), 1, "the module");
+                    self.gpr[3] = self.tls + 0x8000;
+                    self.gpr[3] = self.gpr[3].wrapping_add(self.load(index + 8));
+                } else {
+                    self.gpr[3] += 1000;
+                }
+                // Another module's TOC pointer.
+                self.gpr[2] = 0xbad0_0000;
+                pc = self.lr;
+                continue;
+            }
+            pc = self.step(pc);
+        }
+        panic!("{name} does not return");
+    }
+
+    fn step(&mut self, pc: u64) -> u64 {
+        let insn = self
+            .elf
+            .word(pc)
+            .unwrap_or_else(|| panic!("jump to {pc:#x}"));
+        let field = |shift: u32| (insn >> shift & 31) as usize;
+        let (rt, ra, rb) = (field(21), field(16), field(11));
+        let signed = i64::from(insn as u16 as i16);
+        let base = if ra == 0 { 0 } else { self.gpr[ra] };
+        let mut next = pc + 4;
+        match insn >> 26 {
+            14 => self.gpr[rt] = base.wrapping_add_signed(signed),
+            15 => self.gpr[rt] = base.wrapping_add_signed(signed << 16),
+            16 if insn == 0x429f_0005 => self.lr = next,
+            18 => {
+                let distance = i64::from((insn & 0x03ff_fffc) << 6 >> 6);
+                let distance = (distance << 38) >> 38;
+                if insn & 1 != 0 {
+                    self.lr = next;
+                }
+                next = pc.wrapping_add_signed(distance);
+            }
+            19 => {
+                let target = match insn {
+                    0x4e80_0020 => self.lr,
+                    0x4e80_0420 | 0x4e80_0421 => self.ctr,
+                    _ => panic!("{pc:#x}: {insn:#010x}"),
+                };
+                if insn & 1 != 0 {
+                    self.lr = next;
+                }
+                next = target;
+            }
+            24 if insn == PPC_NOP => {}
+            31 => match insn & 0x7fe {
+                0x214 => self.gpr[rt] = self.gpr[ra].wrapping_add(self.gpr[rb]),
+                0x378 => self.gpr[ra] = self.gpr[rt] | self.gpr[rb],
+                0x2a6 if insn & 0x001f_f800 == 0x0008_0000 => self.gpr[rt] = self.lr,
+                0x3a6 if insn & 0x001f_f800 == 0x0008_0000 => self.lr = self.gpr[rt],
+                0x3a6 if insn & 0x001f_f800 == 0x0009_0000 => self.ctr = self.gpr[rt],
+                _ => panic!("{pc:#x}: {insn:#010x}"),
+            },
+            58 if insn & 3 == 0 => {
+                self.gpr[rt] = self.load(base.wrapping_add_signed(signed));
+            }
+            62 => {
+                let address = base.wrapping_add_signed(signed & !3);
+                self.memory.insert(address, self.gpr[rt]);
+                if insn & 3 == 1 {
+                    self.gpr[ra] = address;
+                }
+            }
+            _ => panic!("{pc:#x}: {insn:#010x}"),
+        }
+        next
+    }
+}
+
+/// Object `index` of a link of `count` whose small-model TOCs do not fit
+/// one 64 KiB window: its `.toc` starts with `padding` bytes. The function
+/// `step<index>` adds `value<index>`, read through the `.toc` before and
+/// after the call of the next one, `shared_value`, read through a linker
+/// GOT entry, and what `extra` does.
+fn small_toc_source(index: usize, count: usize, padding: usize, extra: &str) -> String {
+    let next = if index + 1 < count {
+        format!("\tbl step{}\n\tnop\n", index + 1)
+    } else {
+        String::new()
+    };
+    let add =
+        |load: &str| format!("{load}\tld 9, 0(9)\n\tld 3, 40(1)\n\tadd 3, 3, 9\n\tstd 3, 40(1)\n");
+    let own = add("\tld 9, .LC0@toc(2)\n");
+    let shared = add("\tld 9, shared_value@got(2)\n");
+    let body =
+        format!("\tstd 3, 40(1)\n{own}{next}\tstd 3, 40(1)\n{own}{shared}{extra}\tld 3, 40(1)\n");
+    let definition = if index == 0 {
+        "\t.globl shared_value\n\t.type shared_value, @object\nshared_value:\n\t.quad 1\n\
+         \t.size shared_value, 8\n"
+    } else {
+        ""
+    };
+    [
+        "\t.abiversion 2\n\t.text\n".to_string(),
+        framed(&format!("step{index}"), &body).replace("-32(1)", "-64(1)").replace("addi 1, 1, 32", "addi 1, 1, 64"),
+        format!("\t.section .toc, \"aw\", @progbits\n\t.skip {padding}\n.LC0:\n\t.quad value{index}\n"),
+        format!(
+            "\t.data\n\t.p2align 3\n\t.globl value{index}\n\t.type value{index}, @object\nvalue{index}:\n\t.quad {}\n\t.size value{index}, 8\n{definition}",
+            10 << (4 * index)
+        ),
+    ]
+    .concat()
+}
+
+/// What `step0(0)` returns for `count` objects.
+fn small_toc_sum(count: usize) -> u64 {
+    (0..count).map(|index| (20 << (4 * index)) + 1).sum()
+}
+
+/// The values each function of `elf` gives `r2` at its global entry point.
+fn toc_pointers(elf: &elf::Elf) -> Vec<u64> {
+    let mut values: Vec<u64> = elf
+        .symbols
+        .iter()
+        .filter(|s| s.kind == 2 && s.name.starts_with("step"))
+        .map(|s| {
+            let high = i64::from(elf.word(s.value).unwrap() as u16 as i16) << 16;
+            let low = i64::from(elf.word(s.value + 4).unwrap() as u16 as i16);
+            s.value.wrapping_add_signed(high + low)
+        })
+        .collect();
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+
+/// Small-model objects whose TOC entries do not fit 64 KiB get several TOC
+/// pointers. Every function runs with its own, whoever calls it: the code
+/// is executed.
+#[test]
+fn small_model_objects_get_several_tocs() {
+    let tools = require!();
+    let dir = scratch("multi-toc");
+    let count = 5;
+    let mut objects = Vec::new();
+    for index in 0..count {
+        let name = format!("step{index}");
+        compile(
+            tools,
+            &dir,
+            &format!("{name}.s"),
+            &small_toc_source(index, count, 25_000, ""),
+            &[],
+        );
+        objects.push(format!("{name}.o"));
+    }
+    // The built-in layout, and the same as a script.
+    let script = "SECTIONS { . = 0x10000000; .text : { *(.text .text.*) } \
+                  . = ALIGN(0x10000); .got : { *(.got .toc) } .data : { *(.data) } }";
+    fs::write(dir.join("t.ld"), script).unwrap();
+    for (out, flags) in [
+        ("static", &["-static"][..]),
+        ("pie", &["-pie", "--no-dynamic-linker"]),
+        (
+            "options",
+            &["-static", "--emit-relocs", "--gc-sections", "--icf=all"],
+        ),
+        ("now", &["-pie", "-z", "now", "-z", "pack-relative-relocs"]),
+        ("scripted", &["-static", "-T", "t.ld"]),
+    ] {
+        let mut args = vec!["-o", out, "-e", "step0"];
+        args.extend_from_slice(flags);
+        args.extend(objects.iter().map(String::as_str));
+        qld_ok(&dir, &args);
+        let elf = elf::Elf::read(&dir.join(out));
+        // Two 25,000-byte `.toc` sections fit a window, three do not.
+        let pointers = toc_pointers(&elf);
+        assert_eq!(pointers.len(), 3, "{out}: {pointers:x?}");
+        assert!(pointers.contains(&elf.toc()), "{out}: .TOC. is one of them");
+        if out == "now" {
+            // RELR words are not applied: they are in the output already.
+            assert!(elf.sections.iter().any(|s| s.name == ".relr.dyn"));
+            continue;
+        }
+        let sum = Machine::new(&elf).call("step0", 0);
+        assert_eq!(sum, small_toc_sum(count), "{out}");
+    }
+    // The output does not depend on the number of threads.
+    let link = |out: &str, threads: &str| {
+        let mut args = vec!["-o", out, "-static", "-e", "step0", threads];
+        args.extend(objects.iter().map(String::as_str));
+        qld_ok(&dir, &args);
+        fs::read(dir.join(out)).unwrap()
+    };
+    assert_eq!(link("one", "--threads=1"), link("four", "--threads=4"));
+
+    // Two objects fit: one TOC pointer, and lld agrees on the code. (It
+    // has no multi-TOC support.)
+    let two: Vec<&str> = ["-static", "-e", "step0", "--defsym=step2=step1"]
+        .into_iter()
+        .chain(objects[..2].iter().map(String::as_str))
+        .collect();
+    let elf = link_and_compare(tools, &dir, "two", &two);
+    assert_eq!(toc_pointers(&elf).len(), 1);
+
+    // A tail call into another group has nowhere to restore `r2`.
+    let tail = small_toc_source(0, 1, 60_000, "").replace("\tblr\n", "\tb step1\n");
+    compile(tools, &dir, "tail.s", &tail, &[]);
+    let output = qld(
+        &dir,
+        &[
+            "-o", "tail", "-static", "-e", "step0", "tail.o", "step1.o", "step2.o", "step3.o",
+            "step4.o",
+        ],
+    );
+    let message = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success());
+    assert!(
+        message.contains("no nop to restore the TOC pointer") && message.contains("step1"),
+        "{message}"
+    );
+
+    // One object that needs more than a window cannot be helped.
+    let source = small_toc_source(0, 1, 70_000, "") + "\t.section .toc\n\t.skip 16\n";
+    let source = source.replace(
+        "ld 9, .LC0@toc(2)",
+        "ld 9, .LC0@toc(2)\n\tld 10, .Lfirst@toc(2)",
+    );
+    let source = source.replace("\t.skip 70000\n", ".Lfirst:\n\t.skip 70000\n");
+    compile(tools, &dir, "huge.s", &source, &[]);
+    let output = qld(&dir, &["-o", "huge", "-static", "-e", "step0", "huge.o"]);
+    let message = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success());
+    assert!(
+        message.contains("R_PPC64_TOC16_DS out of range"),
+        "{message}"
+    );
+}
+
+/// In a shared object, each group has its own copies of the GOT entries
+/// its small-model code uses (addresses, TLS indexes and offsets), with
+/// their dynamic relocations, and calls through the PLT work whatever the
+/// caller's TOC pointer is.
+#[test]
+fn toc_groups_have_their_own_got_entries() {
+    let tools = require!();
+    let dir = scratch("multi-toc-shared");
+    let count = 3;
+    let mut objects = Vec::new();
+    for index in 0..count {
+        let name = format!("step{index}");
+        let extra = format!(
+            "\tld 3, 40(1)\n\tbl imported\n\tnop\n\tstd 3, 40(1)\n\
+             \taddi 3, 2, common_tls@got@tlsgd\n\tbl __tls_get_addr(common_tls@tlsgd)\n\tnop\n\
+             \tstd 3, 48(1)\n\
+             \tld 9, own_tls{index}@got@tprel(2)\n\tadd 9, 9, own_tls{index}@tls\n\
+             \tld 10, 48(1)\n\tadd 10, 10, 9\n\tld 3, 40(1)\n\tadd 3, 3, 10\n\tstd 3, 40(1)\n"
+        );
+        let shared = if index == 0 {
+            "\t.globl common_tls\n\t.type common_tls, @object\ncommon_tls:\n\t.quad 0\n\t.size common_tls, 8\n"
+        } else {
+            ""
+        };
+        let source = small_toc_source(index, count, 40_000, &extra)
+            + &format!(
+                "\t.section .tbss, \"awT\", @nobits\n\t.p2align 3\n{shared}own_tls{index}:\n\t.quad 0\n"
+            );
+        compile(tools, &dir, &format!("{name}.s"), &source, &[]);
+        objects.push(format!("{name}.o"));
+    }
+    let mut args = vec!["-shared", "-o", "lib.so"];
+    args.extend(objects.iter().map(String::as_str));
+    qld_ok(&dir, &args);
+    let elf = elf::Elf::read(&dir.join("lib.so"));
+    assert_eq!(toc_pointers(&elf).len(), 3);
+    // DT_PPC64_OPT says that calls may change `r2`.
+    assert_eq!(elf.dynamic_value(0x7000_0003), Some(2));
+    for (r_type, name) in [(68, "common_tls"), (78, "common_tls"), (20, "shared_value")] {
+        let entries = elf
+            .relocs
+            .iter()
+            .filter(|r| r.r_type == r_type && r.symbol.as_deref() == Some(name));
+        assert_eq!(entries.count(), 3, "relocations {r_type} for {name}");
+    }
+    let mut machine = Machine::new(&elf);
+    let tp = machine.tls + 0x7000;
+    let block = machine.tls;
+    let value = |name: &str| elf.symbols.iter().find(|s| s.name == name).unwrap().value;
+    let expected = (0..count).fold(small_toc_sum(count), |sum, index| {
+        let own = value(&format!("own_tls{index}"));
+        // `own_tls` is an address through `r13`, `common_tls` one from
+        // `__tls_get_addr`.
+        sum + 1000 + block + value("common_tls") + tp - 0x7000 + own
+    });
+    // Preemptible calls all go through the PLT.
+    assert_eq!(machine.call("step0", 0), expected);
+}

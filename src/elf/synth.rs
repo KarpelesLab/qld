@@ -212,6 +212,9 @@ pub struct Synth {
     /// PowerPC64: the merged `.gnu.attributes`
     /// ([`Arch::one_gnu_attributes`]).
     pub gnu_attributes: Option<super::arch::ppc64_attributes::Output>,
+    /// PowerPC64 ELFv2: the TOC groups of a link that needs several TOC
+    /// pointers.
+    pub toc: super::arch::ppc64_toc::TocGroups,
     /// 32-bit Arm: the merged `.ARM.attributes` and the exception index,
     /// which take the place of their first input section.
     pub arm: Option<Box<super::arch::arm::Prepared>>,
@@ -251,6 +254,7 @@ impl Synth {
                 && (matches!(self.arch, Arch::X86_64 | Arch::X32) || executable),
             authenticate: self.pac_plt && self.arch == Arch::AArch64,
             pic: self.mode.is_some_and(|m| m.pic),
+            pc_relative: !self.toc.is_empty(),
         }
     }
 
@@ -389,6 +393,22 @@ impl Synth {
         self.section_dyn_relocs = scan.section_dyn_relocs();
         self.section_packable = scan.section_packable();
         self.got_dyn_relocs = self.count_got_relocs(refs);
+    }
+
+    /// Splits a PowerPC64 link's objects into TOC groups when one TOC
+    /// pointer does not serve them all ([`super::arch::ppc64_toc`]). Runs
+    /// after [`Synth::plan_entries`], once the GOT entries are known.
+    pub fn plan_toc<F: crate::elf::read::ElfFormat>(
+        &mut self,
+        refs: &Refs<'_, '_, F>,
+        context: &super::reloc::Context,
+        placement: &super::place::Placement<'_>,
+    ) {
+        let toc = super::arch::ppc64_toc::plan(refs, context, placement, self);
+        if !toc.is_empty() {
+            self.toc = toc;
+            self.got_dyn_relocs = self.count_got_relocs(refs);
+        }
     }
 
     /// The symbols each of `tests`' predicates holds for, in symbol ID
@@ -556,6 +576,14 @@ impl Synth {
             (&self.gotdtpoff, GotKind::DtpOff),
         ] {
             for owner in list.iter() {
+                let [first, second] = got_slot_relocs(refs, mode, owner, kind);
+                add(first);
+                add(second);
+            }
+        }
+        // The copies a PowerPC64 TOC group has of its own.
+        for (_, group) in self.toc.iter() {
+            for (kind, owner, _) in group.entries() {
                 let [first, second] = got_slot_relocs(refs, mode, owner, kind);
                 add(first);
                 add(second);
