@@ -124,7 +124,8 @@ pub fn default_script(options: &LinkOptions) -> String {
         s.push_str(".rela.plt : { *(.rela.plt) *(.rela.iplt) }\n");
     } else {
         s.push_str(
-            ".rela.plt : { *(.rela.plt) PROVIDE_HIDDEN (__rela_iplt_start = .); *(.rela.iplt) PROVIDE_HIDDEN (__rela_iplt_end = .); }\n",
+            ".rela.plt : { *(.rela.plt) PROVIDE_HIDDEN (__rela_iplt_start = .); PROVIDE_HIDDEN (__rel_iplt_start = .); \
+             *(.rela.iplt) PROVIDE_HIDDEN (__rela_iplt_end = .); PROVIDE_HIDDEN (__rel_iplt_end = .); }\n",
         );
     }
     s.push_str(".relr.dyn : { *(.relr.dyn) }\n");
@@ -161,6 +162,8 @@ PROVIDE (etext = .);
     s.push_str(
         ".rodata : { *(.rodata .rodata.* .gnu.linkonce.r.*) }
 .rodata1 : { *(.rodata1) }
+.ARM.extab : { *(.ARM.extab* .gnu.linkonce.armextab.*) }
+.ARM.exidx : { PROVIDE_HIDDEN (__exidx_start = .); *(.ARM.exidx* .gnu.linkonce.armexidx.*) PROVIDE_HIDDEN (__exidx_end = .); }
 .eh_frame_hdr : { *(.eh_frame_hdr) *(.eh_frame_entry .eh_frame_entry.*) }
 .eh_frame : ONLY_IF_RO { KEEP (*(.eh_frame)) *(.eh_frame.*) }
 .sframe : ONLY_IF_RO { KEEP (*(.sframe)) *(.sframe.*) }
