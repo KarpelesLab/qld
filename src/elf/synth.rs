@@ -146,6 +146,10 @@ pub struct Synth {
     /// Preemptible functions called through `.plt` (dynamic outputs), and
     /// unbound calls ([`super::reloc::UNBOUND_PLT`]).
     pub plt: EntryList,
+    /// PowerPC64 ELFv2: the functions of `plt` and `iplt` whose address is
+    /// that of a global entry stub ([`Arch::global_entry_size`]), after the
+    /// call stubs.
+    pub global_entries: EntryList,
     /// Preemptible functions called through `.plt.got`.
     pub plt_got: EntryList,
     /// Copy relocations, sorted by symbol.
@@ -297,7 +301,8 @@ impl Synth {
                 && f.contains(SymbolFlags::NEEDS_PLT | SymbolFlags::NEEDS_GOT)
                 && !f.contains(SymbolFlags::NEEDS_CANONICAL_PLT)
         };
-        // One pass over the symbol flags for all eight lists: they are
+        let global_entries = self.arch.global_entry_size() != 0;
+        // One pass over the symbol flags for all the lists: they are
         // sparse (clang: 1.5 million symbols, a few thousand entries), and
         // a symbol with none of the flags costs one test.
         let flagged = Self::flagged_lists(symbols, &|f| {
@@ -315,6 +320,9 @@ impl Synth {
                 plt_got(f) && !f.contains(NEEDS_IPLT),
                 f.contains(SymbolFlags::NEEDS_COPY_RELOC),
                 f.contains(super::scan::NEEDS_GOTDTPOFF),
+                global_entries
+                    && (f.contains(SymbolFlags::NEEDS_CANONICAL_PLT)
+                        || f.contains(NEEDS_IPLT | SymbolFlags::ADDRESS_TAKEN)),
             ]
         });
         let [
@@ -327,6 +335,7 @@ impl Synth {
             plt_got_list,
             copies,
             gotdtpoff,
+            global_entry_list,
         ] = flagged;
         self.got = EntryList {
             globals: got,
@@ -356,6 +365,15 @@ impl Synth {
         self.plt = EntryList {
             globals: plt,
             locals: Vec::new(),
+        };
+        // The scan does not tell which local IFUNCs only calls refer to.
+        self.global_entries = EntryList {
+            globals: global_entry_list,
+            locals: if global_entries {
+                self.iplt.locals.clone()
+            } else {
+                Vec::new()
+            },
         };
         self.plt_got = EntryList {
             globals: plt_got_list,
@@ -734,6 +752,24 @@ impl Synth {
         u64_len(self.plt.len()).saturating_add(u64_len(self.iplt.len()))
     }
 
+    /// The offset, in the part that holds the call stubs (`.plt.sec`, or
+    /// `.plt` in a static executable), of the global entry stubs after them.
+    #[must_use]
+    pub fn global_entries_offset(&self) -> u64 {
+        let flags = self.plt_flags();
+        if self.dynamic() {
+            self.plt_entries()
+                .saturating_mul(self.arch.plt_sec_entry_size(flags))
+        } else {
+            u64_len(self.iplt.len()).saturating_mul(self.arch.iplt_entry_size(flags))
+        }
+    }
+
+    /// The bytes the global entry stubs take.
+    fn global_entries_size(&self) -> u64 {
+        u64_len(self.global_entries.len()).saturating_mul(self.arch.global_entry_size())
+    }
+
     /// The PLT index (in `.plt` entries and `.got.plt` slots) of `owner`.
     #[must_use]
     pub fn plt_index(&self, owner: Owner) -> Option<u64> {
@@ -817,7 +853,8 @@ impl Synth {
                     }
                 } else {
                     (
-                        count(&self.iplt).saturating_mul(self.arch.iplt_entry_size(flags)),
+                        self.global_entries_offset()
+                            .saturating_add(self.global_entries_size()),
                         self.arch.iplt_align(),
                     )
                 }
@@ -827,8 +864,8 @@ impl Synth {
                 // through stubs there.
                 if dynamic && self.arch.has_plt_sec(self.ibt) {
                     (
-                        self.plt_entries()
-                            .saturating_mul(self.arch.plt_sec_entry_size(self.plt_flags())),
+                        self.global_entries_offset()
+                            .saturating_add(self.global_entries_size()),
                         self.arch.plt_align(),
                     )
                 } else {

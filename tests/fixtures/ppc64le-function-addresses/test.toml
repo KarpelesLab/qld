@@ -1,0 +1,25 @@
+# M4: function pointers of a position-dependent PowerPC64 LE executable,
+# called from a shared library. The address of the library's function and of
+# an IFUNC is that of a stub in the executable; it runs with the library's
+# TOC pointer in r2, so it has to find the PLT word from r12.
+description = "PowerPC64 LE pointers to PLT and IFUNC functions, called from another module"
+compile = [
+  "cc -O2 -fPIC -c lib.c",
+  "cc -O2 -fno-pie -c main.c",
+]
+driver = "cc"
+link = [
+  "-shared -Wl,-soname,libaddresses.so -o libaddresses.so lib.o",
+  "-no-pie -o out main.o -L. -laddresses -Wl,-rpath,$ORIGIN",
+]
+run = "./out"
+expect.stdout = """
+library: 42
+library: 101
+direct: 8 105
+same address: 1
+calls: 2
+"""
+expect.readelf = ["PowerPC64", "EXEC (", "R_PPC64_JMP_SLOT", "R_PPC64_IRELATIVE"]
+targets = ["powerpc64le-linux-gnu"]
+determinism = true

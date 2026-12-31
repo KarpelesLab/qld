@@ -2109,6 +2109,46 @@ impl Arch {
         }
     }
 
+    /// Size of a global entry stub, the address of a function reached
+    /// through the PLT where the call stub cannot be: PowerPC64 ELFv2,
+    /// whose call stubs need the caller's TOC pointer. 0 elsewhere.
+    #[must_use]
+    pub fn global_entry_size(self) -> u64 {
+        match self {
+            Self::Ppc64 => crate::arch::ppc64::GLOBAL_ENTRY_STUB_SIZE,
+            _ => 0,
+        }
+    }
+
+    /// Writes the global entry stub at `stub`, which jumps through the PLT
+    /// word at `slot` ([`Arch::global_entry_size`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ApplyError`] when out of range, or without such stubs.
+    pub fn write_global_entry(
+        self,
+        out: &mut [u8],
+        stub: u64,
+        slot: u64,
+    ) -> Result<(), ApplyError> {
+        match self {
+            Self::Ppc64 => ppc64::write_global_entry::<Little>(out, stub, slot),
+            _ => Err(ApplyError::BadInstruction),
+        }
+    }
+
+    /// Whether PC-relative relocation `class` takes the address of its
+    /// target rather than branching to it, where the two differ for a
+    /// function reached through the PLT: PowerPC64's call stubs are no
+    /// function addresses.
+    #[must_use]
+    pub fn takes_address(self, class: Class) -> bool {
+        use crate::arch::ppc64::Field;
+        matches!(self, Self::Ppc64 | Self::Ppc64Be)
+            && !matches!(class.width, Width::Ppc(Field::Rel24 | Field::Rel14))
+    }
+
     /// Replaces a branch to an undefined weak symbol, which has no address
     /// to branch to, with the instruction GNU ld writes there (AArch64: a
     /// `nop`; LoongArch: a branch to itself, since address 0 is out of

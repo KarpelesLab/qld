@@ -140,7 +140,11 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
             .flags(id)
             .contains(crate::symbols::SymbolFlags::NEEDS_CANONICAL_PLT)
         {
-            return self.plt_address(Owner::Global(id)).unwrap_or(0);
+            let owner = Owner::Global(id);
+            return self
+                .global_entry_address(owner)
+                .or_else(|| self.plt_address(owner))
+                .unwrap_or(0);
         }
         0
     }
@@ -393,16 +397,39 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
     }
 
     /// The address of an IFUNC as data sees it: its PLT stub
-    /// ([`Addresses::iplt_address`]), except in the PowerPC64 ELFv1 ABI,
-    /// where a function's address is that of a function descriptor, which
-    /// the IFUNC's PLT entry is once `R_PPC64_JMP_IREL` has filled it.
+    /// ([`Addresses::iplt_address`]), except on PowerPC64. In the ELFv1 ABI
+    /// a function's address is that of a function descriptor, which the
+    /// IFUNC's PLT entry is once `R_PPC64_JMP_IREL` has filled it; in the
+    /// ELFv2 ABI it is that of a global entry stub
+    /// ([`Self::global_entry_address`]).
     #[must_use]
     pub fn ifunc_address(&self, owner: Owner) -> Option<u64> {
         let stub = self.iplt_address(owner)?;
         if self.synth.arch == super::arch::Arch::Ppc64Be {
             return plt_slot_address(self.synth, self.layout, owner);
         }
-        Some(stub)
+        Some(self.global_entry_address(owner).unwrap_or(stub))
+    }
+
+    /// The address of `owner`'s global entry stub, if it has one
+    /// ([`Synth::global_entries`]).
+    #[must_use]
+    pub fn global_entry_address(&self, owner: Owner) -> Option<u64> {
+        let index = u64::try_from(self.synth.global_entries.index(owner)?).ok()?;
+        self.global_entries_start()?
+            .checked_add(index.checked_mul(self.synth.arch.global_entry_size())?)
+    }
+
+    /// The address of the first global entry stub.
+    #[must_use]
+    pub fn global_entries_start(&self) -> Option<u64> {
+        let part = if self.synth.dynamic() {
+            Synthetic::PltSec
+        } else {
+            Synthetic::Plt
+        };
+        let (base, ..) = self.layout.synthetic(part)?;
+        base.checked_add(self.synth.global_entries_offset())
     }
 
     /// The address code jumps to for `owner`'s PLT entry: `.plt.sec` with

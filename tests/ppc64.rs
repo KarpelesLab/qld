@@ -245,6 +245,7 @@ mod elf {
         pub e_flags: u32,
         pub sections: Vec<Section>,
         pub symbols: Vec<Symbol>,
+        pub dynsyms: Vec<Symbol>,
         pub relocs: Vec<Reloc>,
         pub dynamic: Vec<(i64, u64)>,
     }
@@ -353,6 +354,7 @@ mod elf {
                 e_flags,
                 sections,
                 symbols,
+                dynsyms,
                 relocs,
                 dynamic,
             }
@@ -699,6 +701,9 @@ mod canon {
             if let [addis, ld, 0x7d89_03a6, 0x4e80_0420, ..] = words[i..] {
                 let base = if addis >> 26 == 15 && (addis >> 16) & 31 == 2 {
                     Some(self.toc.wrapping_add_signed(sext16(addis) << 16))
+                } else if addis >> 16 == 0x3d8c {
+                    // A global entry stub: r12 is its own address.
+                    Some(target.wrapping_add_signed(sext16(addis) << 16))
                 } else {
                     None
                 };
@@ -2442,7 +2447,12 @@ impl<'e> Machine<'e> {
                 .find(|s| s.name == name && s.shndx != 0)
                 .map(|s| s.value)
         };
+        let mut resolvers = Vec::new();
         for (index, reloc) in elf.relocs.iter().enumerate() {
+            if reloc.r_type == 248 {
+                resolvers.push((reloc.offset, reloc.addend as u64));
+                continue;
+            }
             let name = reloc.symbol.as_deref();
             let symbol = name.map_or(Some(0), value);
             let word = match reloc.r_type {
@@ -2469,6 +2479,11 @@ impl<'e> Machine<'e> {
             };
             machine.memory.insert(reloc.offset, word);
         }
+        // IRELATIVE: what the resolver returns.
+        for (offset, resolver) in resolvers {
+            let address = machine.enter(resolver, 0xdead_0000, 0);
+            machine.memory.insert(offset, address);
+        }
         machine
     }
 
@@ -2482,15 +2497,22 @@ impl<'e> Machine<'e> {
 
     /// Calls the function `name` with `argument`, and returns its result.
     fn call(&mut self, name: &str, argument: u64) -> u64 {
-        const RETURN: u64 = 0x5500_0000;
         let symbol = self.elf.symbols.iter().find(|s| s.name == name).unwrap();
+        self.enter(symbol.value, 0xdead_0000, argument)
+    }
+
+    /// Calls the function at `address` as code of a module whose TOC
+    /// pointer is `toc` calls a function pointer.
+    fn enter(&mut self, address: u64, toc: u64, argument: u64) -> u64 {
+        const RETURN: u64 = 0x5500_0000;
+        let name = format!("{address:#x}");
         self.gpr[1] = 0x7000_0000;
-        self.gpr[2] = 0xdead_0000;
+        self.gpr[2] = toc;
         self.gpr[3] = argument;
-        self.gpr[12] = symbol.value;
+        self.gpr[12] = address;
         self.gpr[13] = self.tls + 0x7000;
         self.lr = RETURN;
-        let mut pc = symbol.value;
+        let mut pc = address;
         for _ in 0..10_000 {
             if pc == RETURN {
                 assert_eq!(self.gpr[1], 0x7000_0000, "the stack pointer");
@@ -2571,6 +2593,151 @@ impl<'e> Machine<'e> {
             _ => panic!("{pc:#x}: {insn:#010x}"),
         }
         next
+    }
+}
+
+const ADDRESSES: &str = r#"
+	.abiversion 2
+	.text
+	.p2align 2
+chosen:
+	addi 3, 3, 7
+	blr
+	.type resolve, @function
+resolve:
+0:	addis 2, 12, .TOC.-0b@ha
+	addi 2, 2, .TOC.-0b@l
+	.localentry resolve, .-resolve
+	addis 3, 2, chosen@toc@ha
+	addi 3, 3, chosen@toc@l
+	blr
+	.globl pick
+	.type pick, @gnu_indirect_function
+	.set pick, resolve
+	.localentry pick, 8
+	.type local_pick, @gnu_indirect_function
+	.set local_pick, resolve
+	.globl _start
+	.type _start, @function
+_start:
+	bl pick
+	nop
+	blr
+	.globl prefixed
+prefixed:
+	paddi 3, 0, pick@pcrel, 1
+	blr
+	.ifdef IMPORT
+	.globl call_import
+	.type call_import, @function
+call_import:
+	bl imported
+	nop
+	blr
+	.section .rodata
+	.globl import_address
+	.p2align 3
+import_address:
+	.quad imported
+	.endif
+	.data
+	.globl pointers
+	.p2align 3
+pointers:
+	.quad pick
+	.quad local_pick
+	.quad pick
+"#;
+
+/// The address of a function reached through the PLT, an IFUNC's or in a
+/// position-dependent executable a shared library's, can be called from
+/// another module, whose TOC pointer is not ours: the code there finds the
+/// PLT word from `r12`, as GNU ld's global entry stubs do, and leaves the
+/// caller's TOC save slot alone. The call stubs, which use `r2`, are not
+/// what a pointer holds. (lld 20 gets the IFUNC case wrong, so its output
+/// is not compared.)
+#[test]
+fn function_addresses_do_not_need_our_toc_pointer() {
+    let tools = require!();
+    let dir = scratch("addresses");
+    let library = "\t.abiversion 2\n\t.text\n\t.globl imported\n\t.type imported, @function\n\
+                   imported:\n0:\taddis 2, 12, .TOC.-0b@ha\n\taddi 2, 2, .TOC.-0b@l\n\
+                   \t.localentry imported, .-imported\n\tblr\n";
+    compile(tools, &dir, "lib.s", library, &[]);
+    qld_ok(&dir, &["-shared", "-o", "lib.so", "lib.o"]);
+    compile(tools, &dir, "ifunc.s", ADDRESSES, &["-mcpu=power10"]);
+    compile(
+        tools,
+        &dir,
+        "import.s",
+        ADDRESSES,
+        &["-mcpu=power10", "-Wa,-defsym,IMPORT=1"],
+    );
+    // The third pointer becomes an `R_PPC64_ADDR64_LOCAL`, which clang does
+    // not assemble.
+    for object in ["ifunc.o", "import.o"] {
+        let path = dir.join(object);
+        let parsed = elf::Elf::read(&path);
+        let rela = parsed.section(".rela.data").unwrap();
+        let last = (rela.offset + rela.size - 24) as usize;
+        let mut data = parsed.data.clone();
+        assert_eq!((data[last], data[last + 8]), (16, 38));
+        data[last + 8] = 117;
+        fs::write(path, data).unwrap();
+    }
+    for (out, args) in [
+        ("static", &["-static", "ifunc.o"][..]),
+        ("pie", &["-pie", "--no-dynamic-linker", "ifunc.o"]),
+        ("import", &["import.o", "lib.so"]),
+        ("now", &["-z", "now", "import.o", "lib.so"]),
+    ] {
+        let mut line = vec!["-o", out];
+        line.extend_from_slice(args);
+        qld_ok(&dir, &line);
+        let elf = elf::Elf::read(&dir.join(out));
+        let value = |name: &str| elf.symbols.iter().find(|s| s.name == name).unwrap().value;
+        let mut machine = Machine::new(&elf);
+        let mut foreign = |address: u64| {
+            machine
+                .memory
+                .retain(|&at, _| at < 0x7000_0000 - 0x1000 || at > 0x7000_1000);
+            let result = machine.enter(address, 0x1234_5678_0000, 1);
+            let saved = machine.memory.get(&(0x7000_0000 + 24));
+            assert_eq!(saved, None, "{out}: {address:#x} saves r2");
+            result
+        };
+        let word = |at: u64| {
+            let moved = elf.relocs.iter().find(|r| r.offset == at && r.r_type == 22);
+            moved.map_or_else(|| elf.dword(at).unwrap(), |r| r.addend as u64)
+        };
+        let pointers = value("pointers");
+        let pick = word(pointers);
+        assert_eq!(foreign(pick), 8, "{out}");
+        assert_eq!(foreign(word(pointers + 8)), 8, "{out}: a local IFUNC");
+        // The stub has one entry point, whatever the resolver's `st_other`.
+        assert_eq!(word(pointers + 16), pick, "{out}");
+        // A PC-relative address is the same one.
+        let at = value("prefixed");
+        let (prefix, suffix) = (elf.word(at).unwrap(), elf.word(at + 4).unwrap());
+        let offset = u64::from(prefix & 0x3_ffff) << 16 | u64::from(suffix & 0xffff);
+        let offset = ((offset << 30) as i64) >> 30;
+        assert_eq!(at.wrapping_add_signed(offset), pick, "{out}: paddi");
+        // Direct calls use the call stub, which saves `r2`.
+        let bl = elf.word(value("_start")).unwrap();
+        let distance = i64::from(((bl & 0x03ff_fffc) << 6) as i32 >> 6);
+        let stub = value("_start").wrapping_add_signed(distance);
+        assert_eq!(elf.word(stub), Some(0xf841_0018), "{out}: std r2, 24(r1)");
+        if args.contains(&"lib.so") {
+            let address = word(value("import_address"));
+            assert_eq!(foreign(address), 1001, "{out}: a library function");
+            // It is the function's address in every module, with one entry
+            // point.
+            for table in [&elf.symbols, &elf.dynsyms] {
+                let symbol = table.iter().find(|s| s.name == "imported").unwrap();
+                assert_eq!((symbol.value, symbol.other), (address, 0), "{out}");
+                assert_eq!(symbol.shndx, 0, "{out}");
+            }
+        }
     }
 }
 

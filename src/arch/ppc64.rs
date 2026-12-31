@@ -647,6 +647,30 @@ pub fn plt_call_stub(toc_offset: i64) -> Result<[u32; 5], EncodeError> {
 /// Size of a PLT call stub, in bytes.
 pub const PLT_CALL_STUB_SIZE: u64 = 20;
 
+/// The global entry stub at `stub` for the PLT word at `slot`: what a
+/// function reached through the PLT has for an address. It is entered
+/// through a pointer, possibly from another module, so it may count on
+/// `r12` holding its own address and on nothing in `r2`:
+/// `addis r12, r12, #ha; ld r12, #lo(r12); mtctr r12; bctr`. It does not
+/// save `r2` either, as whoever calls through a pointer did (GNU ld's
+/// global entry stubs).
+///
+/// # Errors
+///
+/// [`EncodeError::Overflow`] when the word is more than 2 GiB from the
+/// stub or not word-aligned.
+pub fn global_entry_stub(stub: u64, slot: u64) -> Result<[u32; 4], EncodeError> {
+    let offset = slot.wrapping_sub(stub) as i64;
+    if !fits_signed(offset.wrapping_add(0x8000), 32) || offset & 3 != 0 {
+        return Err(EncodeError::Overflow);
+    }
+    let v = offset as u64;
+    Ok([0x3d8c_0000 | ha(v), 0xe98c_0000 | lo(v), MTCTR_R12, BCTR])
+}
+
+/// Size of a [`global_entry_stub`], in bytes.
+pub const GLOBAL_ENTRY_STUB_SIZE: u64 = 16;
+
 /// Number of bytes a range-extension thunk occupies.
 pub const THUNK_SIZE: u64 = 36;
 

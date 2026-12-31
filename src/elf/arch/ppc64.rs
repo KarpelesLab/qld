@@ -36,6 +36,14 @@
 //! function gets its own PLT slot (no `.plt.got`), and a dynamic output's
 //! `IRELATIVE` relocations go to `.rela.dyn`, as with GNU ld.
 //!
+//! **Function addresses.** The address of an IFUNC, or of a shared
+//! library's function in an executable that is not position-independent, is
+//! not that of a call stub, which finds the PLT word from the caller's
+//! `r2`: a pointer can be called from another module, whose `r2` differs.
+//! It is that of a *global entry stub* of its own
+//! ([`crate::elf::synth::Synth::global_entries`], after the call stubs),
+//! which finds the word from `r12`, as the ABI's global entry points do.
+//!
 //! **Several TOC pointers** serve small-model code whose entries are out of
 //! reach of one; see [`super::ppc64_toc`].
 //!
@@ -900,6 +908,21 @@ pub fn write_call_stub<E: Endian>(out: &mut [u8], slot: u64, toc: u64) -> Result
 pub fn write_pcrel_stub(out: &mut [u8], address: u64, slot: u64) -> Result<(), ApplyError> {
     let key = slot | insn::THUNK_VIA_SLOT | insn::THUNK_SAVE_TOC;
     insn::write_thunk::<crate::elf::read::Little>(out, 0, address, key).map_err(encode_error)
+}
+
+/// Writes the global entry stub at `address` for the PLT word at `slot`
+/// ([`insn::global_entry_stub`]).
+///
+/// # Errors
+///
+/// [`ApplyError::Overflow`] when the slot is out of reach.
+pub fn write_global_entry<E: Endian>(
+    out: &mut [u8],
+    address: u64,
+    slot: u64,
+) -> Result<(), ApplyError> {
+    let words = insn::global_entry_stub(address, slot).map_err(encode_error)?;
+    insn::write_words::<E>(out, 0, &words).map_err(encode_error)
 }
 
 /// The TOC entries a section addresses with `R_PPC64_TOC16_LO` (an `addi`

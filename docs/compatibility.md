@@ -1188,6 +1188,14 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 - A `bl` to an undefined weak symbol becomes a `nop`, as in GNU ld (lld
   branches to itself).
 - Thunks never use Power10 instructions (no `--power10-stubs`).
+- The address of a function reached through the PLT (an IFUNC, or a shared
+  library's function in a position-dependent executable) is that of a
+  global entry stub after the call stubs, which finds the PLT word from
+  `r12`, as GNU ld's stubs in `.glink` do, so that code of another module
+  can call it. GNU ld gives a pointer to an IFUNC in data an `IRELATIVE`
+  relocation of its own instead. lld uses the lazy-binding entry for a
+  library's function and, up to version 20 at least, a stub that depends on
+  `r2` for an IFUNC.
 - **Several TOC pointers.** Small-model objects (`-mcmodel=small`) whose
   16-bit TOC offsets do not all reach from one TOC pointer are split into
   groups of at most 64 KiB, each with its own `.TOC.`, as in GNU ld; lld

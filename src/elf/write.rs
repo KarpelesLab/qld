@@ -787,7 +787,8 @@ fn write_synthetic_as<F: ElfFormat>(
                 .unwrap_or_default();
             let size = arch.plt_sec_entry_size(synth.plt_flags());
             let step = usize::try_from(size).unwrap_or(16);
-            for (index, entry) in out.chunks_exact_mut(step).enumerate() {
+            let count = usize::try_from(synth.plt_entries()).unwrap_or(0);
+            for (index, entry) in out.chunks_exact_mut(step).enumerate().take(count) {
                 let index64 = u64::try_from(index).unwrap_or(u64::MAX);
                 let address = base.saturating_add(index64.saturating_mul(size));
                 let slot = addresses.igot_address(index).unwrap_or(0);
@@ -800,6 +801,7 @@ fn write_synthetic_as<F: ElfFormat>(
                 )
                 .map_err(|_| Error::Internal("PLT slot out of range".into()))?;
             }
+            write_global_entries(addresses, out)?;
         }
         Synthetic::PltGot => {
             let arch = synth.arch;
@@ -1083,6 +1085,40 @@ fn write_got_plt<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]
     }
 }
 
+/// Writes the global entry stubs ([`Synth::global_entries`]) into `out`, the
+/// part they are in after the call stubs.
+///
+/// [`Synth::global_entries`]: crate::elf::synth::Synth::global_entries
+fn write_global_entries<F: ElfFormat>(
+    addresses: &Addresses<'_, '_, F>,
+    out: &mut [u8],
+) -> Result<()> {
+    let synth = addresses.synth;
+    if synth.global_entries.is_empty() {
+        return Ok(());
+    }
+    let range = || Error::Internal("PLT slot out of range of its global entry stub".into());
+    let size = usize::try_from(synth.arch.global_entry_size())
+        .unwrap_or(16)
+        .max(1);
+    let start = usize::try_from(synth.global_entries_offset()).map_err(|_| range())?;
+    let stubs = out.get_mut(start..).ok_or_else(range)?;
+    for (owner, stub) in synth
+        .global_entries
+        .iter()
+        .zip(stubs.chunks_exact_mut(size))
+    {
+        let address = addresses.global_entry_address(owner).ok_or_else(range)?;
+        let slot =
+            super::values::plt_slot_address(synth, addresses.layout, owner).ok_or_else(range)?;
+        synth
+            .arch
+            .write_global_entry(stub, address, slot)
+            .map_err(|_| range())?;
+    }
+    Ok(())
+}
+
 fn write_plt<F: crate::elf::read::ElfFormat>(
     input: &WriteInput<'_, '_, '_, F>,
     out: &mut [u8],
@@ -1109,6 +1145,7 @@ fn write_plt<F: crate::elf::read::ElfFormat>(
             arch.write_iplt(entry, stub, slot, flags, addresses.got_base())
                 .map_err(|_| range())?;
         }
+        write_global_entries(addresses, out)?;
         return Ok(());
     }
     // s390x's header reaches the dynamic linker's words from the GOT
@@ -1526,7 +1563,7 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
                 } else {
                     let owner = Addresses::<F>::owner(&target, file_index, rel.symbol);
                     let (s, a) = target_value(addresses, &target, owner, rel.addend);
-                    let st_other = || target.raw.map_or(0, |raw| raw.st_other);
+                    let st_other = || entry_st_other(&target);
                     s.wrapping_add_signed(a)
                         .wrapping_add(context.arch.entry_offset(rel.r_type, st_other))
                 };
@@ -1541,6 +1578,16 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
         }
     });
     out
+}
+
+/// The `st_other` that tells where the local entry point is from the
+/// address of `target`: 0 for an IFUNC, whose address is a stub's, with one
+/// entry point, while the symbol's `st_other` is about its resolver.
+fn entry_st_other(target: &super::refs::Target) -> u8 {
+    if target.is_ifunc() {
+        return 0;
+    }
+    target.raw.map_or(0, |raw| raw.st_other)
 }
 
 /// `(S, A)` for a relocation: IFUNCs resolve to their PLT stub, calls to
@@ -2003,10 +2050,9 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
             if target.is_ifunc()
                 && let Some(stub) = addresses.iplt_address(owner)
             {
-                // The ELFv1 ABI's address of a function is its descriptor,
-                // which an IFUNC's PLT entry is; only a call reaches the
-                // stub's code.
-                s = if class.kind == Kind::Pc {
+                // On PowerPC64 the address of a function is not the one a
+                // call reaches (`ifunc_address`).
+                s = if class.kind == Kind::Pc && !arch.takes_address(class) {
                     stub
                 } else {
                     addresses.ifunc_address(owner).unwrap_or(stub)
@@ -2066,9 +2112,7 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 Dynamic::Symbolic(_) => Ok(()),
                 _ => put(
                     out,
-                    sa.wrapping_add(
-                        arch.entry_offset(rel.r_type, || target.raw.map_or(0, |raw| raw.st_other)),
-                    ),
+                    sa.wrapping_add(arch.entry_offset(rel.r_type, || entry_st_other(&target))),
                 ),
             },
             Kind::Pc
