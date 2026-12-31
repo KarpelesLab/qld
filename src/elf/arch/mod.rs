@@ -174,6 +174,9 @@ pub enum Kind {
     /// `L - .plt`: the offset of the symbol's PLT entry in `.plt` (m68k
     /// `R_68K_PLT*O`). GNU ld ignores the addend.
     PltOff,
+    /// `S + A - B`, `B` being the base pointer of AmigaOS small data
+    /// ([`crate::hunk::small_data`]).
+    SmallData,
     /// `A` alone: a hint whose addend locates a related instruction
     /// (PowerPC64 `R_PPC64_PCREL_OPT`).
     Addend,

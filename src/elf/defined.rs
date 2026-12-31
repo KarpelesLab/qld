@@ -72,6 +72,8 @@ pub enum Value {
     /// RISC-V `__global_pointer$`: 0x800 past the start of `.sdata`, or of
     /// the image when there is none (lld's definition).
     GlobalPointer,
+    /// A symbol of AmigaOS small data (`_LinkerDB`).
+    SmallData(crate::hunk::small_data::Symbol),
     /// `--defsym`, by index in the options.
     Defsym(usize),
     /// A linker script symbol, by slot in the script placement's symbol
@@ -207,6 +209,12 @@ impl LinkerSymbols {
         self.entries.get(index as usize).copied()
     }
 
+    /// What `id` stands for, when the linker defines it.
+    #[must_use]
+    pub fn value_of(&self, id: SymbolId) -> Option<Value> {
+        self.entries.iter().find(|e| e.0 == id).map(|e| e.1)
+    }
+
     /// Whether `_GLOBAL_OFFSET_TABLE_` is defined.
     #[must_use]
     pub fn uses_got_base(&self) -> bool {
@@ -329,6 +337,17 @@ pub fn register<F: crate::elf::read::ElfFormat>(
         && wanted(symbols, id)
     {
         define(id, Value::GlobalPointer, &mut result);
+    }
+
+    // AmigaOS Hunk output: what startup code finds the small data by.
+    if crate::hunk::wanted(options) {
+        for &(name, symbol) in crate::hunk::small_data::SYMBOLS {
+            if let Some(id) = symbols.lookup(&SymbolName::new(name.as_bytes()))
+                && wanted(symbols, id)
+            {
+                define(id, Value::SmallData(symbol), &mut result);
+            }
+        }
     }
 
     // __start_SEC / __stop_SEC.

@@ -27,6 +27,9 @@
 //!   independently at load time. One that crosses hunks is an error, as it
 //!   is in vlink.
 //!
+//! - **Base-relative fields** ([`super::small_data`]) are resolved by the
+//!   ELF writer and need no entry either.
+//!
 //! What is deliberately not supported: a GOT or PLT (Amiga code is not
 //! position-independent in the ELF sense) and TLS. Each is rejected rather
 //! than written wrongly.
@@ -37,8 +40,10 @@ use crate::diag::Diagnostic;
 use crate::elf::arch::Arch;
 use crate::elf::arch::m68k::{
     R_68K_8, R_68K_16, R_68K_32, R_68K_GNU_VTENTRY, R_68K_GNU_VTINHERIT, R_68K_NONE, R_68K_PC8,
-    R_68K_PC16, R_68K_PC32, R_68K_PLT8, R_68K_PLT16, R_68K_PLT32,
+    R_68K_PC16, R_68K_PC32, R_68K_PLT8, R_68K_PLT16, R_68K_PLT32, R_HUNK_DREL8, R_HUNK_DREL16,
+    R_HUNK_DREL32,
 };
+use crate::elf::defined::Value;
 use crate::elf::layout::{Member, OutSection, Trailer};
 use crate::elf::read::SectionIndex;
 use crate::elf::read::consts::{SHF_EXECINSTR, SHT_NOBITS};
@@ -313,9 +318,25 @@ fn collect_relocations<F: crate::elf::read::ElfFormat>(
                     .as_ref()
                     .and_then(|t| addresses.symbol_address(t, rel.addend))
                     .map(|(s, a)| s.wrapping_add_signed(a));
-                let anchor = target.as_ref().and_then(|t| section_anchor(addresses, t));
+                let small = match target.as_ref().map(|t| t.def) {
+                    Some(Def::Linker(id)) => match input.linker.value_of(id) {
+                        Some(Value::SmallData(symbol)) => Some(symbol),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if small.is_some_and(|symbol| !symbol.is_address()) {
+                    // A number, which the writer stored.
+                    continue;
+                }
+                let anchor = match small {
+                    // `_LinkerDB` is usually past the end of its hunk.
+                    Some(_) => addresses.small_data.map(|range| range.start),
+                    None => target.as_ref().and_then(|t| section_anchor(addresses, t)),
+                };
                 match rel.r_type {
-                    R_68K_NONE | R_68K_GNU_VTINHERIT | R_68K_GNU_VTENTRY => {}
+                    R_68K_NONE | R_68K_GNU_VTINHERIT | R_68K_GNU_VTENTRY | R_HUNK_DREL32
+                    | R_HUNK_DREL16 | R_HUNK_DREL8 => {}
                     R_68K_32 => {
                         let Some(value) = value else { continue };
                         // Absolute symbols and undefined weak references

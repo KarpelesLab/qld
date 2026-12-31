@@ -1531,6 +1531,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         keep,
         discarded: discarded_all,
         script: Some(Box::new(script_placement)),
+        small_data: None,
     };
     placement.compute_flags(files, sections);
     placement

@@ -566,6 +566,15 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
             *slot = false;
         }
     }
+    if crate::hunk::wanted(options) {
+        let refs = Refs {
+            files,
+            symbols: &symbols,
+            resolution: &resolution,
+            sections: &sections,
+        };
+        crate::hunk::small_data::place(&refs, &mut placement, script.is_none())?;
+    }
     let linker = narrow
         .run(|| defined::register(&symbols, files, &placement, options, mode.dynamic, always));
     let (mut version_script, dynamic_patterns) = export::read_scripts(options)?;
@@ -1066,6 +1075,9 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
             refs, &layout, &merged, &eh_frames, &synth, &commons, &placement, &linker, options,
         )
     });
+    if let Some(small_data) = addresses.small_data {
+        small_data.check()?;
+    }
     let entry = entry_address(&addresses, options, mode, diagnostics);
     narrow.run(|| debug_indexes.render(&addresses, &mut prerendered))?;
     let debug_path = super::separate_debug::debug_path(options);

@@ -72,6 +72,9 @@ pub struct Placement<'a> {
     /// Statement order, orphans and linker-generated sections under a
     /// linker script.
     pub script: Option<Box<crate::elf::script_layout::ScriptPlacement>>,
+    /// The output section that holds the small data of AmigaOS Hunk output
+    /// ([`crate::hunk::small_data`]).
+    pub small_data: Option<u32>,
 }
 
 /// Flags that are carried from input to output sections.
@@ -294,6 +297,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         keep,
         discarded: Vec::new(),
         script: None,
+        small_data: None,
     };
     placement.compute_flags(files, sections);
     if rules.by_name {

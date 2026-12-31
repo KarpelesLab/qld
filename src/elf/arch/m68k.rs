@@ -118,7 +118,7 @@ m68k_relocations! {
     R_68K_TLS_DTPREL32 = 41,
     R_68K_TLS_TPREL32 = 42,
     // Not ELF: base-relative fields of AmigaOS Hunk objects, which
-    // [`crate::hunk::object`] reads and [`classify`] refuses.
+    // [`crate::hunk::object`] reads and only Hunk output links.
     R_HUNK_DREL32 = 240,
     R_HUNK_DREL16 = 241,
     R_HUNK_DREL8 = 242,
@@ -429,6 +429,9 @@ pub fn classify(r_type: u32, context: ClassifyContext) -> Result<Class, Classify
         R_68K_TLS_LE32 => class(K::TpOff, W::Any32),
         R_68K_TLS_LE16 => class(K::TpOff, W::I16),
         R_68K_TLS_LE8 => class(K::TpOff, W::I8),
+        R_HUNK_DREL32 => class(K::SmallData, W::Any32),
+        R_HUNK_DREL16 => class(K::SmallData, W::I16),
+        R_HUNK_DREL8 => class(K::SmallData, W::I8),
         _ => return Err(ClassifyError::Unsupported),
     })
 }

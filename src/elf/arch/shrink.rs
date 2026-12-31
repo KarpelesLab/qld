@@ -783,6 +783,7 @@ fn relax_pass<'a, F: crate::elf::read::ElfFormat>(
             synth: input.synth,
             commons: &commons,
             globals: Vec::new(),
+            small_data: None,
         },
         context: Context {
             mode: input.mode,

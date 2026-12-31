@@ -29,8 +29,10 @@
 //!   local symbols. `HUNK_DEBUG` is dropped.
 //! - Base-relative relocations (`HUNK_DREL*`, `EXT_DEXT*`) have no ELF
 //!   counterpart. They get private relocation numbers
-//!   ([`R_HUNK_DREL32`] …) that the ELF backend refuses, so only a link
-//!   that uses such a unit fails.
+//!   ([`R_HUNK_DREL32`] …) that the ELF backend applies in Hunk output only
+//!   ([`super::small_data`]). The offset into a hunk that such a field holds
+//!   is unsigned, as vasm writes it and vlink reads it, unless it lies
+//!   outside the hunk.
 //! - PowerPC hunks, `EXT_RES` and overlaid or plain load files are errors.
 
 #![deny(clippy::arithmetic_side_effects)]
@@ -59,6 +61,7 @@ use super::format::{
     HUNKF_MEMTYPE, Kind, MemFlags, Reader,
 };
 use super::memory;
+use super::small_data::is_base_relative;
 
 /// `EXT_SYMB`: a symbol table entry (what `HUNK_SYMBOL` holds).
 pub const EXT_SYMB: u32 = 0;
@@ -647,6 +650,22 @@ fn field_addend(data: &[u8], offset: u32, r_type: u32) -> i64 {
     .unwrap_or(0)
 }
 
+/// `addend` of a base-relative field that points into hunk `target`, whose
+/// offset may be up to 64 KiB although the field is a signed displacement.
+fn hunk_offset(unit: &Unit<'_>, target: u32, r_type: u32, addend: i64) -> i64 {
+    let bias = match width(r_type) {
+        1 => 0x100,
+        2 => 0x1_0000,
+        _ => return addend,
+    };
+    let unsigned = addend.saturating_add(bias);
+    let fits = unit
+        .hunks
+        .get(target as usize)
+        .is_some_and(|hunk| unsigned <= i64::from(hunk.size));
+    if addend < 0 && fits { unsigned } else { addend }
+}
+
 /// `unit` as an ELF32 m68k relocatable object.
 fn elf_object(unit: &Unit<'_>, file: &Path) -> Result<Vec<u8>> {
     type F = Elf32Be;
@@ -761,11 +780,17 @@ fn elf_object(unit: &Unit<'_>, file: &Path) -> Result<Vec<u8>> {
                 Target::Hunk(hunk) => hunk.saturating_add(1),
                 Target::Symbol(name) => numbers.get(name.as_slice()).copied().unwrap_or(0),
             };
+            let mut addend = field_addend(hunk.data, fixup.offset, fixup.r_type);
+            if let Target::Hunk(target) = fixup.target
+                && is_base_relative(fixup.r_type)
+            {
+                addend = hunk_offset(unit, target, fixup.r_type, addend);
+            }
             let rela = F::encode_rela(&Relocation {
                 offset: u64::from(fixup.offset),
                 symbol,
                 r_type: fixup.r_type,
-                addend: field_addend(hunk.data, fixup.offset, fixup.r_type),
+                addend,
             });
             out.extend_from_slice(rela.as_bytes());
         }

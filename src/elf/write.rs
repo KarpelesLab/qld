@@ -2240,6 +2240,21 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
                 .zip(addresses.layout.synthetic(Synthetic::Plt))
                 .ok_or(ApplyError::BadInstruction)
                 .and_then(|(entry, (plt, ..))| put(out, entry.wrapping_sub(plt))),
+            Kind::SmallData => {
+                match crate::hunk::small_data::base_for(addresses, input.linker, &target) {
+                    Ok(base) => put(out, sa.wrapping_sub(base)),
+                    Err(why) => {
+                        report(format!(
+                            "relocation {} against {} {why}",
+                            arch.reloc_label(rel.r_type),
+                            crate::hunk::small_data::target_name(
+                                refs, file_index, rel.symbol, &target
+                            ),
+                        ));
+                        continue;
+                    }
+                }
+            }
             Kind::Addend => put(out, rel.addend as u64),
             Kind::PltSlotRel | Kind::PltSlot => {
                 super::values::plt_slot_address(addresses.synth, addresses.layout, owner)
@@ -2303,7 +2318,11 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
         };
         if let Err(error) = result {
             let type_name = arch.reloc_label(rel.r_type);
-            let name = symbol_name(refs, file_index, rel.symbol);
+            let name = if class.kind == Kind::SmallData {
+                crate::hunk::small_data::target_name(refs, file_index, rel.symbol, &target)
+            } else {
+                symbol_name(refs, file_index, rel.symbol)
+            };
             let message = match error {
                 ApplyError::Overflow => {
                     let field =

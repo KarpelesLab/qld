@@ -39,6 +39,7 @@ use super::object::{
     EXT_ABS, EXT_ABSCOMMON, EXT_ABSREF8, EXT_ABSREF16, EXT_ABSREF32, EXT_DEF, EXT_DEXT8,
     EXT_DEXT16, EXT_DEXT32, EXT_RELCOMMON, EXT_RELREF8, EXT_RELREF16, EXT_RELREF32, hunk_block,
 };
+use super::small_data::is_base_relative;
 
 /// What a relocated field is, whatever it refers to.
 #[derive(Clone, Copy)]
@@ -194,7 +195,19 @@ pub fn render(elf: &[u8], output: &Path, attributes: &[(String, u32)]) -> Result
                     let to = hunk_of(target)
                         .ok_or_else(|| reject("refers to a section that is not loaded"))?;
                     let value = rel.addend.wrapping_add_unsigned(symbol.value);
-                    if field.pc_relative && to == number {
+                    if is_base_relative(rel.r_type)
+                        && !field.holds(value)
+                        && symbol.binding() != STB_LOCAL
+                        && !symbol.name.is_empty()
+                    {
+                        // The offset in the hunk is no displacement: it can
+                        // be too large where that is not.
+                        hunk.references
+                            .entry((symbol_index, field.reference))
+                            .or_default()
+                            .push(offset);
+                        rel.addend
+                    } else if field.pc_relative && to == number {
                         value.wrapping_sub_unsigned(rel.offset)
                     } else {
                         let block = field.block.ok_or_else(|| {

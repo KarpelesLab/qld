@@ -29,17 +29,21 @@
 //! Without a linker script every input section name gets a hunk of its own,
 //! as with vlink ([`crate::elf::rules::RuleSet::by_name`]); with one, every
 //! output section does. [`memory`] says which memory a hunk asks for.
+//! The exception is small data, which is one hunk whatever its sections are
+//! called ([`small_data`]).
 //!
 //! # Scope
 //!
-//! Executables and object files with absolute and PC-relative relocations.
-//! Not supported: base-relative ("small data") relocations, which a load
-//! file cannot hold and which are refused where they are linked, and
-//! overlays, for which there is no option or script syntax to follow.
+//! Executables and object files with absolute, PC-relative and
+//! base-relative ("small data") relocations. Not supported: resident
+//! programs, which need a relocation table of their own for their small
+//! data, and overlays, for which there is no option or script syntax to
+//! follow.
 
 pub mod format;
 pub mod memory;
 pub mod object;
+pub mod small_data;
 pub mod unit;
 pub mod write;
 
@@ -154,7 +158,6 @@ pub(crate) fn check_elf_output<F: crate::elf::read::ElfFormat>(
     options: &LinkOptions,
     files: &[crate::elf::inputs::ElfInput<'_, F>],
 ) -> Result<()> {
-    use crate::elf::arch::m68k::{R_HUNK_DREL8, R_HUNK_DREL16, R_HUNK_DREL32};
     if wanted(options) {
         return Ok(());
     }
@@ -169,7 +172,7 @@ pub(crate) fn check_elf_output<F: crate::elf::read::ElfFormat>(
             let section = section?;
             let base_relative = (0..section.relocations.len())
                 .filter_map(|i| section.relocations.get(i))
-                .any(|r| matches!(r.r_type, R_HUNK_DREL32 | R_HUNK_DREL16 | R_HUNK_DREL8));
+                .any(|r| small_data::is_base_relative(r.r_type));
             if base_relative {
                 return Err(Error::Unimplemented(format!(
                     "{}: base-relative relocations of a Hunk object in an ELF output",

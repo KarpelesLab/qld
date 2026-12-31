@@ -38,6 +38,8 @@ pub struct Addresses<'x, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::
     pub commons: &'x Commons,
     /// The address of every global symbol, by ID.
     pub globals: Vec<u64>,
+    /// The small data hunk of AmigaOS Hunk output.
+    pub small_data: Option<crate::hunk::small_data::Range>,
 }
 
 impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
@@ -63,6 +65,7 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
             synth,
             commons,
             globals: Vec::new(),
+            small_data: crate::hunk::small_data::Range::of(&refs, layout, placement),
         };
         let values: Vec<u64> = (0..refs.symbols.len())
             .into_par_iter()
@@ -196,6 +199,7 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
                 .filter(|place| place.2 != super::sections::NONE)
                 .map_or(layout.base, |place| place.0)
                 .wrapping_add(0x800),
+            Value::SmallData(symbol) => symbol.value(self.small_data),
             Value::Defsym(_) => 0,
             Value::Script { slot, .. } => layout
                 .script_symbols

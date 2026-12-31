@@ -267,10 +267,11 @@ enum Key<'a> {
 /// The output section key of a copied section that is not
 /// `SHF_LINK_ORDER`: its group's copy for group members (`group` is the
 /// group's output section list index), else its name, type class and
-/// allocation.
-fn content_key<'a>(section: &InputSection<'a>, group: u32) -> Key<'a> {
+/// allocation. `bss_apart` keeps uninitialized sections out of the others
+/// of their name, as in a Hunk object, whose hunks have a type.
+fn content_key<'a>(section: &InputSection<'a>, group: u32, bss_apart: bool) -> Key<'a> {
     let header = &section.header;
-    let type_class = if header.sh_type == SHT_NOBITS {
+    let type_class = if header.sh_type == SHT_NOBITS && !bss_apart {
         SHT_PROGBITS
     } else {
         header.sh_type
@@ -1148,6 +1149,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
 
     // `--unique`: sections that share their output section with no other.
     let unique = crate::elf::place::UniqueSections::new(input.options);
+    let bss_apart = crate::hunk::wanted(input.options);
     // The keys link-order sections may link to, numbered in order of first
     // appearance: as GNU ld does (`elf_orphan_compatible`), link-order
     // sections of one name are merged when the sections they link to share
@@ -1168,7 +1170,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             }
             let key = match slot(&assign, id.index()) {
                 NONE if unique.orphan(section) => Key::Unique(id.as_u32()),
-                NONE => content_key(section, group_of(file_index, index, section)),
+                NONE => content_key(section, group_of(file_index, index, section), bss_apart),
                 script => Key::Script(script),
             };
             let next = index_u32(base_keys.len())?;
@@ -1236,7 +1238,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             } else if group == NONE && unique.orphan(section) {
                 Key::Unique(id.as_u32())
             } else {
-                content_key(section, group)
+                content_key(section, group, bss_apart)
             };
             let out_index = match keys.entry(key) {
                 Entry::Occupied(entry) => *entry.get(),
@@ -1295,7 +1297,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     if let Some(commons) = input.commons.filter(|c| !c.entries.is_empty()) {
         let key = Key::Named {
             name: b".bss",
-            sh_type: SHT_PROGBITS,
+            sh_type: if bss_apart { SHT_NOBITS } else { SHT_PROGBITS },
             flags: SHF_ALLOC,
         };
         // A linker script's `.bss` takes them.
