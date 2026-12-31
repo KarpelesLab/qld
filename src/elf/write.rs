@@ -20,7 +20,9 @@ use rayon::prelude::*;
 use crate::args::LinkOptions;
 use crate::debug::tombstone::{DeadTarget, SectionTombstone, Tombstones};
 use crate::diag::{Collect, Diagnostic, DiagnosticSink, Severity};
-use crate::elf::read::consts::{ET_DYN, ET_EXEC, SHF_ALLOC, SHF_EXECINSTR, SHT_GNU_ATTRIBUTES};
+use crate::elf::read::consts::{
+    ET_DYN, ET_EXEC, SHF_ALLOC, SHF_EXECINSTR, SHF_MERGE, SHT_GNU_ATTRIBUTES,
+};
 use crate::elf::read::{
     ElfFormat, ElfKind, Endian, FileHeader, ProgramHeader, RawRecord, Relocations, SectionHeader,
 };
@@ -726,6 +728,14 @@ fn write_section_headers_as<F: ElfFormat>(layout: &Layout<'_>, out: &mut [u8]) -
         .iter()
         .zip(entries.chunks_exact_mut(size.max(1)))
     {
+        // libelf refuses to update a file with a section whose size is not a
+        // multiple of its entry size, and with it `debugedit`, which rpm and
+        // debhelper run on every binary. Sections of fixed-size entries after
+        // a header of another size (`.plt`) have no entry size then.
+        let entsize = match section.size.checked_rem(section.entsize) {
+            Some(rest) if rest != 0 && section.flags & SHF_MERGE == 0 => 0,
+            _ => section.entsize,
+        };
         let header = SectionHeader {
             sh_name: section.name_offset,
             sh_type: section.sh_type,
@@ -736,7 +746,7 @@ fn write_section_headers_as<F: ElfFormat>(layout: &Layout<'_>, out: &mut [u8]) -
             sh_link: section.link,
             sh_info: section.info,
             sh_addralign: section.align,
-            sh_entsize: section.entsize,
+            sh_entsize: entsize,
         };
         entry.copy_from_slice(F::encode_shdr(&header).as_bytes());
     }

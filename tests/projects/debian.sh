@@ -77,7 +77,7 @@ as_builder() {
     unshare --user --setuid 0 --setgid 0 \
       --map-users "0:$sub:1000" --map-users "1000:$uid:1" --map-users "1001:$((sub + 1001)):64000" \
       --map-groups "0:$subg:1000" --map-groups "1000:$gid:1" --map-groups "1001:$((subg + 1001)):64000" \
-    bwrap --cap-add CAP_SETUID --cap-add CAP_SETGID --ro-bind "$R" / --dev /dev --proc /proc --perms 1777 --tmpfs /tmp --tmpfs /run \
+    bwrap --cap-add CAP_SETUID --cap-add CAP_SETGID --ro-bind "$R" / --dev /dev --proc /proc --ro-bind /sys /sys --perms 1777 --tmpfs /tmp --tmpfs /run \
       --perms 1777 --tmpfs /var/tmp --perms 1777 --tmpfs /dev/shm \
       --bind "$build" /build --bind "$logs" /var/log/qld-debian \
       "${hide[@]}" --unshare-pid --unshare-net --unshare-ipc \
@@ -104,6 +104,7 @@ else
   $D/qld "$@"
 fi
 status=$?
+case "$used $* " in "qld "*" --version "*) cat $L/version-note 2>/dev/null ;; esac
 if [ -d $L ]; then
   out=a.out prev=
   for a in "$@"; do
@@ -121,17 +122,18 @@ fi
 exit $status
 EOW
   mkdir -p "$SCRATCH/xfer"
-  cp "$tmp" "$SCRATCH/xfer/ld-wrapper"; cp "$QLD" "$SCRATCH/xfer/qld"
-  strip "$SCRATCH/xfer/qld"
+  cp "$tmp" "$SCRATCH/xfer/ld-wrapper"; cp "$QLD" "$SCRATCH/xfer/qld.new"
+  strip "$SCRATCH/xfer/qld.new"
   # Through a tar pipe, as the root's own (fake) root user.
-  tar -C "$SCRATCH/xfer" -c ld-wrapper qld | as_root sh -c "
-    mkdir -p $D/real && tar -C $D -x --no-same-owner && chmod 755 $D/ld-wrapper $D/qld
+  tar -C "$SCRATCH/xfer" -c ld-wrapper qld.new | as_root sh -c "
+    mkdir -p $D/real && tar -C $D -x --no-same-owner && chmod 755 $D/ld-wrapper $D/qld.new && mv $D/qld.new $D/qld
     cd /usr/bin
     for f in *-linux-gnu*-ld.bfd *-linux-gnu*-ld.gold; do
       [ -f \"\$f\" ] && [ ! -L \"\$f\" ] || continue
       dpkg-divert --quiet --local --rename --divert $D/real/\$f --add /usr/bin/\$f
     done
-    for f in $D/real/*-ld.*; do cp $D/ld-wrapper /usr/bin/\${f##*/}; done
+    for f in $D/real/*-ld.*; do
+      cp $D/ld-wrapper /usr/bin/ld-wrapper.new && mv /usr/bin/ld-wrapper.new /usr/bin/\${f##*/}; done
     for f in $D/real/*-ld.bfd; do ln -sf \${f##*/} \${f%.bfd}; done"
 }
 
@@ -161,6 +163,9 @@ setup)
       echo 'builder:x:1000:' >> /etc/group; }
     # The base image has no /etc/hosts, which server tests look localhost up in.
     printf '%s\n' '127.0.0.1 localhost builder' '::1 localhost' > /etc/hosts
+    # The base image replaces man with a notice, which perl's tests run into.
+    ! dpkg-divert --list /usr/bin/man | grep -q . || {
+      rm -f /usr/bin/man; dpkg-divert --quiet --rename --remove /usr/bin/man; }
     mkdir -p /build /var/log/qld-debian
     echo 'APT::Sandbox::User \"root\";' > /etc/apt/apt.conf.d/90qld-debian
     apt-get update -q"
@@ -235,19 +240,17 @@ build)
     elif [ -n "${NOCHECK:-}" ]; then
       options="$options nocheck"
     fi
-    site=
     case $pkg in
-      # configure reads the version of "GNU ld" from `ld --version` to decide
-      # whether symbol versions work, and knows only gold and lld besides.
-      libffi)
-        site=/build/home/config.site
-        [ "$LINKER" = gnu ] || echo 'enable_symvers=gnu' > "$build/home/config.site" ;;
+      # Its configure script turns symbol versions off unless `ld --version`
+      # has a GNU ld version, "GNU gold" or "LLD " somewhere, whatever
+      # --enable-symvers says. See "Version probing" in docs/compatibility.md.
+      libffi) echo 'Options as in LLD and GNU ld.' > "$out/logs/version-note" ;;
     esac
     start=$(date +%s)
     status=0
     as_builder "$build" "$out/logs" \
       env DEB_BUILD_OPTIONS="$options" ${profiles:+DEB_BUILD_PROFILES="$profiles"} \
-        ${site:+CONFIG_SITE="$site"} setsid -w sh -c "
+        setsid -w sh -c "
         set -e
         dpkg-source -x archive/src/*.dsc source
         cd source

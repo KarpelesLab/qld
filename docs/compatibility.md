@@ -131,16 +131,17 @@ qld 0.2.0 (compatible with GNU linkers)
 
 - libtool and autoconf treat a linker as GNU ld when `$LD -v` contains `GNU`,
   and qld's string contains it.
-- `--version` prints the same first line followed by license text.
+- `--version` prints the same line.
 - Meson and CMake identify a linker from `-Wl,--version` output. Upstream
   detection will need to recognize qld; until then it is detected as a
   generic GNU-compatible linker.
 - Configure scripts with the linker check from GCC's own libraries (libffi
   3.4.6 has it) parse a version out of `GNU ld ... 2.x`, and besides that
-  know only gold and lld by name. They conclude that qld is "too old" and
-  build the shared library **without symbol versions**. Pass
-  `--enable-symvers=gnu`, or set `enable_symvers=gnu` in a `CONFIG_SITE`
-  file, for those packages.
+  know only gold (`GNU gold`) and lld (`LLD `) by name. They read qld's own
+  version as "too old" and build the shared library **without symbol
+  versions**; `--enable-symvers=gnu` does not override it. Until they know
+  qld, configure those packages with an `ld` whose `--version` output
+  mentions `LLD `.
 
 ## Using qld from compiler drivers
 

@@ -2303,8 +2303,21 @@ pub(crate) fn set_links(sections: &mut [OutSection<'_>], synth: &Synth) {
                 // PowerPC64 ELFv1: `.plt` is the ABI's `.glink`, whose lazy
                 // entries are not of one size; the call stubs are, and
                 // `.got.plt` is the ABI's `.plt` of function descriptors.
-                Synthetic::Plt if synth.arch == super::arch::Arch::Ppc64Be => section.entsize = 0,
-                Synthetic::PltSec if synth.arch == super::arch::Arch::Ppc64Be => {
+                // ELFv2 is the same, but for the descriptors.
+                Synthetic::Plt
+                    if matches!(
+                        synth.arch,
+                        super::arch::Arch::Ppc64 | super::arch::Arch::Ppc64Be
+                    ) =>
+                {
+                    section.entsize = 0;
+                }
+                Synthetic::PltSec
+                    if matches!(
+                        synth.arch,
+                        super::arch::Arch::Ppc64 | super::arch::Arch::Ppc64Be
+                    ) =>
+                {
                     section.entsize = synth.arch.plt_sec_entry_size(synth.plt_flags());
                 }
                 Synthetic::GotPlt

@@ -198,6 +198,17 @@ fn link_and_compare(tools: &Tools, dir: &Path, out: &str, args: &[&str]) -> elf:
     qld_ok(dir, &ours);
     let our_elf = elf::Elf::read(&dir.join(out));
     assert_eq!(our_elf.e_flags, 2, "qld must mark the output ELFv2");
+    // libelf, and so `debugedit` in every Debian and rpm build, rejects a
+    // file with a section whose size is not a multiple of its entry size.
+    for section in &our_elf.sections {
+        assert!(
+            section.entsize == 0 || section.size % section.entsize == 0,
+            "{}: size {:#x}, entry size {:#x}",
+            section.name,
+            section.size,
+            section.entsize
+        );
+    }
     for (index, (name, linker)) in tools.references.iter().enumerate() {
         let reference = format!("{out}.ref{index}");
         let mut theirs: Vec<&str> = vec!["-o", &reference];
@@ -222,6 +233,7 @@ mod elf {
         pub offset: u64,
         pub size: u64,
         pub link: u32,
+        pub entsize: u64,
     }
 
     #[derive(Clone, Debug)]
@@ -303,6 +315,7 @@ mod elf {
                         offset: u64_at(&data, at + 24),
                         size: u64_at(&data, at + 32),
                         link: u32_at(&data, at + 40),
+                        entsize: u64_at(&data, at + 56),
                     }
                 })
                 .collect();
