@@ -11,7 +11,7 @@ A flavor is a command-line dialect together with its default target family.
 | Flavor | Emulates | Selected by |
 | --- | --- | --- |
 | `gnu` | GNU ld (BFD), gold, lld (ELF), mold | `argv[0]` = `qld`, `ld`, `ld.qld`, `ld.*`; default |
-| `gnu` + PE emulation | GNU ld for MinGW (`i386pep`, `i386pe`, `arm64pe`) | `gnu` flavor with `-m i386pep`/`i386pe`/`arm64pe`, or a COFF first input |
+| `gnu` + PE emulation | GNU ld for MinGW (`i386pep`, `i386pe`, `arm64pe`), and lld's `arm64ecpe` | `gnu` flavor with `-m i386pep`/`i386pe`/`arm64pe`/`arm64ecpe`, or a COFF first input |
 | `darwin` | Apple ld64 / ld-prime | `argv[0]` = `ld64`, `ld64.qld`; `-flavor darwin` |
 | `msvc` *(future)* | `link.exe` / `lld-link` | `argv[0]` = `lld-link`, `link.exe`; `-flavor link` |
 
@@ -24,7 +24,7 @@ then the basename of `argv[0]`, then `gnu`.
    `aarch64linux`, `aarch64elf`, `elf64lriscv`, `elf32lriscv`,
    `armelf_linux_eabi`, `armelfb_linux_eabi`, `elf64lppc`, `elf64ppc`, `elf64loongarch`, `elf64_s390`,
    `m68kelf`,
-   `i386pep`, `i386pe`, `arm64pe`, …)
+   `i386pep`, `i386pe`, `arm64pe`, `arm64ecpe`, …)
 2. Otherwise, the machine type of the first object file input (as lld does)
 3. Otherwise, `OUTPUT_FORMAT`/`OUTPUT_ARCH` from a linker script
 4. Otherwise, the host target
@@ -755,7 +755,7 @@ the image base, as in GNU ld. Differences:
 - **Load-config directory size** follows GNU: the structure's own size, or 64
   for i386 images with subsystem version 5.01 or older.
 - **ARM64 defaults** follow lld's MinGW driver: OS and subsystem version 6.0.
-  `--disable-dynamicbase` is refused on ARM64. ARM64EC and ARM64X are refused.
+  `--disable-dynamicbase` is refused on ARM64.
 - **Import libraries:** for a `.def` export bound to a stdcall-decorated
   symbol by stdcall fixup (`StdFunc` → `_StdFunc@8`), qld's import library
   names `_StdFunc`, where GNU writes `_StdFunc@8`.
@@ -770,6 +770,33 @@ the image base, as in GNU ld. Differences:
 - **Linking:**
   - archive members for another machine are skipped;
   - x86 code padding is `nop`.
+
+## PE/COFF: ARM64EC
+
+GNU ld has no such target. `-m arm64ecpe` follows `ld.lld -m arm64ecpe`: it
+links ARM64EC and x86-64 objects into an image whose header says x86-64.
+ARM64EC objects are never linked without the option, whatever comes first on
+the command line.
+
+- **Layout** is qld's MinGW one (`.idata`, `.edata` and `.xdata` have
+  sections of their own, where lld merges them into `.rdata`), except that:
+  - ARM64EC code comes before x86-64 code in every section, on pages of its
+    own;
+  - the import address table starts `.rdata`, and the auxiliary one ends it;
+  - the ARM64 half of `.pdata` comes first, and only the x86-64 half is the
+    exception directory.
+- **Extra symbols:** the symbol table names the export thunks (`EXP+#f`), the
+  import checkers (`__impchk_f`) and the entries of the import address
+  tables (`__imp_aux_f`, `__auximpcopy_f`).
+- **DLLs with no exports named** export what they define, as for the other
+  machines, functions under their plain names. lld does so too, but also
+  exports `_load_config_used`.
+- **`--out-implib`** writes a library of short import objects, as
+  `llvm-lib -machine:arm64ec` does, not GNU's long form. The long form
+  cannot describe an import of an ARM64EC image, so linking one that
+  `dlltool` made is refused.
+- **Not supported:** linker scripts for ARM64EC images. ARM64X images
+  (`-m arm64xpe`) are refused.
 
 ## RISC-V 64
 

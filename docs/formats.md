@@ -15,7 +15,7 @@ scope of each, and the order in which they arrive. Milestone numbers refer to
 | Raw binary (`-b binary`) | option | M3 |
 | LLVM bitcode (`.o` / archive members) | `BC\xC0\xDE`, bitcode wrapper | M6 |
 | GCC LTO IR (ELF with `.gnu.lto_*`) | ELF + section names | M6 |
-| COFF objects, regular and bigobj (x86-64, i386, ARM64, ARM64EC/ARM64X, ARMNT) | machine field + heuristics | M7 (reader done) |
+| COFF objects, regular and bigobj (x86-64, i386, ARM64, ARM64EC; ARM64X and ARMNT are read but not linked) | machine field + heuristics | M7 (reader done) |
 | COFF short import libraries | `IMPORT_OBJECT_HEADER` sig `0000 FFFF` | M7 (reader done) |
 | PE DLLs (link directly against `.dll`) | `MZ` … `PE\0\0` | M7 (export reader done) |
 | Module-definition files (`.def`) | extension / text | M7 (parser done) |
@@ -120,7 +120,7 @@ every output format:
 
 | Item | Scope |
 | --- | --- |
-| Formats | PE32+ (x86-64, ARM64), PE32 (i386) |
+| Formats | PE32+ (x86-64, ARM64, ARM64EC), PE32 (i386) |
 | Kinds | EXE (console/windows subsystems), DLL, with `--out-implib` |
 | Imports | short and long import libraries, direct `.dll` linking, delay-load (later) |
 | Exports | `.def` files, `__declspec(dllexport)` via `.drectve`, `--export-all-symbols` |

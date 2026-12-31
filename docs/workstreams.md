@@ -768,9 +768,8 @@ still compared byte for byte.
   (`PeOptions::implib_buffer`/`def_buffer`), `PeArgs::auto_image_base` for
   `--enable-auto-image-base`/`--disable-auto-image-base`, and
   `OUTPUT_FORMAT(pei-…)` in a `-T` script selecting PE (the parser reads
-  the scripts, `args::print::script_format`). Open, for the PE owner:
-  `src/coff/inputs.rs` refuses every linker script, so the parser drops
-  one that holds only the output format.
+  the scripts, `args::print::script_format`). Linker scripts are in
+  `src/coff/script/`, ARM64EC images in `src/coff/ec/`.
 
 - **W25/W27 (Mach-O):** done: dispatch, the `macho-macos` job, SHA-256 in
   `output::hash`, `-r`, literal merging, `-init`, `-alias`,

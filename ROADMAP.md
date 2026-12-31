@@ -53,7 +53,11 @@ for every benchmark.
 
 ## PE/COFF leftovers
 
-- ARM64EC/ARM64X are refused.
+- ARM64X (`-m arm64xpe`) is refused. Missing beside what ARM64EC images
+  have: a symbol namespace for the native ARM64 objects of the same link,
+  import and export tables merged for both views, two load configurations,
+  and the dynamic value relocations (`IMAGE_DYNAMIC_RELOCATION_ARM64X`) that
+  turn one view of the headers into the other.
 
 ## M9: Library API stabilization and 1.0
 
