@@ -85,7 +85,10 @@ every output format:
   compressed in parallel; the output is identical for any thread count.
 - `.debug_str` and `.debug_line_str` go through the parallel string merger.
 - Output compression: `--compress-debug-sections=none|zlib|zstd`.
-- Index generation: `--gdb-index`, `--debug-names`.
+- Index generation: `--gdb-index`, `--debug-names`. Both read the DIEs of
+  units the compiler wrote no index for (`src/debug/gdb_index/dies.rs` is the
+  shared reader, for DWARF 2 to 5). A name `.debug_names` needs that is in no
+  input `.debug_str` goes to the end of the output's.
 - Split DWARF: skeleton units are linked normally. The `.dwo` files are not
   touched; building a `.dwp` is `dwp`'s job.
 - Stripping: `-S`/`--strip-debug`, `-s`/`--strip-all`.

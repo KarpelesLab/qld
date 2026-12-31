@@ -644,9 +644,28 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   byte-identical to lld's. Objects without `.debug_gnu_pub*` have their DIEs
   scanned, so the index covers them too.
 - **`--debug-names`** merges the inputs' DWARF 5 indexes as lld 18+ does. It
-  also merges type unit lists, which lld drops with a warning, and it is
+  also merges type unit lists, which lld drops with a warning (entries of a
+  type unit whose group was discarded go with it), and it is
   compressed with the other debug sections. String offsets follow qld's own
   `.debug_str`.
+- **`--debug-names` also indexes units that have no index** (GCC's, Clang's
+  without `-gpubnames`) by reading their DIEs, DWARF 2 to 5. lld only merges:
+  it leaves those units out, and writes no section when no input has one.
+  There is no option for it, because a link whose units are all indexed does
+  not change. The entries follow DWARF 5 section 6.1.1.1 and are the ones
+  Clang's `-gpubnames` writes, plus enumerators, which debuggers look up by
+  name but neither the standard nor Clang lists, and the
+  `DW_ATE_*` base types Clang makes for expressions and forgets.
+  - Units that cannot be read are left out with a warning. Split DWARF
+    skeletons, units with nothing to index, and DWARF 4 type units
+    (`.debug_types`, which the format cannot refer to) are left out silently.
+    Debuggers index what the table does not list themselves.
+  - `llvm-dwarfdump --verify --debug-names` (LLVM 22) asks for entries for
+    `DW_TAG_GNU_call_site` (optimized DWARF 4, also in Clang's own indexes)
+    and `DW_TAG_GNU_formal_parameter_pack` (GCC, C++ variadic templates). The
+    standard lists neither, and qld writes none.
+  - GDB uses only indexes it wrote itself: it ignores this one, like
+    Clang's, with a warning. Use `--gdb-index` for GDB.
 - **`--separate-debug-file[=FILE]`** follows mold, since GNU ld has no such
   option: the output keeps `.gnu_debuglink` and loses its debug sections,
   `.symtab` and `.strtab`; the debug file defaults to `OUTPUT.dbg`.

@@ -47,7 +47,6 @@ for every benchmark.
   LoongArch (GNU ld's per-emulation `.xr` scripts; the x86 family and
   32-bit Arm have theirs, compared with `ld.bfd` and `arm-none-eabi-ld`);
   inputs that mix `SHT_REL` and `SHT_RELA`.
-- `.debug_names` built from DIEs for objects with no index.
 
 ## PE/COFF leftovers
 
