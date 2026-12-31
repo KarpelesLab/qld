@@ -341,6 +341,22 @@ fn link_once<'a>(
         directives.add_from(file)?;
     }
     if options.kind == OutputKind::Relocatable {
+        for name in &options.require_defined {
+            let defined = symbols
+                .lookup(&SymbolName::new(name.as_bytes()))
+                .is_some_and(|id| {
+                    !matches!(
+                        symbols.definition_kind(id),
+                        DefinitionKind::Undefined | DefinitionKind::Lazy
+                    )
+                });
+            if !defined {
+                diagnostics.emit(Diagnostic::error(format!(
+                    "required symbol '{name}' is not defined"
+                )));
+                errors = errors.saturating_add(1);
+            }
+        }
         if errors > 0 && !options.noinhibit_exec {
             return Err(Error::Reported { errors });
         }
@@ -513,6 +529,7 @@ fn link_once<'a>(
         ec::hybrid_map(&view, diagnostics)
     } else {
         errors = errors.saturating_add(report_undefined(
+            internal,
             &symbols,
             &resolution,
             &aliases,
@@ -1784,7 +1801,9 @@ fn linker_defined(script: Option<&crate::elf::script_layout::plan::LayoutScript>
 
 /// Reports symbols that stayed undefined after aliases are applied. Returns
 /// the number of errors.
+#[allow(clippy::too_many_arguments)]
 fn report_undefined(
+    internal: &InternalNames,
     symbols: &SymbolTable<'_>,
     resolution: &crate::symbols::Resolution<'_>,
     aliases: &HashMap<SymbolId, SymbolId>,
@@ -1796,6 +1815,9 @@ fn report_undefined(
     let linker_defined = linker_defined(script);
     let mut errors = 0usize;
     for undefined in resolution.undefined() {
+        if undefined.references.iter().all(|r| internal.optional(r)) {
+            continue;
+        }
         let name = undefined.name.bytes();
         if aliases.contains_key(&undefined.symbol) || linker_defined.contains(&name) {
             continue;

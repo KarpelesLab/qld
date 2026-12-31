@@ -1059,6 +1059,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             }
         }
     }
+    errors = errors.saturating_add(report_required(&refs, options, None, diagnostics));
     errors = errors.saturating_add(report_undefined(
         &refs,
         &scan,
@@ -1649,11 +1650,6 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
         lap("script placement");
     }
     if options.gc_sections {
-        if options.entry.is_none() && options.undefined.is_empty() {
-            return Err(Error::Option(
-                "--gc-sections requires a defined symbol root specified by -e or -u".into(),
-            ));
-        }
         let rule_set = RuleSet::default_rules_for(super::arch::Arch::of(options, files));
         let default_placement;
         let placement = match &script_placement {
@@ -1670,6 +1666,39 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
             resolution,
             sections: &sections,
         };
+        // Naming a nonexistent symbol (or an absolute value) roots no
+        // section. Require at least one definition that survived /DISCARD/.
+        let is_root = |id| {
+            refs.target_section(&refs.global_target(id, false))
+                .is_some_and(|section| sections.is_live(section))
+        };
+        let named_root = options
+            .entry
+            .iter()
+            .chain(&options.undefined)
+            .chain(&options.require_defined)
+            .any(|name| {
+                symbols
+                    .lookup(&SymbolName::new(name.as_bytes()))
+                    .is_some_and(is_root)
+                    || placement.script.as_ref().is_some_and(|p| {
+                        p.symbol_names
+                            .iter()
+                            .any(|symbol| symbol == name.as_bytes())
+                    })
+            });
+        if !named_root
+            && !options.undefined_glob.iter().any(|glob| {
+                let pattern = crate::script::Pattern::file(glob.as_bytes());
+                symbols
+                    .ids()
+                    .any(|id| pattern.matches(symbols.name(id).bytes()) && is_root(id))
+            })
+        {
+            return Err(Error::Option(
+                "--gc-sections requires a defined symbol root specified by -e or -u".into(),
+            ));
+        }
         let linker = defined::LinkerSymbols::default();
         let (removed, graph) =
             gc::collect(&refs, placement, &eh_frames, &linker, internal, options)?;
@@ -1711,6 +1740,10 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
     };
     if script_layout.is_some() {
         lap("script layout");
+    }
+    let errors = report_required(&refs, options, script_layout.as_ref(), diagnostics);
+    if errors > 0 && !options.noinhibit_exec {
+        return Err(Error::Reported { errors });
     }
     let output = relocatable::write(&relocatable::RelocatableInput {
         options,
@@ -1872,6 +1905,44 @@ fn report_unreadable_data<F: crate::elf::read::ElfFormat>(
     errors
 }
 
+/// Enforce explicit requirements even when this output can contain
+/// unresolved symbols. A partial link may also define names in its script.
+fn report_required<F: crate::elf::read::ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    options: &LinkOptions,
+    script: Option<&super::script_layout::relocatable::RelocatableScript<'_>>,
+    diagnostics: &dyn DiagnosticSink,
+) -> usize {
+    let mut errors = 0usize;
+    for name in &options.require_defined {
+        let defined = refs
+            .symbols
+            .lookup(&SymbolName::new(name.as_bytes()))
+            .is_some_and(|id| {
+                if script.is_some_and(|script| script.symbol(id).is_some()) {
+                    return true;
+                }
+                match refs.global_target(id, false).def {
+                    Def::Undefined { .. } => false,
+                    Def::Section { file, section, .. } => {
+                        refs.sections.is_present_in(file, section)
+                    }
+                    Def::Common(_) => {
+                        options.kind != OutputKind::Relocatable || options.define_common
+                    }
+                    _ => true,
+                }
+            });
+        if !defined {
+            diagnostics.emit(Diagnostic::error(format!(
+                "required symbol '{name}' is not defined"
+            )));
+            errors = errors.saturating_add(1);
+        }
+    }
+    errors
+}
+
 /// Reports undefined symbols, lld-style. Returns the number of errors.
 fn report_undefined<F: crate::elf::read::ElfFormat>(
     refs: &Refs<'_, '_, F>,
@@ -1979,18 +2050,6 @@ fn report_undefined<F: crate::elf::read::ElfFormat>(
         }
         diagnostics.emit(diagnostic);
         if !options.warn_unresolved_symbols {
-            errors = errors.saturating_add(1);
-        }
-    }
-    for name in &options.require_defined {
-        let defined = refs
-            .symbols
-            .lookup(&SymbolName::new(name.as_bytes()))
-            .is_some_and(|id| !matches!(refs.global_target(id, false).def, Def::Undefined { .. }));
-        if !defined {
-            diagnostics.emit(Diagnostic::error(format!(
-                "required symbol '{name}' is not defined"
-            )));
             errors = errors.saturating_add(1);
         }
     }

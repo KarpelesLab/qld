@@ -65,6 +65,8 @@ pub struct InternalSymbols<'a> {
 pub struct InternalNames {
     /// Name and use of each linker-created symbol.
     pub names: Vec<(Vec<u8>, SymbolUse)>,
+    /// References from `-u` force archive extraction but may remain unresolved.
+    optional: std::ops::Range<usize>,
     /// In an ARM64X link, names of the native namespace the link must have.
     pub native: Vec<Vec<u8>>,
     /// In an ARM64X link, the imports each half uses, once known.
@@ -91,13 +93,24 @@ impl InternalNames {
         if let Some(entry) = entry {
             names.push((entry.to_vec(), reference));
         }
-        for name in options.undefined.iter().chain(&options.require_defined) {
+        let first = names.len();
+        for name in &options.undefined {
+            names.push((name.as_bytes().to_vec(), reference));
+        }
+        let optional = first..names.len();
+        for name in &options.require_defined {
             names.push((name.as_bytes().to_vec(), reference));
         }
         Self {
             names,
+            optional,
             ..Self::default()
         }
+    }
+
+    /// A reference introduced solely to trigger archive extraction.
+    pub fn optional(&self, reference: &crate::symbols::SymbolReference) -> bool {
+        reference.file.index() == 0 && self.optional.contains(&(reference.index as usize))
     }
 
     /// Adds a name the link must keep, such as a `.drectve` `-include:`.
@@ -112,7 +125,12 @@ impl InternalNames {
             if !self.native.iter().any(|existing| existing == name) {
                 self.native.push(name.to_vec());
             }
-        } else if !self.names.iter().any(|(existing, _)| existing == name) {
+        } else if !self
+            .names
+            .iter()
+            .enumerate()
+            .any(|(index, (existing, _))| existing == name && !self.optional.contains(&index))
+        {
             self.names
                 .push((name.to_vec(), SymbolUse::Reference { weak: false }));
         }

@@ -501,6 +501,7 @@ impl<'v, 'a> View<'v, 'a> {
         undefined
             .references
             .iter()
+            .filter(|reference| !internal.optional(reference))
             .filter(|reference| {
                 match self
                     .files

@@ -1643,3 +1643,57 @@ fn common_symbols_follow_gc_roots_and_references() {
         &["used", "forced"],
     );
 }
+
+#[test]
+fn required_symbols_and_relocatable_gc_need_real_definitions() {
+    require!("as", "nm");
+    let dir = scratch("required-and-gc");
+    assemble(
+        &dir,
+        "start",
+        ".globl _start,foo\n_start: ret\n.section .text.foo,\"ax\"\nfoo: ret\n.comm x,4,4",
+    );
+    fs::write(
+        dir.join("roots.ld"),
+        "SECTIONS { .text : { *(.text*) } script_root = .; }",
+    )
+    .unwrap();
+    for linker in linkers("ld.bfd") {
+        let invoke = |args: &[&str], expected: bool| {
+            let result = run(&dir, linker, &[args, &["-o", "out", "start.o"]].concat());
+            assert_eq!(
+                result.status.success(),
+                expected,
+                "{linker} {args:?}: {result:?}"
+            );
+        };
+        for mode in ["-r", "-shared"] {
+            invoke(&[mode, "--require-defined=missing"], false);
+            invoke(&[mode, "--require-defined=foo"], true);
+        }
+        invoke(&["-r", "--require-defined=x"], false);
+        invoke(&["-r", "-d", "--require-defined=x"], true);
+        invoke(
+            &["-r", "-T", "roots.ld", "--require-defined=script_root"],
+            true,
+        );
+        invoke(
+            &[
+                "-r",
+                "--gc-sections",
+                "-T",
+                "roots.ld",
+                "--require-defined=script_root",
+            ],
+            true,
+        );
+        for root in [&["-e", "missing"], &["-u", "missing"], &["-u", "x"]] {
+            invoke(&["-r", "--gc-sections", root[0], root[1]], false);
+        }
+        invoke(&["-r", "--gc-sections", "-u", "missing", "-u", "foo"], true);
+        invoke(&["-r", "--gc-sections", "--require-defined=foo"], true);
+        let names = run_ok(&dir, "nm", &["out"]);
+        assert!(names.contains(" T foo"), "{linker} {names}");
+        assert!(!names.contains("_start"), "{linker} {names}");
+    }
+}

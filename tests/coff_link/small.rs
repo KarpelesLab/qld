@@ -444,3 +444,66 @@ fn trace() {
         format!("note: {user}: reference to f\nnote: {library}(library.o): definition of f")
     );
 }
+
+#[test]
+fn optional_archive_requests_and_required_definitions() {
+    let dir = scratch("coff-required");
+    let Some(compiler) = tool("clang") else {
+        skip("clang not found");
+        return;
+    };
+    for (object, body) in [("main", "ret"), ("ref", "call optional; ret")] {
+        std::fs::write(
+            dir.join(format!("{object}.s")),
+            format!(".text\n.globl main\nmain: {body}\n"),
+        )
+        .unwrap();
+        let result = Command::new(&compiler)
+            .current_dir(&dir)
+            .args([
+                "--target=x86_64-windows-gnu",
+                "-c",
+                &format!("{object}.s"),
+                "-o",
+                &format!("{object}.o"),
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    for (args, success) in [
+        (&["-e", "main", "-u", "optional", "main.o"][..], true),
+        (&["-e", "main", "-u", "optional", "ref.o"], false),
+        (
+            &["-e", "main", "--require-defined=missing", "main.o"],
+            false,
+        ),
+        (&["-r", "--require-defined=missing", "main.o"], false),
+        (&["-r", "--require-defined=main", "main.o"], true),
+        (
+            &[
+                "-e",
+                "main",
+                "-u",
+                "optional",
+                "--require-defined=optional",
+                "main.o",
+            ],
+            false,
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_qld"))
+            .current_dir(&dir)
+            .args(["-m", "i386pep", "-o", "out"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{args:?}: {output:?}");
+        if !success {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("symbol"),
+                "{output:?}"
+            );
+        }
+    }
+}
