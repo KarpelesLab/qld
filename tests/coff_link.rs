@@ -2918,9 +2918,12 @@ fn gnu_default_script(emulation: &str) -> Option<String> {
         return None;
     }
     let output = run(&ld, &["-m", emulation, "--verbose"], &std::env::temp_dir())?;
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    // On Windows the lines end with CR LF.
+    let text = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
     let mut parts = text.split("==================================================\n");
-    parts.nth(1).map(str::to_owned)
+    let script = parts.nth(1).map(str::to_owned);
+    assert!(script.is_some(), "no script in what {ld} --verbose prints");
+    script
 }
 
 /// Whether the script GNU `ld` prints is the one the built-in layout
@@ -3014,9 +3017,15 @@ int __attribute__((section(".worph"))) writable = 1;
         gnu.drain(at..at + 2);
     }
     gnu.push("-s");
-    let Some(Ok(image)) = gnu_script_link(&dir, "default", &gnu) else {
-        skip("GNU ld cannot link with its own script");
-        return;
+    // Meant for collect2, which does not pass it on.
+    gnu.retain(|word| *word != "-fno-lto");
+    let image = match gnu_script_link(&dir, "default", &gnu) {
+        Some(Ok(image)) => image,
+        Some(Err(error)) => {
+            skip(&format!("GNU ld cannot link with its own script:\n{error}"));
+            return;
+        }
+        None => return,
     };
     assert_eq!(
         shape(&section_table(&scripted)),
