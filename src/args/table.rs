@@ -196,6 +196,9 @@ pub(crate) enum Action {
     NonOverlappingOpd,
     /// PowerPC64 `--no-multi-toc`.
     NoMultiToc,
+    NoTlsOptimize,
+    SaveRestoreFuncs(bool),
+    CheckUleb128(bool),
     /// PowerPC64 `--plt-align[=N]` and `--no-plt-align`.
     PltAlign(bool),
     /// PowerPC64 `--plt-localentry` and `--no-plt-localentry`.
@@ -1827,6 +1830,58 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         A::NoMultiToc,
         "",
         "PowerPC64: one TOC pointer for the whole output",
+    ),
+    imp(
+        "no-tls-optimize",
+        F,
+        A::NoTlsOptimize,
+        "",
+        "PowerPC64: do not relax TLS accesses",
+    ),
+    imp(
+        "save-restore-funcs",
+        F,
+        A::SaveRestoreFuncs(true),
+        "",
+        "PowerPC64: provide the register save and restore routines (default without -r)",
+    ),
+    imp(
+        "no-save-restore-funcs",
+        F,
+        A::SaveRestoreFuncs(false),
+        "",
+        "PowerPC64: do not provide them",
+    ),
+    imp(
+        "check-uleb128",
+        F,
+        A::CheckUleb128(true),
+        "",
+        "RISC-V: warn about SUB_ULEB128 relocations with an addend",
+    ),
+    imp(
+        "no-check-uleb128",
+        F,
+        A::CheckUleb128(false),
+        "",
+        "Turn off --check-uleb128 (default)",
+    ),
+    // What qld does anyway.
+    ign("dotsyms", F),
+    ign("no-emit-stub-syms", F),
+    ign("no-tls-get-addr-regsave", F),
+    ign("no-toc-sort", F),
+    uns(
+        "no-dotsyms",
+        F,
+        "qld hides and exports dot symbols with their descriptors",
+    ),
+    uns("emit-stub-syms", F, "qld gives stubs no symbols"),
+    uns("tls-get-addr-regsave", F, "qld has no __tls_get_addr stub"),
+    uns(
+        "no-inline-optimize",
+        F,
+        "qld always makes direct calls of inline PLT sequences",
     ),
     ign("toc-optimize", F),
     ign("no-toc-optimize", F),

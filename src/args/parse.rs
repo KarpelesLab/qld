@@ -1069,6 +1069,9 @@ impl GnuParser {
             Action::MergeExidx(on) => o.merge_exidx_entries = on,
             Action::NoOpdOptimize => o.opd_optimize = false,
             Action::NonOverlappingOpd => o.non_overlapping_opd = true,
+            Action::NoTlsOptimize => o.no_tls_optimize = true,
+            Action::SaveRestoreFuncs(on) => o.save_restore_funcs = Some(on),
+            Action::CheckUleb128(on) => o.riscv.check_uleb128 = on,
             Action::NoMultiToc => o.multi_toc = false,
             Action::PltAlign(on) => {
                 o.ppc64_plt.align = match (&m.value, on) {

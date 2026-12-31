@@ -473,6 +473,9 @@ pub struct RiscvFeatures {
     /// `-z zicfiss=`: whether the output is marked compatible with the
     /// shadow stack.
     pub zicfiss: FeatureMark,
+    /// `--check-uleb128`: warn about `R_RISCV_SUB_ULEB128` relocations with
+    /// an addend, which is ignored.
+    pub check_uleb128: bool,
 }
 
 /// The shape of PowerPC64 PLT call stubs.
@@ -1845,6 +1848,13 @@ pub struct LinkOptions {
     /// The shape of PowerPC64 PLT call stubs (`--plt-align`,
     /// `--plt-localentry`, `--plt-static-chain`, `--no-plt-thread-safe`).
     pub ppc64_plt: Ppc64PltOptions,
+    /// `--no-tls-optimize` (PowerPC64): executables access thread-local
+    /// variables as the compiler wrote it, without relaxation.
+    pub no_tls_optimize: bool,
+    /// `--save-restore-funcs` and `--no-save-restore-funcs` (PowerPC64):
+    /// whether the linker provides the routines that save and restore
+    /// registers. `None`: except in relocatable output.
+    pub save_restore_funcs: Option<bool>,
     /// Arm `--be8`: a big-endian output has its code in little-endian
     /// byte order (ARMv6 and later's BE8); data stays big-endian.
     pub be8: bool,
@@ -2234,6 +2244,8 @@ impl LinkOptions {
             non_overlapping_opd: Default::default(),
             multi_toc: Default::default(),
             ppc64_plt: Default::default(),
+            no_tls_optimize: Default::default(),
+            save_restore_funcs: Default::default(),
             be8: Default::default(),
             got_type: Default::default(),
             hunk_attributes: Default::default(),

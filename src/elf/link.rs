@@ -994,6 +994,8 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             options.ignore_function_address_equality,
             options.ignore_data_address_equality,
         ],
+        keep_tls: options.no_tls_optimize
+            && matches!(arch, super::arch::Arch::Ppc64 | super::arch::Arch::Ppc64Be),
         arch,
         weak_zero: reloc::Context::weak_zero(arch, mode),
         got_pointer: arch.got_pointer_symbol(symbols),

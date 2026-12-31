@@ -146,6 +146,17 @@ above `--warn-*` are in `qld --help` too.
 | `--toc-optimize`, `--tls-get-addr-optimize`, `--power10-stubs`, `--pcrel-optimize` and their `no-` forms | qld chooses by itself |
 | `--lto-*`, `--thinlto-*`, `--opt-remarks-*`, `-mllvm`, `--save-temps`, `--load-pass-plugin` | The LTO plugin takes its options from `-plugin-opt` |
 
+Options for one PowerPC or RISC-V linker that are still errors:
+
+- PowerPC64: `--no-dotsyms`, `--emit-stub-syms`, `--tls-get-addr-regsave` and
+  `--no-inline-optimize`. Their opposites, and `--no-toc-sort`, say what qld
+  does anyway: a dot symbol is exported with its descriptor, stubs have no
+  symbols, there is no `__tls_get_addr` stub, and TOC sections stay in input
+  order.
+- 32-bit PowerPC, which qld does not link for: `--bss-plt`, `--sdata-got`,
+  `--ppc476-workaround`, `--no-ppc476-workaround`, `--no-pic-fixup` and
+  `--vle-reloc-fixup` are unrecognized options.
+
 ## Version probing
 
 Build systems detect the linker by its version output, so qld prints:
@@ -380,6 +391,13 @@ succeed. The error message names the missing search path.
   symbols, except those of merged sections, and `--print-map-discarded` a
   list of the sections left out, which GNU ld prints by default. Neither a
   relocatable link nor PE output has these.
+- **RISC-V `R_RISCV_SUB_ULEB128`** has its addend ignored, as in GNU ld since
+  2.42: GNU as 2.41 wrote a wrong one. lld subtracts it. `--check-uleb128`
+  warns about such objects.
+- **PowerPC64 `--no-tls-optimize`** keeps the calls of `__tls_get_addr` and
+  the loads of offsets in executables. `--save-restore-funcs` with `-r` puts
+  the register save and restore routines into `.text` as hidden weak
+  functions, where GNU ld makes them local ones in `.sfpr`.
 - **COMDAT selection** takes the earliest resolution round, then the lowest
   input position. GNU ld keeps the first copy it loads; the two differ only
   when an archive member extracted for a later file's reference carries the

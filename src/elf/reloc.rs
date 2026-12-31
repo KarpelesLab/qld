@@ -118,6 +118,9 @@ pub struct Context {
     /// `--ignore-data-address-equality`: an executable may use another
     /// address for a protected function, or data, than its library does.
     pub split_addresses: [bool; 2],
+    /// `--no-tls-optimize`: thread-local variables are accessed as in a
+    /// shared object. PowerPC64 only.
+    pub keep_tls: bool,
     /// The architecture, chosen once per link.
     pub arch: Arch,
     /// Undefined weak symbols are 0 in an x86 executable, and in a
@@ -207,7 +210,9 @@ pub fn classify_context(context: &Context, target: &Target, flags: SymbolFlags) 
 /// [`classify_context`] once the target's properties are known.
 fn classify_context_of(context: &Context, p: &Props) -> ClassifyContext {
     let mode = context.mode;
-    let tls = if !mode.dynamic {
+    let tls = if context.keep_tls {
+        TlsMode::Dynamic
+    } else if !mode.dynamic {
         TlsMode::LocalExec
     } else if mode.shared {
         TlsMode::Dynamic
@@ -224,7 +229,7 @@ fn classify_context_of(context: &Context, p: &Props) -> ClassifyContext {
             && !(p.absolute && mode.pic),
         pic: mode.pic,
         tls,
-        tls_ld: if mode.shared {
+        tls_ld: if mode.shared || context.keep_tls {
             TlsMode::Dynamic
         } else {
             TlsMode::LocalExec

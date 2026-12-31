@@ -144,6 +144,7 @@ fn prefix(name: &str) -> &'static [&'static str] {
 
 /// Implemented options whose sample use leaves `LinkOptions` at its default.
 const SETS_DEFAULT: &[&str] = &[
+    "no-check-uleb128",
     "no-print-map-discarded",
     "no-print-map-locals",
     "no-stats",

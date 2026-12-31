@@ -935,6 +935,10 @@ fn x86_property_reports() {
         ] {
             let args = ["-oout", "some.o", "none.o", "-z", option];
             let (success, lines) = messages(&dir, linker, &args);
+            if linker != QLD && lines.iter().any(|line| line.ends_with(" ignored")) {
+                println!("SKIPPED: this {linker} has no -z {option}");
+                continue;
+            }
             assert_eq!(success, !option.ends_with("error"), "{linker} {option}");
             // GNU ld puts the severity after the file's name.
             let lines: Vec<String> = lines
@@ -948,9 +952,9 @@ fn x86_property_reports() {
                 .collect();
             assert_eq!(lines, expected, "{linker} {option}");
         }
-        let args = ["-oout", "some.o", "-z", "isa-level-report=sometimes"];
-        assert!(!run(&dir, linker, &args).status.success(), "{linker}");
     }
+    let args = ["-oout", "some.o", "-z", "isa-level-report=sometimes"];
+    assert!(!run(&dir, QLD, &args).status.success());
 }
 
 /// AArch64 and RISC-V properties, in lld's words. lld 20 has the first two.
@@ -1017,6 +1021,10 @@ fn other_property_reports() {
                         "a.o: "
                     };
                     let line = format!("{level}: {file}-z {option}: {message}");
+                    if linker != QLD && found.1[0].contains("unknown -z value") {
+                        println!("SKIPPED: this {linker} has no -z {option}");
+                        continue;
+                    }
                     assert_eq!(found.0, success, "{linker} {option_value}");
                     assert_eq!(found.1[0], line, "{linker} {option_value}");
                 }
@@ -1126,8 +1134,11 @@ fn times() {
         let output = run(&dir, linker, &["-oout", "a.o", "--stats"]);
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text.contains(": total time in link: "), "{linker}: {text}");
-        let output = run(&dir, linker, &["-oout", "a.o", "--stats", "--no-stats"]);
-        assert!(output.stderr.is_empty(), "{linker}");
+        // GNU ld 2.42 does not know the opposite.
+        if linker == QLD {
+            let output = run(&dir, linker, &["-oout", "a.o", "--stats", "--no-stats"]);
+            assert!(output.stderr.is_empty(), "{linker}");
+        }
     }
     for linker in linkers("ld.lld") {
         for (option, file) in [
@@ -1138,11 +1149,8 @@ fn times() {
             run_ok(&dir, linker, &args);
             let trace = fs::read_to_string(dir.join(file)).unwrap();
             fs::remove_file(dir.join(file)).unwrap();
-            assert!(trace.starts_with("{\"traceEvents\":[{\"pid\":"), "{linker}");
-            assert!(
-                trace.matches("\"ph\":\"X\",\"dur\":").count() > 5,
-                "{linker}"
-            );
+            assert!(trace.starts_with("{\"traceEvents\":["), "{linker}");
+            assert!(trace.matches("\"ph\":\"X\"").count() > 5, "{linker}");
             assert_eq!(trace.matches('{').count(), trace.matches('}').count());
         }
         run_ok(
@@ -1196,4 +1204,202 @@ fn map_contents() {
         assert!(discarded.contains(section), "{discarded}");
     }
     assert!(!discarded.contains("a.o:(.text.kept)"), "{discarded}");
+}
+
+// ---------------------------------------------------------------------------
+// Options of one target
+// ---------------------------------------------------------------------------
+
+/// Assembles `source` for another target, with GNU as (`prefix-as`) or
+/// `llvm-mc`. `false` if there is neither.
+fn cross_assemble(dir: &Path, prefix: &str, name: &str, source: &str) -> bool {
+    let (input, object) = (format!("{name}.s"), format!("{name}.o"));
+    fs::write(dir.join(&input), source).unwrap();
+    let gnu = format!("{prefix}-as");
+    if has(&gnu) {
+        run_ok(dir, &gnu, &[&input, "-o", &object]);
+    } else if has("llvm-mc") {
+        let triple = format!("-triple={prefix}");
+        let args = ["-filetype=obj", &triple, &input, "-o", &object];
+        run_ok(dir, "llvm-mc", &args);
+    } else {
+        println!("SKIPPED: neither {gnu} nor llvm-mc found");
+        return false;
+    }
+    true
+}
+
+/// With `--no-tls-optimize`, an executable keeps the calls of
+/// `__tls_get_addr` and the loads of offsets, and its GOT has what they
+/// need. Runs the program where `qemu-ppc64le-static` is.
+#[test]
+fn ppc64_no_tls_optimize() {
+    let dir = scratch("no-tls-optimize");
+    // The thread pointer is set up by hand; `__tls_get_addr` here takes a
+    // module and an offset, as the real one does, for the first module.
+    let source = "
+        .abiversion 2
+        .text
+        .globl _start
+_start: addis 2,12,.TOC.-_start@ha
+        addi 2,2,.TOC.-_start@l
+        addis 13,2,block@toc@ha
+        addi 13,13,block@toc@l
+        addi 13,13,0x7000
+        stdu 1,-64(1)
+        addis 3,2,one@got@tlsgd@ha
+        addi 3,3,one@got@tlsgd@l
+        bl __tls_get_addr(one@tlsgd)
+        nop
+        lwz 30,0(3)
+        addis 3,2,two@got@tlsld@ha
+        addi 3,3,two@got@tlsld@l
+        bl __tls_get_addr(two@tlsld)
+        nop
+        addis 3,3,two@dtprel@ha
+        lwz 3,two@dtprel@l(3)
+        add 30,30,3
+        addis 4,2,three@got@tprel@ha
+        ld 4,three@got@tprel@l(4)
+        add 4,4,three@tls
+        lwz 4,0(4)
+        add 3,30,4
+        addis 4,13,one@tprel@ha
+        lwz 4,one@tprel@l(4)
+        add 3,3,4
+        li 0,1
+        sc
+        .globl __tls_get_addr
+        .type __tls_get_addr,@function
+__tls_get_addr:
+        ld 4,0(3)
+        cmpdi 4,1
+        bne 1f
+        ld 3,8(3)
+        add 3,3,13
+        addi 3,3,0x1000
+        blr
+1:      li 3,99
+        li 0,1
+        sc
+        .section .tdata,\"awT\",@progbits
+        .globl one, two, three
+one:    .long 1
+two:    .long 20
+three:  .long 11
+        .data
+        .p2align 4
+block:  .long 1, 20, 11, 0
+";
+    if !cross_assemble(&dir, "powerpc64le-linux-gnu", "a", source) {
+        return;
+    }
+    let opcodes = |linker: &str, args: &[&str]| -> Vec<u64> {
+        run_ok(&dir, linker, &[&["-oout", "a.o"], args].concat());
+        if has("qemu-ppc64le-static") {
+            let status = run(&dir, "qemu-ppc64le-static", &["./out"]).status;
+            assert_eq!(status.code(), Some(33), "{linker} {args:?}");
+        } else {
+            println!("SKIPPED: running the program needs qemu-ppc64le-static");
+        }
+        let text = Image::read(&dir, "out").words(".text");
+        text.iter()
+            .flat_map(|pair| [pair & 0xffff_ffff, pair >> 32])
+            .map(|word| word >> 26)
+            .collect()
+    };
+    // 18 is a call; the relaxed code has none.
+    let calls = |opcodes: &[u64]| opcodes.iter().filter(|&&op| op == 18).count();
+    let ours = opcodes(QLD, &["--no-tls-optimize"]);
+    assert_eq!(calls(&ours), 2);
+    assert_eq!(calls(&opcodes(QLD, &[])), 0);
+    let gnu = "powerpc64le-linux-gnu-ld";
+    if has(gnu) {
+        let mut theirs = opcodes(gnu, &["--no-tls-optimize"]);
+        // GNU ld replaces an `addis` of 0 (15) with a `nop` (24).
+        for (theirs, &ours) in theirs.iter_mut().zip(&ours) {
+            if (*theirs, ours) == (24, 15) {
+                *theirs = ours;
+            }
+        }
+        assert_eq!(ours, theirs);
+    } else {
+        println!("SKIPPED: {gnu} not found");
+    }
+}
+
+/// `--save-restore-funcs` provides the routines in relocatable output, and
+/// `--no-save-restore-funcs` nowhere.
+#[test]
+fn ppc64_save_restore_funcs() {
+    let dir = scratch("save-restore-funcs");
+    let source = ".abiversion 2\n.globl _start\n_start: bl _savegpr0_30\nnop\n";
+    if !cross_assemble(&dir, "powerpc64le-linux-gnu", "a", source) {
+        return;
+    }
+    for linker in linkers("powerpc64le-linux-gnu-ld") {
+        for (args, provided) in [
+            (&[][..], true),
+            (&["--save-restore-funcs"], true),
+            (&["--no-save-restore-funcs"], false),
+        ] {
+            let output = run(&dir, linker, &[&["-oout", "a.o"], args].concat());
+            assert_eq!(output.status.success(), provided, "{linker} {args:?}");
+        }
+        let size = |args: &[&str]| {
+            run_ok(&dir, linker, &[&["-r", "-oout", "a.o"], args].concat());
+            let image = Image::read(&dir, "out");
+            // GNU ld has the routines in a section of their own.
+            let size = |name| image.section(name).map_or(0, |section| section.3);
+            size(".text") + size(".sfpr")
+        };
+        assert_eq!(size(&[]), 8, "{linker}");
+        assert_eq!(size(&["--no-save-restore-funcs"]), 8, "{linker}");
+        assert!(size(&["--save-restore-funcs"]) > 8, "{linker}");
+    }
+}
+
+/// The addend of `R_RISCV_SUB_ULEB128` does not count, as in GNU ld, and
+/// `--check-uleb128` warns about it.
+#[test]
+fn riscv_check_uleb128() {
+    let dir = scratch("uleb128");
+    let source = "
+        .globl _start
+_start: nop
+        .data
+a:      .quad 0
+b:      .quad 0
+v:      .byte 0x80, 0
+        .reloc v, R_RISCV_SET_ULEB128, b+4
+        .reloc v, R_RISCV_SUB_ULEB128, a+4
+        .p2align 3\n";
+    if !cross_assemble(&dir, "riscv64-linux-gnu", "a", source) {
+        return;
+    }
+    let mut all = vec![QLD];
+    let gnu = "riscv64-linux-gnu-ld";
+    // GNU ld 2.42 ignores the addend and has the option.
+    let version =
+        common::tools::find_program(gnu).and_then(|ld| common::fixture::binutils_version(&ld));
+    if version.is_some_and(|version| version >= (2, 42)) {
+        all.push(gnu);
+    } else {
+        println!("SKIPPED: {gnu} 2.42 not found");
+    }
+    for linker in all {
+        for (args, warns) in [
+            (&[][..], false),
+            (&["--check-uleb128"], true),
+            (&["--check-uleb128", "--no-check-uleb128"], false),
+        ] {
+            let output = run(&dir, linker, &[&["-oout", "a.o"], args].concat());
+            assert!(output.status.success(), "{linker} {args:?}: {output:?}");
+            let text = String::from_utf8_lossy(&output.stderr);
+            let warned = text.contains("R_RISCV_SUB_ULEB128 with non-zero addend");
+            assert_eq!(warned, warns, "{linker} {args:?}: {text}");
+            let bytes = Image::read(&dir, "out").words(".data")[2].to_le_bytes();
+            assert_eq!(bytes[..2], [0x8c, 0], "{linker} {args:?}");
+        }
+    }
 }

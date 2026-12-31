@@ -157,14 +157,28 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
         self.input.addresses
     }
 
+    #[cold]
+    fn warn_uleb128(&self, rel: &Relocation) {
+        self.emit(
+            rel,
+            Diagnostic::warning(
+                "R_RISCV_SUB_ULEB128 with non-zero addend, please rebuild by binutils 2.42 or up",
+            ),
+        );
+    }
+
     fn report(&self, rel: &Relocation, message: String) {
+        self.emit(rel, Diagnostic::error(message));
+    }
+
+    fn emit(&self, rel: &Relocation, diagnostic: Diagnostic) {
         let refs = &self.addresses().refs;
         let order = refs
             .files
             .get(self.section.file)
             .map_or(0, |f| f.position.raw());
         self.input.diagnostics.emit(
-            Diagnostic::error(message)
+            diagnostic
                 .at(location(
                     refs,
                     self.section.file,
@@ -571,12 +585,17 @@ impl<'w, 'x, 'a, F: crate::elf::read::ElfFormat> Writer<'_, 'w, 'x, 'a, F> {
                         continue;
                     };
                     skip_next = true;
-                    let address = |r: &Relocation| {
+                    let address = |r: &Relocation, addend: i64| {
                         self.target(r)
-                            .and_then(|(t, _)| symbol_address(addresses, &t, r.addend))
+                            .and_then(|(t, _)| symbol_address(addresses, &t, addend))
                             .map_or(0, |(s, a)| s.wrapping_add_signed(a))
                     };
-                    let value = address(rel).wrapping_sub(address(sub));
+                    // GNU as 2.41 gave the second relocation an addend by
+                    // mistake (binutils PR 31179), so GNU ld ignores it.
+                    if sub.addend != 0 && self.input.options.riscv.check_uleb128 {
+                        self.warn_uleb128(sub);
+                    }
+                    let value = address(rel, rel.addend).wrapping_sub(address(sub, 0));
                     let written = usize::try_from(at)
                         .ok()
                         .and_then(|at| out.get_mut(at..))

@@ -742,7 +742,9 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
     // PowerPC64's register save and restore routines, which the linker
     // provides when nothing else defines them: lazy objects after every
     // other input.
-    if options.kind != crate::args::OutputKind::Relocatable
+    if options
+        .save_restore_funcs
+        .unwrap_or(options.kind != crate::args::OutputKind::Relocatable)
         && walker
             .target
             .is_some_and(|target| target.arch == crate::target::Architecture::PowerPc64)
