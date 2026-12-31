@@ -29,7 +29,9 @@ use rayon::prelude::*;
 
 use crate::args::{InputAttrs, InputKind, LinkOptions};
 use crate::diag::{Diagnostic, DiagnosticSink};
-use crate::elf::read::consts::{ET_DYN, ET_REL, STB_GLOBAL, STT_FUNC, STT_GNU_IFUNC};
+use crate::elf::read::consts::{
+    ET_DYN, ET_REL, SHT_LLVM_DEPENDENT_LIBRARIES, STB_GLOBAL, STT_FUNC, STT_GNU_IFUNC,
+};
 use crate::elf::read::{Elf64Le, ElfFormat, ObjectFile, SectionIndex, Source as ElfSource};
 use crate::error::{Error, Result};
 use crate::ids::FileId;
@@ -1635,59 +1637,14 @@ pub fn add_after_lto<'a, F: crate::elf::read::ElfFormat>(
     library_paths: &[PathBuf],
     diagnostics: &dyn DiagnosticSink,
 ) -> Result<()> {
-    let Some(template) = files.first() else {
-        return Err(Error::Internal("no internal input file".into()));
-    };
-    let (table, config) = (template.table, template.config);
     let search_paths: Vec<PathBuf> = library_paths
         .iter()
         .chain(&options.search_paths)
         .cloned()
         .collect();
-    let fs = table;
-    let static_output = matches!(
-        options.kind,
-        crate::args::OutputKind::StaticExecutable | crate::args::OutputKind::StaticPie
-    );
-    let mut attrs = options
-        .inputs
-        .last()
-        .map(|spec| spec.attrs.clone())
-        .unwrap_or_default();
-    attrs.whole_archive = false;
-    attrs.lazy = false;
-    attrs.static_only |= static_output;
-    let ordinal = files
-        .iter()
-        .map(|file| file.position.input())
-        .max()
-        .unwrap_or(0);
-    let mut walker = Walker {
-        table,
-        search: SearchContext {
-            search_paths: &search_paths,
-            sysroot: options.sysroot.as_deref(),
-            naming: LibraryNaming::Elf,
-            fs: &fs,
-        },
-        config,
-        diagnostics,
-        warn_search_mismatch: options.warn_search_mismatch,
-        sonames: files
-            .iter()
-            .filter_map(|file| Some(file.shared.as_ref()?.needed_name.clone()))
-            .collect(),
-        files: std::mem::take(files),
-        ordinal,
-        // What the first walk found; if nothing named a target, the
-        // generated objects and libraries do.
-        target,
-        endian: options.endian,
-        depth: 0,
-        static_output,
-        lto: LtoMode::AfterLto,
-        deferred: Vec::new(),
-    };
+    let table = table_of(files)?;
+    let (mut walker, attrs) =
+        later_walker(files, options, target, &search_paths, &table, diagnostics)?;
     let result = (|| -> Result<()> {
         for &id in objects {
             let found_as = table.get(id).map(|f| base_name_of(f.path()));
@@ -1732,6 +1689,148 @@ pub fn add_after_lto<'a, F: crate::elf::read::ElfFormat>(
     let result = walker.finish().and(result);
     *files = walker.files;
     result
+}
+
+/// The file table of the link `files` belong to.
+fn table_of<'a, F: ElfFormat>(files: &[ElfInput<'a, F>]) -> Result<&'a FileTable> {
+    let first = files.first();
+    first
+        .map(ElfInput::table)
+        .ok_or_else(|| Error::Internal("no internal input file".into()))
+}
+
+/// A walker that adds inputs after all of `files`, which it takes, once
+/// they have been resolved: IR is an error. Also returns the attributes the
+/// new inputs get: those of the last command-line input, without
+/// `--whole-archive` and `--start-lib`.
+fn later_walker<'a, 's, F: crate::elf::read::ElfFormat>(
+    files: &mut Vec<ElfInput<'a, F>>,
+    options: &'s LinkOptions,
+    target: Option<Target>,
+    search_paths: &'s [PathBuf],
+    fs: &'s &'a FileTable,
+    diagnostics: &'s dyn DiagnosticSink,
+) -> Result<(Walker<'a, 's, F>, InputAttrs)> {
+    let Some(config) = files.first().map(|file| file.config) else {
+        return Err(Error::Internal("no internal input file".into()));
+    };
+    let static_output = matches!(
+        options.kind,
+        crate::args::OutputKind::StaticExecutable | crate::args::OutputKind::StaticPie
+    );
+    let mut attrs = options
+        .inputs
+        .last()
+        .map(|spec| spec.attrs.clone())
+        .unwrap_or_default();
+    attrs.whole_archive = false;
+    attrs.lazy = false;
+    attrs.static_only |= static_output;
+    let ordinal = files
+        .iter()
+        .map(|file| file.position.input())
+        .max()
+        .unwrap_or(0);
+    let walker = Walker {
+        table: fs,
+        search: SearchContext {
+            search_paths,
+            sysroot: options.sysroot.as_deref(),
+            naming: LibraryNaming::Elf,
+            fs,
+        },
+        config,
+        diagnostics,
+        warn_search_mismatch: options.warn_search_mismatch,
+        sonames: files
+            .iter()
+            .filter_map(|file| Some(file.shared.as_ref()?.needed_name.clone()))
+            .collect(),
+        files: std::mem::take(files),
+        ordinal,
+        // What the first walk found; if nothing named a target, the
+        // generated objects and libraries do.
+        target,
+        endian: options.endian,
+        depth: 0,
+        static_output,
+        lto: LtoMode::AfterLto,
+        deferred: Vec::new(),
+    };
+    Ok((walker, attrs))
+}
+
+/// `--dependent-libraries`: adds the libraries that the `live` objects name
+/// in `SHT_LLVM_DEPENDENT_LIBRARIES` sections, after every other input, and
+/// returns whether there were any that `seen` does not have yet.
+///
+/// A name is looked up as lld does it: as `-l` would, then as a file in the
+/// library search path, then as a path.
+///
+/// # Errors
+///
+/// A name that nothing is found for, and errors loading the libraries.
+pub fn add_dependent_libraries<'a, F: ElfFormat>(
+    inputs: &mut Inputs<'a, F>,
+    options: &LinkOptions,
+    live: impl Fn(FileId) -> bool,
+    seen: &mut std::collections::HashSet<&'a [u8]>,
+    diagnostics: &dyn DiagnosticSink,
+) -> Result<bool> {
+    let mut wanted: Vec<(&'a [u8], String)> = Vec::new();
+    for (index, file) in inputs.files.iter().enumerate() {
+        let Some(object) = file.object.as_ref().filter(|_| live(FileId::new(index))) else {
+            continue;
+        };
+        for section in object
+            .sections
+            .iter()
+            .filter(|s| s.header.sh_type == SHT_LLVM_DEPENDENT_LIBRARIES)
+        {
+            let names = object.elf.section_data(&section.header)?;
+            let names = names.split(|&byte| byte == 0).filter(|n| !n.is_empty());
+            wanted.extend(
+                names
+                    .filter(|&name| seen.insert(name))
+                    .map(|name| (name, file.display())),
+            );
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(false);
+    }
+    let table = table_of(&inputs.files)?;
+    let target = inputs.target;
+    let (mut walker, attrs) = later_walker(
+        &mut inputs.files,
+        options,
+        target,
+        &options.search_paths,
+        &table,
+        diagnostics,
+    )?;
+    let result = wanted.iter().try_for_each(|(name, from)| {
+        let name = String::from_utf8_lossy(name);
+        let searched = SearchedLibrary::library(name.as_ref(), attrs.static_only);
+        let (path, searched) = if let Some(path) = searched.nth(&walker.search, 0) {
+            (path, Some(searched))
+        } else if let Some(path) = walker.search.find_exact(&name) {
+            (path, None)
+        } else if Path::new(name.as_ref()).is_file() {
+            (PathBuf::from(name.as_ref()), None)
+        } else {
+            return Err(Error::NotFound(format!(
+                "{from}: unable to find library from dependent library specifier: {name}"
+            )));
+        };
+        let id = table.load_path(&path)?;
+        let found_as = base_name_of(&path);
+        walker.add_found(id, attrs.clone(), "", &found_as, None, searched.as_ref())
+    });
+    let result = walker.finish().and(result);
+    inputs.files = walker.files;
+    inputs.target = inputs.target.or(walker.target);
+    result.map(|()| true)
 }
 
 /// Reads one deferred archive symbol index into its `members` (the

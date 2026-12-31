@@ -193,3 +193,79 @@ fn copied_dependencies_come_last() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// --dependent-libraries
+// ---------------------------------------------------------------------------
+
+/// A `.deplibs` section that names `libraries` (`SHT_LLVM_DEPENDENT_LIBRARIES`,
+/// which GNU as knows only by number).
+fn deplibs(libraries: &[&str]) -> String {
+    let names: String = libraries
+        .iter()
+        .map(|name| format!("    .asciz \"{name}\"\n"))
+        .collect();
+    format!(".section .deplibs,\"MS\",@0x6fff4c04,1\n{names}")
+}
+
+/// Objects name a shared library, an archive (whose member names another
+/// library), a file in the search path and a path; all are linked, once.
+#[test]
+fn dependent_libraries_are_linked() {
+    require!("as", "ar", "readelf");
+    let dir = scratch("deplibs");
+    fs::create_dir(dir.join("sub")).unwrap();
+    for name in ["one", "two", "three", "four"] {
+        assemble(&dir, name, &function(name, &[]));
+        let soname = format!("-soname=lib{name}.so");
+        let output = format!("-osub/lib{name}.so");
+        let object = format!("{name}.o");
+        run_ok(&dir, QLD, &["-shared", &soname, &output, &object]);
+    }
+    fs::rename(dir.join("sub/libfour.so"), dir.join("libfour.so")).unwrap();
+    assemble(
+        &dir,
+        "member",
+        &(function("member", &["two"]) + &deplibs(&["two", "one"])),
+    );
+    run_ok(&dir, "ar", &["rc", "sub/libmember.a", "member.o"]);
+    let main = function("_start", &["one", "member", "three", "four"]);
+    let names = ["one", "member", "one", "libthree.so", "./libfour.so"];
+    assemble(&dir, "main", &(main + &deplibs(&names)));
+
+    for linker in linkers("ld.lld") {
+        let args = ["-oout", "main.o", "-Lsub", "--dependent-libraries"];
+        run_ok(&dir, linker, &args);
+        let mut names = needed(&dir, "out");
+        names.sort();
+        assert_eq!(
+            names,
+            ["libfour.so", "libone.so", "libthree.so", "libtwo.so"],
+            "{linker}"
+        );
+        let sections = run_ok(&dir, "readelf", &["-WS", "out"]);
+        assert!(!sections.contains(".deplibs"), "{linker}:\n{sections}");
+        let output = run(&dir, linker, &["-oout", "main.o", "--dependent-libraries"]);
+        assert!(!output.status.success(), "{linker}");
+        let message = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            message.contains("unable to find library from dependent library specifier: one"),
+            "{linker}: {message}"
+        );
+    }
+    // By default the names are ignored and the section is copied, as by
+    // GNU ld; relocatable output always keeps it.
+    for linker in linkers("ld.bfd") {
+        let output = run(&dir, linker, &["-oout", "main.o", "-Lsub"]);
+        assert!(!output.status.success(), "{linker}");
+        run_ok(&dir, linker, &["-shared", "-oout", "main.o"]);
+        let sections = run_ok(&dir, "readelf", &["-WS", "out"]);
+        assert!(sections.contains(".deplibs"), "{linker}:\n{sections}");
+    }
+    run_ok(
+        &dir,
+        QLD,
+        &["-r", "-oout", "main.o", "--dependent-libraries"],
+    );
+    assert!(run_ok(&dir, "readelf", &["-WS", "out"]).contains(".deplibs"));
+}

@@ -1842,7 +1842,9 @@ pub struct LinkOptions {
     pub no_check_sections: bool,
     /// `--discard-sframe`: leave the `.sframe` sections out.
     pub discard_sframe: bool,
-    /// `--dependent-libraries` (default) / `--no-dependent-libraries`.
+    /// `--dependent-libraries` / `--no-dependent-libraries` (default, as in
+    /// GNU ld, which does not know the sections): the libraries that objects
+    /// name in `SHT_LLVM_DEPENDENT_LIBRARIES` sections are linked.
     pub dependent_libraries: bool,
     /// Optimization level (`-O`).
     pub optimize: u8,
@@ -1986,7 +1988,6 @@ impl LinkOptions {
             gnu_tls_tag: true,
             gnu2_tls_tag: true,
             relax_gp: false,
-            dependent_libraries: true,
             fork: true,
             ..Self::blank()
         }
@@ -2391,7 +2392,7 @@ mod tests {
         assert!(options.combine_relocs);
         assert!(options.extern_protected_data);
         assert!(options.section_header);
-        assert!(options.dependent_libraries);
+        assert!(!options.dependent_libraries);
         assert!(options.fork);
     }
 

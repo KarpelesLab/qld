@@ -31,7 +31,7 @@ use rayon::prelude::*;
 use crate::args::{LinkOptions, OutputKind, StripMode};
 use crate::debug::tombstone::{Style as TombstoneStyle, Tombstones};
 use crate::diag::{Diagnostic, DiagnosticSink};
-use crate::elf::read::consts::SHF_EXECINSTR;
+use crate::elf::read::consts::{SHF_EXECINSTR, SHT_LLVM_DEPENDENT_LIBRARIES};
 use crate::elf::read::{Elf32Be, Elf32Le, Elf64Be, Elf64Le, ElfKind};
 use crate::error::{Error, Result};
 use crate::input::FileTable;
@@ -512,11 +512,11 @@ fn compressed_growth<F: crate::elf::read::ElfFormat>(file: &crate::input::InputF
         .fold(0u64, u64::saturating_add)
 }
 
-/// Drops every input section called `name`.
-fn discard_named<F: crate::elf::read::ElfFormat>(
+/// Drops every input section that `drop` picks.
+fn discard_where<F: crate::elf::read::ElfFormat>(
     files: &[inputs::ElfInput<'_, F>],
     sections: &mut Sections,
-    name: &[u8],
+    drop: impl Fn(&super::object::InputSection<'_>) -> bool,
 ) {
     for (file_index, file) in files.iter().enumerate() {
         let Some(object) = &file.object else {
@@ -526,7 +526,7 @@ fn discard_named<F: crate::elf::read::ElfFormat>(
             .sections
             .iter()
             .enumerate()
-            .filter(|(_, section)| section.name == name)
+            .filter(|(_, section)| drop(section))
         {
             let id = u32::try_from(index)
                 .ok()
@@ -586,6 +586,27 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     // Resolution, and LTO when a plugin claims IR inputs (`lto` module).
     let (mut symbols, mut resolution, lto) =
         narrow.run(|| super::lto::resolve(options, diagnostics, &rules, inputs))?;
+    if options.dependent_libraries && options.kind != OutputKind::Relocatable {
+        // Members the libraries bring in may name further libraries.
+        let mut seen = std::collections::HashSet::new();
+        let mut before = inputs.files.len();
+        while inputs::add_dependent_libraries(
+            inputs,
+            options,
+            |file| resolution.is_live(file),
+            &mut seen,
+            diagnostics,
+        )? {
+            for (index, file) in inputs.files.iter_mut().enumerate() {
+                // Files added just now start as they are.
+                let live = index < before && resolution.is_live(crate::ids::FileId::new(index));
+                file.prepare_after_lto(live);
+            }
+            before = inputs.files.len();
+            (symbols, resolution) =
+                narrow.run(|| super::lto::resolve_again(options, &rules, inputs))?;
+        }
+    }
     // ARMv8-M entry functions get their secure gateway veneers.
     let mut gateways = cmse::Gateways::default();
     if F::WORD_SIZE == 4
@@ -613,7 +634,12 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
 
     let mut sections = narrow.run(|| Sections::new(files, &resolution))?;
     if options.discard_sframe {
-        discard_named(files, &mut sections, b".sframe");
+        discard_where(files, &mut sections, |section| section.name == b".sframe");
+    }
+    if options.dependent_libraries && options.kind != OutputKind::Relocatable {
+        discard_where(files, &mut sections, |section| {
+            section.header.sh_type == SHT_LLVM_DEPENDENT_LIBRARIES
+        });
     }
     warn_undefined_weak(options, super::arch::Arch::of(options, files), diagnostics);
     let relocatable = options.kind == OutputKind::Relocatable;

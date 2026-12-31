@@ -181,7 +181,7 @@ const SETS_DEFAULT: &[&str] = &[
     "no-warn-backrefs",
     "no-fatal-warnings",
     "demangle",
-    "dependent-libraries",
+    "no-dependent-libraries",
     "fork",
     "no-call-graph-profile-sort",
     "warn-symbol-ordering",

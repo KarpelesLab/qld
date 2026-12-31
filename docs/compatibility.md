@@ -136,7 +136,6 @@ above `--warn-*` are in `qld --help` too.
 
 | Option | What qld does instead |
 | --- | --- |
-| `--dependent-libraries` | Library names in `.deplibs` sections (Clang's `#pragma comment(lib, …)`) are not linked; name them with `-l` |
 | `--warn-backrefs`, `--warn-backrefs-exclude` | No warning |
 | `--ignore-data-address-equality`, `--ignore-function-address-equality` | `--icf=safe` folds no more than without them |
 | `--apply-dynamic-relocs` | The places of dynamic relocations hold what they hold without the option |
@@ -335,6 +334,11 @@ succeed. The error message names the missing search path.
 
 ### Dynamic linking and `-r`
 
+- **`--dependent-libraries`** links the libraries that objects name in
+  `.deplibs` sections (Clang's `#pragma comment(lib, …)`), looked up and
+  placed as lld does it. lld does this by default; qld, like GNU ld, only
+  when asked, and otherwise copies the section to the output. The names in
+  LLVM bitcode are read from the objects LTO makes of it.
 - **`--copy-dt-needed-entries`** makes the dependencies of the libraries
   after it, and their dependencies in turn, inputs that come after every
   other one, found as GNU ld finds them (`-rpath-link`, `-rpath`, the
