@@ -357,6 +357,28 @@ pub fn verdicts(
     out
 }
 
+/// The output section the script puts each input section it matches in, and
+/// whether that is in `KEEP`, for `--icf`.
+#[must_use]
+pub fn places(files: &[CoffInput<'_>], script: &LayoutScript) -> HashMap<(u32, u32), (u32, bool)> {
+    let (descs, _) = descriptions(script);
+    let index = DescIndex::new(&descs);
+    let mut out = HashMap::default();
+    for (at, input) in files.iter().enumerate() {
+        let Some(parsed) = input.object() else {
+            continue;
+        };
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
+        let (file, archive) = file_names(input);
+        for section in parsed.sections.iter().filter(|section| section.is_live()) {
+            if let Some(desc) = find(&index, &descs, file, archive, &section.name) {
+                out.insert((at, section.number), (desc.output, desc.keep));
+            }
+        }
+    }
+    out
+}
+
 fn statement_output(statement: &Statement) -> u32 {
     match statement {
         Statement::Output(index) => *index,

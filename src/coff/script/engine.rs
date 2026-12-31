@@ -501,15 +501,12 @@ impl<'e> Engine<'e, '_, '_> {
             return None;
         }
         let file = definition.file.index();
-        let global = self
-            .input
-            .files
-            .get(file)?
-            .object()?
-            .globals
-            .get(definition.index as usize)?;
+        let parsed = self.input.files.get(file)?.object()?;
+        let global = parsed.globals.get(definition.index as usize)?;
         match global.kind {
             GlobalKind::Defined { section, value } => {
+                let folded = parsed.section(section).and_then(|input| input.folded);
+                let (file, section) = folded.unwrap_or((file, section));
                 let at = section.checked_sub(1)? as usize;
                 let &(output, offset) = self.positions.get(file)?.get(at)?;
                 (output != NONE).then(|| {

@@ -16,6 +16,8 @@
 mod common;
 #[path = "coff_link/delay.rs"]
 mod delay;
+#[path = "coff_link/icf.rs"]
+mod icf;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1644,10 +1646,7 @@ fn unimplemented_options_are_refused() {
         change(&mut options);
         options
     };
-    for (name, options) in [
-        ("-r", with(|o| o.kind = qld::args::OutputKind::Relocatable)),
-        ("--icf", with(|o| o.icf = qld::args::IcfMode::All)),
-    ] {
+    for (name, options) in [("-r", with(|o| o.kind = qld::args::OutputKind::Relocatable))] {
         let pe = PeOptions::from_link_options(&options);
         let error = qld_link(&options, &pe).unwrap_err();
         assert!(

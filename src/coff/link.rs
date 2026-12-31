@@ -37,6 +37,7 @@ use super::directives::{Directives, ExportRequest};
 use super::ec;
 use super::edata;
 use super::gc;
+use super::icf;
 use super::implib;
 use super::inputs::{self, CoffInput, InternalNames};
 use super::layout::{self, CommonSymbol, LayoutInput};
@@ -595,6 +596,32 @@ fn link_once<'a>(
             );
         }
     }
+    let icf_mode = match options.icf {
+        crate::args::IcfMode::Safe => Some(crate::passes::IcfMode::Safe),
+        crate::args::IcfMode::All => Some(crate::passes::IcfMode::All),
+        _ => None,
+    };
+    if let Some(mode) = icf_mode {
+        let request = icf::Request {
+            symbols: &symbols,
+            resolution: &resolution,
+            aliases: &aliases,
+            auto_imported: &auto_imported,
+            exports: &exports,
+            places: &match prepared.script() {
+                Some(script) => script::place::places(&inputs.files, script),
+                None => HashMap::default(),
+            },
+            machine: pe.target(),
+            mode,
+        };
+        icf::fold(
+            &mut inputs.files,
+            &request,
+            options.print_icf_sections,
+            diagnostics,
+        )?;
+    }
     let files = &inputs.files;
     let view = ec::View {
         symbols: &symbols,
@@ -665,7 +692,7 @@ fn link_once<'a>(
             safe_seh_size: seh.reserved_size(),
             ec: reservation.as_ref(),
         };
-        let plan = match prepared.script() {
+        let mut plan = match prepared.script() {
             Some(script) => script::layout(
                 &request,
                 &ScriptInput {
@@ -677,6 +704,9 @@ fn link_once<'a>(
             )?,
             None => layout::layout(&request)?,
         };
+        if icf_mode.is_some() {
+            icf::redirect(files, &mut plan);
+        }
         let mut linker = defined::option_values(pe, &symbols, false);
         linker.extend(match &plan.script {
             Some(outcome) => defined::script_values(outcome, &symbols),
@@ -1072,8 +1102,8 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
     if !pe.delay_load.is_empty() && machine.is_ec() {
         return unimplemented("--delayload for ARM64EC and ARM64X");
     }
-    if options.icf != crate::args::IcfMode::None {
-        return unimplemented("--icf");
+    if options.icf != crate::args::IcfMode::None && machine.is_ec() {
+        return unimplemented("--icf for ARM64EC and ARM64X");
     }
     if !options.wrap.is_empty() && machine.is_ec() {
         // Each function has two names there, which refer to one another.

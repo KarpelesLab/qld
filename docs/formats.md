@@ -129,6 +129,7 @@ every output format:
 | Headers | subsystem, OS/image versions, `--dynamicbase`, `--nxcompat`, `--high-entropy-va`, `--no-seh`, `--image-base`, `--enable-auto-image-base` |
 | Determinism | fixed timestamp unless `--insert-timestamp` is given |
 | Garbage collection | `--gc-sections`, with unwind data following its code ([compatibility.md](compatibility.md#pe-section-garbage-collection)) |
+| Identical code folding | `--icf=safe` and `--icf=all`, with unwind data taken into account |
 | Linker scripts | `SECTIONS` and the rest of GNU ld's language, except what has no meaning in an image ([compatibility.md](compatibility.md#pe-linker-scripts)) |
 | Resources | `.rsrc` from GNU windres objects, `.rsrc$01`/`.rsrc$02` from `cvtres`/`llvm-windres` |
 

@@ -726,7 +726,7 @@ Diagnostics, map files and `--print-*` output demangle names unless
 - `--guard-cf`, `--pdb`, `--dependent-load-flag`,
   `--functionpadmin`, `--Xlink`, `--dll-search-prefix`, `--compat-implib`,
   `--[no-]leading-underscore`, `--base-file` and `--force-exe-suffix` are
-  refused, and so are `-r`, `--icf` and `--just-symbols` for PE.
+  refused, and so are `-r` and `--just-symbols` for PE.
 - `--delayload=DLL` is lld's; GNU ld has no such option, and has
   `dlltool --output-delaylib` make a delay import library instead. Both
   work. qld writes the tables with the sections and the symbols
@@ -742,6 +742,18 @@ Diagnostics, map files and `--print-*` output demangle names unless
     descriptor among the code. The image works, but its header does not
     point at the descriptor, as with GNU ld.
   - `--delayload` is refused for ARM64EC and ARM64X.
+- `--icf` folds functions, unwind data and read-only COMDAT data, as lld
+  does (GNU ld has no such option). Differences from lld:
+  - Functions of GCC's `-ffunction-sections` fold too; they are not COMDAT
+    sections, the only ones lld looks at.
+  - `safe` works on objects without an `.llvm_addrsig` table (GCC's): what
+    anything but a branch or unwind data refers to is taken to have its
+    address compared. lld folds nothing of such an object.
+  - Two functions fold only if their unwind data is the same, on i386 too,
+    where that is part of one `.eh_frame` section; the entries of a folded
+    function no longer describe any code.
+  - `--print-icf-sections` works for PE, in the words lld has for ELF.
+  - `--icf` is refused for ARM64EC and ARM64X.
 - The import library and the `.def` file are written only once the link
   can no longer fail on its inputs.
 - Orphan sections go where GNU ld's `place_orphan` puts them. A section with

@@ -190,22 +190,24 @@ enum Follower {
 
 /// A frame description entry of an `.eh_frame` section.
 #[derive(Clone, Debug)]
-struct Frame {
+pub(super) struct Frame {
     section: Section,
     /// The offset of the address of the code.
-    pc: u32,
+    pub(super) pc: u32,
     /// The offset past the entry.
-    end: u32,
+    pub(super) end: u32,
+    /// Its common entry, past the length.
+    pub(super) common: (u32, u32),
     /// The symbol records it refers to, and its common entry does.
     records: Vec<u32>,
 }
 
 /// An `.eh_frame` section with entries to neutralize.
 #[derive(Clone, Debug)]
-struct Edit {
-    section: Section,
+pub(super) struct Edit {
+    pub(super) section: Section,
     /// The entries: where the address of the code is, and the end.
-    dead: Vec<(u32, u32)>,
+    pub(super) dead: Vec<(u32, u32)>,
 }
 
 /// What [`mark`] found.
@@ -231,7 +233,10 @@ struct Marker<'r, 'a> {
 }
 
 /// The relocations of a section: offset, type and symbol record.
-fn relocations(parsed: &ParsedObject<'_>, section: &InputSection<'_>) -> Vec<(u32, u16, u32)> {
+pub(super) fn relocations(
+    parsed: &ParsedObject<'_>,
+    section: &InputSection<'_>,
+) -> Vec<(u32, u16, u32)> {
     if section.synthetic {
         return section
             .relocs
@@ -642,7 +647,7 @@ impl<'r, 'a> Marker<'r, 'a> {
 /// Reads the entries of an `.eh_frame` section that describe code, with the
 /// symbol record of the code of each. `None` if the section holds anything
 /// else, or something this does not understand.
-fn read_frames(
+pub(super) fn read_frames(
     section: Section,
     data: &[u8],
     relocs: &[(u32, u16, u32)],
@@ -659,7 +664,7 @@ fn read_frames(
         let end = relocs.partition_point(|&(at, _)| at < to);
         relocs.get(start..end).unwrap_or_default()
     };
-    let mut commons: HashMap<u32, Vec<u32>> = HashMap::default();
+    let mut commons: HashMap<u32, ((u32, u32), Vec<u32>)> = HashMap::default();
     let mut frames = Vec::new();
     let mut at = 0u32;
     while (at as usize) < data.len() {
@@ -677,9 +682,10 @@ fn read_frames(
         let id = word(id_at as usize)?;
         let list = within(at, end);
         if id == 0 {
-            commons.insert(at, list.iter().map(|&(_, record)| record).collect());
+            let records = list.iter().map(|&(_, record)| record).collect();
+            commons.insert(at, ((id_at, end), records));
         } else {
-            let common = commons.get(&id_at.checked_sub(id)?)?;
+            let (common, common_records) = commons.get(&id_at.checked_sub(id)?)?;
             let pc = id_at.checked_add(4)?;
             let &(first, code) = list.first()?;
             if first != pc || end.checked_sub(pc)? < 8 {
@@ -690,13 +696,14 @@ fn read_frames(
             let records = list
                 .iter()
                 .map(|&(_, record)| record)
-                .chain(common.iter().copied())
+                .chain(common_records.iter().copied())
                 .collect();
             frames.push((
                 Frame {
                     section,
                     pc,
                     end,
+                    common: *common,
                     records,
                 },
                 code,
@@ -739,7 +746,12 @@ pub fn sweep(
             );
         }
     }
-    for edit in &outcome.edits {
+    neutralize(files, &outcome.edits);
+}
+
+/// Makes the unwinder not see the given entries of `.eh_frame` sections.
+pub(super) fn neutralize(files: &mut [CoffInput<'_>], edits: &[Edit]) {
+    for edit in edits {
         let (file, number) = edit.section;
         let Some(parsed) = files.get(file).and_then(CoffInput::object) else {
             continue;
@@ -782,7 +794,7 @@ pub fn sweep(
     }
 }
 
-fn section_mut<'s, 'a>(
+pub(super) fn section_mut<'s, 'a>(
     input: &'s mut CoffInput<'a>,
     number: u32,
 ) -> Option<&'s mut InputSection<'a>> {

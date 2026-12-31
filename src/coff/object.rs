@@ -96,6 +96,9 @@ pub struct InputSection<'a> {
     pub discarded: bool,
     /// Unset by `--gc-sections` for a section it drops ([`super::gc`]).
     pub live: bool,
+    /// The section this one folded into: the index of its file, and its
+    /// number ([`super::icf`]).
+    pub folded: Option<(usize, u32)>,
     /// Index of the output section, once placed.
     pub output: u32,
     /// RVA of the section's contents, once laid out.
@@ -112,7 +115,7 @@ impl InputSection<'_> {
     /// Whether the section takes part in layout.
     #[must_use]
     pub fn is_live(&self) -> bool {
-        self.kind == SectionKind::Regular && !self.discarded && self.live
+        self.kind == SectionKind::Regular && !self.discarded && self.live && self.folded.is_none()
     }
 }
 
@@ -246,6 +249,7 @@ impl<'a> ParsedObject<'a> {
                 comdat: None,
                 discarded: false,
                 live: true,
+                folded: None,
                 output: u32::MAX,
                 rva: 0,
             });
