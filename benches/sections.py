@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure relocatable links of an x86-64 object with many function sections."""
+"""Measure relocatable links of an x86-64 object with many distinct sections."""
 
 import argparse
 import json
@@ -10,11 +10,16 @@ import tempfile
 from time import perf_counter_ns
 
 
-def measure(linker, directory, count, repeat):
-    source = "".join(
-        f'.section .text.f{i},"ax",@progbits\n.global f{i}\nf{i}: ret\n'
-        for i in range(count)
-    )
+def section(index, pattern):
+    if pattern == "mixed" and index % 2:
+        return f'.section .data.f{index},"aw",@progbits\n.global f{index}\nf{index}: .long 0\n'
+    if pattern == "notes" and index < 2:
+        return f'.section .note.f{index},"a",@note\n.long 0,0,1\n'
+    return f'.section .text.f{index},"ax",@progbits\n.global f{index}\nf{index}: ret\n'
+
+
+def measure(linker, directory, count, repeat, pattern):
+    source = "".join(section(i, pattern) for i in range(count))
     subprocess.run(["as", "--64", "-o", "many.o"], cwd=directory, check=True,
                    input=source, text=True)
     normal = [linker, "-r", "-o", "out.o", "many.o"]
@@ -37,6 +42,8 @@ def measure(linker, directory, count, repeat):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qld", type=Path)
+    parser.add_argument("--pattern", choices=["code", "mixed", "notes"], default="code",
+                        help="functions, alternating functions and data, or two notes then functions")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--sizes", type=int, nargs="+", default=[4000, 8000, 16000, 32000])
     args = parser.parse_args()
@@ -46,7 +53,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         for count in args.sizes:
             normal, traced, placement = measure(
-                args.qld.resolve(), Path(directory), count, args.repeat
+                args.qld.resolve(), Path(directory), count, args.repeat, args.pattern
             )
             print(f"{count:8}  {normal:12.2f}  {traced:14.2f}  {placement:14.2f}")
 

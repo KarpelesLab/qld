@@ -20,6 +20,9 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+mod order;
+
+use order::{END, Order, Position, Step};
 use rayon::prelude::*;
 
 use crate::elf::inputs::ElfInput;
@@ -473,7 +476,7 @@ enum OrphanWhat {
 
 struct Placer<'p, 'a> {
     script: &'p LayoutScript,
-    statements: Vec<Statement>,
+    statements: Order<'p>,
     /// The outputs of `statements` by name (orphan lookups by name would
     /// otherwise scan every statement for every orphan section).
     by_name: hashbrown::HashMap<Vec<u8>, Vec<u32>, foldhash::fast::FixedState>,
@@ -486,10 +489,8 @@ struct Placer<'p, 'a> {
     /// The ELF type of each output's first input section.
     types: Vec<Option<u32>>,
     enabled: Vec<bool>,
-    /// Position of the last orphan in each hold class. Updating eight
-    /// positions on insertion avoids scanning every preceding orphan for
-    /// every function section in a relocatable link.
-    last: [Option<usize>; 8],
+    /// Stable position of the last orphan in each hold class.
+    last: [Option<Position>; 8],
     /// Orphans added to existing statements get this `sub`.
     appended_sub: Vec<u16>,
     executable: bool,
@@ -519,21 +520,20 @@ impl<'a> Placer<'_, 'a> {
 
     /// The first enabled output statement named `name`, in statement order.
     fn find(&self, name: &[u8]) -> Option<u32> {
-        self.statements.iter().find_map(|s| match s {
-            Statement::Output(i)
-                if self.enabled.get(*i as usize).copied().unwrap_or(false)
-                    && self.name(*i) == name =>
-            {
-                Some(*i)
-            }
-            _ => None,
-        })
+        let ids = self.by_name.get(name)?;
+        let enabled = |id| self.enabled.get(id as usize).copied().unwrap_or(false);
+        if let [id] = ids.as_slice() {
+            return enabled(*id).then_some(*id);
+        }
+        self.statements
+            .outputs()
+            .find_map(|(_, id)| (enabled(id) && self.name(id) == name).then_some(id))
     }
 
-    fn position_of(&self, output: u32) -> Option<usize> {
+    fn position_of(&self, output: u32) -> Option<Position> {
         self.statements
-            .iter()
-            .position(|s| matches!(s, Statement::Output(i) if *i == output))
+            .outputs()
+            .find_map(|(pos, id)| (id == output).then_some(pos))
     }
 
     /// GNU's `lang_output_section_find_by_flags`, with ELF section type
@@ -547,17 +547,17 @@ impl<'a> Placer<'_, 'a> {
         use sec::*;
         let candidates: Vec<(u32, u32, Option<u32>)> = self
             .statements
-            .iter()
-            .filter_map(|s| match s {
-                Statement::Output(i)
-                    if self.enabled.get(*i as usize).copied().unwrap_or(false)
-                        && self.stmt(*i).is_some_and(|o| !o.is_discard()) =>
+            .outputs()
+            .filter_map(|(_, i)| {
+                if self.enabled.get(i as usize).copied().unwrap_or(false)
+                    && self.stmt(i).is_some_and(|o| !o.is_discard())
                 {
-                    let f = self.flags.get(*i as usize).copied().unwrap_or(0);
-                    let t = self.types.get(*i as usize).copied().flatten();
-                    Some((*i, f, t))
+                    let f = self.flags.get(i as usize).copied().unwrap_or(0);
+                    let t = self.types.get(i as usize).copied().flatten();
+                    Some((i, f, t))
+                } else {
+                    None
                 }
-                _ => None,
             })
             .collect();
         let type_ok = |t: Option<u32>| match (sh_type, t) {
@@ -632,31 +632,29 @@ impl<'a> Placer<'_, 'a> {
 
     /// GNU's `insert_os_after`: the statement position a new output section
     /// statement goes to after output `after`.
-    fn insert_position(&self, after: u32) -> usize {
+    fn insert_position(&self, after: u32) -> Position {
         let Some(start) = self.position_of(after) else {
-            return self.statements.len();
+            return END;
         };
         self.insert_after(start)
     }
 
-    fn insert_after(&self, start: usize) -> usize {
-        let mut assign: Option<usize> = None;
-        let mut position = start.saturating_add(1);
-        while let Some(statement) = self.statements.get(position) {
+    fn insert_after(&self, start: Position) -> Position {
+        let mut assign = None;
+        for (position, statement) in self.statements.from(self.statements.next(start)) {
             match statement {
-                Statement::Assign { assignment, .. } => {
+                Step::Command(Statement::Assign { assignment, .. }) => {
                     if assign.is_none() && assignment.is_dot() {
                         assign = Some(position);
                     }
                 }
-                Statement::Assert { .. } => {}
+                Step::Command(_) => {}
                 // /DISCARD/ has no address. Look past it when deciding
                 // whether a dot assignment belongs to a following section.
-                Statement::Output(next) if self.stmt(*next).is_some_and(OutputStmt::is_discard) => {
-                }
-                Statement::Output(next) => {
+                Step::Output(next) if self.stmt(next).is_some_and(OutputStmt::is_discard) => {}
+                Step::Output(next) => {
                     if let Some(at) = assign {
-                        let next = *next as usize;
+                        let next = next as usize;
                         let has_input = self.has_input.get(next).copied().unwrap_or(false);
                         let alloc = self.flags.get(next).copied().unwrap_or(0) & sec::ALLOC != 0;
                         if !has_input || alloc {
@@ -666,9 +664,8 @@ impl<'a> Placer<'_, 'a> {
                     return position;
                 }
             }
-            position = position.saturating_add(1);
         }
-        self.statements.len()
+        END
     }
 
     /// Places one orphan; returns its output and `sub`.
@@ -701,7 +698,8 @@ impl<'a> Placer<'_, 'a> {
                 .unwrap_or_default()
         };
         if same_name.len() > 1 {
-            same_name.sort_by_cached_key(|&i| self.position_of(i));
+            same_name
+                .sort_by_cached_key(|&i| self.statements.outputs().position(|(_, id)| id == i));
         }
         for &output in &same_name {
             let f = self.flags.get(output as usize).copied().unwrap_or(0);
@@ -754,11 +752,11 @@ impl<'a> Placer<'_, 'a> {
         let addressed = !self.relocatable && self.addressed.contains(&name);
         let hold = if addressed { None } else { hold };
         let mut at = match hold {
-            None => self.statements.len(),
+            None => END,
             Some(hold) => {
                 let slot = hold.index();
                 match self.last.get(slot).copied().flatten() {
-                    Some(previous) => previous.saturating_add(1),
+                    Some(previous) => self.statements.next(previous),
                     None => {
                         let anchor = hold
                             .name()
@@ -772,7 +770,7 @@ impl<'a> Placer<'_, 'a> {
                             });
                         match anchor {
                             Some(anchor) => self.insert_position(anchor),
-                            None => self.statements.len(),
+                            None => END,
                         }
                     }
                 }
@@ -782,12 +780,7 @@ impl<'a> Placer<'_, 'a> {
             at = self.note_position(orphan, at);
         }
         // The statement: region and program headers follow the anchor.
-        let anchor = self.statements.get(..at).and_then(|before| {
-            before.iter().rev().find_map(|s| match s {
-                Statement::Output(i) => Some(*i),
-                _ => None,
-            })
-        });
+        let anchor = self.statements.preceding_output(at);
         let alloc = flags & (ALLOC | LOAD) != 0;
         let (region, load_region, phdrs) = match anchor.and_then(|a| self.stmt(a)) {
             Some(anchor) if alloc && hold.is_some() => (
@@ -826,13 +819,7 @@ impl<'a> Placer<'_, 'a> {
         self.has_input.push(!orphan.tentative);
         self.enabled.push(true);
         self.appended_sub.push(0);
-        let at = at.min(self.statements.len());
-        self.statements.insert(at, Statement::Output(index));
-        for position in self.last.iter_mut().flatten() {
-            if *position >= at {
-                *position = position.saturating_add(1);
-            }
-        }
+        let at = self.statements.insert(at, Step::Output(index));
         self.by_name.entry(name.to_vec()).or_default().push(index);
         if let Some(hold) = hold
             && let Some(slot) = self.last.get_mut(hold.index())
@@ -852,20 +839,21 @@ impl<'a> Placer<'_, 'a> {
     /// GNU's grouping of loaded note sections in `lang_insert_orphan`:
     /// notes are kept together and sorted by alignment, and other orphans
     /// are not placed among them.
-    fn note_position(&mut self, orphan: &Orphan<'_>, at: usize) -> usize {
+    fn note_position(&mut self, orphan: &Orphan<'_>, at: Position) -> Position {
         if orphan.sh_type != SHT_NOTE && self.first_orphan_note.is_none() {
             return at;
         }
+        let start = if orphan.sh_type == SHT_NOTE {
+            self.statements.first()
+        } else {
+            at
+        };
         let outputs = self
             .statements
-            .iter()
-            .enumerate()
-            .skip(if orphan.sh_type == SHT_NOTE { 0 } else { at })
-            .filter_map(|(p, s)| match s {
-                Statement::Output(i)
-                    if self.has_input.get(*i as usize).copied().unwrap_or(false) =>
-                {
-                    Some((p, *i))
+            .from(start)
+            .filter_map(|(p, step)| match step {
+                Step::Output(i) if self.has_input.get(i as usize).copied().unwrap_or(false) => {
+                    Some((p, i))
                 }
                 _ => None,
             });
@@ -905,13 +893,12 @@ impl<'a> Placer<'_, 'a> {
     fn find_rel(&self, rela: bool) -> Option<u32> {
         let prefix: &[u8] = if rela { b".rela" } else { b".rel" };
         let mut found = None;
-        for s in &self.statements {
-            if let Statement::Output(i) = s
-                && self.enabled.get(*i as usize).copied().unwrap_or(false)
-                && self.name(*i).starts_with(prefix)
-                && (rela || !self.name(*i).starts_with(b".rela"))
+        for (_, i) in self.statements.outputs() {
+            if self.enabled.get(i as usize).copied().unwrap_or(false)
+                && self.name(i).starts_with(prefix)
+                && (rela || !self.name(i).starts_with(b".rela"))
             {
-                found = Some(*i);
+                found = Some(i);
             }
         }
         found
@@ -1484,7 +1471,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     }
     let mut placer = Placer {
         script,
-        statements: script.statements.clone(),
+        statements: Order::new(&script.statements),
         by_name,
         orphans: Vec::new(),
         orphan_names: Vec::new(),
@@ -1680,8 +1667,9 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
             stmt: u32::try_from(index).unwrap_or(NONE),
         });
     }
+    let statements = placer.statements.finish();
     // Ranks follow the final statement order.
-    for (position, statement) in placer.statements.iter().enumerate() {
+    for (position, statement) in statements.iter().enumerate() {
         if let Statement::Output(i) = statement
             && let Some(output) = outputs.get_mut(*i as usize)
         {
@@ -1689,16 +1677,16 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         }
     }
     let input_flags = placer.flags.clone();
-    let symbol_names = assigned_names(script, &placer.statements);
-    let symbol_kinds = symbol_kinds(script, &placer.statements, &symbol_names);
-    let type_sources = type_sources(script, &placer.statements, &symbol_names);
+    let symbol_names = assigned_names(script, &statements);
+    let symbol_kinds = symbol_kinds(script, &statements, &symbol_names);
+    let type_sources = type_sources(script, &statements, &symbol_names);
     let script_placement = ScriptPlacement {
         symbol_names,
         symbol_kinds,
         type_sources,
         referenced: script.referenced.iter().map(|(n, _)| n.clone()).collect(),
         resolved: std::sync::OnceLock::new(),
-        statements: placer.statements,
+        statements,
         orphans: placer.orphans,
         synthetic,
         keep_common,

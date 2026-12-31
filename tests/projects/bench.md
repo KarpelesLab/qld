@@ -20,7 +20,25 @@ object with 4,000 through 32,000 uniquely named function sections.
 Assembly time is excluded. The columns show median elapsed time with
 default options, elapsed time with `--no-fork --threads=1 --time-trace`,
 and the script placement stage in that trace. Use `--repeat 7` for more
-samples or `--sizes 1000 10000 66000` to change the range.
+samples or `--sizes 1000 10000 66000` to change the range. Use
+`--pattern mixed` for alternating function and writable data sections
+or `--pattern notes` for two loaded notes followed by functions.
+
+In a local x86-64 Linux release build, alternating sections took the
+following median times over five runs. Both builds already cache the
+last output of each class. The second keeps positions stable as it
+inserts orphans and materializes the full statements only once.
+
+| Sections | Default before (ms) | Default after (ms) | Placement before (ms) | Placement after (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 8,000 | 18.75 | 12.19 | 8.72 | 3.66 |
+| 16,000 | 43.03 | 26.35 | 28.62 | 9.40 |
+| 32,000 | 149.82 | 51.16 | 116.83 | 22.55 |
+| 66,000 | 616.15 | 157.34 | 483.42 | 55.96 |
+
+These timings measure the synthetic `-r` workload on a shared host.
+At 66,000 sections the output uses extended ELF section indices.
+The two builds produced identical bytes for all three patterns.
 
 ## Standing after the memory round (December 2026), stated plainly
 
