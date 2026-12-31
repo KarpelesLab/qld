@@ -609,6 +609,8 @@ struct GnuParser {
     ignored: Vec<OsString>,
     attrs: InputAttrs,
     saved: Vec<InputAttrs>,
+    /// The number of the last [`InputAttrs::group`].
+    groups: u32,
     shared: bool,
     pie: Option<bool>,
     relocatable: bool,
@@ -626,11 +628,28 @@ impl GnuParser {
             ignored: Vec::new(),
             attrs: InputAttrs::default(),
             saved: Vec::new(),
+            groups: 0,
             shared: false,
             pie: None,
             relocatable: false,
             print_output_format: false,
             sysroot: Vec::new(),
+        }
+    }
+
+    /// Before `--start-group` or `--start-lib` takes effect: one inside the
+    /// other starts no new [`InputAttrs::group`].
+    fn enter_group(&mut self) {
+        if !self.attrs.in_group && !self.attrs.lazy {
+            self.groups = self.groups.saturating_add(1);
+            self.attrs.group = self.groups;
+        }
+    }
+
+    /// After `--end-group` or `--end-lib` took effect.
+    fn leave_group(&mut self) {
+        if !self.attrs.in_group && !self.attrs.lazy {
+            self.attrs.group = 0;
         }
     }
 
@@ -840,6 +859,7 @@ impl GnuParser {
                 if self.attrs.in_group {
                     return Err(Error::Option("nested --start-group".into()));
                 }
+                self.enter_group();
                 self.attrs.in_group = true;
             }
             Action::EndGroup => {
@@ -847,11 +867,13 @@ impl GnuParser {
                     return Err(Error::Option("--end-group without --start-group".into()));
                 }
                 self.attrs.in_group = false;
+                self.leave_group();
             }
             Action::StartLib => {
                 if self.attrs.lazy {
                     return Err(Error::Option("nested --start-lib".into()));
                 }
+                self.enter_group();
                 self.attrs.lazy = true;
             }
             Action::EndLib => {
@@ -859,6 +881,7 @@ impl GnuParser {
                     return Err(Error::Option("--end-lib without --start-lib".into()));
                 }
                 self.attrs.lazy = false;
+                self.leave_group();
             }
             Action::PushState => self.saved.push(self.attrs.clone()),
             Action::PopState => {
@@ -867,6 +890,7 @@ impl GnuParser {
                 };
                 self.attrs = InputAttrs {
                     in_group: self.attrs.in_group,
+                    group: self.attrs.group,
                     lazy: self.attrs.lazy,
                     ..saved
                 };

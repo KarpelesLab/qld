@@ -462,6 +462,11 @@ pub struct Inputs<'a, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le
     /// one (see [`super::target`]). `None` when nothing did, and
     /// [`super::target::default_target`] applies.
     pub target: Option<Target>,
+    /// With `--warn-backrefs`, the inputs a one-pass linker searches
+    /// together: the last [`InputPosition`] number of each group, in order.
+    /// An input outside `--start-group` and `--start-lib` is its own group,
+    /// with what a linker script it is names.
+    pub group_ends: Vec<u32>,
 }
 
 /// Owned strings the internal file borrows.
@@ -705,6 +710,8 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         lto: LtoMode::for_options(options),
         deferred: Vec::new(),
     };
+    let mut group_ends: Vec<u32> = Vec::new();
+    let mut last_group = 0;
     for ((entry, id), members) in pending.iter().zip(loaded).zip(prepared.iter_mut()) {
         // An archive index read later still reports its error before this
         // input's.
@@ -721,6 +728,15 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         if let Err(error) = added {
             walker.finish()?;
             return Err(error);
+        }
+        if options.warn_backrefs {
+            match group_ends.last_mut() {
+                Some(end) if last_group == entry.attrs.group && last_group != 0 => {
+                    *end = walker.ordinal;
+                }
+                _ => group_ends.push(walker.ordinal),
+            }
+            last_group = entry.attrs.group;
         }
     }
     // PowerPC64's register save and restore routines, which the linker
@@ -760,6 +776,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
     Ok(Inputs {
         files: walker.files,
         target: walker.target,
+        group_ends,
     })
 }
 

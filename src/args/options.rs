@@ -710,6 +710,9 @@ pub struct InputAttrs {
     pub static_only: bool,
     /// The input is inside `--start-group` / `--end-group`.
     pub in_group: bool,
+    /// Which `--start-group` or `--start-lib` the input is inside, counting
+    /// from 1; 0 outside of both.
+    pub group: u32,
     /// `--copy-dt-needed-entries` was in effect.
     pub copy_dt_needed: bool,
     /// The input is inside `--start-lib` / `--end-lib`: object files are

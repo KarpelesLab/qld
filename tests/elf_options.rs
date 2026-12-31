@@ -704,3 +704,96 @@ fn address_equality_in_safe_folding() {
     let expected = ["rodata.data", "text.called", "text.shown"];
     assert_eq!(folded(QLD, &["--icf=safe", "table.o"]), expected);
 }
+
+// ---------------------------------------------------------------------------
+// --warn-backrefs
+// ---------------------------------------------------------------------------
+
+/// A member that only later inputs refer to is reported, unless a later
+/// input could have provided the symbol.
+#[test]
+fn backward_references() {
+    require!("as", "ar");
+    let dir = scratch("backrefs");
+    assemble(&dir, "main", &function("_start", &["one"]));
+    assemble(&dir, "one", &function("one", &["two"]));
+    assemble(&dir, "two", &function("two", &[]));
+    assemble(&dir, "again", &function("two", &[]));
+    for name in ["one", "two", "again"] {
+        let (library, object) = (format!("lib{name}.a"), format!("{name}.o"));
+        run_ok(&dir, "ar", &["rcs", &library, &object]);
+    }
+    let one = "one in main.o refers to libone.a(one.o)";
+    let two = "two in libone.a(one.o) refers to libtwo.a(two.o)";
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["main.o", "libone.a", "libtwo.a"], &[]),
+        (&["main.o", "libtwo.a", "libone.a"], &[two]),
+        (&["libone.a", "main.o", "libtwo.a"], &[one]),
+        (&["libtwo.a", "main.o", "libone.a"], &[two]),
+        (
+            &[
+                "--start-group",
+                "libtwo.a",
+                "main.o",
+                "libone.a",
+                "--end-group",
+            ],
+            &[],
+        ),
+        (
+            &["main.o", "--start-lib", "two.o", "one.o", "--end-lib"],
+            &[],
+        ),
+        (
+            &["main.o", "--start-lib", "two.o", "--end-lib", "libone.a"],
+            &["two in libone.a(one.o) refers to two.o"],
+        ),
+        // Two groups in a row are two groups.
+        (
+            &[
+                "main.o",
+                "--start-group",
+                "libtwo.a",
+                "--end-group",
+                "--start-group",
+                "libone.a",
+                "--end-group",
+            ],
+            &[two],
+        ),
+        // GNU ld links this, with the later library.
+        (&["main.o", "libtwo.a", "libone.a", "libagain.a"], &[]),
+        (&["-u", "two", "libtwo.a", "main.o", "libone.a"], &[]),
+        (
+            &[
+                "main.o",
+                "libtwo.a",
+                "libone.a",
+                "--warn-backrefs-exclude=*two.a(*)",
+            ],
+            &[],
+        ),
+        (
+            &[
+                "main.o",
+                "libtwo.a",
+                "libone.a",
+                "--warn-backrefs-exclude=*two.a",
+            ],
+            &[two],
+        ),
+    ];
+    for linker in linkers("ld.lld") {
+        for (args, expected) in cases {
+            let args = [&["-oout", "--warn-backrefs"], *args].concat();
+            let output = run(&dir, linker, &args);
+            assert!(output.status.success(), "{linker} {args:?}: {output:?}");
+            let text = String::from_utf8_lossy(&output.stderr);
+            let found: Vec<&str> = text
+                .lines()
+                .filter_map(|line| Some(line.split_once("backward reference detected: ")?.1))
+                .collect();
+            assert_eq!(found, *expected, "{linker} {args:?}");
+        }
+    }
+}

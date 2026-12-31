@@ -243,10 +243,10 @@ pub fn resolve<'a, F: crate::elf::read::ElfFormat>(
     if !options.plugins.is_empty() {
         return plugin_link::resolve(options, diagnostics, rules, inputs);
     }
-    let _ = (options, diagnostics);
     let mut symbols = SymbolTable::new();
     let mut comdat = ComdatHook::new(options.timing.clone());
     let resolution = resolve_symbols_with(&mut symbols, rules, &mut inputs.files, &mut comdat)?;
+    super::backrefs::warn(options, inputs, &symbols, &resolution, diagnostics);
     Ok((symbols, resolution, LtoLink::default()))
 }
 
@@ -910,6 +910,9 @@ mod plugin_link {
             };
             resolve_symbols_with(&mut symbols, rules, &mut inputs.files, &mut hook)?
         };
+        // Before the generated objects join: they have no place in the
+        // command line's order.
+        crate::elf::backrefs::warn(options, inputs, &symbols, &resolution, diagnostics);
         let Some(mut session) = driver.session.take() else {
             return Ok((symbols, resolution, LtoLink::default()));
         };

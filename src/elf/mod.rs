@@ -72,6 +72,7 @@
 pub mod absolute;
 mod addends;
 pub mod arch;
+mod backrefs;
 pub mod binary_input;
 pub mod common;
 pub mod default_script;

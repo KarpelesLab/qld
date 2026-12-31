@@ -136,7 +136,6 @@ above `--warn-*` are in `qld --help` too.
 
 | Option | What qld does instead |
 | --- | --- |
-| `--warn-backrefs`, `--warn-backrefs-exclude` | No warning |
 | `--warn-*` and `--error-*` options GNU ld has for sections, segments, `once`, constructors, executable stacks and IFUNC text relocations | No diagnostic, whether the option asks for it or GNU ld gives it by default |
 | `-z isa-level-report=`, `-z lam-report=`, `-z bti-report=`, `-z gcs-report=`, `-z pauth-report=`, `-z execute-only-report=`, `-z zicf…-report=`, `-z report-relative-reloc` | No report (`-z cet-report=` works) |
 | `--stats`, `--time-trace`, `--print-map-discarded`, `--print-map-locals` | Nothing is printed or written |
@@ -196,9 +195,12 @@ further effect.
 
 **What is kept:** when several archives or objects can satisfy a symbol, the
 one that appears *first on the command line* wins, which is the same choice
-GNU ld makes in all of the links it accepts. lld's
-`--warn-backrefs`, which reports links that GNU ld would reject, is accepted
-but prints nothing yet.
+GNU ld makes in all of the links it accepts. `--warn-backrefs`, as in lld,
+reports the members that GNU ld would not have extracted, once each, and
+`--warn-backrefs-exclude=GLOB` leaves out those whose `lib.a(member.o)`
+matches. lld's answer depends on the order in which it extracted members;
+qld reports a member when nothing at its place on the command line or before
+it refers to it.
 
 **Shared library versus archive member:** as in GNU ld, an archive listed
 before a shared library that defines the same symbol has its member
