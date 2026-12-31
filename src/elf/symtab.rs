@@ -21,8 +21,8 @@ use rayon::prelude::*;
 
 use crate::args::{DiscardMode, LinkOptions, StripMode};
 use crate::elf::read::consts::{
-    SHN_ABS, SHN_UNDEF, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FILE, STT_NOTYPE, STT_OBJECT,
-    STT_SECTION, STT_TLS, STV_DEFAULT, STV_HIDDEN, STV_INTERNAL,
+    SHN_ABS, SHN_UNDEF, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FILE, STT_OBJECT, STT_SECTION,
+    STT_TLS, STV_DEFAULT, STV_HIDDEN, STV_INTERNAL,
 };
 use crate::elf::read::{ElfFormat, ElfKind, RawRecord, RawSymbol, SectionIndex};
 use crate::ids::SymbolId;
@@ -829,7 +829,7 @@ fn write_symtab_as<F: ElfFormat>(
             }
             Def::Undefined { .. } => (
                 import_binding(refs, id),
-                STT_NOTYPE,
+                super::dynsym::undefined_type(refs.symbols.flags(id)),
                 STV_DEFAULT,
                 SHN_UNDEF,
                 0,

@@ -556,6 +556,21 @@ pub fn relaxed_tls_call(arch: Arch, symbols: &SymbolTable<'_>, id: SymbolId) -> 
         && symbols.name(id).bytes() == b"__tls_get_addr"
 }
 
+/// The type of a symbol nothing defines: `STT_TLS` when the code accesses
+/// it as thread-local, as the objects' own symbols have it.
+#[must_use]
+pub fn undefined_type(flags: SymbolFlags) -> u8 {
+    let tls = SymbolFlags::NEEDS_TLSGD
+        | SymbolFlags::NEEDS_GOTTPOFF
+        | SymbolFlags::NEEDS_TLSDESC
+        | super::scan::NEEDS_GOTDTPOFF;
+    if flags.intersects(tls) {
+        STT_TLS
+    } else {
+        STT_NOTYPE
+    }
+}
+
 /// Whether a symbol nothing defines gets a `.dynsym` entry, for the dynamic
 /// linker to look up.
 #[must_use]
@@ -1775,7 +1790,7 @@ pub fn write_dynsym<F: ElfFormat>(
                 let kind = match (target.def, raw.kind()) {
                     (Def::Shared(_), STT_GNU_IFUNC) => STT_FUNC,
                     (Def::Shared(_), kind) => kind,
-                    _ => STT_NOTYPE,
+                    _ => undefined_type(flags),
                 };
                 let canonical = flags.contains(SymbolFlags::NEEDS_CANONICAL_PLT);
                 // The address is then that of a PowerPC64 global entry

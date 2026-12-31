@@ -313,6 +313,50 @@ _start:
     }
 }
 
+/// A shared object's undefined thread-local symbols have type `STT_TLS` in
+/// both symbol tables, as in perl's extension modules.
+#[test]
+fn undefined_thread_local_symbols_keep_their_type() {
+    require!("as", "readelf");
+    let dir = scratch("tls-undefined-type");
+    assemble(
+        &dir,
+        "use",
+        "
+    .globl use_qld
+    .text
+use_qld:
+    mov ie_qld@gottpoff(%rip), %rax
+    data16 lea gd_qld@tlsgd(%rip), %rdi
+    .value 0x6666
+    rex64 call __tls_get_addr@PLT
+    mov plain_qld@GOTPCREL(%rip), %rax
+",
+    );
+    let args = ["-shared", "-o", "out.so", "use.o"];
+    let check = |linker: &str| {
+        let symbols = readelf(&dir, &["-s", "out.so"]);
+        for (name, kind) in [
+            ("ie_qld", "TLS"),
+            ("gd_qld", "TLS"),
+            ("plain_qld", "NOTYPE"),
+        ] {
+            let kinds: Vec<&str> = symbols
+                .lines()
+                .filter(|line| line.split_whitespace().last() == Some(name))
+                .filter_map(|line| line.split_whitespace().nth(3))
+                .collect();
+            assert_eq!(kinds, [kind; 2], "{linker} {name}: {symbols}");
+        }
+    };
+    qld_ok(&dir, &args);
+    check("qld");
+    if tool("ld.bfd").is_some() {
+        run_ok(&dir, "ld.bfd", &args);
+        check("GNU ld");
+    }
+}
+
 /// A weak symbol the link resolves to zero is in `.symtab` only when the
 /// dynamic linker or a kept relocation needs it, as with GNU ld.
 #[test]
