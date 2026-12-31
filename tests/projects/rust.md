@@ -55,6 +55,20 @@ into the sysroot (`llvm-ar`, `llc`, `opt`, …), `rust-objcopy` (copied from
 stage 0), and two `flag_check` probes the `cc` crate links with the compiler
 default.
 
+## Additional Rust 1.98.1 bootstrap
+
+With system LLVM 22, the stage 1 compiler passed 21,288 UI tests with
+264 ignored. Of 73 ELF files checked, the 17 copied tools and compiler
+probes described above lacked the qld marker. The stage 1 compiler
+driver replayed with GNU ld had the same normalized dynamic symbols
+and tags as the qld output.
+
+The initial standard library build received SIGSEGV in LLVM's
+`JumpThreadingPass`. Repeating `x.py test --stage 1 library/std` with
+`RUST_MIN_STACK=33554432` passed 2,469 tests with 29 ignored. Replaying
+the failing compile directly with each linker’s compiler driver also
+succeeded without that override. The cause remains unresolved.
+
 ## Dynamic symbol tables against GNU ld
 
 With `QLD_LINK_COMPARE`, every output over 1 MiB (91, including

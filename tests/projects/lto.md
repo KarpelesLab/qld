@@ -47,6 +47,29 @@ Python's `--with-lto` with GCC compiles fat LTO objects
 (`-ffat-lto-objects -flto-partition=none`), which qld claims through the
 plugin rather than linking their native code.
 
+### Additional GCC and Clang runs
+
+Each row covers three builds with qld, using GCC LTO, full Clang LTO and
+Clang ThinLTO. The IR and ELF counts are per build. The ELF count comes
+from checking for the qld marker in `.comment`.
+
+| Project | IR objects / total | ELF outputs | Result in each mode |
+| --- | ---: | ---: | --- |
+| zlib 1.3.1 | 19 / 19 | 7 | Static, shared and 64-bit checks passed |
+| Lua 5.4.7 | 34 / 34 | 2 | `final OK` |
+| curl 8.21.0 | 507 / 507 | 7 | 1,600 of 1,600 passed |
+| OpenSSL 3.5.7 | 2,605 / 2,686 | 355 | 4,499 passed in 344 test files |
+| coreutils 9.11 | 138 / 138 | 104 | 602 passed, 131 skipped in coreutils and 528 passed, 49 skipped in gnulib |
+
+In the full Clang LTO curl build, Valgrind reported a possible lost
+thread-local allocation in test 1084. Tests 503, 714 and 715 timed out
+with other proxy tests running. All four passed in isolation, then the
+full suite passed on an isolated rerun.
+
+With rustc 1.95.0 and Clang 22.1.8, `rust-lto.sh` passed the Rust/C
+ThinLTO example and all 678 qld unit tests present in that checkout.
+All six ELF outputs carried qld's marker.
+
 ### Resolutions against GNU ld
 
 GCC's plugin writes the resolution the linker reported for every IR symbol

@@ -17,7 +17,24 @@ Set `LLVM_BUILD_NAME` to override the build subdirectory. For example,
 `-shared` out of the driver output in a shared build. `JOBS` limits both
 the Ninja build and the lit workers.
 
-## Result
+## LLVM 22.1.8 rerun
+
+With `JOBS=8` and system Clang 22, both X86 builds completed without
+unexpected failures. The static tree was relinked with `RELINK=1` after
+the ELF relocation changes in `76e6071`. The shared build used
+`LLVM_BUILD_NAME=llvm-22.1.8-dylibs` to avoid the path issue below.
+
+| Build | ELF outputs verified | LLVM passed | Clang passed | lld passed | Total passed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Static | 127 | 36,497 | 44,502 | 2,071 | 83,070 |
+| Shared | 290 | 36,494 | 44,498 | 2,071 | 83,063 |
+
+The comparison log contained 417 successful GNU ld replays. There were
+no differences in the normalized dynamic symbols or dynamic tags. GNU ld
+rejected `--long-plt` for a configure probe and for `clang-repl`, so those
+two attempts were excluded.
+
+## Result for LLVM 23.1.1
 
 | | static (default) | `BUILD_SHARED_LIBS=ON` |
 | --- | --- | --- |
