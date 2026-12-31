@@ -676,7 +676,8 @@ still compared byte for byte.
   as `-r` output, small data; the m68k PLT forms and `--got=` models. The
   hooks outside `src/hunk/` are `RuleSet::by_name`, `Placement::small_data` with
   `Kind::SmallData` and `Value::SmallData`, the conversion in the file table
-  (`src/input/table.rs`), and the `-r` branch in `src/elf/link.rs`.
+  (`src/input/table.rs`), the `-r` branch in `src/elf/link.rs`, and
+  `bss_apart` in `src/elf/relocatable.rs`.
 
 - **W51 (diagnostics):** the GNU wording is done (W60); a truncated object
   still gets qld's more precise `malformed …` message (documented).
