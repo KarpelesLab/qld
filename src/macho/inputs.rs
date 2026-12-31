@@ -202,9 +202,8 @@ pub struct InternalNames {
     pub names: Vec<(Vec<u8>, SymbolUse)>,
     /// `-alias` definitions among `names`: (alias, target).
     pub aliases: Vec<(Vec<u8>, Vec<u8>)>,
-    /// With `-r`, the symbols the export lists name (without wildcards):
-    /// they have to be defined.
-    pub exported: Vec<Vec<u8>>,
+    /// One filter for resolution, dead stripping and symbol emission.
+    pub filter: super::symtab::ExportFilter,
 }
 
 impl InternalNames {
@@ -212,7 +211,7 @@ impl InternalNames {
     ///
     /// # Errors
     ///
-    /// With `-r`, unreadable export lists.
+    /// Unreadable export lists and invalid patterns.
     pub fn new(options: &LinkOptions, config: &Config) -> Result<Self> {
         let reference = SymbolUse::Reference { weak: false };
         let definition = SymbolUse::Definition {
@@ -248,6 +247,15 @@ impl InternalNames {
         if config.lazy_binding {
             names.push((STUB_BINDER.to_vec(), reference));
         }
+        // Exact exports pull in archive members, even if code never
+        // references them. Wildcards only select existing definitions.
+        let filter = super::symtab::ExportFilter::new(options)?;
+        names.extend(
+            filter
+                .exact_names()
+                .into_iter()
+                .map(|name| (name, reference)),
+        );
         let header = match config.output_type {
             MachOutputType::Execute => b"__mh_execute_header".as_slice(),
             MachOutputType::Dylib => b"__mh_dylib_header",
@@ -255,12 +263,10 @@ impl InternalNames {
             // A relocatable object has no header of its own to point at:
             // references stay undefined for the final link.
             MachOutputType::Object => {
-                let exported = super::symtab::ExportFilter::new(options)?.exact_names();
-                names.extend(exported.iter().map(|name| (name.clone(), reference)));
                 return Ok(Self {
                     names,
                     aliases,
-                    exported,
+                    filter,
                 });
             }
         };
@@ -269,7 +275,7 @@ impl InternalNames {
         Ok(Self {
             names,
             aliases,
-            exported: Vec::new(),
+            filter,
         })
     }
 }

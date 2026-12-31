@@ -58,7 +58,7 @@ use super::resolve::{MachRules, report_duplicates};
 use super::scan;
 use super::sections;
 use super::state::{Link, SymbolDef};
-use super::symtab::{self, ExportFilter};
+use super::symtab;
 use super::trie;
 use super::write::{self, Commands, DylibLoad, HeaderInput, Linkedit};
 
@@ -442,8 +442,8 @@ fn link_arch_once(
     if config.is_relocatable() {
         return super::relocatable::write(&link, options, map).map(Attempt::Done);
     }
-    let filter = ExportFilter::new(options)?;
-    let synthetic = scan::scan(&link, options, &filter)?;
+    let filter = &internal.filter;
+    let synthetic = scan::scan(&link, options, filter)?;
     if synthetic.lazily_bound > 0 && synthetic.stub_binder.is_none() {
         diagnostics.emit(
             Diagnostic::error("undefined symbol: dyld_stub_binder")
@@ -668,7 +668,7 @@ fn link_arch_once(
         linkedit.weak_bind = opcodes.weak_bind;
         linkedit.lazy_bind = lazy_bind;
     }
-    let tables = symtab::build(&addresses, options, &filter, config.debug_map);
+    let tables = symtab::build(&addresses, options, filter, config.debug_map);
     linkedit.exports = trie::build(&tables.exports);
     super::buf::pad_to(&mut linkedit.exports, 8);
     if commands.function_starts {

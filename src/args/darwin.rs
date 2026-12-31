@@ -307,7 +307,7 @@ pub struct DarwinLto {
     pub mllvm: Vec<String>,
     /// `-mcpu`: the CPU to generate code for.
     pub mcpu: Option<String>,
-    /// `-export_dynamic`: LTO keeps every global symbol of an executable.
+    /// `-export_dynamic` keeps exported globals through LTO and dead stripping.
     pub export_dynamic: bool,
     /// `-flto-codegen-only`: generate code from the bitcode without
     /// optimizing it.

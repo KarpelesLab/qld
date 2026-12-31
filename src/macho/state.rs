@@ -387,7 +387,7 @@ impl<'a> Link<'a> {
                 // What the export list names has to be there, as in ld64.
                 let name = self.symbols.name(id).bytes();
                 if matches!(def, SymbolDef::Undefined | SymbolDef::Dylib { .. })
-                    && self.internal.exported.iter().any(|e| e == name)
+                    && self.internal.filter.requires(name)
                 {
                     let shown = display_name(name, options.demangle);
                     diagnostics.emit(
@@ -725,7 +725,11 @@ impl<'a> Link<'a> {
                 .zip(ids)
                 .any(|(u, i)| *i == id && matches!(u, SymbolUse::Reference { .. }))
             {
-                out.push(file.display());
+                if index == 0 && self.internal.filter.requires(self.symbols.name(id).bytes()) {
+                    out.push("-exported_symbol(s_list)".to_owned());
+                } else {
+                    out.push(file.display());
+                }
             }
         }
         out
@@ -1012,24 +1016,26 @@ impl<'a> Link<'a> {
                 roots.push(atom);
             }
         };
-        let exports_are_roots = !self.config.is_exec();
+        let filter = &self.internal.filter;
+        let exports_are_roots =
+            !self.config.is_exec() || filter.has_list() || options.darwin.lto.export_dynamic;
         for (index, _) in self.internal.names.iter().enumerate() {
             if let Some(id) = self.global_id(0, u32::try_from(index).unwrap_or(NONE)) {
                 root_symbol(id, &mut roots);
             }
         }
-        for name in options.darwin.exported_symbols.iter().chain(&options.init) {
-            if let Some(id) = self
+        if let Some(name) = &options.init
+            && let Some(id) = self
                 .symbols
                 .lookup(&crate::symbols::SymbolName::new(name.as_bytes()))
-            {
-                root_symbol(self.follow(id), &mut roots);
-            }
+        {
+            root_symbol(self.follow(id), &mut roots);
         }
         if exports_are_roots {
             for (index, def) in self.defs.iter().enumerate() {
                 if let SymbolDef::Indirect { target } = def
                     && self.alias_private.get(&SymbolId::new(index)) == Some(&false)
+                    && filter.exports(self.symbols.name(SymbolId::new(index)).bytes())
                 {
                     root_symbol(*target, &mut roots);
                 }
@@ -1061,13 +1067,14 @@ impl<'a> Link<'a> {
                     .get(usize::try_from(symbol.index).unwrap_or(usize::MAX))
                     .copied()
                     .unwrap_or(NOT_GLOBAL);
-                let exported = global != NOT_GLOBAL
+                let exported = exports_are_roots
+                    && global != NOT_GLOBAL
+                    && filter.exports(symbol.name)
                     && self
                         .global_id(file_index, global)
                         .is_some_and(|id| !self.is_hidden(id, file_index, &symbol));
-                let keep = symbol.is_no_dead_strip()
-                    || symbol.is_referenced_dynamically()
-                    || (exports_are_roots && exported);
+                let keep =
+                    symbol.is_no_dead_strip() || symbol.is_referenced_dynamically() || exported;
                 if !keep {
                     continue;
                 }

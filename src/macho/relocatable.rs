@@ -95,7 +95,7 @@ const RELOCATION_SIZE: u64 = 8;
 /// private extern, and relocation errors.
 pub fn write(link: &Link<'_>, options: &LinkOptions, map: &mut String) -> Result<Vec<u8>> {
     let darwin = &options.darwin;
-    let filter = ExportFilter::new(options)?;
+    let filter = &link.internal.filter;
     let arm64 = link.config.is_arm64();
     let is64 = link.config.is64();
     let word = link.config.word_size();
@@ -125,7 +125,7 @@ pub fn write(link: &Link<'_>, options: &LinkOptions, map: &mut String) -> Result
         ));
     }
 
-    let symbols = Symbols::build(link, &layout, &filter, darwin.keep_private_externs)?;
+    let symbols = Symbols::build(link, &layout, filter, darwin.keep_private_externs)?;
     let linker_options = linker_options(link)?;
     let data_in_code = data_in_code(link, &layout, &canonical);
     let hints = optimization_hints(link, &layout, &canonical)?;
@@ -917,7 +917,7 @@ impl Symbols {
         // or left out by the export lists. Listing a private extern is an
         // error, as in ld64.
         let is_private = |name: &[u8], private: bool| -> Result<bool> {
-            if private && link.internal.exported.iter().any(|e| e == name) {
+            if private && filter.requires(name) {
                 return Err(Error::Option(format!(
                     "cannot export hidden symbol {} with -r",
                     String::from_utf8_lossy(name)

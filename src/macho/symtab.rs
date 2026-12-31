@@ -77,44 +77,68 @@ pub struct Tables {
     pub exports: Vec<ExportEntry>,
 }
 
-/// A simple glob: `*` matches any run, `?` one byte.
-#[must_use]
-pub fn glob_match(pattern: &[u8], name: &[u8]) -> bool {
-    let (mut p, mut n) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while n < name.len() {
-        match pattern.get(p) {
-            Some(b'*') => {
-                star = Some(p);
-                mark = n;
-                p = p.saturating_add(1);
+/// Look up the usual literal symbols in constant time. Only wildcard
+/// entries require a scan, and each pattern is compiled once.
+#[derive(Clone, Debug, Default)]
+struct Patterns {
+    /// Original position for deterministic extraction of archive members.
+    exact: HashMap<Vec<u8>, usize>,
+    globs: Vec<crate::debug::tombstone::Glob>,
+}
+
+impl Patterns {
+    fn new(
+        names: &[String],
+        paths: &[std::path::PathBuf],
+        options: &LinkOptions,
+    ) -> crate::Result<Self> {
+        let mut result = Self::default();
+        let mut add = |name: &[u8]| -> crate::Result<()> {
+            if name.iter().any(|b| b"*?[".contains(b)) {
+                let glob = crate::debug::tombstone::Glob::new(name).ok_or_else(|| {
+                    crate::Error::Option(format!(
+                        "invalid symbol-name pattern: {}",
+                        String::from_utf8_lossy(name)
+                    ))
+                })?;
+                result.globs.push(glob);
+            } else {
+                let index = result.exact.len();
+                result.exact.entry(name.to_vec()).or_insert(index);
             }
-            Some(&c) if c == b'?' || Some(&c) == name.get(n) => {
-                p = p.saturating_add(1);
-                n = n.saturating_add(1);
-            }
-            _ => match star {
-                Some(s) => {
-                    p = s.saturating_add(1);
-                    mark = mark.saturating_add(1);
-                    n = mark;
-                }
-                None => return false,
-            },
+            Ok(())
+        };
+        for name in names {
+            add(name.as_bytes())?;
         }
+        for path in paths {
+            let text = options.read_input(path)?;
+            for line in text.split(|&b| b == b'\n') {
+                let line = line
+                    .split(|&b| b == b'#')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_ascii();
+                if !line.is_empty() {
+                    add(line)?;
+                }
+            }
+        }
+        Ok(result)
     }
-    while pattern.get(p) == Some(&b'*') {
-        p = p.saturating_add(1);
+
+    fn matches(&self, name: &[u8]) -> bool {
+        self.exact.contains_key(name) || self.globs.iter().any(|glob| glob.matches(name))
     }
-    p == pattern.len()
 }
 
 /// Export filtering from `-exported_symbol(s_list)` and
 /// `-unexported_symbol(s_list)`.
 #[derive(Clone, Debug, Default)]
 pub struct ExportFilter {
-    exported: Vec<Vec<u8>>,
-    unexported: Vec<Vec<u8>>,
+    exported: Patterns,
+    unexported: Patterns,
+    restrict: bool,
     none: bool,
 }
 
@@ -123,60 +147,49 @@ impl ExportFilter {
     ///
     /// # Errors
     ///
-    /// Unreadable list files.
+    /// Unreadable list files and malformed wildcard patterns.
     pub fn new(options: &LinkOptions) -> crate::Result<Self> {
         let darwin = &options.darwin;
-        let read = |paths: &[std::path::PathBuf], out: &mut Vec<Vec<u8>>| -> crate::Result<()> {
-            for path in paths {
-                let text = options.read_input(path)?;
-                for line in text.split(|&b| b == b'\n') {
-                    let line = match line.iter().position(|&b| b == b'#') {
-                        Some(hash) => line.get(..hash).unwrap_or(&[]),
-                        None => line,
-                    };
-                    let line = line.trim_ascii();
-                    if !line.is_empty() {
-                        out.push(line.to_vec());
-                    }
-                }
-            }
-            Ok(())
-        };
-        let mut filter = Self {
-            exported: darwin
-                .exported_symbols
-                .iter()
-                .map(|s| s.as_bytes().to_vec())
-                .collect(),
-            unexported: darwin
-                .unexported_symbols
-                .iter()
-                .map(|s| s.as_bytes().to_vec())
-                .collect(),
+        Ok(Self {
+            exported: Patterns::new(
+                &darwin.exported_symbols,
+                &darwin.exported_symbols_lists,
+                options,
+            )?,
+            unexported: Patterns::new(
+                &darwin.unexported_symbols,
+                &darwin.unexported_symbols_lists,
+                options,
+            )?,
+            restrict: !darwin.exported_symbols.is_empty()
+                || !darwin.exported_symbols_lists.is_empty(),
             none: darwin.no_exported_symbols,
-        };
-        read(&darwin.exported_symbols_lists, &mut filter.exported)?;
-        read(&darwin.unexported_symbols_lists, &mut filter.unexported)?;
-        Ok(filter)
+        })
     }
 
-    /// The names listed for export as such, without wildcards.
+    /// The names listed for export as such, without wildcards, in input order.
     #[must_use]
     pub fn exact_names(&self) -> Vec<Vec<u8>> {
-        let exact = |name: &&Vec<u8>| !name.iter().any(|b| b"*?[".contains(b));
-        self.exported.iter().filter(exact).cloned().collect()
+        let mut names: Vec<_> = self.exported.exact.iter().collect();
+        names.sort_unstable_by_key(|&(_, index)| *index);
+        names.into_iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Whether a positive export list was supplied, including an empty file.
+    pub(super) fn has_list(&self) -> bool {
+        self.restrict
+    }
+
+    pub(super) fn requires(&self, name: &[u8]) -> bool {
+        self.exported.exact.contains_key(name)
     }
 
     /// Whether a global definition named `name` is exported.
     #[must_use]
     pub fn exports(&self, name: &[u8]) -> bool {
-        if self.none {
-            return false;
-        }
-        if !self.exported.is_empty() && !self.exported.iter().any(|p| glob_match(p, name)) {
-            return false;
-        }
-        !self.unexported.iter().any(|p| glob_match(p, name))
+        !self.none
+            && (!self.restrict || self.exported.matches(name))
+            && !self.unexported.matches(name)
     }
 }
 

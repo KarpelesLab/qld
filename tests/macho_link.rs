@@ -3058,3 +3058,73 @@ fn link_map_reports_symbols_and_alias_sizes() {
         assert_eq!(row("_item").1, 8);
     }
 }
+
+#[test]
+fn dead_strip_honors_export_filters_and_extracts_exact_names() {
+    if !clang_for("x86_64") {
+        skip("export-roots", "no x86_64 Apple target");
+        return;
+    }
+    let dir = scratch("export-roots");
+    let object = compile("export-roots", "dead_strip.c", "x86_64", &[]);
+    let list = dir.join("exports.txt");
+    let map = dir.join("exports.map");
+    let link = |input: &Path, extra: &[&str]| {
+        let mut args = os(&[
+            "-arch",
+            "x86_64",
+            "-platform_version",
+            "macos",
+            "13.0",
+            "13.0",
+            "-syslibroot",
+            syslibroot().to_str().unwrap(),
+            "-dead_strip",
+            "-map",
+            map.to_str().unwrap(),
+            input.to_str().unwrap(),
+            "-lSystem",
+        ]);
+        args.extend(os(extra));
+        link_bytes(&args).map(|(bytes, _)| bytes)
+    };
+    for args in [
+        &["-dylib", "-exported_symbol", "_ma[a-z]n"][..],
+        &["-dylib", "-unexported_symbol", "_unused*"],
+    ] {
+        let bytes = link(&object, args).unwrap();
+        assert!(symbol_address(&bytes, "_main").is_some());
+        assert!(symbol_address(&bytes, "_unused_function").is_none());
+        let text = std::fs::read_to_string(&map).unwrap();
+        let (live, dead) = text.split_once("# Dead Stripped Symbols:").unwrap();
+        assert!(
+            live.contains("] _main\n") && !live.contains("_unused_function"),
+            "{text}"
+        );
+        assert!(
+            dead.lines()
+                .any(|row| row.starts_with("<<dead>>") && row.ends_with("] _unused_function")),
+            "{text}"
+        );
+    }
+    for args in [&["-export_dynamic"][..], &["-exported_symbol", "_unused*"]] {
+        let bytes = link(&object, args).unwrap();
+        assert!(symbol_address(&bytes, "_unused_function").is_some());
+    }
+    std::fs::write(&list, "# no exports\n").unwrap();
+    let listed = ["-dylib", "-exported_symbols_list", list.to_str().unwrap()];
+    let bytes = link(&object, &listed).unwrap();
+    assert!(symbol_address(&bytes, "_main").is_none());
+    std::fs::write(&list, "_missing\n").unwrap();
+    let error = link(&object, &listed).unwrap_err();
+    assert!(error.contains("undefined symbol: _missing"), "{error}");
+    let error = link(&object, &["-dylib", "-exported_symbol", "_["]).unwrap_err();
+    assert!(error.contains("invalid symbol-name pattern"), "{error}");
+    let archive = dir.join("libobjects.a");
+    if make_archive(&archive, &[&object]) {
+        std::fs::write(&list, "_unused_function\n").unwrap();
+        let bytes = link(&archive, &listed).unwrap();
+        assert!(symbol_address(&bytes, "_unused_function").is_some());
+        assert!(symbol_address(&bytes, "_main").is_none());
+    }
+}
