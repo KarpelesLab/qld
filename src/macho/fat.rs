@@ -8,7 +8,7 @@
 
 use crate::error::{Error, Result};
 use crate::macho::read::Arch;
-use crate::macho::read::consts::{CPU_TYPE_ARM64, FAT_MAGIC, FAT_MAGIC_64};
+use crate::macho::read::consts::{CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, FAT_MAGIC, FAT_MAGIC_64};
 
 use super::buf::{align_up, to_u64, to_usize};
 
@@ -26,7 +26,7 @@ pub struct Slice {
 /// The alignment (log2) of a slice of `arch`.
 #[must_use]
 pub fn slice_align(arch: Arch) -> u32 {
-    if arch.cpu_type == CPU_TYPE_ARM64 {
+    if matches!(arch.cpu_type, CPU_TYPE_ARM64 | CPU_TYPE_ARM64_32) {
         14
     } else {
         12

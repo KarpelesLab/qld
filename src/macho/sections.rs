@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::macho::read::consts::SECTION_TYPE;
 
 use super::addr::Addresses;
-use super::buf::{put64, to_usize};
+use super::buf::{put_word, to_u64, to_usize};
 use super::layout::{OutSection, SectionKind};
 use super::reloc::{self, Fixup, FixupKind, Resolve, Value};
 
@@ -237,7 +237,7 @@ fn write_fields(
                     Value::Absolute(value) => (value, None),
                     Value::Import(import, addend) => (0, Some(FixupKind::Bind { import, addend })),
                 };
-                put64(out, at, written)
+                put_word(out, at, written, addresses.link.config.is64())
                     .ok_or_else(|| Error::Internal("pointer outside its section".into()))?;
                 if let Some(kind) = kind {
                     fixups.push(Fixup {
@@ -264,6 +264,17 @@ fn write_fields(
         }
     }
     Ok(fixups)
+}
+
+/// `ldr x16, [x16, slot@PAGEOFF]`, or `ldr w16` for a 32-bit pointer.
+fn ldr_x16(config: &super::config::Config, slot: u64) -> u32 {
+    let base = if config.is64() {
+        0xf940_0210
+    } else {
+        0xb940_0210
+    };
+    let offset = (slot & 0xfff) >> config.word_align();
+    base | (u32::try_from(offset).unwrap_or(0) << 10)
 }
 
 fn write_stubs(addresses: &Addresses<'_, '_>, section: &OutSection, out: &mut [u8]) -> Result<()> {
@@ -302,7 +313,7 @@ fn write_stubs(addresses: &Addresses<'_, '_>, section: &OutSection, out: &mut [u
             let adrp = aarch64::Field::Adrp21
                 .encode(aarch64::adrp(16), pages)
                 .map_err(|_| Error::Limit("stub out of range of its GOT slot".into()))?;
-            let ldr = 0xf940_0210 | (u32::try_from((got & 0xfff) >> 3).unwrap_or(0) << 10);
+            let ldr = ldr_x16(addresses.link.config, got);
             for (i, insn) in [adrp, ldr, aarch64::BR_X16].into_iter().enumerate() {
                 aarch64::write_insn(out, at.saturating_add(i.saturating_mul(4)), insn)
                     .ok_or_else(|| Error::Internal("stub outside __stubs".into()))?;
@@ -361,7 +372,7 @@ fn write_stub_helper(
         let adrp_binder = aarch64::Field::Adrp21
             .encode(aarch64::adrp(16), page(binder, header.saturating_add(12)))
             .map_err(|_| far())?;
-        let ldr = 0xf940_0210 | (u32::try_from((binder & 0xfff) >> 3).unwrap_or(0) << 10);
+        let ldr = ldr_x16(config, binder);
         for (i, insn) in [
             adrp_private,
             add,
@@ -424,11 +435,17 @@ fn write_lazy_pointers(
     let count = addresses.synthetic.lazy.len();
     let mut fixups = Vec::with_capacity(count);
     for index in 0..count {
-        let offset = index.saturating_mul(8);
+        let offset = to_usize(
+            addresses
+                .link
+                .config
+                .word_size()
+                .saturating_mul(to_u64(index)),
+        );
         let target = addresses
             .stub_helper_entry(index)
             .ok_or_else(|| Error::Internal("lazy pointer without __stub_helper".into()))?;
-        put64(out, offset, target)
+        put_word(out, offset, target, addresses.link.config.is64())
             .ok_or_else(|| Error::Internal("pointer outside its section".into()))?;
         fixups.push(Fixup {
             address: section.addr.saturating_add(offset as u64),
@@ -449,7 +466,13 @@ fn write_local_pointers(
     let mut fixups = Vec::with_capacity(synthetic.local_got.len());
     for (index, &(file, symbol)) in synthetic.local_got.iter().enumerate() {
         let slot = synthetic.got.len().saturating_add(index);
-        let offset = to_usize(8u64.saturating_mul(u64::try_from(slot).unwrap_or(0)));
+        let offset = to_usize(
+            addresses
+                .link
+                .config
+                .word_size()
+                .saturating_mul(to_u64(slot)),
+        );
         let address = section.addr.saturating_add(offset as u64);
         let value = addresses
             .object_symbol(to_usize(u64::from(file)), symbol)
@@ -461,7 +484,7 @@ fn write_local_pointers(
             Value::Absolute(value) => (value, false),
             Value::Import(..) => (0, false),
         };
-        put64(out, offset, written)
+        put_word(out, offset, written, addresses.link.config.is64())
             .ok_or_else(|| Error::Internal("pointer outside its section".into()))?;
         if rebase {
             fixups.push(Fixup {
@@ -483,7 +506,13 @@ fn write_pointers(
 ) -> Result<Vec<Fixup>> {
     let mut fixups = Vec::with_capacity(symbols.len());
     for (index, &id) in symbols.iter().enumerate() {
-        let offset = to_usize(8u64.saturating_mul(u64::try_from(index).unwrap_or(0)));
+        let offset = to_usize(
+            addresses
+                .link
+                .config
+                .word_size()
+                .saturating_mul(to_u64(index)),
+        );
         let address = section.addr.saturating_add(offset as u64);
         let value = addresses.symbol(id).ok_or_else(|| {
             Error::Internal(format!(
@@ -496,7 +525,7 @@ fn write_pointers(
             Value::Absolute(value) => (value, None),
             Value::Import(import, addend) => (0, Some(FixupKind::Bind { import, addend })),
         };
-        put64(out, offset, written)
+        put_word(out, offset, written, addresses.link.config.is64())
             .ok_or_else(|| Error::Internal("pointer outside its section".into()))?;
         if let Some(kind) = kind {
             fixups.push(Fixup {

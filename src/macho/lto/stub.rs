@@ -12,10 +12,11 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use crate::macho::buf::{pad_to, push_name16, push16, push32, push64};
+use crate::macho::buf::{pad_to, push_name16, push_word, push16, push32};
 use crate::macho::read::consts::{
-    LC_LINKER_OPTION, LC_SEGMENT_64, LC_SYMTAB, MH_MAGIC_64, MH_OBJECT, MH_SUBSECTIONS_VIA_SYMBOLS,
-    N_ABS, N_EXT, N_PEXT, N_UNDF, N_WEAK_DEF, N_WEAK_REF, S_REGULAR,
+    CPU_ARCH_ABI64, LC_LINKER_OPTION, LC_SEGMENT, LC_SEGMENT_64, LC_SYMTAB, MH_MAGIC, MH_MAGIC_64,
+    MH_OBJECT, MH_SUBSECTIONS_VIA_SYMBOLS, N_ABS, N_EXT, N_PEXT, N_UNDF, N_WEAK_DEF, N_WEAK_REF,
+    S_REGULAR,
 };
 
 /// How a stand-in symbol takes part in resolution.
@@ -55,15 +56,17 @@ pub(super) fn object(
     linker_options: &[Vec<&[u8]>],
     objc_category: bool,
 ) -> Vec<u8> {
+    // arm64_32 objects have the 32-bit structures.
+    let is64 = cpu.0 & CPU_ARCH_ABI64 != 0;
     let mut commands = Vec::new();
     let mut ncmds = 0u32;
     if objc_category {
-        // LC_SEGMENT_64 with an empty `__DATA,__objc_catlist`.
-        push32(&mut commands, LC_SEGMENT_64);
-        push32(&mut commands, 72 + 80);
+        // One segment with an empty `__DATA,__objc_catlist`.
+        push32(&mut commands, if is64 { LC_SEGMENT_64 } else { LC_SEGMENT });
+        push32(&mut commands, if is64 { 72 + 80 } else { 56 + 68 });
         push_name16(&mut commands, b"");
         for _ in 0..4 {
-            push64(&mut commands, 0); // vmaddr, vmsize, fileoff, filesize
+            push_word(&mut commands, 0, is64); // vmaddr, vmsize, fileoff, filesize
         }
         push32(&mut commands, 3); // maxprot
         push32(&mut commands, 3); // initprot
@@ -71,16 +74,18 @@ pub(super) fn object(
         push32(&mut commands, 0); // flags
         push_name16(&mut commands, b"__objc_catlist");
         push_name16(&mut commands, b"__DATA");
-        push64(&mut commands, 0); // addr
-        push64(&mut commands, 0); // size
+        push_word(&mut commands, 0, is64); // addr
+        push_word(&mut commands, 0, is64); // size
         push32(&mut commands, 0); // offset
-        push32(&mut commands, 3); // align
+        push32(&mut commands, if is64 { 3 } else { 2 }); // align
         push32(&mut commands, 0); // reloff
         push32(&mut commands, 0); // nreloc
         push32(&mut commands, S_REGULAR);
         push32(&mut commands, 0); // reserved1
         push32(&mut commands, 0); // reserved2
-        push32(&mut commands, 0); // reserved3
+        if is64 {
+            push32(&mut commands, 0); // reserved3
+        }
         ncmds = ncmds.saturating_add(1);
     }
     for strings in linker_options {
@@ -122,26 +127,28 @@ pub(super) fn object(
         table.push(n_type);
         table.push(0);
         push16(&mut table, n_desc);
-        push64(&mut table, n_value);
+        push_word(&mut table, n_value, is64);
     }
     pad_to(&mut strings, 8);
 
     let symtab_command_size = 24usize;
-    let header_size = 32usize;
+    let header_size = if is64 { 32usize } else { 28 };
     let commands_size = commands.len().saturating_add(symtab_command_size);
     let symoff = header_size.saturating_add(commands_size);
     let stroff = symoff.saturating_add(table.len());
     let as_u32 = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
 
     let mut out = Vec::with_capacity(stroff.saturating_add(strings.len()));
-    push32(&mut out, MH_MAGIC_64);
+    push32(&mut out, if is64 { MH_MAGIC_64 } else { MH_MAGIC });
     push32(&mut out, cpu.0);
     push32(&mut out, cpu.1);
     push32(&mut out, MH_OBJECT);
     push32(&mut out, ncmds.saturating_add(1));
     push32(&mut out, as_u32(commands_size));
     push32(&mut out, MH_SUBSECTIONS_VIA_SYMBOLS);
-    push32(&mut out, 0);
+    if is64 {
+        push32(&mut out, 0);
+    }
     out.extend_from_slice(&commands);
     push32(&mut out, LC_SYMTAB);
     push32(&mut out, as_u32(symtab_command_size));

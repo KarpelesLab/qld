@@ -52,17 +52,18 @@ use crate::error::{Error, Result};
 use crate::ids::{FileId, SymbolId};
 use crate::macho::read::consts::{
     ARM64_RELOC_ADDEND, ARM64_RELOC_BRANCH26, ARM64_RELOC_UNSIGNED, CPU_SUBTYPE_ARM64_ALL,
-    CPU_SUBTYPE_X86_64_ALL, CPU_TYPE_ARM64, CPU_TYPE_X86_64, LC_BUILD_VERSION, LC_DATA_IN_CODE,
-    LC_DYSYMTAB, LC_LINKER_OPTIMIZATION_HINT, LC_LINKER_OPTION, LC_SEGMENT_64, LC_SYMTAB,
-    MH_MAGIC_64, MH_OBJECT, MH_SUBSECTIONS_VIA_SYMBOLS, N_ABS, N_EXT, N_INDR, N_PEXT, N_SECT,
-    N_TYPE, N_UNDF, N_WEAK_DEF, N_WEAK_REF, S_ATTR_DEBUG, X86_64_RELOC_UNSIGNED,
+    CPU_SUBTYPE_X86_64_ALL, CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, CPU_TYPE_X86_64, LC_BUILD_VERSION,
+    LC_DATA_IN_CODE, LC_DYSYMTAB, LC_LINKER_OPTIMIZATION_HINT, LC_LINKER_OPTION, LC_SEGMENT,
+    LC_SEGMENT_64, LC_SYMTAB, MH_MAGIC, MH_MAGIC_64, MH_OBJECT, MH_SUBSECTIONS_VIA_SYMBOLS, N_ABS,
+    N_EXT, N_INDR, N_PEXT, N_SECT, N_TYPE, N_UNDF, N_WEAK_DEF, N_WEAK_REF, S_ATTR_DEBUG,
+    X86_64_RELOC_UNSIGNED,
 };
 use crate::macho::read::{AtomKind, AtomRelocation, Relocation, Section};
 use crate::symbols::SymbolUse;
 
 use super::addr::Addresses;
 use super::buf::{
-    align_up, get32, get64, pad_to, push_name16, push_uleb, push16, push32, push64, put32, put64,
+    align_up, get32, get64, pad_to, push_name16, push_uleb, push_word, push16, push32, put32, put64,
 };
 use super::buf::{to_u64, to_usize};
 use super::layout::{self, Layout, Member, OutSection, OutSegment, SectionKind};
@@ -72,7 +73,7 @@ use super::scan::Synthetic;
 use super::state::{Link, NONE, SymbolDef};
 use super::thunks::Thunks;
 
-/// Size of an `nlist_64`.
+/// Size of an `nlist_64` (an `nlist` has 12 bytes).
 const NLIST_SIZE: usize = 16;
 
 /// Size of a `relocation_info`.
@@ -98,6 +99,8 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
         ));
     }
     let arm64 = link.config.is_arm64();
+    let is64 = link.config.is64();
+    let word = link.config.word_size();
     let (mut layout, canonical) = plan(link)?;
     let eh_frame = super::eh_frame::plan(link, &mut super::unwind::Entries::default())?;
     if eh_frame.size() > 0 {
@@ -105,7 +108,7 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
             segname: b"__TEXT".to_vec(),
             sectname: b"__eh_frame".to_vec(),
             flags: eh_frame_flags(link),
-            align: 3,
+            align: link.config.word_align(),
             addr: 0,
             size: eh_frame.size(),
             offset: 0,
@@ -133,21 +136,21 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
     let nsects = to_u64(layout.sections.len());
     let options_size: u64 = linker_options
         .iter()
-        .map(|strings| linker_option_size(strings))
+        .map(|strings| linker_option_size(strings, word))
         .fold(0u64, u64::saturating_add);
     let ncmds = 4usize
         .saturating_add(linker_options.len())
         .saturating_add(usize::from(!data_in_code.is_empty()))
         .saturating_add(usize::from(!hints.is_empty()));
-    let sizeofcmds = 72u64
-        .saturating_add(nsects.saturating_mul(80))
+    let segment_size = link.config.segment_command_size(layout.sections.len());
+    let sizeofcmds = segment_size
         .saturating_add(24)
         .saturating_add(options_size)
         .saturating_add(24)
         .saturating_add(80)
         .saturating_add(if data_in_code.is_empty() { 0 } else { 16 })
         .saturating_add(if hints.is_empty() { 0 } else { 16 });
-    let header_size = 32u64.saturating_add(sizeofcmds);
+    let header_size = link.config.mach_header_size().saturating_add(sizeofcmds);
     for section in &mut layout.sections {
         if !section.is_zerofill() {
             section.offset = header_size.saturating_add(section.addr);
@@ -231,7 +234,7 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
         data_in_code_offset.saturating_add(to_u64(data_in_code.len())),
         8,
     );
-    let (nlist, strings) = symbols.encode();
+    let (nlist, strings) = symbols.encode(is64);
     let stroff = symoff.saturating_add(to_u64(nlist.len()));
     let end = stroff.saturating_add(to_u64(strings.len()));
     image.resize(to_usize(end), 0);
@@ -251,6 +254,8 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
             crate::macho::read::consts::CPU_SUBTYPE_ARM64E
                 | crate::macho::read::consts::CPU_SUBTYPE_PTRAUTH_ABI,
         )
+    } else if !is64 {
+        (CPU_TYPE_ARM64_32, link.config.arch.cpu_subtype)
     } else if arm64 {
         (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL)
     } else {
@@ -259,7 +264,7 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
     let subsections = (0..link.files.len())
         .filter_map(|file| link.object(file))
         .all(|object| object.file.subsections_via_symbols());
-    push32(&mut header, MH_MAGIC_64);
+    push32(&mut header, if is64 { MH_MAGIC_64 } else { MH_MAGIC });
     push32(&mut header, cpu_type);
     push32(&mut header, cpu_subtype);
     push32(&mut header, MH_OBJECT);
@@ -281,16 +286,13 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
         .map(OutSection::end)
         .max()
         .unwrap_or(0);
-    push32(&mut header, LC_SEGMENT_64);
-    push32(
-        &mut header,
-        u32_of(72u64.saturating_add(nsects.saturating_mul(80)))?,
-    );
+    push32(&mut header, if is64 { LC_SEGMENT_64 } else { LC_SEGMENT });
+    push32(&mut header, u32_of(segment_size)?);
     push_name16(&mut header, b"");
-    push64(&mut header, 0);
-    push64(&mut header, vmsize);
-    push64(&mut header, header_size);
-    push64(&mut header, content_end);
+    push_word(&mut header, 0, is64);
+    push_word(&mut header, vmsize, is64);
+    push_word(&mut header, header_size, is64);
+    push_word(&mut header, content_end, is64);
     push32(&mut header, 7);
     push32(&mut header, 7);
     push32(&mut header, u32_of(nsects)?);
@@ -301,8 +303,8 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
             .map_or(0, |r| to_u64(r.len()) / RELOCATION_SIZE);
         push_name16(&mut header, &section.sectname);
         push_name16(&mut header, &section.segname);
-        push64(&mut header, section.addr);
-        push64(&mut header, section.size);
+        push_word(&mut header, section.addr, is64);
+        push_word(&mut header, section.size, is64);
         push32(&mut header, u32_of(section.offset)?);
         push32(&mut header, section.align);
         push32(
@@ -323,7 +325,7 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
     push32(&mut header, platform.sdk.0);
     push32(&mut header, 0);
     for strings in &linker_options {
-        let size = linker_option_size(strings);
+        let size = linker_option_size(strings, word);
         let start = header.len();
         push32(&mut header, LC_LINKER_OPTION);
         push32(&mut header, u32_of(size)?);
@@ -749,12 +751,12 @@ fn linker_options<'a>(link: &Link<'a>) -> Result<Vec<Vec<&'a [u8]>>> {
     Ok(out)
 }
 
-fn linker_option_size(strings: &[&[u8]]) -> u64 {
+fn linker_option_size(strings: &[&[u8]], word: u64) -> u64 {
     let text: u64 = strings
         .iter()
         .map(|s| to_u64(s.len()).saturating_add(1))
         .fold(0u64, u64::saturating_add);
-    align_up(12u64.saturating_add(text), 8)
+    align_up(12u64.saturating_add(text), word)
 }
 
 /// One `nlist_64` before encoding.
@@ -1092,7 +1094,7 @@ impl Symbols {
     }
 
     /// The `nlist_64` records and the string table (padded to 8 bytes).
-    fn encode(&self) -> (Vec<u8>, Vec<u8>) {
+    fn encode(&self, is64: bool) -> (Vec<u8>, Vec<u8>) {
         let entries = self.locals.iter().chain(&self.extdefs).chain(&self.undefs);
         let mut nlist = Vec::with_capacity(
             self.locals
@@ -1120,7 +1122,7 @@ impl Symbols {
             nlist.push(entry.n_type);
             nlist.push(entry.n_sect);
             nlist.extend_from_slice(&entry.n_desc.to_le_bytes());
-            push64(&mut nlist, entry.n_value);
+            push_word(&mut nlist, entry.n_value, is64);
         }
         pad_to(&mut strings, 8);
         (nlist, strings)
@@ -1390,8 +1392,10 @@ impl Context<'_, '_> {
                 if arm64 && raw.r_type == ARM64_RELOC_BRANCH26 {
                     adjust_branch(out, at, shift)?;
                 } else {
-                    let unsigned = (arm64 && raw.r_type == ARM64_RELOC_UNSIGNED)
-                        || (!arm64 && raw.r_type == X86_64_RELOC_UNSIGNED);
+                    // 32-bit pointers wrap, so either reading will do there.
+                    let unsigned =
+                        (arm64 && raw.r_type == ARM64_RELOC_UNSIGNED && self.link.config.is64())
+                            || (!arm64 && raw.r_type == X86_64_RELOC_UNSIGNED);
                     adjust_field(out, at, raw.length, shift, unsigned && !raw.pcrel)?;
                 }
             }

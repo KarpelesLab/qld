@@ -20,7 +20,7 @@ use crate::input::FileTable;
 use crate::input::archive::Archive;
 use crate::macho::config::Config;
 use crate::macho::inputs::{self, InputKind, InternalNames, SearchPaths};
-use crate::macho::read::consts::{CPU_TYPE_ARM64, CPU_TYPE_X86_64};
+use crate::macho::read::consts::{CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, CPU_TYPE_X86_64};
 use crate::macho::read::{Arch, FatFile, Source as MachSource};
 use crate::macho::resolve::MachRules;
 use crate::macho::symtab::ExportFilter;
@@ -95,6 +95,7 @@ fn is_bitcode(data: &[u8]) -> bool {
 fn triple_cpu(triple: &str) -> Option<u32> {
     match triple.split('-').next()? {
         "arm64" | "arm64e" | "aarch64" => Some(CPU_TYPE_ARM64),
+        "arm64_32" => Some(CPU_TYPE_ARM64_32),
         "x86_64" | "x86_64h" => Some(CPU_TYPE_X86_64),
         _ => None,
     }
@@ -858,6 +859,10 @@ mod tests {
         assert_eq!(
             triple_cpu("x86_64-apple-macosx10.15"),
             Some(CPU_TYPE_X86_64)
+        );
+        assert_eq!(
+            triple_cpu("arm64_32-apple-watchos8.0"),
+            Some(CPU_TYPE_ARM64_32)
         );
         assert_eq!(triple_cpu("riscv64-unknown-elf"), None);
     }

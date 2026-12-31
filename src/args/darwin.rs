@@ -1402,7 +1402,9 @@ impl Parser<'_> {
             Act::None | Act::Help | Act::Version => {}
             Act::Arch => {
                 let arch = Arch::from_name(first)
-                    .filter(|a| a.architecture().is_some() && a.is_64bit())
+                    .filter(|&a| {
+                        (a.architecture().is_some() && a.is_64bit()) || a == Arch::ARM64_32
+                    })
                     .ok_or_else(|| {
                         Error::Option(format!(
                             "-arch: unknown or unsupported architecture: {first}"
@@ -1646,17 +1648,20 @@ impl Parser<'_> {
         if options.init.is_some() && options.darwin.output_type != MachOutputType::Dylib {
             return Err(Error::Option("-init can only be used with -dylib".into()));
         }
-        let arch = options
-            .darwin
-            .archs
-            .first()
+        let first = options.darwin.archs.first();
+        let pointer_width = if first == Some(&Arch::ARM64_32) {
+            PointerWidth::Bits32
+        } else {
+            PointerWidth::Bits64
+        };
+        let arch = first
             .and_then(|a| a.architecture())
             .unwrap_or(crate::target::Architecture::Aarch64);
         options.target = Some(Target {
             format: BinaryFormat::MachO,
             arch,
             endian: Endianness::Little,
-            pointer_width: PointerWidth::Bits64,
+            pointer_width,
             os: OperatingSystem::Darwin,
         });
         Ok(())

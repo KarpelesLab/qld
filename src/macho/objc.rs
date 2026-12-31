@@ -38,7 +38,7 @@ use rayon::prelude::*;
 use crate::error::Result;
 use crate::ids::SymbolId;
 
-use super::buf::{get32, get64, to_u64, to_usize};
+use super::buf::{get_word, get32, push_word, to_u64, to_usize};
 use super::layout::atom_location;
 use super::reloc::{self, Place};
 use super::state::Link;
@@ -343,6 +343,8 @@ enum ListKind {
 /// Parses the list in global atom `atom`, which must be exactly one list.
 fn parse_list(link: &Link<'_>, pointers: &Pointers, atom: usize, kind: ListKind) -> Option<List> {
     let bytes = atom_bytes(link, atom)?;
+    let shape = Shape::of(link);
+    let word = shape.word;
     let ptr = |offset: u64| pointers.at(atom, offset);
     match kind {
         ListKind::Methods | ListKind::Properties => {
@@ -352,7 +354,7 @@ fn parse_list(link: &Link<'_>, pointers: &Pointers, atom: usize, kind: ListKind)
                 return None;
             }
             let entsize = header & ENTSIZE_MASK;
-            let expected = if kind == ListKind::Methods { 24 } else { 16 };
+            let expected = shape.entsize(if kind == ListKind::Methods { 3 } else { 2 });
             if entsize != expected {
                 return None;
             }
@@ -365,13 +367,13 @@ fn parse_list(link: &Link<'_>, pointers: &Pointers, atom: usize, kind: ListKind)
             if kind == ListKind::Methods {
                 let mut methods = Vec::with_capacity(to_usize(u64::from(count)));
                 for index in 0..u64::from(count) {
-                    let base = index.checked_mul(24)?.checked_add(8)?;
+                    let base = index.checked_mul(u64::from(entsize))?.checked_add(8)?;
                     let name = ptr(base);
                     let selector = name.and_then(|n| string_at(link, n));
                     methods.push(Method {
                         name,
-                        types: ptr(base.checked_add(8)?),
-                        imp: ptr(base.checked_add(16)?),
+                        types: ptr(base.checked_add(word)?),
+                        imp: ptr(base.checked_add(word.checked_mul(2)?)?),
                         selector,
                     });
                 }
@@ -382,22 +384,22 @@ fn parse_list(link: &Link<'_>, pointers: &Pointers, atom: usize, kind: ListKind)
             } else {
                 let mut entries = Vec::with_capacity(to_usize(u64::from(count)));
                 for index in 0..u64::from(count) {
-                    let base = index.checked_mul(16)?.checked_add(8)?;
-                    entries.push([ptr(base), ptr(base.checked_add(8)?)]);
+                    let base = index.checked_mul(u64::from(entsize))?.checked_add(8)?;
+                    entries.push([ptr(base), ptr(base.checked_add(word)?)]);
                 }
                 Some(List::Properties(entries))
             }
         }
         ListKind::Protocols => {
-            let count = get64(bytes, 0)?;
+            let count = get_word(bytes, 0, link.config.is64())?;
             // The count, the pointers and a null terminator.
-            let size = count.checked_add(2)?.checked_mul(8)?;
+            let size = count.checked_add(2)?.checked_mul(word)?;
             if size != to_u64(bytes.len()) {
                 return None;
             }
             let mut entries = Vec::with_capacity(to_usize(count));
             for index in 0..count {
-                entries.push(ptr(index.checked_add(1)?.checked_mul(8)?));
+                entries.push(ptr(index.checked_add(1)?.checked_mul(word)?));
             }
             Some(List::Protocols(entries))
         }
@@ -407,6 +409,7 @@ fn parse_list(link: &Link<'_>, pointers: &Pointers, atom: usize, kind: ListKind)
 /// The selector references of the image, by selector name: the first
 /// reference to each name, in input order.
 fn selrefs(link: &Link<'_>, pointers: &Pointers, live_only: bool) -> HashMap<Vec<u8>, usize> {
+    let word = link.config.word_size();
     let mut out = HashMap::new();
     for file in 0..link.files.len() {
         let Some(object) = link.object(file) else {
@@ -427,7 +430,7 @@ fn selrefs(link: &Link<'_>, pointers: &Pointers, live_only: bool) -> HashMap<Vec
                 let Some(bytes) = atom_bytes(link, atom) else {
                     continue;
                 };
-                if bytes.len() != 8 {
+                if to_u64(bytes.len()) != word {
                     continue;
                 }
                 if let Some(name) = pointers.at(atom, 0).and_then(|t| string_at(link, t)) {
@@ -512,20 +515,79 @@ struct Category {
     body: usize,
 }
 
-/// `category_t` field offsets.
-const CAT_INSTANCE_METHODS: u64 = 16;
-const CAT_CLASS_METHODS: u64 = 24;
-const CAT_PROTOCOLS: u64 = 32;
-const CAT_INSTANCE_PROPS: u64 = 40;
-const CAT_CLASS_PROPS: u64 = 48;
-/// `class_t` field offsets.
-const CLASS_ISA: u64 = 0;
-const CLASS_DATA: u64 = 32;
-/// `class_ro_t` field offsets and size.
-const RO_METHODS: u64 = 32;
-const RO_PROTOCOLS: u64 = 40;
-const RO_PROPERTIES: u64 = 64;
-const RO_SIZE: usize = 72;
+/// Sizes and field offsets of the metadata structures.
+struct Shape {
+    /// Size of a pointer.
+    word: u64,
+    /// Alignment of a pointer, as a power of two.
+    align: u32,
+    // `category_t`: its fields after the name and the class, and its size
+    // up to the size field.
+    cat_instance_methods: u64,
+    cat_class_methods: u64,
+    cat_protocols: u64,
+    cat_instance_props: u64,
+    cat_class_props: u64,
+    cat_size: usize,
+    // `class_t`.
+    class_isa: u64,
+    class_data: u64,
+    // `class_ro_t`.
+    ro_methods: u64,
+    ro_protocols: u64,
+    ro_properties: u64,
+    ro_size: usize,
+}
+
+const SHAPE_64: Shape = Shape {
+    word: 8,
+    align: 3,
+    cat_instance_methods: 16,
+    cat_class_methods: 24,
+    cat_protocols: 32,
+    cat_instance_props: 40,
+    cat_class_props: 48,
+    cat_size: 56,
+    class_isa: 0,
+    class_data: 32,
+    ro_methods: 32,
+    ro_protocols: 40,
+    ro_properties: 64,
+    ro_size: 72,
+};
+
+/// arm64_32. `class_ro_t` lacks the 4 reserved bytes of the 64-bit one.
+const SHAPE_32: Shape = Shape {
+    word: 4,
+    align: 2,
+    cat_instance_methods: 8,
+    cat_class_methods: 12,
+    cat_protocols: 16,
+    cat_instance_props: 20,
+    cat_class_props: 24,
+    cat_size: 28,
+    class_isa: 0,
+    class_data: 16,
+    ro_methods: 20,
+    ro_protocols: 24,
+    ro_properties: 36,
+    ro_size: 40,
+};
+
+impl Shape {
+    fn of(link: &Link<'_>) -> &'static Self {
+        if link.config.is64() {
+            &SHAPE_64
+        } else {
+            &SHAPE_32
+        }
+    }
+
+    /// The `entsize` of a list of `fields` pointers per entry.
+    fn entsize(&self, fields: u32) -> u32 {
+        fields.saturating_mul(if self.word == 8 { 8 } else { 4 })
+    }
+}
 
 /// Builds the plan for `link` (after dead stripping) and drops the atoms
 /// merging makes unused.
@@ -566,6 +628,8 @@ struct Merged {
 }
 
 fn build(link: &Link<'_>) -> Result<(Plan, Vec<usize>)> {
+    let shape = Shape::of(link);
+    let word = to_usize(shape.word);
     let pointers = pointers(link, true)?;
     let mut merged = Merged::default();
     if link.config.objc_category_merging {
@@ -590,9 +654,9 @@ fn build(link: &Link<'_>) -> Result<(Plan, Vec<usize>)> {
     rebuilt.sort_by_key(|&(atom, _)| *atom);
     for (&atom, list) in rebuilt {
         let rewrite = if link.config.relative_method_lists {
-            relative(list).unwrap_or_else(|| absolute_list(list))
+            relative(list).unwrap_or_else(|| absolute_list(list, shape))
         } else {
-            absolute_list(list)
+            absolute_list(list, shape)
         };
         plan.rewrites.insert(atom, rewrite);
     }
@@ -617,7 +681,7 @@ fn build(link: &Link<'_>) -> Result<(Plan, Vec<usize>)> {
         };
         let mut rewrite = Rewrite {
             bytes: bytes.to_vec(),
-            align: 3,
+            align: shape.align,
             fields: Vec::new(),
             method_list: false,
         };
@@ -634,7 +698,7 @@ fn build(link: &Link<'_>) -> Result<(Plan, Vec<usize>)> {
         }
         for &(offset, list) in fields {
             let start = to_usize(offset);
-            if let Some(slot) = rewrite.bytes.get_mut(start..start.saturating_add(8)) {
+            if let Some(slot) = rewrite.bytes.get_mut(start..start.saturating_add(word)) {
                 slot.fill(0);
             }
             if let Some(list) = list {
@@ -670,7 +734,7 @@ fn build(link: &Link<'_>) -> Result<(Plan, Vec<usize>)> {
             });
         }
         rewrite.fields.sort_by_key(|f| f.offset);
-        clear_fields(&mut rewrite);
+        clear_fields(&mut rewrite, word);
         plan.rewrites.insert(atom, rewrite);
     }
     // Category lists without the merged categories.
@@ -680,15 +744,15 @@ fn build(link: &Link<'_>) -> Result<(Plan, Vec<usize>)> {
             continue;
         }
         let mut rewrite = Rewrite {
-            bytes: vec![0; slots.len().saturating_mul(8)],
-            align: 3,
+            bytes: vec![0; slots.len().saturating_mul(word)],
+            align: shape.align,
             fields: Vec::new(),
             method_list: false,
         };
         for (index, &slot) in slots.iter().enumerate() {
             if let Some(target) = pointers.at(atom, slot) {
                 rewrite.fields.push(Field {
-                    offset: to_u64(index).saturating_mul(8),
+                    offset: to_u64(index).saturating_mul(shape.word),
                     kind: FieldKind::Pointer,
                     target,
                 });
@@ -705,10 +769,10 @@ fn build(link: &Link<'_>) -> Result<(Plan, Vec<usize>)> {
 }
 
 /// Zeroes the bytes under the fields of `rewrite` (the writer fills them).
-fn clear_fields(rewrite: &mut Rewrite) {
+fn clear_fields(rewrite: &mut Rewrite, word: usize) {
     for field in &rewrite.fields {
         let width = match field.kind {
-            FieldKind::Pointer => 8,
+            FieldKind::Pointer => word,
             FieldKind::Relative => 4,
         };
         let start = to_usize(field.offset);
@@ -719,15 +783,18 @@ fn clear_fields(rewrite: &mut Rewrite) {
 }
 
 /// A list in the absolute (pointer) form.
-fn absolute_list(list: &List) -> Rewrite {
+fn absolute_list(list: &List, shape: &Shape) -> Rewrite {
+    let word = to_usize(shape.word);
     let mut rewrite = Rewrite {
-        align: 3,
+        align: shape.align,
         ..Rewrite::default()
     };
     let count = u32::try_from(list.len()).unwrap_or(u32::MAX);
     let push = |rewrite: &mut Rewrite, target: Option<Target>| {
         let offset = to_u64(rewrite.bytes.len());
-        rewrite.bytes.extend_from_slice(&[0; 8]);
+        rewrite
+            .bytes
+            .resize(rewrite.bytes.len().saturating_add(word), 0);
         if let Some(target) = target {
             rewrite.fields.push(Field {
                 offset,
@@ -738,7 +805,9 @@ fn absolute_list(list: &List) -> Rewrite {
     };
     match list {
         List::Methods { methods, .. } => {
-            rewrite.bytes.extend_from_slice(&24u32.to_le_bytes());
+            rewrite
+                .bytes
+                .extend_from_slice(&shape.entsize(3).to_le_bytes());
             rewrite.bytes.extend_from_slice(&count.to_le_bytes());
             for method in methods {
                 push(&mut rewrite, method.name);
@@ -747,7 +816,9 @@ fn absolute_list(list: &List) -> Rewrite {
             }
         }
         List::Properties(entries) => {
-            rewrite.bytes.extend_from_slice(&16u32.to_le_bytes());
+            rewrite
+                .bytes
+                .extend_from_slice(&shape.entsize(2).to_le_bytes());
             rewrite.bytes.extend_from_slice(&count.to_le_bytes());
             for [name, attributes] in entries {
                 push(&mut rewrite, *name);
@@ -755,13 +826,11 @@ fn absolute_list(list: &List) -> Rewrite {
             }
         }
         List::Protocols(entries) => {
-            rewrite
-                .bytes
-                .extend_from_slice(&u64::from(count).to_le_bytes());
+            push_word(&mut rewrite.bytes, u64::from(count), word == 8);
             for &entry in entries {
                 push(&mut rewrite, entry);
             }
-            rewrite.bytes.extend_from_slice(&[0; 8]);
+            push(&mut rewrite, None);
         }
     }
     rewrite
@@ -825,6 +894,8 @@ enum ClassKey {
 
 /// Merges categories as lld does; records the results in `merged`.
 fn merge_categories(link: &Link<'_>, pointers: &Pointers, merged: &mut Merged) {
+    let shape = Shape::of(link);
+    let word = shape.word;
     // Categories with +load stay.
     let mut nonlazy = HashSet::new();
     let mut catlists: Vec<usize> = Vec::new();
@@ -864,7 +935,7 @@ fn merge_categories(link: &Link<'_>, pointers: &Pointers, merged: &mut Merged) {
     for &catlist in &catlists {
         let size = atom_bytes(link, catlist).map_or(0, <[u8]>::len);
         for &(offset, target) in pointers.all(catlist) {
-            if to_usize(offset).saturating_add(8) > size || offset % 8 != 0 {
+            if to_usize(offset.saturating_add(word)) > size || offset.checked_rem(word) != Some(0) {
                 continue;
             }
             let Some(body) = atom_start(target) else {
@@ -872,11 +943,11 @@ fn merge_categories(link: &Link<'_>, pointers: &Pointers, merged: &mut Merged) {
             };
             if nonlazy.contains(&body)
                 || !has_symbol_prefix(link, body, &[b"__OBJC_$_CATEGORY_"])
-                || atom_bytes(link, body).is_none_or(|b| b.len() < 56)
+                || atom_bytes(link, body).is_none_or(|b| b.len() < shape.cat_size)
             {
                 continue;
             }
-            let class = match pointers.at(body, 8).map(|t| t.place) {
+            let class = match pointers.at(body, word).map(|t| t.place) {
                 Some(Place::Atom { atom, offset: 0 }) => ClassKey::Local(atom),
                 Some(Place::Symbol(id)) => ClassKey::External(id),
                 _ => continue,
@@ -928,8 +999,8 @@ fn merge_categories(link: &Link<'_>, pointers: &Pointers, merged: &mut Merged) {
             continue;
         }
         let size = to_u64(atom_bytes(link, catlist).map_or(0, <[u8]>::len));
-        let slots: Vec<u64> = (0..size / 8)
-            .map(|i| i.saturating_mul(8))
+        let slots: Vec<u64> = (0..size.checked_div(word).unwrap_or(0))
+            .map(|i| i.saturating_mul(word))
             .filter(|offset| !removed_slots.contains(&(catlist, *offset)))
             .collect();
         merged.catlists.insert(catlist, slots);
@@ -1011,6 +1082,7 @@ fn merge_into_class(
     categories: &[Category],
     merged: &mut Merged,
 ) -> bool {
+    let shape = Shape::of(link);
     // Swift classes (and their Objective-C aliases) are left alone.
     if !has_symbol_prefix(link, class, &[b"_OBJC_CLASS_$_"])
         || has_symbol_prefix(link, class, &[b"_OBJC_CLASS_$__Tt", b"_$s"])
@@ -1018,14 +1090,14 @@ fn merge_into_class(
         return false;
     }
     let ro = |class: usize| -> Option<usize> {
-        let ro = atom_start(pointers.at(class, CLASS_DATA)?)?;
-        (atom_bytes(link, ro)?.len() == RO_SIZE).then_some(ro)
+        let ro = atom_start(pointers.at(class, shape.class_data)?)?;
+        (atom_bytes(link, ro)?.len() == shape.ro_size).then_some(ro)
     };
     let Some(class_ro) = ro(class) else {
         return false;
     };
     let Some(meta_ro) = pointers
-        .at(class, CLASS_ISA)
+        .at(class, shape.class_isa)
         .and_then(atom_start)
         .and_then(ro)
     else {
@@ -1050,19 +1122,23 @@ fn merge_into_class(
         Err(()) => ok = false,
     };
     for category in categories {
-        add(&mut instance_methods, category.body, CAT_INSTANCE_METHODS);
-        add(&mut class_methods, category.body, CAT_CLASS_METHODS);
-        add(&mut protocols, category.body, CAT_PROTOCOLS);
-        add(&mut instance_props, category.body, CAT_INSTANCE_PROPS);
-        add(&mut class_props, category.body, CAT_CLASS_PROPS);
+        add(
+            &mut instance_methods,
+            category.body,
+            shape.cat_instance_methods,
+        );
+        add(&mut class_methods, category.body, shape.cat_class_methods);
+        add(&mut protocols, category.body, shape.cat_protocols);
+        add(&mut instance_props, category.body, shape.cat_instance_props);
+        add(&mut class_props, category.body, shape.cat_class_props);
     }
-    add(&mut instance_methods, class_ro, RO_METHODS);
-    add(&mut class_methods, meta_ro, RO_METHODS);
-    add(&mut protocols, class_ro, RO_PROTOCOLS);
-    add(&mut instance_props, class_ro, RO_PROPERTIES);
-    add(&mut class_props, meta_ro, RO_PROPERTIES);
+    add(&mut instance_methods, class_ro, shape.ro_methods);
+    add(&mut class_methods, meta_ro, shape.ro_methods);
+    add(&mut protocols, class_ro, shape.ro_protocols);
+    add(&mut instance_props, class_ro, shape.ro_properties);
+    add(&mut class_props, meta_ro, shape.ro_properties);
     // The metaclass must share the class's protocol list, as clang emits.
-    if pointers.at(meta_ro, RO_PROTOCOLS) != pointers.at(class_ro, RO_PROTOCOLS) {
+    if pointers.at(meta_ro, shape.ro_protocols) != pointers.at(class_ro, shape.ro_protocols) {
         ok = false;
     }
     if !ok {
@@ -1070,25 +1146,25 @@ fn merge_into_class(
     }
     // Store each merged list where the class's own list was.
     let own = |container: usize, field: u64| pointers.at(container, field).and_then(atom_start);
-    let instance_methods = instance_methods.finish(own(class_ro, RO_METHODS), merged);
-    let class_methods = class_methods.finish(own(meta_ro, RO_METHODS), merged);
-    let protocols = protocols.finish(own(class_ro, RO_PROTOCOLS), merged);
-    let instance_props = instance_props.finish(own(class_ro, RO_PROPERTIES), merged);
-    let class_props = class_props.finish(own(meta_ro, RO_PROPERTIES), merged);
+    let instance_methods = instance_methods.finish(own(class_ro, shape.ro_methods), merged);
+    let class_methods = class_methods.finish(own(meta_ro, shape.ro_methods), merged);
+    let protocols = protocols.finish(own(class_ro, shape.ro_protocols), merged);
+    let instance_props = instance_props.finish(own(class_ro, shape.ro_properties), merged);
+    let class_props = class_props.finish(own(meta_ro, shape.ro_properties), merged);
     merged.containers.insert(
         class_ro,
         vec![
-            (RO_METHODS, instance_methods),
-            (RO_PROTOCOLS, protocols),
-            (RO_PROPERTIES, instance_props),
+            (shape.ro_methods, instance_methods),
+            (shape.ro_protocols, protocols),
+            (shape.ro_properties, instance_props),
         ],
     );
     merged.containers.insert(
         meta_ro,
         vec![
-            (RO_METHODS, class_methods),
-            (RO_PROTOCOLS, protocols),
-            (RO_PROPERTIES, class_props),
+            (shape.ro_methods, class_methods),
+            (shape.ro_protocols, protocols),
+            (shape.ro_properties, class_props),
         ],
     );
     true
@@ -1101,15 +1177,16 @@ fn merge_into_category(
     categories: &[Category],
     merged: &mut Merged,
 ) -> bool {
+    let shape = Shape::of(link);
     let Some(first) = categories.first() else {
         return false;
     };
     let fields = [
-        (CAT_INSTANCE_METHODS, ListKind::Methods),
-        (CAT_CLASS_METHODS, ListKind::Methods),
-        (CAT_PROTOCOLS, ListKind::Protocols),
-        (CAT_INSTANCE_PROPS, ListKind::Properties),
-        (CAT_CLASS_PROPS, ListKind::Properties),
+        (shape.cat_instance_methods, ListKind::Methods),
+        (shape.cat_class_methods, ListKind::Methods),
+        (shape.cat_protocols, ListKind::Protocols),
+        (shape.cat_instance_props, ListKind::Properties),
+        (shape.cat_class_props, ListKind::Properties),
     ];
     let mut accumulators: Vec<Accumulator> = fields
         .iter()

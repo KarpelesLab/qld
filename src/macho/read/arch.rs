@@ -50,6 +50,8 @@ impl Arch {
     pub const ARM64: Self = Self::new(CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL);
     /// arm64e.
     pub const ARM64E: Self = Self::new(CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E);
+    /// arm64_32 (watchOS: arm64 instructions with 32-bit pointers).
+    pub const ARM64_32: Self = Self::new(CPU_TYPE_ARM64_32, CPU_SUBTYPE_ARM64_32_V8);
     /// x86_64.
     pub const X86_64: Self = Self::new(CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL);
     /// x86_64h (Haswell).
@@ -90,13 +92,14 @@ impl Arch {
         self.cpu_type & CPU_ARCH_ABI64 != 0
     }
 
-    /// The qld [`Architecture`] of this CPU type.
+    /// The qld [`Architecture`] of this CPU type (arm64_32 is
+    /// [`Architecture::Aarch64`] with 32-bit pointers).
     #[must_use]
     pub fn architecture(self) -> Option<Architecture> {
         Some(match self.cpu_type {
             CPU_TYPE_X86_64 => Architecture::X86_64,
             CPU_TYPE_X86 => Architecture::X86,
-            CPU_TYPE_ARM64 => Architecture::Aarch64,
+            CPU_TYPE_ARM64 | CPU_TYPE_ARM64_32 => Architecture::Aarch64,
             CPU_TYPE_ARM => Architecture::Arm,
             CPU_TYPE_POWERPC64 => Architecture::PowerPc64,
             _ => return None,
@@ -133,5 +136,7 @@ mod tests {
         assert_eq!(Arch::new(99, 1).to_string(), "cputype 0x63 cpusubtype 0x1");
         assert!(Arch::ARM64.is_64bit());
         assert!(!Arch::I386.is_64bit());
+        assert_eq!(Arch::from_name("arm64_32"), Some(Arch::ARM64_32));
+        assert!(!Arch::ARM64_32.is_64bit());
     }
 }

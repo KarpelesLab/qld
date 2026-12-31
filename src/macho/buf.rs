@@ -51,6 +51,16 @@ pub fn push64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+/// Appends a pointer-sized little-endian value: 8 bytes when `is64`, the
+/// low 4 bytes otherwise (callers check the range where it matters).
+pub fn push_word(out: &mut Vec<u8>, value: u64, is64: bool) {
+    if is64 {
+        push64(out, value);
+    } else {
+        push32(out, value as u32);
+    }
+}
+
 /// Appends a fixed 16-byte name field, NUL padded.
 pub fn push_name16(out: &mut Vec<u8>, name: &[u8]) {
     let mut field = [0u8; 16];
@@ -80,6 +90,16 @@ pub fn put64(out: &mut [u8], at: usize, value: u64) -> Option<()> {
     Some(())
 }
 
+/// Writes a pointer-sized little-endian value at `at`: 8 bytes when `is64`,
+/// the low 4 bytes otherwise. Returns `None` when out of range.
+pub fn put_word(out: &mut [u8], at: usize, value: u64, is64: bool) -> Option<()> {
+    if is64 {
+        put64(out, at, value)
+    } else {
+        put32(out, at, value as u32)
+    }
+}
+
 /// Reads a little-endian `u32` at `at`.
 #[must_use]
 pub fn get32(data: &[u8], at: usize) -> Option<u32> {
@@ -90,6 +110,17 @@ pub fn get32(data: &[u8], at: usize) -> Option<u32> {
 #[must_use]
 pub fn get64(data: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(*data.get(at..)?.first_chunk::<8>()?))
+}
+
+/// Reads a pointer-sized little-endian value at `at`: 8 bytes when `is64`,
+/// 4 otherwise.
+#[must_use]
+pub fn get_word(data: &[u8], at: usize, is64: bool) -> Option<u64> {
+    if is64 {
+        get64(data, at)
+    } else {
+        get32(data, at).map(u64::from)
+    }
 }
 
 /// Converts a `u64` to `usize`, saturating (callers bounds-check the

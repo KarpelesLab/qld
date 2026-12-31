@@ -20,7 +20,7 @@ use crate::macho::read::consts::{
 };
 
 use super::addr::Addresses;
-use super::buf::{pad_to, push_uleb, push16, push32, push64, to_usize};
+use super::buf::{pad_to, push_uleb, push_word, push16, push32, to_usize};
 use super::layout::OutSection;
 use super::reloc::Value;
 use super::state::{NONE, SymbolDef};
@@ -31,7 +31,8 @@ pub const INDIRECT_SYMBOL_LOCAL: u32 = 0x8000_0000;
 /// `INDIRECT_SYMBOL_ABS`.
 pub const INDIRECT_SYMBOL_ABS: u32 = 0x4000_0000;
 
-/// One `nlist_64` before encoding.
+/// One symbol table entry (`nlist_64`, or `nlist` on arm64_32) before
+/// encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Nlist {
     /// Name.
@@ -49,7 +50,7 @@ pub struct Nlist {
 /// The encoded tables.
 #[derive(Clone, Debug, Default)]
 pub struct Tables {
-    /// `nlist_64` records.
+    /// `nlist_64` (or `nlist`) records.
     pub symbols: Vec<u8>,
     /// Number of symbols.
     pub count: u32,
@@ -483,7 +484,7 @@ pub fn build(
         tables.symbols.push(entry.n_type);
         tables.symbols.push(entry.n_sect);
         push16(&mut tables.symbols, entry.n_desc);
-        push64(&mut tables.symbols, entry.n_value);
+        push_word(&mut tables.symbols, entry.n_value, config.is64());
     };
     for entry in &locals {
         emit(entry, &mut tables, &mut strings);

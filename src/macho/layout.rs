@@ -342,7 +342,13 @@ pub fn read_order_file(path: &std::path::Path, arch: &str) -> Result<HashMap<Vec
             None => line,
         };
         let mut symbol = line.trim_ascii();
-        for known in [b"arm64:".as_slice(), b"x86_64:", b"arm64e:", b"x86_64h:"] {
+        for known in [
+            b"arm64:".as_slice(),
+            b"x86_64:",
+            b"arm64e:",
+            b"x86_64h:",
+            b"arm64_32:",
+        ] {
             if let Some(rest) = symbol.strip_prefix(known) {
                 if !known.starts_with(arch.as_bytes())
                     || known.len() != arch.len().saturating_add(1)
@@ -500,6 +506,7 @@ pub fn plan(
     let mut atom_section = vec![NONE; link.atom_count];
     let mut atom_offset = vec![0u64; link.atom_count];
     let data_const = config.data_const;
+    let (word, word_align) = (config.word_size(), config.word_align());
 
     // Atoms of each output section, with their sort keys: symbols listed in
     // the order file first (in its order), then everything else in input
@@ -704,15 +711,15 @@ pub fn plan(
             b"__la_symbol_ptr",
             S_LAZY_SYMBOL_POINTERS,
             SectionKind::LazyPointers,
-            synthetic.lazy.saturating_mul(8),
-            3,
+            synthetic.lazy.saturating_mul(word),
+            word_align,
         );
         // `__dyld_private` ends `__DATA,__data`, as in ld64 and lld.
         let index = builder.get(b"__DATA", b"__data", S_REGULAR, SectionKind::Input);
         if let Some(section) = builder.sections.get_mut(index) {
-            let offset = align_up(section.size, 8);
-            section.size = offset.saturating_add(8);
-            section.align = section.align.max(3);
+            let offset = align_up(section.size, word);
+            section.size = offset.saturating_add(word);
+            section.align = section.align.max(word_align);
             dyld_private = Some((index, offset));
         }
     }
@@ -724,8 +731,8 @@ pub fn plan(
             b"__got",
             S_NON_LAZY_SYMBOL_POINTERS,
             SectionKind::Got,
-            synthetic.got.saturating_mul(8),
-            3,
+            synthetic.got.saturating_mul(word),
+            word_align,
         );
     }
     if synthetic.auth_got > 0 {
@@ -736,8 +743,8 @@ pub fn plan(
             b"__auth_got",
             S_NON_LAZY_SYMBOL_POINTERS,
             SectionKind::AuthGot,
-            synthetic.auth_got.saturating_mul(8),
-            3,
+            synthetic.auth_got.saturating_mul(word),
+            word_align,
         );
     }
     if synthetic.thread_ptrs > 0 {
@@ -748,8 +755,8 @@ pub fn plan(
             b"__thread_ptrs",
             S_THREAD_LOCAL_VARIABLE_POINTERS,
             SectionKind::ThreadPtrs,
-            synthetic.thread_ptrs.saturating_mul(8),
-            3,
+            synthetic.thread_ptrs.saturating_mul(word),
+            word_align,
         );
     }
     if !commons.is_empty() {
@@ -808,7 +815,7 @@ pub fn plan(
             0x6000_000b,
             SectionKind::EhFrame,
             synthetic.eh_frame,
-            3,
+            word_align,
         );
     }
 
@@ -1032,6 +1039,7 @@ impl Layout {
             addr = segment
                 .vmaddr
                 .checked_add(segment.vmsize)
+                .filter(|&end| config.is64() || end <= 1 << 32)
                 .ok_or_else(overflow)?;
             file = segment
                 .fileoff

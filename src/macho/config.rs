@@ -10,11 +10,11 @@ use crate::error::{Error, Result};
 use crate::macho::read::Arch;
 use crate::macho::read::commands::PackedVersion;
 use crate::macho::read::consts::{
-    CPU_TYPE_ARM64, CPU_TYPE_X86_64, DYLD_CHAINED_PTR_64, DYLD_CHAINED_PTR_ARM64E,
-    DYLD_CHAINED_PTR_ARM64E_USERLAND24, PLATFORM_BRIDGEOS, PLATFORM_DRIVERKIT, PLATFORM_IOS,
-    PLATFORM_IOSSIMULATOR, PLATFORM_MACCATALYST, PLATFORM_MACOS, PLATFORM_TVOS,
-    PLATFORM_TVOSSIMULATOR, PLATFORM_WATCHOS, PLATFORM_WATCHOSSIMULATOR, PLATFORM_XROS,
-    PLATFORM_XROS_SIMULATOR,
+    CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, CPU_TYPE_X86_64, DYLD_CHAINED_PTR_32, DYLD_CHAINED_PTR_64,
+    DYLD_CHAINED_PTR_ARM64E, DYLD_CHAINED_PTR_ARM64E_USERLAND24, PLATFORM_BRIDGEOS,
+    PLATFORM_DRIVERKIT, PLATFORM_IOS, PLATFORM_IOSSIMULATOR, PLATFORM_MACCATALYST, PLATFORM_MACOS,
+    PLATFORM_TVOS, PLATFORM_TVOSSIMULATOR, PLATFORM_WATCHOS, PLATFORM_WATCHOSSIMULATOR,
+    PLATFORM_XROS, PLATFORM_XROS_SIMULATOR,
 };
 
 /// Everything one slice's link needs to know.
@@ -26,7 +26,7 @@ pub struct Config {
     pub output_type: MachOutputType,
     /// Platform and versions for `LC_BUILD_VERSION`.
     pub platform: PlatformVersion,
-    /// Segment alignment: 16 KiB on arm64, 4 KiB on x86_64.
+    /// Segment alignment: 16 KiB on arm64 and arm64_32, 4 KiB on x86_64.
     pub page_size: u64,
     /// `LC_DYLD_CHAINED_FIXUPS` rather than `LC_DYLD_INFO_ONLY`.
     pub chained_fixups: bool,
@@ -34,7 +34,8 @@ pub struct Config {
     /// `dyld_stub_binder`): `LC_DYLD_INFO_ONLY` images, unless
     /// `-bind_at_load`.
     pub lazy_binding: bool,
-    /// The chained pointer format (`DYLD_CHAINED_PTR_*`): `_64`, or on
+    /// The chained pointer format (`DYLD_CHAINED_PTR_*`): `_64`, `_32` on
+    /// arm64_32, or on
     /// arm64e `_ARM64E` or `_ARM64E_USERLAND24` (from macOS 12, iOS 15,
     /// as ld64 chooses).
     pub pointer_format: u16,
@@ -131,8 +132,8 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// [`Error::Unimplemented`] for architectures other than arm64 and
-    /// x86_64, and [`Error::Option`] for inconsistent options.
+    /// [`Error::Unimplemented`] for architectures other than arm64,
+    /// arm64_32 and x86_64, and [`Error::Option`] for inconsistent options.
     pub fn new(
         options: &LinkOptions,
         arch: Arch,
@@ -140,18 +141,24 @@ impl Config {
     ) -> Result<Self> {
         let darwin = &options.darwin;
         let is_arm64 = match arch.cpu_type {
-            CPU_TYPE_ARM64 => true,
+            CPU_TYPE_ARM64 | CPU_TYPE_ARM64_32 => true,
             CPU_TYPE_X86_64 => false,
             _ => {
                 return Err(Error::Unimplemented(format!(
-                    "Mach-O output for architecture {arch} (only arm64 and x86_64)"
+                    "Mach-O output for architecture {arch} (supported: arm64, arm64e, arm64_32 and x86_64)"
                 )));
             }
         };
-        let platform = darwin
-            .platform
-            .or(inferred_platform)
-            .unwrap_or(PlatformVersion {
+        let is64 = arch.is_64bit();
+        let platform = darwin.platform.or(inferred_platform).unwrap_or(if !is64 {
+            // The first watchOS with arm64_32.
+            PlatformVersion {
+                platform: PLATFORM_WATCHOS,
+                min: PackedVersion::new(5, 0, 0),
+                sdk: PackedVersion::new(5, 0, 0),
+            }
+        } else {
+            PlatformVersion {
                 platform: PLATFORM_MACOS,
                 min: if is_arm64 {
                     PackedVersion::new(11, 0, 0)
@@ -159,7 +166,8 @@ impl Config {
                     PackedVersion::new(10, 15, 0)
                 },
                 sdk: PackedVersion::new(11, 0, 0),
-            });
+            }
+        });
         let output_type = darwin.output_type;
         let is_exec = output_type == MachOutputType::Execute;
         if darwin.pie == Some(false) && is_arm64 && is_exec {
@@ -174,7 +182,10 @@ impl Config {
         }
         let page_size = if is_arm64 { 0x4000 } else { 0x1000 };
         let pagezero = if is_exec {
-            darwin.pagezero_size.unwrap_or(0x1_0000_0000)
+            // 32-bit images reserve one page, not the low 4 GiB.
+            darwin
+                .pagezero_size
+                .unwrap_or(if is64 { 0x1_0000_0000 } else { page_size })
         } else {
             0
         };
@@ -220,6 +231,7 @@ impl Config {
                 .fixup_chains
                 .unwrap_or_else(|| chained_fixups_by_default(&platform));
         let pointer_format = match (arm64e, chained_fixups_by_default(&platform)) {
+            (false, _) if !is64 => DYLD_CHAINED_PTR_32,
             (false, _) => DYLD_CHAINED_PTR_64,
             (true, true) => DYLD_CHAINED_PTR_ARM64E_USERLAND24,
             (true, false) => DYLD_CHAINED_PTR_ARM64E,
@@ -238,7 +250,9 @@ impl Config {
             headerpad: darwin.headerpad.unwrap_or(32),
             headerpad_max_install_names: darwin.headerpad_max_install_names,
             // Objects are signed by the final link, not by `-r`.
-            sign: !relocatable && darwin.adhoc_codesign.unwrap_or(is_arm64),
+            // Nothing runs an ad-hoc signed watchOS image, so ld64 and lld
+            // sign arm64_32 only on request.
+            sign: !relocatable && darwin.adhoc_codesign.unwrap_or(is_arm64 && is64),
             entry,
             install_name,
             current_version: darwin
@@ -263,10 +277,46 @@ impl Config {
         })
     }
 
-    /// Whether the output is arm64.
+    /// Whether the output has arm64 instructions: arm64, arm64e or arm64_32.
     #[must_use]
     pub fn is_arm64(&self) -> bool {
-        self.arch.cpu_type == CPU_TYPE_ARM64
+        matches!(self.arch.cpu_type, CPU_TYPE_ARM64 | CPU_TYPE_ARM64_32)
+    }
+
+    /// Whether pointers and Mach-O structures are 64-bit: everything but
+    /// arm64_32.
+    #[must_use]
+    pub fn is64(&self) -> bool {
+        self.arch.is_64bit()
+    }
+
+    /// Size of a pointer, and the padding unit of load commands.
+    #[must_use]
+    pub fn word_size(&self) -> u64 {
+        if self.is64() { 8 } else { 4 }
+    }
+
+    /// Alignment of a pointer, as a power of two.
+    #[must_use]
+    pub fn word_align(&self) -> u32 {
+        if self.is64() { 3 } else { 2 }
+    }
+
+    /// Size of the Mach-O header.
+    #[must_use]
+    pub fn mach_header_size(&self) -> u64 {
+        if self.is64() { 32 } else { 28 }
+    }
+
+    /// Size of a segment load command with `sections` sections.
+    #[must_use]
+    pub fn segment_command_size(&self, sections: usize) -> u64 {
+        let (segment, section) = if self.is64() {
+            (72u64, 80u64)
+        } else {
+            (56, 68)
+        };
+        segment.saturating_add(section.saturating_mul(super::buf::to_u64(sections)))
     }
 
     /// Whether the output is an executable.

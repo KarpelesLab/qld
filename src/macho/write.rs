@@ -16,16 +16,17 @@ use crate::args::darwin::MachOutputType;
 use crate::error::{Error, Result};
 use crate::macho::read::consts::{
     CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_LIB64, CPU_SUBTYPE_X86_64_ALL, CPU_TYPE_ARM64,
-    CPU_TYPE_X86_64, LC_BUILD_VERSION, LC_CODE_SIGNATURE, LC_DATA_IN_CODE, LC_DYLD_CHAINED_FIXUPS,
-    LC_DYLD_EXPORTS_TRIE, LC_DYLD_INFO_ONLY, LC_DYSYMTAB, LC_FUNCTION_STARTS, LC_ID_DYLIB,
-    LC_LOAD_DYLIB, LC_LOAD_DYLINKER, LC_LOAD_WEAK_DYLIB, LC_MAIN, LC_REEXPORT_DYLIB,
-    LC_ROUTINES_64, LC_RPATH, LC_SEGMENT_64, LC_SYMTAB, LC_UUID, MH_BINDS_TO_WEAK, MH_BUNDLE,
-    MH_DEAD_STRIPPABLE_DYLIB, MH_DYLDLINK, MH_DYLIB, MH_EXECUTE, MH_FORCE_FLAT,
-    MH_HAS_TLV_DESCRIPTORS, MH_MAGIC_64, MH_NO_REEXPORTED_DYLIBS, MH_NOUNDEFS, MH_OBJECT, MH_PIE,
-    MH_TWOLEVEL, MH_WEAK_DEFINES, S_THREAD_LOCAL_VARIABLES, SECTION_TYPE, TOOL_LD,
+    CPU_TYPE_ARM64_32, CPU_TYPE_X86_64, LC_BUILD_VERSION, LC_CODE_SIGNATURE, LC_DATA_IN_CODE,
+    LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE, LC_DYLD_INFO_ONLY, LC_DYSYMTAB,
+    LC_FUNCTION_STARTS, LC_ID_DYLIB, LC_LOAD_DYLIB, LC_LOAD_DYLINKER, LC_LOAD_WEAK_DYLIB, LC_MAIN,
+    LC_REEXPORT_DYLIB, LC_ROUTINES, LC_ROUTINES_64, LC_RPATH, LC_SEGMENT, LC_SEGMENT_64, LC_SYMTAB,
+    LC_UUID, MH_BINDS_TO_WEAK, MH_BUNDLE, MH_DEAD_STRIPPABLE_DYLIB, MH_DYLDLINK, MH_DYLIB,
+    MH_EXECUTE, MH_FORCE_FLAT, MH_HAS_TLV_DESCRIPTORS, MH_MAGIC, MH_MAGIC_64,
+    MH_NO_REEXPORTED_DYLIBS, MH_NOUNDEFS, MH_OBJECT, MH_PIE, MH_TWOLEVEL, MH_WEAK_DEFINES,
+    S_THREAD_LOCAL_VARIABLES, SECTION_TYPE, TOOL_LD,
 };
 
-use super::buf::{align_up, pad_to, push_name16, push32, push64, to_u64};
+use super::buf::{align_up, pad_to, push_name16, push_word, push32, push64, to_u64};
 use super::config::Config;
 use super::layout::{Layout, OutSegment};
 
@@ -78,20 +79,23 @@ pub struct Commands {
     pub extra_flags: u32,
     /// `MH_NOUNDEFS` applies (nothing is looked up by flat name).
     pub no_undefs: bool,
-    /// `-init`: the initializer's address, for `LC_ROUTINES_64`.
+    /// `-init`: the initializer's address, for `LC_ROUTINES_64` (or
+    /// `LC_ROUTINES`).
     pub init_address: Option<u64>,
 }
 
-fn padded_string_size(fixed: u64, text: &[u8]) -> u64 {
+/// Load commands are padded to the pointer size, `word`.
+fn padded_string_size(fixed: u64, text: &[u8], word: u64) -> u64 {
     align_up(
         fixed.saturating_add(to_u64(text.len())).saturating_add(1),
-        8,
+        word,
     )
 }
 
 /// The size of all load commands.
 #[must_use]
 pub fn commands_size(config: &Config, layout: &Layout, commands: &Commands) -> (u32, u64) {
+    let word = config.word_size();
     let mut count = 0u32;
     let mut size = 0u64;
     let mut add = |bytes: u64| {
@@ -99,7 +103,7 @@ pub fn commands_size(config: &Config, layout: &Layout, commands: &Commands) -> (
         size = size.saturating_add(bytes);
     };
     for segment in &layout.segments {
-        add(72u64.saturating_add(80u64.saturating_mul(to_u64(segment.sections.len()))));
+        add(config.segment_command_size(segment.sections.len()));
     }
     if config.chained_fixups {
         add(16);
@@ -110,15 +114,15 @@ pub fn commands_size(config: &Config, layout: &Layout, commands: &Commands) -> (
     add(24);
     add(80);
     for rpath in &commands.rpaths {
-        add(padded_string_size(12, rpath));
+        add(padded_string_size(12, rpath, word));
     }
     match config.output_type {
-        MachOutputType::Execute => add(padded_string_size(12, b"/usr/lib/dyld")),
-        MachOutputType::Dylib => add(padded_string_size(24, &config.install_name)),
+        MachOutputType::Execute => add(padded_string_size(12, b"/usr/lib/dyld", word)),
+        MachOutputType::Dylib => add(padded_string_size(24, &config.install_name, word)),
         MachOutputType::Bundle | MachOutputType::Object => {}
     }
     if commands.init_address.is_some() {
-        add(72);
+        add(word.saturating_add(1).saturating_mul(8));
     }
     if config.uuid {
         add(24);
@@ -128,7 +132,7 @@ pub fn commands_size(config: &Config, layout: &Layout, commands: &Commands) -> (
         add(24);
     }
     for dylib in &commands.dylibs {
-        add(padded_string_size(24, &dylib.name));
+        add(padded_string_size(24, &dylib.name, word));
     }
     if commands.function_starts {
         add(16);
@@ -275,18 +279,18 @@ fn too_short() -> Error {
     Error::Internal("the output is too short for __LINKEDIT".into())
 }
 
-fn push_segment(out: &mut Vec<u8>, segment: &OutSegment, layout: &Layout) {
-    push32(out, LC_SEGMENT_64);
+fn push_segment(out: &mut Vec<u8>, segment: &OutSegment, layout: &Layout, config: &Config) {
+    let is64 = config.is64();
+    push32(out, if is64 { LC_SEGMENT_64 } else { LC_SEGMENT });
     push32(
         out,
-        u32::try_from(72usize.saturating_add(segment.sections.len().saturating_mul(80)))
-            .unwrap_or(0),
+        u32::try_from(config.segment_command_size(segment.sections.len())).unwrap_or(0),
     );
     push_name16(out, &segment.name);
-    push64(out, segment.vmaddr);
-    push64(out, segment.vmsize);
-    push64(out, segment.fileoff);
-    push64(out, segment.filesize);
+    push_word(out, segment.vmaddr, is64);
+    push_word(out, segment.vmsize, is64);
+    push_word(out, segment.fileoff, is64);
+    push_word(out, segment.filesize, is64);
     push32(out, segment.maxprot);
     push32(out, segment.initprot);
     push32(out, u32::try_from(segment.sections.len()).unwrap_or(0));
@@ -297,8 +301,8 @@ fn push_segment(out: &mut Vec<u8>, segment: &OutSegment, layout: &Layout) {
         };
         push_name16(out, &section.sectname);
         push_name16(out, &section.segname);
-        push64(out, section.addr);
-        push64(out, section.size);
+        push_word(out, section.addr, is64);
+        push_word(out, section.size, is64);
         push32(out, u32::try_from(section.offset).unwrap_or(0));
         push32(out, section.align);
         push32(out, 0);
@@ -306,12 +310,14 @@ fn push_segment(out: &mut Vec<u8>, segment: &OutSegment, layout: &Layout) {
         push32(out, section.flags);
         push32(out, section.reserved1);
         push32(out, section.reserved2);
-        push32(out, 0);
+        if is64 {
+            push32(out, 0);
+        }
     }
 }
 
-fn push_string_command(out: &mut Vec<u8>, cmd: u32, fixed: &[u8], text: &[u8]) {
-    let size = padded_string_size(to_u64(fixed.len()).saturating_add(8), text);
+fn push_string_command(out: &mut Vec<u8>, cmd: u32, fixed: &[u8], text: &[u8], word: u64) {
+    let size = padded_string_size(to_u64(fixed.len()).saturating_add(8), text, word);
     let start = out.len();
     push32(out, cmd);
     push32(out, u32::try_from(size).unwrap_or(0));
@@ -321,13 +327,13 @@ fn push_string_command(out: &mut Vec<u8>, cmd: u32, fixed: &[u8], text: &[u8]) {
     out.resize(start.saturating_add(usize::try_from(size).unwrap_or(0)), 0);
 }
 
-fn push_dylib(out: &mut Vec<u8>, dylib: &DylibLoad) {
+fn push_dylib(out: &mut Vec<u8>, dylib: &DylibLoad, word: u64) {
     let mut fixed = Vec::new();
     push32(&mut fixed, 24);
     push32(&mut fixed, 0);
     push32(&mut fixed, dylib.current_version);
     push32(&mut fixed, dylib.compatibility_version);
-    push_string_command(out, dylib.cmd, &fixed, &dylib.name);
+    push_string_command(out, dylib.cmd, &fixed, &dylib.name, word);
 }
 
 /// Packs the qld version for `LC_BUILD_VERSION`'s tool entry.
@@ -379,6 +385,9 @@ pub fn write_header(input: &HeaderInput<'_>, image: &mut [u8]) -> Result<Option<
             crate::macho::read::consts::CPU_SUBTYPE_ARM64E
                 | crate::macho::read::consts::CPU_SUBTYPE_PTRAUTH_ABI,
         )
+    } else if !config.is64() {
+        // arm64_32: CPU_SUBTYPE_ARM64_32_V8, as in the objects.
+        (CPU_TYPE_ARM64_32, config.arch.cpu_subtype)
     } else if config.arch.cpu_type == CPU_TYPE_ARM64 {
         (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL)
     } else if config.is_exec() {
@@ -418,17 +427,20 @@ pub fn write_header(input: &HeaderInput<'_>, image: &mut [u8]) -> Result<Option<
     }
     let (ncmds, sizeofcmds) = commands_size(config, layout, commands);
 
-    push32(&mut out, MH_MAGIC_64);
+    let (is64, word) = (config.is64(), config.word_size());
+    push32(&mut out, if is64 { MH_MAGIC_64 } else { MH_MAGIC });
     push32(&mut out, cpu_type);
     push32(&mut out, cpu_subtype);
     push32(&mut out, file_type);
     push32(&mut out, ncmds);
     push32(&mut out, u32::try_from(sizeofcmds).unwrap_or(0));
     push32(&mut out, flags);
-    push32(&mut out, 0);
+    if is64 {
+        push32(&mut out, 0);
+    }
 
     for segment in &layout.segments {
-        push_segment(&mut out, segment, layout);
+        push_segment(&mut out, segment, layout, config);
     }
     let blob = |len: usize| u32::try_from(len).unwrap_or(0);
     let offset = |off: u64, len: usize| {
@@ -505,7 +517,7 @@ pub fn write_header(input: &HeaderInput<'_>, image: &mut [u8]) -> Result<Option<
     }
 
     for rpath in &commands.rpaths {
-        push_string_command(&mut out, LC_RPATH, &12u32.to_le_bytes(), rpath);
+        push_string_command(&mut out, LC_RPATH, &12u32.to_le_bytes(), rpath, word);
     }
     match config.output_type {
         MachOutputType::Execute => {
@@ -514,6 +526,7 @@ pub fn write_header(input: &HeaderInput<'_>, image: &mut [u8]) -> Result<Option<
                 LC_LOAD_DYLINKER,
                 &12u32.to_le_bytes(),
                 b"/usr/lib/dyld",
+                word,
             );
         }
         MachOutputType::Dylib => push_dylib(
@@ -524,16 +537,22 @@ pub fn write_header(input: &HeaderInput<'_>, image: &mut [u8]) -> Result<Option<
                 current_version: config.current_version.0,
                 compatibility_version: config.compatibility_version.0,
             },
+            word,
         ),
         MachOutputType::Bundle | MachOutputType::Object => {}
     }
     if let Some(address) = commands.init_address {
         // init_address, init_module, reserved1..6.
-        push32(&mut out, LC_ROUTINES_64);
-        push32(&mut out, 72);
-        push64(&mut out, address);
+        let (cmd, size) = if is64 {
+            (LC_ROUTINES_64, 72)
+        } else {
+            (LC_ROUTINES, 40)
+        };
+        push32(&mut out, cmd);
+        push32(&mut out, size);
+        push_word(&mut out, address, is64);
         for _ in 0..7 {
-            push64(&mut out, 0);
+            push_word(&mut out, 0, is64);
         }
     }
     let mut uuid_at = None;
@@ -558,7 +577,7 @@ pub fn write_header(input: &HeaderInput<'_>, image: &mut [u8]) -> Result<Option<
         push64(&mut out, commands.stack_size);
     }
     for dylib in &commands.dylibs {
-        push_dylib(&mut out, dylib);
+        push_dylib(&mut out, dylib, word);
     }
     if commands.function_starts {
         push32(&mut out, LC_FUNCTION_STARTS);
@@ -581,7 +600,7 @@ pub fn write_header(input: &HeaderInput<'_>, image: &mut [u8]) -> Result<Option<
         push32(&mut out, u32::try_from(offsets.signature).unwrap_or(0));
         push32(&mut out, u32::try_from(input.signature_size).unwrap_or(0));
     }
-    let expected = 32u64.saturating_add(sizeofcmds);
+    let expected = config.mach_header_size().saturating_add(sizeofcmds);
     if to_u64(out.len()) != expected || expected > layout.header_size {
         return Err(Error::Internal(format!(
             "load commands take {} bytes, {expected} planned (header area {})",

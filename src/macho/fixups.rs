@@ -22,6 +22,12 @@
 //! 19-bit addend) and authenticated binds (`ordinal:16|24` and the signing
 //! schema; their addends go to the imports table).
 //!
+//! arm64_32 uses `DYLD_CHAINED_PTR_32`: rebases (`target:26`, the unslid
+//! address) and binds (`ordinal:20 addend:6`), with a 5-bit `next` that
+//! reaches 124 bytes. A pointer further away than that starts another
+//! chain, and a page with several chains lists their starts after the page
+//! starts (`DYLD_CHAINED_PTR_START_MULTI`).
+//!
 //! # Opcodes
 //!
 //! The legacy form keeps plain pointers in the image (unslid addresses for
@@ -48,7 +54,8 @@ use crate::macho::read::consts::{
     BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM, BIND_OPCODE_SET_TYPE_IMM,
     BIND_SPECIAL_DYLIB_WEAK_LOOKUP, BIND_SYMBOL_FLAGS_WEAK_IMPORT, BIND_TYPE_POINTER,
     DYLD_CHAINED_IMPORT, DYLD_CHAINED_IMPORT_ADDEND, DYLD_CHAINED_IMPORT_ADDEND64,
-    DYLD_CHAINED_PTR_64, DYLD_CHAINED_PTR_ARM64E, DYLD_CHAINED_PTR_ARM64E_USERLAND24,
+    DYLD_CHAINED_PTR_32, DYLD_CHAINED_PTR_64, DYLD_CHAINED_PTR_ARM64E,
+    DYLD_CHAINED_PTR_ARM64E_USERLAND24, DYLD_CHAINED_PTR_START_LAST, DYLD_CHAINED_PTR_START_MULTI,
     DYLD_CHAINED_PTR_START_NONE, REBASE_OPCODE_DO_REBASE_IMM_TIMES, REBASE_OPCODE_DONE,
     REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB, REBASE_OPCODE_SET_TYPE_IMM, REBASE_TYPE_POINTER,
 };
@@ -71,7 +78,8 @@ fn locate(layout: &Layout, address: u64) -> Result<(usize, u64, u64)> {
 /// Encodes chained fixups: rewrites every pointer of `fixups` in `image`
 /// (the whole output file) and returns the `LC_DYLD_CHAINED_FIXUPS` blob.
 ///
-/// `pointer_format` is `DYLD_CHAINED_PTR_64`, or for arm64e
+/// `pointer_format` is `DYLD_CHAINED_PTR_64`, `DYLD_CHAINED_PTR_32` for
+/// arm64_32, or for arm64e
 /// `DYLD_CHAINED_PTR_ARM64E` (switched to `_USERLAND24` past 65535
 /// imports, as ld64 does) or `DYLD_CHAINED_PTR_ARM64E_USERLAND24`.
 ///
@@ -90,9 +98,10 @@ pub fn chained(
     imports: &[Import],
     image: &mut [u8],
 ) -> Result<Vec<u8>> {
-    let arm64e = pointer_format != DYLD_CHAINED_PTR_64;
+    let narrow = pointer_format == DYLD_CHAINED_PTR_32;
+    let arm64e = !narrow && pointer_format != DYLD_CHAINED_PTR_64;
     // The addend a bind carries in the pointer itself, if it can: 8 bits
-    // (`DYLD_CHAINED_PTR_64`), or 19 signed bits for arm64e binds that are
+    // (`DYLD_CHAINED_PTR_64`) or 6 (`_32`), or 19 signed bits for arm64e binds that are
     // not authenticated (authenticated binds have no addend field).
     let inline_room = |fixup: &Fixup, addend: i64| {
         if arm64e {
@@ -102,7 +111,7 @@ pub fn chained(
                 (-(1 << 18)..1 << 18).contains(&addend)
             }
         } else {
-            (0..=255).contains(&addend)
+            (0..=if narrow { 63 } else { 255 }).contains(&addend)
         }
     };
     // The imports table.
@@ -162,9 +171,20 @@ pub fn chained(
     if table.len() >= 1 << 24 {
         return Err(Error::Limit("more than 2^24 chained imports".into()));
     }
-    // Chains step in 4-byte units with 12 bits of `next`, or 8-byte units
-    // with 11 bits on arm64e.
-    let (stride, max_next) = if arm64e { (8u64, 2047u64) } else { (4, 4095) };
+    if narrow && table.len() >= 1 << 20 {
+        return Err(Error::Limit(
+            "more than 2^20 chained imports in a 32-bit image (use -no_fixup_chains)".into(),
+        ));
+    }
+    // Chains step in 4-byte units with 12 bits of `next` (5 on arm64_32),
+    // or 8-byte units with 11 bits on arm64e.
+    let (stride, max_next) = if arm64e {
+        (8u64, 2047u64)
+    } else if narrow {
+        (4, 31)
+    } else {
+        (4, 4095)
+    };
 
     // Fixups per segment and page, sorted by address.
     let mut sorted: Vec<&Fixup> = fixups.iter().collect();
@@ -174,6 +194,9 @@ pub fn chained(
         let (segment, offset, file) = locate(layout, fixup.address)?;
         located.push((segment, offset, file, **fixup));
     }
+    // On arm64_32, the fixups out of their predecessor's reach, which start
+    // another chain in their page.
+    let mut restarts: Vec<usize> = Vec::new();
     for (index, &(segment, offset, file, fixup)) in located.iter().enumerate() {
         let next = located
             .get(index.saturating_add(1))
@@ -184,6 +207,10 @@ pub fn chained(
                 let distance = n.1.saturating_sub(offset);
                 match (distance.checked_rem(stride), distance.checked_div(stride)) {
                     (Some(0), Some(next)) if next <= max_next => Ok(next),
+                    (Some(0), Some(_)) if narrow => {
+                        restarts.push(index.saturating_add(1));
+                        Ok(0)
+                    }
                     _ => Err(Error::Limit(format!(
                         "pointers at {:#x} and {:#x} cannot be chained (misaligned)",
                         fixup.address, n.3.address
@@ -201,6 +228,20 @@ pub fn chained(
             encode_arm64e(pointer_format, image_base, fixup, next, |import, addend| {
                 ordinal_of(import, addend)
             })?
+        } else if narrow {
+            match fixup.kind {
+                FixupKind::Rebase(target) if target >= 1 << 26 => {
+                    return Err(Error::Limit(format!(
+                        "pointer at {:#x} targets {target:#x}, beyond the 64 MiB 32-bit chained fixups reach (use -no_fixup_chains)",
+                        fixup.address
+                    )));
+                }
+                FixupKind::Rebase(target) => target | (next << 26),
+                FixupKind::Bind { import, addend } => {
+                    let (ordinal, inline) = ordinal_of(import, addend)?;
+                    ordinal | ((inline & 0x3f) << 20) | (next << 26) | (1 << 31)
+                }
+            }
         } else {
             match fixup.kind {
                 FixupKind::Rebase(target) => {
@@ -221,9 +262,25 @@ pub fn chained(
             }
         };
         let at = to_usize(file);
-        super::buf::put64(image, at, value)
+        super::buf::put_word(image, at, value, !narrow)
             .ok_or_else(|| Error::Internal("fixup outside the output".into()))?;
     }
+
+    // For 32-bit formats dyld takes any value past this for a plain number
+    // that was made part of a chain; qld makes none, so everything is valid:
+    // the end of the image rounded up to 1 MiB, as in ld64.
+    let max_valid_pointer = if narrow {
+        let end = layout
+            .segments
+            .iter()
+            .filter(|s| !s.sections.is_empty())
+            .map(|s| s.vmaddr.saturating_add(s.vmsize))
+            .max()
+            .unwrap_or(0);
+        u32::try_from(super::buf::align_up(end, 1 << 20).min(0x03ff_ffff)).unwrap_or(0)
+    } else {
+        0
+    };
 
     // dyld_chained_fixups_header, 28 bytes padded to 32.
     let mut blob = vec![0u8; 32];
@@ -238,17 +295,19 @@ pub fn chained(
     );
     pad_to(&mut image_starts, 8);
     for (segment_index, segment) in layout.segments.iter().enumerate() {
-        let pages: Vec<(u64, u64)> = located
+        let pages: Vec<(u64, u64, bool)> = located
             .iter()
-            .filter(|f| f.0 == segment_index)
-            .map(|f| {
+            .enumerate()
+            .filter(|(_, f)| f.0 == segment_index)
+            .map(|(index, f)| {
                 (
                     f.1.checked_div(page_size).unwrap_or(0),
                     f.1.checked_rem(page_size).unwrap_or(0),
+                    restarts.binary_search(&index).is_ok(),
                 )
             })
             .collect();
-        let Some(&(last_page, _)) = pages.last() else {
+        let Some(&(last_page, ..)) = pages.last() else {
             continue;
         };
         let offset = u32::try_from(image_starts.len())
@@ -260,10 +319,13 @@ pub fn chained(
         );
         let page_count = last_page.saturating_add(1);
         let mut starts = vec![DYLD_CHAINED_PTR_START_NONE; to_usize(page_count)];
-        for &(page, within) in pages.iter().rev() {
+        for &(page, within, _) in pages.iter().rev() {
             if let Some(slot) = starts.get_mut(to_usize(page)) {
                 *slot = u16::try_from(within).unwrap_or(DYLD_CHAINED_PTR_START_NONE);
             }
+        }
+        if pages.iter().any(|p| p.2) {
+            add_chain_lists(&pages, &mut starts)?;
         }
         let mut record = Vec::new();
         // sizeof(dyld_chained_starts_in_segment) includes one page start.
@@ -274,7 +336,7 @@ pub fn chained(
         push16(&mut record, u16::try_from(page_size).unwrap_or(0));
         push16(&mut record, pointer_format);
         push64(&mut record, segment.vmaddr.wrapping_sub(image_base));
-        push32(&mut record, 0);
+        push32(&mut record, max_valid_pointer);
         push16(
             &mut record,
             u16::try_from(page_count).map_err(|_| {
@@ -346,6 +408,40 @@ pub fn chained(
     }
     let _ = to_u64(0);
     Ok(blob)
+}
+
+/// Adds to `starts` (the page starts of a segment) the lists of chain
+/// starts of the pages with several chains, and points those pages at
+/// them. `pages` has each fixup's page, its offset there, and whether it
+/// starts another chain in the page.
+fn add_chain_lists(pages: &[(u64, u64, bool)], starts: &mut Vec<u16>) -> Result<()> {
+    for page in pages.chunk_by(|a, b| a.0 == b.0) {
+        if !page.iter().any(|p| p.2) {
+            continue;
+        }
+        // 0x7fff would read as `DYLD_CHAINED_PTR_START_NONE`.
+        let list = u16::try_from(starts.len())
+            .ok()
+            .filter(|&index| index < 0x7fff)
+            .ok_or_else(|| {
+                Error::Limit(
+                    "a segment whose pointers need more than 32766 chains (use -no_fixup_chains)"
+                        .into(),
+                )
+            })?;
+        for (index, &(_, within, restart)) in page.iter().enumerate() {
+            if index == 0 || restart {
+                starts.push(u16::try_from(within).unwrap_or(DYLD_CHAINED_PTR_START_NONE));
+            }
+        }
+        if let Some(last) = starts.last_mut() {
+            *last |= DYLD_CHAINED_PTR_START_LAST;
+        }
+        if let Some(slot) = page.first().and_then(|p| starts.get_mut(to_usize(p.0))) {
+            *slot = DYLD_CHAINED_PTR_START_MULTI | list;
+        }
+    }
+    Ok(())
 }
 
 /// Encodes one arm64e chained pointer (`dyld_chained_ptr_arm64e_*`):
@@ -425,7 +521,7 @@ pub struct Opcodes {
 /// `LC_DYLD_INFO_ONLY`. Also writes the plain pointer values into `image`.
 ///
 /// `weak_targets` gives, for each weak-lookup import, the address of the
-/// image's own definition.
+/// image's own definition; `is64` says whether pointers are 64-bit.
 ///
 /// # Errors
 ///
@@ -435,6 +531,7 @@ pub fn opcodes(
     fixups: &[Fixup],
     imports: &[Import],
     weak_targets: &[Option<u64>],
+    is64: bool,
     image: &mut [u8],
 ) -> Result<Opcodes> {
     let mut sorted: Vec<&Fixup> = fixups.iter().collect();
@@ -473,7 +570,7 @@ pub fn opcodes(
         }
         match kind {
             FixupKind::Rebase(target) => {
-                super::buf::put64(image, to_usize(file), target)
+                super::buf::put_word(image, to_usize(file), target, is64)
                     .ok_or_else(|| Error::Internal("fixup outside the output".into()))?;
                 if !rebase_started {
                     rebase.push(REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER);
@@ -484,7 +581,7 @@ pub fn opcodes(
                 rebase.push(REBASE_OPCODE_DO_REBASE_IMM_TIMES | 1);
             }
             FixupKind::Bind { import, addend } => {
-                super::buf::put64(image, to_usize(file), 0)
+                super::buf::put_word(image, to_usize(file), 0, is64)
                     .ok_or_else(|| Error::Internal("fixup outside the output".into()))?;
                 let entry = imports
                     .get(to_usize(u64::from(import)))

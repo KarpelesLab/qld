@@ -82,7 +82,7 @@ impl Addresses<'_, '_> {
         slot(
             self.layout.find(SectionKind::LazyPointers),
             *self.synthetic.lazy_index.get(id.index())?,
-            8,
+            self.link.config.word_size(),
         )
     }
 
@@ -214,7 +214,7 @@ impl Resolve for Addresses<'_, '_> {
         slot(
             self.layout.find(SectionKind::Got),
             *self.synthetic.got_index.get(id.index())?,
-            8,
+            self.link.config.word_size(),
         )
     }
 
@@ -227,7 +227,7 @@ impl Resolve for Addresses<'_, '_> {
         slot(
             self.layout.find(SectionKind::Got),
             global.checked_add(index)?,
-            8,
+            self.link.config.word_size(),
         )
     }
 
@@ -243,7 +243,7 @@ impl Resolve for Addresses<'_, '_> {
         slot(
             self.layout.find(SectionKind::ThreadPtrs),
             *self.synthetic.tlv_index.get(id.index())?,
-            8,
+            self.link.config.word_size(),
         )
     }
 

@@ -11,6 +11,7 @@
 //!   `adrp x1; ldr x1; adrp x16; ldr x16; br x16` and three `brk #1` (32
 //!   bytes); on x86_64, `movq sel(%rip), %rsi; jmp *_objc_msgSend@GOT(%rip)`
 //!   (13 bytes). These are ld64's "fast" stubs, aligned as lld aligns them.
+//!   arm64_32 loads `w1` and `w16`.
 //! - `__DATA,__objc_selrefs`: one selector reference per stub, which the
 //!   Objective-C runtime uniques at load time.
 //! - `__TEXT,__objc_methname`: the selector names.
@@ -26,18 +27,19 @@
 use crate::macho::read::Arch;
 use crate::macho::read::consts::{
     ARM64_RELOC_GOT_LOAD_PAGE21, ARM64_RELOC_GOT_LOAD_PAGEOFF12, ARM64_RELOC_PAGE21,
-    ARM64_RELOC_PAGEOFF12, ARM64_RELOC_UNSIGNED, CPU_TYPE_ARM64, LC_SEGMENT_64, LC_SYMTAB,
-    MH_MAGIC_64, MH_OBJECT, MH_SUBSECTIONS_VIA_SYMBOLS, N_EXT, N_PEXT, N_SECT, N_UNDF,
-    S_ATTR_NO_DEAD_STRIP, S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS, S_CSTRING_LITERALS,
-    S_LITERAL_POINTERS, X86_64_RELOC_GOT, X86_64_RELOC_SIGNED, X86_64_RELOC_UNSIGNED,
+    ARM64_RELOC_PAGEOFF12, ARM64_RELOC_UNSIGNED, CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, LC_SEGMENT,
+    LC_SEGMENT_64, LC_SYMTAB, MH_MAGIC, MH_MAGIC_64, MH_OBJECT, MH_SUBSECTIONS_VIA_SYMBOLS, N_EXT,
+    N_PEXT, N_SECT, N_UNDF, S_ATTR_NO_DEAD_STRIP, S_ATTR_PURE_INSTRUCTIONS,
+    S_ATTR_SOME_INSTRUCTIONS, S_CSTRING_LITERALS, S_LITERAL_POINTERS, X86_64_RELOC_GOT,
+    X86_64_RELOC_SIGNED, X86_64_RELOC_UNSIGNED,
 };
 
-use super::buf::{pad_to, push_name16, push16, push32, push64, to_u64};
+use super::buf::{pad_to, push_name16, push_word, push16, push32, to_u64};
 
 /// The prefix of the symbols a selector stub defines.
 pub const PREFIX: &[u8] = b"_objc_msgSend$";
 
-/// A `section_64` header of the generated object.
+/// A `section_64` (or `section`) header of the generated object.
 struct SectionHeader {
     sectname: &'static [u8],
     segname: &'static [u8],
@@ -67,9 +69,11 @@ fn relocation(
     push32(out, word);
 }
 
-fn relocation64(out: &mut Vec<u8>, address: u32, symbol: u32, r_type: u8) {
+/// A relocation of a pointer to a section.
+fn pointer_relocation(out: &mut Vec<u8>, address: u32, section: u32, r_type: u8, is64: bool) {
     push32(out, address);
-    let word = (symbol & 0x00ff_ffff) | (3 << 25) | (u32::from(r_type) << 28);
+    let word =
+        (section & 0x00ff_ffff) | (if is64 { 3 } else { 2 } << 25) | (u32::from(r_type) << 28);
     push32(out, word);
 }
 
@@ -79,7 +83,11 @@ fn relocation64(out: &mut Vec<u8>, address: u32, symbol: u32, r_type: u8) {
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
-    let arm64 = arch.cpu_type == CPU_TYPE_ARM64;
+    let arm64 = matches!(arch.cpu_type, CPU_TYPE_ARM64 | CPU_TYPE_ARM64_32);
+    let is64 = arch.is_64bit();
+    let word = if is64 { 8u64 } else { 4 };
+    // `ldr Xt, [Xn, #0]` or `ldr Wt, [Xn, #0]`.
+    let ldr = if is64 { 0xf940_0000u32 } else { 0xb940_0000 };
     let selectors: Vec<&Vec<u8>> = stubs.iter().chain(selrefs).collect();
     let count = u32::try_from(stubs.len()).unwrap_or(0);
     let refs = u32::try_from(selectors.len()).unwrap_or(0);
@@ -93,8 +101,8 @@ pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
     // Section contents, at object addresses: stubs at 0, then selector
     // references, then names.
     let stubs_size = count.saturating_mul(stub_size);
-    let selrefs_addr = u64::from(stubs_size).next_multiple_of(8);
-    let selrefs_size = u64::from(refs).saturating_mul(8);
+    let selrefs_addr = u64::from(stubs_size).next_multiple_of(word);
+    let selrefs_size = u64::from(refs).saturating_mul(word);
     let names_addr = selrefs_addr.saturating_add(selrefs_size);
     let mut names = Vec::new();
     let mut name_offsets = Vec::new();
@@ -121,9 +129,10 @@ pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
         symtab.push(N_SECT);
         symtab.push(selrefs_ordinal);
         push16(&mut symtab, 0);
-        push64(
+        push_word(
             &mut symtab,
-            selrefs_addr.saturating_add(to_u64(index).saturating_mul(8)),
+            selrefs_addr.saturating_add(to_u64(index).saturating_mul(word)),
+            is64,
         );
     }
     for (index, selector) in stubs.iter().enumerate() {
@@ -134,9 +143,10 @@ pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
         symtab.push(N_SECT | N_EXT | N_PEXT);
         symtab.push(1);
         push16(&mut symtab, 0);
-        push64(
+        push_word(
             &mut symtab,
             to_u64(index).saturating_mul(u64::from(stub_size)),
+            is64,
         );
     }
     let msgsend = refs.saturating_add(count);
@@ -146,7 +156,7 @@ pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
         symtab.push(N_UNDF | N_EXT);
         symtab.push(0);
         push16(&mut symtab, 0);
-        push64(&mut symtab, 0);
+        push_word(&mut symtab, 0, is64);
     }
     pad_to(&mut strings, 8);
 
@@ -157,9 +167,9 @@ pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
         if arm64 {
             for insn in [
                 0x9000_0001u32, // adrp x1, selref@PAGE
-                0xf940_0021,    // ldr x1, [x1, selref@PAGEOFF]
+                ldr | 0x21,     // ldr x1, [x1, selref@PAGEOFF]
                 0x9000_0010,    // adrp x16, _objc_msgSend@GOTPAGE
-                0xf940_0210,    // ldr x16, [x16, _objc_msgSend@GOTPAGEOFF]
+                ldr | 0x210,    // ldr x16, [x16, _objc_msgSend@GOTPAGEOFF]
                 0xd61f_0200,    // br x16
                 0xd420_0020,    // brk #1
                 0xd420_0020,
@@ -231,19 +241,24 @@ pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
         X86_64_RELOC_UNSIGNED
     };
     for (index, offset) in name_offsets.iter().enumerate() {
-        push64(&mut selrefs, names_addr.saturating_add(*offset));
+        push_word(&mut selrefs, names_addr.saturating_add(*offset), is64);
         // Section-relative, against the names section.
-        relocation64(
+        pointer_relocation(
             &mut selref_relocs,
-            u32::try_from(index.saturating_mul(8)).unwrap_or(0),
+            u32::try_from(to_u64(index).saturating_mul(word)).unwrap_or(0),
             u32::from(names_ordinal),
             unsigned,
+            is64,
         );
     }
 
     // Layout of the file: header, commands, contents, relocations, symbols.
-    let header_size = 32u32;
-    let segment_size = 72u32.saturating_add(nsects.saturating_mul(80));
+    let (header_size, segment_base, section_size) = if is64 {
+        (32u32, 72u32, 80)
+    } else {
+        (28, 56, 68)
+    };
+    let segment_size = segment_base.saturating_add(nsects.saturating_mul(section_size));
     let commands_size = segment_size.saturating_add(24);
     let contents = header_size.saturating_add(commands_size);
     let stubs_off = contents;
@@ -259,23 +274,25 @@ pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
     let stroff = symoff.saturating_add(u32::try_from(symtab.len()).unwrap_or(0));
 
     let mut out = Vec::new();
-    push32(&mut out, MH_MAGIC_64);
+    push32(&mut out, if is64 { MH_MAGIC_64 } else { MH_MAGIC });
     push32(&mut out, arch.cpu_type);
     push32(&mut out, arch.cpu_subtype);
     push32(&mut out, MH_OBJECT);
     push32(&mut out, 2);
     push32(&mut out, commands_size);
     push32(&mut out, MH_SUBSECTIONS_VIA_SYMBOLS);
-    push32(&mut out, 0);
+    if is64 {
+        push32(&mut out, 0);
+    }
 
-    push32(&mut out, LC_SEGMENT_64);
+    push32(&mut out, if is64 { LC_SEGMENT_64 } else { LC_SEGMENT });
     push32(&mut out, segment_size);
     push_name16(&mut out, b"");
-    push64(&mut out, 0);
+    push_word(&mut out, 0, is64);
     let vmsize = names_addr.saturating_add(to_u64(names.len()));
-    push64(&mut out, vmsize);
-    push64(&mut out, u64::from(contents));
-    push64(&mut out, vmsize);
+    push_word(&mut out, vmsize, is64);
+    push_word(&mut out, u64::from(contents), is64);
+    push_word(&mut out, vmsize, is64);
     push32(&mut out, 7);
     push32(&mut out, 7);
     push32(&mut out, nsects);
@@ -298,7 +315,7 @@ pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
             addr: selrefs_addr,
             size: selrefs_size,
             offset: selrefs_off,
-            align: 3,
+            align: if is64 { 3 } else { 2 },
             reloff: selref_relocs_off,
             nreloc: refs,
             flags: S_LITERAL_POINTERS | S_ATTR_NO_DEAD_STRIP,
@@ -318,8 +335,8 @@ pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
     for section in sections.into_iter().skip(usize::from(!with_stubs)) {
         push_name16(&mut out, section.sectname);
         push_name16(&mut out, section.segname);
-        push64(&mut out, section.addr);
-        push64(&mut out, section.size);
+        push_word(&mut out, section.addr, is64);
+        push_word(&mut out, section.size, is64);
         push32(&mut out, section.offset);
         push32(&mut out, section.align);
         push32(&mut out, section.reloff);
@@ -327,7 +344,9 @@ pub fn object(arch: Arch, stubs: &[Vec<u8>], selrefs: &[Vec<u8>]) -> Vec<u8> {
         push32(&mut out, section.flags);
         push32(&mut out, 0);
         push32(&mut out, 0);
-        push32(&mut out, 0);
+        if is64 {
+            push32(&mut out, 0);
+        }
     }
     push32(&mut out, LC_SYMTAB);
     push32(&mut out, 24);
@@ -365,7 +384,8 @@ mod tests {
 
     #[test]
     fn parses_as_an_object() {
-        for arch in [Arch::ARM64, Arch::X86_64] {
+        for arch in [Arch::ARM64, Arch::ARM64_32, Arch::X86_64] {
+            let is64 = arch.is_64bit();
             let bytes = object(
                 arch,
                 &[b"answer".to_vec(), b"initWithCount:".to_vec()],
@@ -387,7 +407,7 @@ mod tests {
             assert_eq!(selref.target, RelocationTarget::Section(3));
             let data = object.section_data(1).unwrap();
             assert_eq!(
-                u64::from_le_bytes(data[8..16].try_into().unwrap()),
+                crate::macho::buf::get_word(data, if is64 { 8 } else { 4 }, is64).unwrap(),
                 object.sections()[2].addr + 7
             );
             for (index, _) in object.sections().iter().enumerate() {

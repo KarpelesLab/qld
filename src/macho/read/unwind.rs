@@ -16,8 +16,8 @@
 
 use super::bytes::to_u64;
 use super::consts::{
-    CPU_TYPE_ARM64, CPU_TYPE_X86_64, UNWIND_ARM64_MODE_DWARF, UNWIND_HAS_LSDA, UNWIND_MODE_MASK,
-    UNWIND_PERSONALITY_MASK, UNWIND_X86_64_MODE_DWARF,
+    CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, CPU_TYPE_X86_64, UNWIND_ARM64_MODE_DWARF, UNWIND_HAS_LSDA,
+    UNWIND_MODE_MASK, UNWIND_PERSONALITY_MASK, UNWIND_X86_64_MODE_DWARF,
 };
 use super::object::ObjectFile;
 use super::reloc::PairedRelocation;
@@ -57,7 +57,7 @@ impl CompactUnwindEntry {
     pub fn needs_dwarf(&self, cpu_type: u32) -> bool {
         let mode = self.encoding & UNWIND_MODE_MASK;
         match cpu_type {
-            CPU_TYPE_ARM64 => mode == UNWIND_ARM64_MODE_DWARF,
+            CPU_TYPE_ARM64 | CPU_TYPE_ARM64_32 => mode == UNWIND_ARM64_MODE_DWARF,
             CPU_TYPE_X86_64 => mode == UNWIND_X86_64_MODE_DWARF,
             _ => false,
         }

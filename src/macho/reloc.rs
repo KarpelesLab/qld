@@ -1,5 +1,5 @@
 //! Relocations: decoding them into referents and addends, and applying
-//! them for arm64 and x86_64.
+//! them for arm64 (and arm64_32, whose pointers are 32-bit) and x86_64.
 //!
 //! # Addends
 //!
@@ -32,9 +32,10 @@ use crate::macho::read::consts::{
     ARM64_RELOC_GOT_LOAD_PAGE21, ARM64_RELOC_GOT_LOAD_PAGEOFF12, ARM64_RELOC_PAGE21,
     ARM64_RELOC_PAGEOFF12, ARM64_RELOC_POINTER_TO_GOT, ARM64_RELOC_SUBTRACTOR,
     ARM64_RELOC_TLVP_LOAD_PAGE21, ARM64_RELOC_TLVP_LOAD_PAGEOFF12, ARM64_RELOC_UNSIGNED,
-    CPU_TYPE_ARM64, N_ABS, N_SECT, S_THREAD_LOCAL_VARIABLES, X86_64_RELOC_BRANCH, X86_64_RELOC_GOT,
-    X86_64_RELOC_GOT_LOAD, X86_64_RELOC_SIGNED, X86_64_RELOC_SIGNED_1, X86_64_RELOC_SIGNED_2,
-    X86_64_RELOC_SIGNED_4, X86_64_RELOC_SUBTRACTOR, X86_64_RELOC_TLV, X86_64_RELOC_UNSIGNED,
+    CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, N_ABS, N_SECT, S_THREAD_LOCAL_VARIABLES,
+    X86_64_RELOC_BRANCH, X86_64_RELOC_GOT, X86_64_RELOC_GOT_LOAD, X86_64_RELOC_SIGNED,
+    X86_64_RELOC_SIGNED_1, X86_64_RELOC_SIGNED_2, X86_64_RELOC_SIGNED_4, X86_64_RELOC_SUBTRACTOR,
+    X86_64_RELOC_TLV, X86_64_RELOC_UNSIGNED,
 };
 use crate::macho::read::{PairedRelocation, RelocationTarget};
 
@@ -114,6 +115,15 @@ pub struct Decoded {
     pub file: usize,
     /// For an arm64e authenticated pointer, how dyld signs it.
     pub auth: Option<PtrAuth>,
+    /// Pointers are 64-bit (32-bit on arm64_32).
+    pub is64: bool,
+}
+
+impl Decoded {
+    /// The `length` of a pointer field.
+    fn pointer_length(&self) -> u8 {
+        if self.is64 { 3 } else { 2 }
+    }
 }
 
 /// The extra PC offset of x86_64 `SIGNED_n` relocations.
@@ -148,7 +158,10 @@ pub fn decode(
     relocation: &PairedRelocation,
 ) -> Result<Decoded> {
     let reloc = relocation.relocation;
-    let arm64 = object.file.header().cpu_type == CPU_TYPE_ARM64;
+    let arm64 = matches!(
+        object.file.header().cpu_type,
+        CPU_TYPE_ARM64 | CPU_TYPE_ARM64_32
+    );
     let header = object.file.sections().get(section);
     let section_addr = header.map_or(0, |s| s.addr);
     let offset = u64::from(reloc.address);
@@ -323,6 +336,7 @@ pub fn decode(
         subtrahend,
         file,
         auth,
+        is64: link.config.is64(),
     })
 }
 
@@ -549,6 +563,11 @@ fn put64(out: &mut [u8], at: usize, value: u64) -> Result<()> {
         .ok_or_else(|| Error::Internal("relocation outside its section".into()))
 }
 
+fn put_word(out: &mut [u8], at: usize, value: u64, is64: bool) -> Result<()> {
+    super::buf::put_word(out, at, value, is64)
+        .ok_or_else(|| Error::Internal("relocation outside its section".into()))
+}
+
 fn page(address: u64) -> i64 {
     (address & !0xfff) as i64
 }
@@ -626,36 +645,51 @@ pub fn apply(
             )));
         }
         // The offset field of a thread-local variable descriptor.
-        if section_type == S_THREAD_LOCAL_VARIABLES && decoded.offset % 24 == 16 {
+        let (descriptor, offset_at) = if decoded.is64 { (24, 16) } else { (12, 8) };
+        if section_type == S_THREAD_LOCAL_VARIABLES
+            && decoded.offset.checked_rem(descriptor) == Some(offset_at)
+        {
             let address = address_of(value, "thread-local offset", place_address)?;
-            return put64(out, at, address.wrapping_sub(resolve.tlv_template())).map(|()| None);
+            let offset = address.wrapping_sub(resolve.tlv_template());
+            return put_word(out, at, offset, decoded.is64).map(|()| None);
         }
         // Pointers to exported weak definitions bind through weak lookup.
         if let Some(import) = symbol.and_then(|id| resolve.weak_import(id)) {
             value = Value::Import(import, addend);
         }
+        let pointer = decoded.length == decoded.pointer_length();
         return match (decoded.length, value) {
             (3, Value::Absolute(v)) => put64(out, at, v).map(|()| None),
-            (3, Value::Address(address)) => {
+            (_, Value::Address(address)) if pointer => {
                 if !resolve.writable(place_address) {
                     return Err(Error::Limit(format!(
                         "pointer at {place_address:#x} in a read-only segment needs a rebase"
                     )));
                 }
-                put64(out, at, address)?;
+                let address = if decoded.is64 {
+                    address
+                } else {
+                    // Addresses wrap at 4 GiB, addends included.
+                    let signed = address as i64;
+                    if u32::try_from(signed).is_err() && i32::try_from(signed).is_err() {
+                        return Err(range_error("pointer", signed, place_address));
+                    }
+                    address & 0xffff_ffff
+                };
+                put_word(out, at, address, decoded.is64)?;
                 Ok(Some(Fixup {
                     address: place_address,
                     kind: FixupKind::Rebase(address),
                     auth,
                 }))
             }
-            (3, Value::Import(import, addend)) => {
+            (_, Value::Import(import, addend)) if pointer => {
                 if !resolve.writable(place_address) {
                     return Err(Error::Limit(format!(
                         "pointer at {place_address:#x} in a read-only segment needs a bind"
                     )));
                 }
-                put64(out, at, 0)?;
+                put_word(out, at, 0, decoded.is64)?;
                 Ok(Some(Fixup {
                     address: place_address,
                     kind: FixupKind::Bind { import, addend },
@@ -668,6 +702,10 @@ pub fn apply(
                 }
                 put32(out, at, v as u32).map(|()| None)
             }
+            _ if !decoded.is64 => Err(Error::Limit(format!(
+                "{}-byte address at {place_address:#x} in a 32-bit image",
+                1u32 << (decoded.length & 3)
+            ))),
             _ => Err(Error::Limit(format!(
                 "32-bit absolute address at {place_address:#x} in a position-independent image"
             ))),
@@ -728,7 +766,8 @@ pub fn apply(
                 )?;
                 let mut insn = insn;
                 if relaxed {
-                    // `ldr Xt, [Xn, #off]` becomes `add Xt, Xn, #off`.
+                    // `ldr Xt, [Xn, #off]` (`ldr Wt` on arm64_32) becomes
+                    // `add Xt, Xn, #off`.
                     if insn & 0xbfc0_0000 != 0xb940_0000 {
                         return Err(Error::Limit(format!(
                             "relocation at {place_address:#x} expects an LDR instruction"
@@ -764,8 +803,8 @@ pub fn apply(
                     let delta32 = i32::try_from(delta)
                         .map_err(|_| range_error("POINTER_TO_GOT", delta, place_address))?;
                     put32(out, at, delta32 as u32)?;
-                } else if decoded.length == 3 {
-                    put64(out, at, slot)?;
+                } else if decoded.length == decoded.pointer_length() {
+                    put_word(out, at, slot, decoded.is64)?;
                     return Ok(Some(Fixup {
                         address: place_address,
                         kind: FixupKind::Rebase(slot),
@@ -959,11 +998,11 @@ pub fn needs(arm64: bool, r_type: u8) -> Needs {
     }
 }
 
-/// Whether the relocation writes a 64-bit pointer (a candidate for a bind).
+/// Whether the relocation writes a pointer (a candidate for a bind).
 #[must_use]
 pub fn is_pointer(arm64: bool, decoded: &Decoded) -> bool {
     decoded.subtrahend.is_none()
-        && decoded.length == 3
+        && decoded.length == decoded.pointer_length()
         && ((arm64
             && matches!(
                 decoded.r_type,

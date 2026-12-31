@@ -857,10 +857,18 @@ pub const DYLD_CHAINED_PTR_ARM64E: u16 = 1;
 pub const DYLD_CHAINED_PTR_ARM64E_USERLAND24: u16 = 12;
 /// `dyld_chained_ptr_64_rebase` / `_bind` with unslid address targets.
 pub const DYLD_CHAINED_PTR_64: u16 = 2;
+/// 32-bit pointers with 26-bit unslid addresses.
+pub const DYLD_CHAINED_PTR_32: u16 = 3;
 /// `dyld_chained_ptr_64_rebase` / `_bind` with image-relative targets.
 pub const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6;
 /// A page of `dyld_chained_starts_in_segment` with no fixups.
 pub const DYLD_CHAINED_PTR_START_NONE: u16 = 0xffff;
+/// Page start flag: the rest is the index of the page's list of chain
+/// starts, after the page starts (`DYLD_CHAINED_PTR_32`, whose `next` field
+/// reaches only 124 bytes).
+pub const DYLD_CHAINED_PTR_START_MULTI: u16 = 0x8000;
+/// Flag of the last entry of such a list.
+pub const DYLD_CHAINED_PTR_START_LAST: u16 = 0x8000;
 
 // ---------------------------------------------------------------------------
 // Binding and rebasing (`LC_DYLD_INFO`)

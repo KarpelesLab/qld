@@ -507,7 +507,8 @@ fn link_arch_once(
     // `-init`: LC_ROUTINES_64, its address filled in once known.
     commands.init_address = options.init.as_ref().map(|_| 0);
     let (_, commands_size) = write::commands_size(&config, &layout, &commands);
-    let header_size = 32u64
+    let header_size = config
+        .mach_header_size()
         .saturating_add(commands_size)
         .saturating_add(write::headerpad(&config, &commands));
     layout.assign_addresses(&link, header_size)?;
@@ -623,6 +624,7 @@ fn link_arch_once(
             &pointer_fixups,
             &synthetic.imports,
             &weak_targets,
+            config.is64(),
             &mut image,
         )?;
         linkedit.rebase = opcodes.rebase;
