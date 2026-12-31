@@ -4,7 +4,7 @@
 Usage:
   run.py SPECS [NAME...] [--linker NAME=PATH ...] [--threads default,1,8,64]
          [--runs N] [--outdir DIR] [--json FILE] [--rusage-runs N]
-         [--only LINKER,...] [--qld-args ARGS]
+         [--only LINKER,...] [--qld-args ARGS] [--strict] [--no-sync]
   run.py SPECS [NAME...] --determinism QLD [--det-threads 1,2,8,64]
          [--hashes FILE]
   run.py SPECS [NAME...] --laps [--linker NAME=PATH ...] [--only qld,...]
@@ -28,7 +28,9 @@ taken in their default mode. A linker name that starts with one of theirs
 
 After the timed runs, the output of every configuration is checked with
 the spec's smoke command (`{out}` is replaced by the output path); a
-configuration whose output fails it is reported as BROKEN.
+configuration whose output fails it is reported as BROKEN. With --strict,
+a broken link or failed smoke check makes the timing run exit nonzero
+after printing the table and writing any requested JSON.
 
 --determinism QLD links every spec with QLD at 1, 2, 8 and 64 threads
 (--det-threads) and checks that the outputs are byte-identical (no timing).
@@ -90,6 +92,8 @@ def load_specs(root, names):
                 specs.append(json.load(f))
         elif names:
             raise SystemExit(f"no spec {path}")
+    if not specs:
+        raise SystemExit(f"no link specs under {root}")
     return specs
 
 
@@ -141,7 +145,11 @@ def digest(path):
 def smoke(spec, out, env):
     cmd = spec["smoke"].replace("{out}", shlex.quote(out))
     r = subprocess.run(cmd, shell=True, cwd=spec["cwd"], env=env, capture_output=True, timeout=300)
-    return r.returncode == 0
+    if r.returncode:
+        sys.stderr.write(f"{spec['name']}: smoke check failed\n")
+        sys.stderr.buffer.write(r.stderr[-2000:])
+        return False
+    return True
 
 
 def fmt_ms(s):
@@ -167,12 +175,19 @@ def main():
     p.add_argument("--no-sync", action="store_true",
                    help="do not sync the file system before each run (on a slow or shared disk)")
     p.add_argument("--perf", help="with --laps: perf binary, to count instructions")
+    p.add_argument("--strict", action="store_true",
+                   help="exit unsuccessfully if a link or smoke check fails")
     o = p.parse_args()
+    if o.runs < 1 or o.rusage_runs < 0:
+        p.error("--runs must be positive and --rusage-runs nonnegative")
+    o.outdir = os.path.abspath(o.outdir)
+    if o.determinism and os.sep in o.determinism:
+        o.determinism = os.path.abspath(o.determinism)
 
     linkers = dict(DEFAULT_LINKERS)
     for kv in o.linker:
         k, _, v = kv.partition("=")
-        linkers[k] = v
+        linkers[k] = os.path.abspath(v) if os.sep in v else v
     specs = load_specs(o.specs, o.names)
     os.makedirs(o.outdir, exist_ok=True)
 
@@ -183,7 +198,8 @@ def main():
             with open(o.hashes) as f:
                 expected = json.load(f)
         found = {}
-        print("| benchmark | threads 1 / 2 / 8 / 64 | sha256 | vs --hashes |\n| --- | --- | --- | --- |")
+        threads = " / ".join(o.det_threads.split(","))
+        print(f"| benchmark | threads {threads} | sha256 | vs --hashes |\n| --- | --- | --- | --- |")
         for spec in specs:
             env = dict(os.environ, **spec.get("env", {}))
             sums = []
@@ -223,6 +239,8 @@ def main():
                 if kind == "gnu" and t != "default":
                     continue
                 configs.append((kind, t))
+        if not configs:
+            p.error("no configurations selected (GNU ld requires --threads default)")
         cells = {c: {"runs": [], "rusage": [], "broken": None} for c in configs}
 
         def out_of(c):
@@ -242,6 +260,9 @@ def main():
                 if not r["ok"]:
                     cell["broken"] = "link failed: " + r["stderr"].strip().splitlines()[-1] if r["stderr"].strip() else "link failed"
                     continue
+                if not os.path.isfile(out):
+                    cell["broken"] = "link returned success without an output"
+                    continue
                 cell["runs"].append(r)
         for c in configs:
             cell = cells[c]
@@ -256,9 +277,12 @@ def main():
                     remove(out)
                     if not o.no_sync:
                         os.sync()
-                    r = run_one(argv_for(spec, c[0], linkers[c[0]], c[1], out, ["--no-fork"]), spec["cwd"], env)
+                    r = run_one(argv_for(spec, c[0], linkers[c[0]], c[1], out, [*extra[c], "--no-fork"]), spec["cwd"], env)
                     if r["ok"]:
                         cell["rusage"].append(r)
+                    else:
+                        cell["broken"] = "resource measurement failed"
+                        break
             remove(out)
 
         print(f"\n### {spec['name']}\n")
@@ -287,7 +311,7 @@ def main():
     if o.json:
         with open(o.json, "w") as f:
             json.dump(results, f, indent=1)
-    return 0
+    return int(o.strict and any("broken" in row for row in results))
 
 
 LAP = re.compile(r"^qld: (.+): ([0-9.]+) ms$")

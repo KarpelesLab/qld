@@ -12,6 +12,53 @@ then W28's (symbol resolution) from
 then W26's from [Standing after W26](#standing-after-w26-stated-plainly);
 W24's (the first round, with GNU ld) follow from [Standing after W24](#standing-after-w24-stated-plainly).
 
+## Capturing GNU gold and the Rust compiler
+
+Keep the build trees and the captured specs on disk until the last replay.
+For GNU gold, use a binutils distribution that includes it. These commands
+were tested with binutils 2.43, GCC 15 and GNU make on x86-64 Linux.
+
+```sh
+mkdir -p "$HOME/.cache/qld-bench/build/binutils"
+export GOLD_BUILD="$HOME/.cache/qld-bench/build/binutils"
+# BINUTILS_SRC points to the unpacked source tree.
+(cd "$GOLD_BUILD" && "$BINUTILS_SRC/configure" --enable-gold --disable-ld \
+  --disable-gdb --disable-gprof --disable-binutils --disable-as \
+  --disable-werror --disable-nls && make -j8 all-gold)
+sh tests/projects/bench-capture.sh "$PWD/specs"
+```
+
+The capture driver uses `make -n -W main.o V=1 ld-new` in the gold
+directory. It runs the final compiler command with a linker shim, leaving
+the existing `ld-new` in place. It also supports Ninja builds of LLVM,
+using the version in each tree's `LLVMConfig.cmake`.
+
+For Rust, capture during the bootstrap so that the shim can keep rustc's
+temporary inputs and export list. The compiler must actually relink
+`librustc_driver`. Use a fresh scratch directory for the first run.
+
+```sh
+RUST_DRIVER_SPECS="$PWD/specs" JOBS=8 \
+  sh tests/projects/rust.sh "$PWD/target/release/qld" "$PWD/rust-build"
+python3 benches/run.py specs gold librustc_driver --only qld --strict \
+  --threads 1,8 --runs 5 --no-sync
+python3 benches/run.py specs gold librustc_driver --determinism target/release/qld \
+  --det-threads 1,2,8,16,32 --hashes hashes.json --no-sync
+```
+
+The gold smoke test checks the linker's version. The driver library
+uses initial-exec TLS, so the smoke test preloads it at process startup
+with immediate binding and then opens it by path. Loading the library
+for the first time late in a Python process can exhaust static TLS.
+`--strict` makes a failed link or smoke check fail the timing run after
+printing the results. Determinism checks already fail on a mismatch.
+Run `python3 benches/test_capture.py` for offline checks of these tools.
+
+A local run with qld at `630db83` produced 96.2 MiB for gold and
+137.3 MiB for Rust 1.98.1's driver. Each output was byte-identical
+across the five thread counts above. The same check passed for Clang
+22.1.8, libclang-cpp, LLVM count, Linux 7.2 and a qld debug build.
+
 ## Relocatable section scaling
 
 On x86-64 Linux with GNU as, run
@@ -1196,8 +1243,9 @@ libclang-cpp 160 → 134 ms, qld's debug binary 240 → 202 ms, `vmlinux`
 | `vmlinux` | `vmlinux.unstripped` of the kernel 7.2.5 tree (`kernel.sh`): `vmlinux.lds`, `--emit-relocs`, `--build-id=sha1` | `vmlinux.o` and 3 objects | 99 MiB | `start_kernel` defined, PT_LOAD headers |
 | `small-count` | LLVM's `bin/count`; PIE, `--gc-sections` | 1 object and the C runtime's, 2 archives, libc | 15 KiB | counts a line |
 
-`librustc_driver.so` is not in the corpus: no rustc tree was built on the
-machine, and building one was out of the time budget.
+The W24 runs did not include `librustc_driver.so`. The current
+[capture instructions](#capturing-gnu-gold-and-the-rust-compiler)
+include it.
 
 The debug-info tree was configured with
 

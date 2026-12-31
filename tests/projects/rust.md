@@ -35,6 +35,10 @@ default-linker-linux-override = "off"
 for its self-contained linker, so both the stage 0 compiler (build scripts,
 stage 1 compiler and std) and the stage 1 compiler (UI tests) link with qld.
 
+Set `RUST_DRIVER_SPECS` to a directory to save the compiler driver's link
+for replay. See the [benchmark instructions](bench.md#capturing-gnu-gold-and-the-rust-compiler).
+The library link is still performed with qld.
+
 ## Commands and result
 
 | Step | Result | Time |

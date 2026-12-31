@@ -12,6 +12,11 @@
 - `RELINK=1` deletes every linked output of an existing build so that ninja
   relinks them with the current qld (ninja does not track the linker).
 
+Set `LLVM_BUILD_NAME` to override the build subdirectory. For example,
+`LLVM_VERSION=22.1.8 LLVM_BUILD_NAME=llvm-22.1.8-dylibs JOBS=8` keeps
+`-shared` out of the driver output in a shared build. `JOBS` limits both
+the Ninja build and the lit workers.
+
 ## Result
 
 | | static (default) | `BUILD_SHARED_LIBS=ON` |

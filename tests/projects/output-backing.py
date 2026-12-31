@@ -4,18 +4,19 @@
 Usage:
   output-backing.py QLD --outdir DIR [--outdir DIR2 ...] [--runs N]
                     [--threads 1,16,default] [--backings mmap,write,memory]
-                    [--qld-args ARGS] [--workdir DIR] WORKLOAD...
+                    [--no-sync] [--qld-args ARGS] [--workdir DIR] WORKLOAD...
 
 WORKLOAD is one of:
   NAME=LINKS_LOG:OUTPUT   a link logged by the `ld` wrapper from common.sh
                           (see linktime.py), replayed with its `-o` pointed
                           into each --outdir
+  NAME=spec:LINK_JSON      a link captured by benches/capture.py
   NAME=synthetic:MIB      about MIB MiB of .debug_info/.debug_line in 256
                           assembled objects (built once in --workdir)
 
 Every (outdir, workload, threads) cell links each backing N times (default
 5), interleaved, and reports the minimum and median wall time. Before each
-run the previous output is deleted and the file systems synced, outside the
+run the previous output is deleted and the file systems synced (unless --no-sync), outside the
 timing. The last output of every backing is compared byte for byte; any
 difference fails the script. The load average is printed before and after,
 with the file system type of each directory (`df -T`).
@@ -24,6 +25,7 @@ with the file system type of each directory (`df -T`).
 import argparse
 import hashlib
 import importlib.util
+import json
 import os
 import shlex
 import statistics
@@ -109,7 +111,11 @@ def main():
     p.add_argument("--backings", default="mmap,write,memory")
     p.add_argument("--qld-args", default="")
     p.add_argument("--workdir", default=None)
+    p.add_argument("--no-sync", action="store_true",
+                   help="skip system-wide syncs when benchmarking on a shared machine")
     o = p.parse_args()
+    if o.runs < 1:
+        p.error("--runs must be positive")
     qld = os.path.abspath(o.qld)
     backings = o.backings.split(",")
     threads = o.threads.split(",")
@@ -121,12 +127,21 @@ def main():
     print("| --- | --- | --- | --- | " + " | ".join("---" for _ in backings) + " |")
     failed = False
     for outdir in o.outdir:
+        outdir = os.path.abspath(outdir)
         os.makedirs(outdir, exist_ok=True)
         fstype = fs_type(outdir)
         for workload in o.workloads:
             name, _, spec = workload.partition("=")
-            if spec.startswith("synthetic:"):
-                workdir = o.workdir or outdir
+            if not name or not spec:
+                p.error("expected NAME=LINKS_LOG:OUTPUT, NAME=spec:LINK_JSON or NAME=synthetic:MIB")
+            base_env = dict(os.environ)
+            if spec.startswith("spec:"):
+                with open(spec.removeprefix("spec:"), encoding="utf-8") as f:
+                    link = json.load(f)
+                cwd, args, at = link["cwd"], link["args"], link["output_index"]
+                base_env.update(link.get("env", {}))
+            elif spec.startswith("synthetic:"):
+                workdir = os.path.abspath(o.workdir or outdir)
                 cwd, args, at = synthetic(workdir, int(spec.split(":", 1)[1]))
             else:
                 cwd, args, at = logged(spec)
@@ -142,8 +157,9 @@ def main():
                     for b in backings:
                         if os.path.exists(out):
                             os.remove(out)
-                        os.sync()
-                        env = dict(os.environ, QLD_OUTPUT_BACKING=b)
+                        if not o.no_sync:
+                            os.sync()
+                        env = dict(base_env, QLD_OUTPUT_BACKING=b)
                         times[b].append(run_once(qld, cwd, targs, env))
                         if _ == o.runs - 1:
                             sums[b] = digest(out)

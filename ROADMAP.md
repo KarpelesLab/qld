@@ -14,8 +14,7 @@ flavor), and the finished parts of M5 and M9.
 
 ## M5: Performance
 
-- Benchmark suite: chromium, gold, `librustc_driver` and per-commit
-  publishing are missing ([bench.md](tests/projects/bench.md)).
+- Benchmark suite: Chromium and per-commit publishing are missing ([bench.md](tests/projects/bench.md)).
 - Thread scaling: qld stops scaling at 12–16 threads. Not met against mold
   at 8 threads or on one thread; wild leads on every large link. What is
   left, in order: page faults, the write at its backing's floor, the

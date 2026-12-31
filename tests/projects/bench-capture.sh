@@ -8,6 +8,7 @@
 #   LLVM_STATIC  static LLVM 23 tree from llvm.sh (~/.cache/qld-projects/build/llvm-23.1.1-static)
 #   LLVM_SHARED  BUILD_SHARED_LIBS tree from llvm.sh (~/.cache/qld-projects/build/llvm-23.1.1-shared)
 #   LLVM_DEBUG   a RelWithDebInfo clang tree, see bench.md (~/.cache/qld-bench/build/llvm-23.1.1-debug)
+#   GOLD_BUILD   GNU binutils build with all-gold (~/.cache/qld-bench/build/binutils)
 #   KERNEL_TREE  the qld-linked kernel tree from kernel.sh (~/.cache/qld-verify-kernel/build/linux-7.2.5-qld)
 #   QLD_SRC      a copy of the qld sources to build in debug mode (~/.cache/qld-bench/build/qld-debug)
 #
@@ -15,34 +16,57 @@
 # replayed in place later by benches/run.py, so the trees must stay.
 set -eu
 : "${1:?usage: bench-capture.sh SPECS}"
-SPECS=$1
+mkdir -p "$1"
+SPECS=$(cd "$1" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 CAPTURE="$HERE/../../benches/capture.py"
 C=$HOME/.cache
 LLVM_STATIC=${LLVM_STATIC:-$C/qld-projects/build/llvm-23.1.1-static}
 LLVM_SHARED=${LLVM_SHARED:-$C/qld-projects/build/llvm-23.1.1-shared}
 LLVM_DEBUG=${LLVM_DEBUG:-$C/qld-bench/build/llvm-23.1.1-debug}
+GOLD_BUILD=${GOLD_BUILD:-$C/qld-bench/build/binutils}
 KERNEL_TREE=${KERNEL_TREE:-$C/qld-verify-kernel/build/linux-7.2.5-qld}
 QLD_SRC=${QLD_SRC:-$C/qld-bench/build/qld-debug}
 CLANG_SMOKE="{out} --version >/dev/null && echo 'int main(void){return 0;}' | {out} -x c -c - -o /dev/null"
 
+# Ninja targets embed the LLVM version of each build tree.
+llvm_version_part() {
+  config="$1/lib/cmake/llvm/LLVMConfig.cmake"
+  part=$(sed -n "s/^set(LLVM_VERSION_$2 \([^)]*\)).*/\1/p" "$config")
+  if [ -z "$part" ]; then
+    echo "cannot read LLVM_VERSION_$2 from $config" >&2
+    exit 1
+  fi
+  printf '%s' "$part"
+}
+
 if [ -f "$LLVM_STATIC/build.ninja" ]; then
-  python3 "$CAPTURE" "$SPECS" clang --smoke "$CLANG_SMOKE" ninja "$LLVM_STATIC" bin/clang-23
+  major=$(llvm_version_part "$LLVM_STATIC" MAJOR)
+  python3 "$CAPTURE" "$SPECS" clang --smoke "$CLANG_SMOKE" ninja "$LLVM_STATIC" "bin/clang-$major"
   python3 "$CAPTURE" "$SPECS" small-count --smoke "printf 'a\n' | {out} 1" ninja "$LLVM_STATIC" bin/count
 else
   echo "skipped clang, small-count: no $LLVM_STATIC"
 fi
 if [ -f "$LLVM_SHARED/build.ninja" ]; then
+  major=$(llvm_version_part "$LLVM_SHARED" MAJOR)
+  minor=$(llvm_version_part "$LLVM_SHARED" MINOR)
   python3 "$CAPTURE" "$SPECS" libclang-cpp \
     --smoke "python3 -c 'import ctypes,os,sys; ctypes.CDLL(sys.argv[1], mode=os.RTLD_NOW)' {out}" \
-    --env "LD_LIBRARY_PATH=$LLVM_SHARED/lib" ninja "$LLVM_SHARED" lib/libclang-cpp.so.23.1
+    --env "LD_LIBRARY_PATH=$LLVM_SHARED/lib" ninja "$LLVM_SHARED" "lib/libclang-cpp.so.$major.$minor"
 else
   echo "skipped libclang-cpp: no $LLVM_SHARED"
 fi
 if [ -f "$LLVM_DEBUG/build.ninja" ]; then
-  python3 "$CAPTURE" "$SPECS" clang-debug --smoke "$CLANG_SMOKE" ninja "$LLVM_DEBUG" bin/clang-23
+  major=$(llvm_version_part "$LLVM_DEBUG" MAJOR)
+  python3 "$CAPTURE" "$SPECS" clang-debug --smoke "$CLANG_SMOKE" ninja "$LLVM_DEBUG" "bin/clang-$major"
 else
   echo "skipped clang-debug: no $LLVM_DEBUG"
+fi
+if [ -f "$GOLD_BUILD/gold/main.o" ]; then
+  python3 "$CAPTURE" "$SPECS" gold --smoke "{out} --version | grep -q 'GNU gold'" \
+    make "$GOLD_BUILD/gold" ld-new main.o
+else
+  echo "skipped gold: no $GOLD_BUILD/gold/main.o"
 fi
 if [ -f "$KERNEL_TREE/vmlinux.o" ]; then
   python3 "$CAPTURE" "$SPECS" vmlinux \

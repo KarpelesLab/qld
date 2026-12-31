@@ -4,6 +4,26 @@
 (`QLD_OUTPUT_BACKING=mmap|write|memory`, see `qld::output::OutputFile`) on
 large links, and checks that every backing writes identical bytes.
 
+## Captured links
+
+Use a spec from [bench-capture.sh](bench-capture.sh) alongside synthetic
+workloads and links from `common.sh` logs. The runner uses each spec's
+working directory, arguments and environment. On a shared host,
+`--no-sync` skips the system-wide sync before each link.
+
+```sh
+python3 tests/projects/output-backing.py target/release/qld \
+  clang=spec:specs/clang/link.json kernel=spec:specs/vmlinux/link.json \
+  debug=synthetic:256 --outdir scratch --threads 1,8,16,default --runs 7 --no-sync
+```
+
+In a local btrfs run (Clang 22.1.8, Linux 7.2, qld's own 480 MiB debug
+link, and 256 MiB synthetic debug sections), the three backings produced
+identical bytes in all 16 workload and thread-count combinations.
+Positional writes had the lowest median for Clang at each thread count.
+Buffering in memory was faster on the qld debug link at 8 and 16 threads.
+The machine was shared and timings varied substantially.
+
 ## Setup (2026-09-15)
 
 - 64-core x86-64 host, shared; load average 6–12 during the runs (another

@@ -5,11 +5,18 @@
 # Default test paths: tests/ui library/std. Set RUST_CLEAN=1 to rebuild
 # stage 1 from scratch (a rerun is otherwise incremental). Set LLVM_CONFIG to use an
 # external LLVM (default: the system LLVM 22, to avoid building LLVM).
+# Set RUST_DRIVER_SPECS to a benchmark directory to capture the stage 1
+# librustc_driver link, including rustc's temporary inputs.
 QLD=$1
 SCRATCH=$2
 shift 2
 VERSION=${RUST_VERSION:-1.98.1}
 . "$(dirname "$0")/common.sh"
+if [ -n "${RUST_DRIVER_SPECS:-}" ]; then
+  mkdir -p "$RUST_DRIVER_SPECS"
+  RUST_DRIVER_SPECS=$(cd "$RUST_DRIVER_SPECS" && pwd)
+  export RUST_DRIVER_SPECS
+fi
 
 tarball=$(fetch "https://static.rust-lang.org/dist/rustc-$VERSION-src.tar.xz")
 dir="$SCRATCH/build/rustc-$VERSION-src"

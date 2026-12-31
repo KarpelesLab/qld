@@ -65,6 +65,20 @@ if [ -n "\${QLD_LINK_LOG:-}" ]; then
   rm -f "\$tmp"
 fi
 case " \$* " in *" --help "*) help=1 ;; *) help= ;; esac
+if [ -n "\${RUST_DRIVER_SPECS:-}" ]; then
+  prev=
+  for arg in "\$@"; do
+    case "\$prev:\$arg" in
+      -o:*librustc_driver-*.so)
+        python3 "$QLD_PROJECTS/../../benches/capture.py" "\$RUST_DRIVER_SPECS" librustc_driver \\
+          --smoke "LD_PRELOAD={out} LD_BIND_NOW=1 python3 -c 'import ctypes,os,sys; ctypes.CDLL(sys.argv[1], mode=os.RTLD_NOW)' {out}" \\
+          live -- "\$@" || exit
+        break
+        ;;
+    esac
+    prev=\$arg
+  done
+fi
 if [ -n "\$help" ] && [ -z "\${QLD_NO_HELP_WORKAROUND:-}" ]; then
   "$QLD" "\$@" || exit
   if ! "$QLD" "\$@" | grep -q 'supported targets:'; then
