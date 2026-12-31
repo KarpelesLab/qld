@@ -182,7 +182,9 @@ is also extracted when only a later object refers to it.
 
 One visible effect: `libcoreutils.a -lgmp` puts gnulib's `obstack.o` in the
 output, because `libgmp.so` refers to `_obstack_newchunk`; GNU ld has passed
-the archive by then, and the reference binds to the C library.
+the archive by then, and the reference binds to the C library. Another is
+`-lm libmpdec.a`, with which GNU ld leaves `ceil` in Python's `_decimal`
+module undefined and without a version; qld records `libm.so.6`.
 
 ### `--as-needed` libraries under LTO
 
@@ -302,6 +304,9 @@ succeed. The error message names the missing search path.
   `.plt.got` entries exist, and calls to undefined weak symbols in static PIEs
   go through `.plt.got`; copy-relocated aliases share one copy (lld style).
 - Imports appear in `.symtab` as `name@VERSION`.
+- Of a copy-relocated variable, every alias the library defines is exported.
+  GNU ld leaves out some weak ones: a program that uses only `environ` has
+  `__environ` but not `_environ` in its `.dynsym`.
 - **`-r`:** `SHF_MERGE` sections are concatenated, not deduplicated; with `--gc-sections`, unreferenced
   common symbols are kept; `--defsym x=sym+off` makes `x` relative to
   `sym`'s section (GNU makes it absolute).
