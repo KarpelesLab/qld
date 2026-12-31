@@ -38,6 +38,8 @@ t_hello() { run hello -g hi; }
 t_bzip2() { run bzip2 -c in | run bzip2 -dc | sha256sum; }
 t_xz() { run xz -T2 -c in | run xz -dc | sha256sum; }
 t_zstd() { run zstd -T2 -qc in | run zstd -dqc | sha256sum; }
+# C++ (the alternatives system makes `lzip` a link to it).
+t_lzip() { run lzip.lzip -c in | run lzip.lzip -dc | sha256sum; }
 t_sed() { run sed -nE 's/^(7)+$/<&>/p' n | tr -d '\n'; }
 t_grep() { run grep -cP '^1(?=9)' n; }
 t_pcre2grep() { run pcre2grep -c '^1(?=9)' n; }
@@ -65,6 +67,7 @@ check hello hi t_hello
 check bzip2 "$sum" t_bzip2
 check xz "$sum" t_xz
 check zstd "$sum" t_zstd
+check lzip.lzip "$sum" t_lzip
 check sed '<7><77><777><7777>' t_sed
 check grep 1111 t_grep
 check pcre2grep 1111 t_pcre2grep

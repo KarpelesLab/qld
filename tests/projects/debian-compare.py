@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Compare rebuilt Debian packages with the distribution's own (debian.sh).
 
-Usage: debian-compare.py BUILD OUT [qld|gnu]
+Usage: debian-compare.py BUILD OUT [qld|gnu [REF]]
 
-BUILD/archive/deb holds the archive's .deb files, OUT the rebuilt ones and
+BUILD/archive/deb (or REF) holds the archive's .deb files, OUT the rebuilt ones and
 BUILD/source the build tree. For every package both have, prints:
 
   file:    files only one of the two has
@@ -116,7 +116,7 @@ def main():
     build, out = sys.argv[1:3]
     linker = (sys.argv[3:] or ["qld"])[0]
     ours = {name_of(d): os.path.join(out, d) for d in sorted(os.listdir(out)) if d.endswith((".deb", ".ddeb"))}
-    archive = os.path.join(build, "archive", "deb")
+    archive = (sys.argv[4:] or [os.path.join(build, "archive", "deb")])[0]
     theirs = {name_of(d): os.path.join(archive, d) for d in sorted(os.listdir(archive)) if d.endswith(".deb")}
     differs = elfs = compared = size_ours = size_theirs = 0
     with tempfile.TemporaryDirectory(dir=build) as tmp:

@@ -4,18 +4,23 @@
 # the ones the distribution built with GNU ld. Results: docs/testing.md.
 #
 # Everything runs unprivileged (user namespaces and bubblewrap) in an Ubuntu
-# 24.04 root kept in SCRATCH/root; nothing on the host changes.
+# 24.04 root kept in SCRATCH/root; nothing on the host changes. With
+# DIST=debian the root is Debian sid instead, for the architectures Ubuntu
+# does not have: loong64, and m68k and ppc64 (big-endian) from Debian ports.
 #
 # Usage:
 #   debian.sh setup   QLD SCRATCH             make the root, install the linker
 #   debian.sh linker  QLD SCRATCH             replace the qld binary only
-#   debian.sh cross   SCRATCH ARCH...         add foreign architectures
+#   debian.sh cross   SCRATCH ARCH...         add foreign architectures; with
+#                     DIST=debian, one SCRATCH for each: ports lag behind sid
+#                     by different amounts, and libraries must match amd64's
 #   debian.sh deps    SCRATCH PKG...          install build dependencies
 #   debian.sh build   SCRATCH PKG...          build, test and compare
 #   debian.sh smoke   SCRATCH ARCH...         run cross-built programs under qemu
 #   debian.sh shell   SCRATCH [CMD...]        run a command as the builder
 #
 # Environment:
+#   DIST=debian     for setup: a Debian sid root (remembered in SCRATCH/dist)
 #   ARCH=arm64      cross-build for that architecture (deps and build)
 #   LINKER=gnu      build with the distribution's GNU ld instead, to tell a
 #                   qld problem from a sandbox problem
@@ -34,7 +39,9 @@
 # cross ones) are one logging wrapper, so nothing can fall back to another
 # linker unseen. The originals are in /usr/lib/qld-debian/real in the root.
 # SCRATCH/results/PKG_ARCH_LINKER/ keeps build.log, links.log (requested
-# name, linker, output, exit status), the .deb files and compare.txt.
+# name, linker, output, exit status), the .deb files and compare.txt, and
+# compare-gnu.txt when the package was built with LINKER=gnu before: the better
+# reference where the archive's packages come from many states of sid.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -46,8 +53,16 @@ mkdir -p "$1"; SCRATCH=$(cd "$1" && pwd); shift
 R=$SCRATCH/root
 D=/usr/lib/qld-debian
 BASE=https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release
-MIRROR=${MIRROR:-http://archive.ubuntu.com/ubuntu/}
-PORTS=${PORTS:-http://ports.ubuntu.com/ubuntu-ports/}
+[ "$cmd" != setup ] || [ -e "$SCRATCH/dist" ] || echo "${DIST:-ubuntu}" > "$SCRATCH/dist"
+DIST=$(cat "$SCRATCH/dist" 2>/dev/null || echo ubuntu)
+UBUNTU=http://archive.ubuntu.com/ubuntu/
+if [ "$DIST" = debian ]; then
+  MIRROR=${MIRROR:-http://deb.debian.org/debian/}
+  PORTS=${PORTS:-http://deb.debian.org/debian-ports/}
+else
+  MIRROR=${MIRROR:-$UBUNTU}
+  PORTS=${PORTS:-http://ports.ubuntu.com/ubuntu-ports/}
+fi
 LINKER=${LINKER:-qld}
 ARCH=${ARCH:-amd64}
 JOBS=${JOBS:-2}
@@ -139,6 +154,40 @@ EOW
     for f in $D/real/*-ld.bfd; do ln -sf \${f##*/} \${f%.bfd}; done"
 }
 
+# ubuntu_base DIR: unpacks Ubuntu's base image there.
+ubuntu_base() {
+  mkdir -p "$SCRATCH/dl" "$1"
+  curl -fsSL -o "$SCRATCH/dl/SHA256SUMS" "$BASE/SHA256SUMS"
+  f=$(sed -n 's/.*\*\(ubuntu-base-.*-base-amd64.tar.gz\)$/\1/p' "$SCRATCH/dl/SHA256SUMS" | sort -V | tail -n1)
+  curl -fsSL -o "$SCRATCH/dl/$f" "$BASE/$f"
+  (cd "$SCRATCH/dl" && grep -F "*$f" SHA256SUMS | sha256sum -c -)
+  unshare --user --map-root-user --map-auto tar -C "$1" -xzf "$SCRATCH/dl/$f"
+}
+
+# debian_base DIR: a minimal Debian sid. Ubuntu's archive has the program that
+# makes it and Debian's archive key, so apt checks every signature on the way.
+debian_base() {
+  local final=$R
+  R=$SCRATCH/bootstrap
+  [ -d "$R/usr" ] || ubuntu_base "$R"
+  as_root sh -c "
+    printf '%s\n' 'Types: deb' 'URIs: $UBUNTU' 'Suites: noble noble-updates' \
+      'Components: main universe' 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+      > /etc/apt/sources.list.d/ubuntu.sources
+    echo 'APT::Sandbox::User \"root\";' > /etc/apt/apt.conf.d/90qld-debian
+    apt-get update -q"
+  install_packages mmdebstrap debian-archive-keyring
+  as_root mmdebstrap --mode=root --variant=apt --format=tar \
+    --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+    --aptopt='APT::Sandbox::User "root"' \
+    sid - "$MIRROR" > "$SCRATCH/dl/debian.tar"
+  R=$final
+  mkdir -p "$1"
+  unshare --user --map-root-user --map-auto tar -C "$1" --exclude='./dev/*' -xf "$SCRATCH/dl/debian.tar"
+  rm "$SCRATCH/dl/debian.tar"
+  unshare --user --map-root-user --map-auto rm -rf "$SCRATCH/bootstrap"
+}
+
 install_packages() {
   as_root apt-get install -y --no-install-recommends "$@"
 }
@@ -146,19 +195,24 @@ install_packages() {
 case $cmd in
 setup)
   if [ ! -d "$R/usr" ]; then
-    mkdir -p "$SCRATCH/dl" "$R"
-    curl -fsSL -o "$SCRATCH/dl/SHA256SUMS" "$BASE/SHA256SUMS"
-    f=$(sed -n 's/.*\*\(ubuntu-base-.*-base-amd64.tar.gz\)$/\1/p' "$SCRATCH/dl/SHA256SUMS" | sort -V | tail -n1)
-    curl -fsSL -o "$SCRATCH/dl/$f" "$BASE/$f"
-    (cd "$SCRATCH/dl" && grep -F "*$f" SHA256SUMS | sha256sum -c -)
-    unshare --user --map-root-user --map-auto tar -C "$R" -xzf "$SCRATCH/dl/$f"
+    if [ "$DIST" = debian ]; then debian_base "$R"; else ubuntu_base "$R"; fi
+  fi
+  if [ "$DIST" = debian ]; then
+    # testing is there for `cross`, which may need an older C library.
+    file=debian.sources suites='sid testing' components=main key=debian-archive-keyring
+  else
+    file=ubuntu.sources suites='noble noble-updates noble-security'
+    components='main universe' key=ubuntu-archive-keyring
   fi
   as_root sh -c "
     printf '%s\n' 'Types: deb deb-src' 'URIs: $MIRROR' \
-      'Suites: noble noble-updates noble-security' 'Components: main universe' \
+      'Suites: $suites' 'Components: $components' \
       'Architectures: amd64' \
-      'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
-      > /etc/apt/sources.list.d/ubuntu.sources
+      \"Signed-By: \$(ls /usr/share/keyrings/$key.* | head -n1)\" \
+      > /etc/apt/sources.list.d/$file
+    [ $DIST = ubuntu ] || rm -f /etc/apt/sources.list
+    [ $DIST = ubuntu ] || printf '%s\n' 'Package: *' 'Pin: release n=sid' 'Pin-Priority: 700' \
+      > /etc/apt/preferences.d/qld-debian
     # Test suites need a user with a name; apt cannot drop privileges here.
     grep -q '^builder:' /etc/passwd || {
       echo 'builder:x:1000:1000:builder:/build/home:/bin/bash' >> /etc/passwd
@@ -172,10 +226,46 @@ setup)
     echo 'APT::Sandbox::User \"root\";' > /etc/apt/apt.conf.d/90qld-debian
     apt-get update -q"
   install_packages build-essential fakeroot debhelper devscripts lintian dwz python3
+  [ "$DIST" = ubuntu ] || install_packages debian-ports-archive-keyring openssl
   install_linker
   ;;
 linker) install_linker ;;
 cross)
+  if [ "$DIST" = debian ]; then
+    for a in "$@"; do
+      mirror=$PORTS key=debian-ports-archive-keyring suites='sid unreleased'
+      case $a in loong64) mirror=$MIRROR key=debian-archive-keyring suites=sid ;; esac
+      as_root sh -c "
+        set -e
+        dpkg --add-architecture $a
+        printf '%s\n' 'Types: deb' 'URIs: $mirror' 'Suites: $suites' 'Components: main' \
+          'Architectures: $a' \"Signed-By: \$(ls /usr/share/keyrings/$key.* | head -n1)\" \
+          > /etc/apt/sources.list.d/$a.sources
+        apt-get update -q
+        # The C library must have one version for both architectures, and a
+        # port may be behind sid by an upload; testing often still has that one.
+        v=\$(apt-cache show libc6:$a | sed -n 's/^Version: //p' | head -n1)
+        printf '%s\n' 'Package: src:glibc' \"Pin: version \$v\" 'Pin-Priority: 1001' \
+          > /etc/apt/preferences.d/qld-glibc
+        # Debian has crossbuild-essential for its own architectures only, but
+        # apt-get build-dep asks for it.
+        if ! apt-cache show crossbuild-essential-$a > /dev/null 2>&1; then
+          t=\$(dpkg-architecture -a $a -q DEB_HOST_GNU_TYPE 2> /dev/null)
+          rm -rf /tmp/cbe; mkdir -p /tmp/cbe/DEBIAN
+          printf '%s\n' 'Package: crossbuild-essential-$a' 'Version: 0qld' \
+            'Architecture: all' 'Maintainer: qld' 'Description: qld debian.sh' \
+            \"Depends: gcc-\$t, g++-\$t, dpkg-cross, libc6-dev:$a\" > /tmp/cbe/DEBIAN/control
+          dpkg-deb --root-owner-group -b /tmp/cbe /tmp/cbe.deb
+          apt-get install -y --allow-downgrades --no-install-recommends /tmp/cbe.deb
+        else
+          apt-get install -y --allow-downgrades --no-install-recommends crossbuild-essential-$a libc6-dev:$a
+        fi
+        # dpkg-shlibdeps looks C++ programs' library up in the root.
+        apt-get install -y --no-install-recommends libstdc++6:$a"
+    done
+    QLD=$(mktemp); cp "$R$D/qld" "$QLD"; install_linker; rm -f "$QLD"
+    exit
+  fi
   for a in "$@"; do
     as_root sh -c "
       dpkg --add-architecture $a
@@ -197,15 +287,21 @@ deps)
   fi
   ;;
 smoke)
-  as_root sh -c 'command -v qemu-aarch64-static' > /dev/null || install_packages qemu-user-static
+  # Debian's qemu-user is static, and its programs have no suffix.
+  if [ "$DIST" = debian ]; then
+    static=; as_root sh -c 'command -v qemu-m68k' > /dev/null || install_packages qemu-user
+  else
+    static=-static
+    as_root sh -c 'command -v qemu-aarch64-static' > /dev/null || install_packages qemu-user-static
+  fi
   for a in "$@"; do
     build=$SCRATCH/build/smoke_$a
     rm -rf "$build"; mkdir -p "$build/debs" "$build/logs"
     cp "$SCRATCH"/results/*_"${a}"_qld/*_"$a".deb "$build/debs/"
-    case $a in arm64) q=aarch64 ;; armhf) q=arm ;; ppc64el) q=ppc64le ;; *) q=$a ;; esac
+    case $a in arm64) q=aarch64 ;; armhf) q=arm ;; ppc64el) q=ppc64le ;; loong64) q=loongarch64 ;; *) q=$a ;; esac
     cp "$here/debian-smoke.sh" "$build/"
     status=0
-    as_builder "$build" "$build/logs" bash debian-smoke.sh "qemu-$q-static" || status=$?
+    as_builder "$build" "$build/logs" bash debian-smoke.sh "qemu-$q$static" || status=$?
     [ $status -eq 0 ] && r=PASS || r=FAIL
     echo "$r smoke $a"
     chmod -R u+rwX "$build"; rm -rf "$build"
@@ -238,7 +334,9 @@ build)
     tar -C "$build/archive" -xf "$out/dl.tar"; rm "$out/dl.tar"
     options="parallel=$JOBS" profiles= flags="-b"
     if [ "$ARCH" != amd64 ]; then
-      options="$options nocheck"; profiles=cross,nocheck; flags="-b -a$ARCH"
+      options="$options nocheck"; profiles="cross nocheck"; flags="-b -a$ARCH"
+      # The biarch packages of ppc64 are 32-bit PowerPC, which qld does not link.
+      [ "$ARCH" != ppc64 ] || profiles="$profiles nobiarch"
     elif [ -n "${NOCHECK:-}" ]; then
       options="$options nocheck"
     fi
@@ -264,6 +362,12 @@ build)
       mv "$build"/*.deb "$build"/*.ddeb "$out/" 2>/dev/null || true
       python3 -I "$here/debian-compare.py" "$build" "$out" "$LINKER" > "$out/compare.txt" 2>&1 ||
         echo "compare: differences" >> "$out/compare.txt"
+      # What GNU ld makes of the same source with the same tools, if built.
+      gnu=$SCRATCH/results/${pkg}_${ARCH}_gnu
+      if [ "$LINKER" = qld ] && ls "$gnu"/*.deb > /dev/null 2>&1; then
+        python3 -I "$here/debian-compare.py" "$build" "$out" qld "$gnu" > "$out/compare-gnu.txt" 2>&1 ||
+          echo "compare: differences" >> "$out/compare-gnu.txt"
+      fi
       result=PASS
     else
       result="FAIL($status)"; failed=1

@@ -289,7 +289,9 @@ succeed. The error message names the missing search path.
   libraries).
 - **Executable stack.** An object without a `.note.GNU-stack` section does not
   make the stack executable (lld's choice); GNU ld treats such objects as
-  needing one. Use `-z execstack` to request it.
+  needing one. Use `-z execstack` to request it. On big-endian PowerPC64,
+  where GCC writes no such section, GNU ld writes no `PT_GNU_STACK` at all;
+  qld always writes one, not executable there.
 - **Hidden symbols in `.symtab`.** Hidden global symbols are written as
   `LOCAL`, as lld does; GNU ld keeps them `GLOBAL` in static executables.
 - **No tail merging of `.debug_str` by default.** GNU ld tail-merges mergeable
