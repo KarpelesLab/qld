@@ -33,7 +33,7 @@ use crate::elf::read::consts::{
 };
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
-use crate::passes::{SectionGraph, collect_garbage, mark_reachable};
+use crate::passes::{ReferenceTree, SectionGraph, collect_garbage, mark_reachable};
 use crate::script::Pattern;
 use crate::symbols::SymbolName;
 
@@ -101,21 +101,19 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
             }
             // Members of a group live together: a cycle through them.
             let mut together = |members: &mut dyn Iterator<Item = u32>| {
-                let ids: Vec<SectionId> = members
+                let mut ids = members
                     .filter_map(|m| refs.sections.id(file_index, m))
-                    .filter(|&id| refs.sections.is_live(id))
-                    .collect();
-                if ids.len() < 2 {
+                    .filter(|&id| refs.sections.is_live(id));
+                let (Some(first), Some(second)) = (ids.next(), ids.next()) else {
                     return;
+                };
+                edges.push((first, second));
+                let mut last = second;
+                for next in ids {
+                    edges.push((last, next));
+                    last = next;
                 }
-                for pair in ids.windows(2) {
-                    if let [a, b] = pair {
-                        edges.push((*a, *b));
-                    }
-                }
-                if let (Some(&last), Some(&first)) = (ids.last(), ids.first()) {
-                    edges.push((last, first));
-                }
+                edges.push((last, first));
             };
             for group in &object.groups {
                 together(&mut group.members.iter().copied());
@@ -266,20 +264,20 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
             && let Some(Ok(Some(relocations))) = object
                 .section(input.relocs)
                 .map(|r| object.elf.relocation_section(input.relocs, &r.header))
+            && let Some(targets) = refs.for_file(file_index)
         {
             let mut edge = |symbol: u32, addend: i64| {
-                let Some(target) = refs.target(file_index, symbol as usize) else {
-                    return;
-                };
-                if let Def::Section { .. } = target.def
-                    && let Some(to) = refs.target_section(&target)
-                {
-                    push(to);
-                    if descriptors {
+                if descriptors {
+                    if let Some(target) = targets.target(symbol as usize)
+                        && let Some(to) = refs.target_section(&target)
+                    {
+                        push(to);
                         super::arch::ppc64_elfv1::descriptor_edges(
                             refs, &target, addend, &mut *push,
                         );
                     }
+                } else if let Some(to) = targets.gc_section(symbol as usize) {
+                    push(to);
                 }
             };
             // The addends are not needed here (but to choose a PowerPC64
@@ -299,8 +297,10 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
             }
         }
         let from = extra.partition_point(|(f, _)| *f < section);
-        let to = extra.partition_point(|(f, _)| *f <= section);
-        for &(_, target) in extra.get(from..to).unwrap_or_default() {
+        for &(source, target) in extra.get(from..).unwrap_or_default() {
+            if source != section {
+                break;
+            }
             push(target);
             // No symbol says which descriptor of a `.opd` is meant (a
             // personality routine named by a CIE): keep them all.
@@ -308,10 +308,14 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
                 super::arch::ppc64_elfv1::opd_edges(refs, file, index, push);
             }
         }
-        let from = described.partition_point(|(f, _)| *f < section);
-        let to = described.partition_point(|(f, _)| *f <= section);
-        for &(_, opd) in described.get(from..to).unwrap_or_default() {
-            push(opd);
+        if descriptors {
+            let from = described.partition_point(|(f, _)| *f < section);
+            for &(source, opd) in described.get(from..).unwrap_or_default() {
+                if source != section {
+                    break;
+                }
+                push(opd);
+            }
         }
     };
 
@@ -371,17 +375,14 @@ pub fn report_why_live<F: crate::elf::read::ElfFormat>(
     patterns: &[String],
     diagnostics: &dyn DiagnosticSink,
 ) {
-    let patterns: Vec<crate::script::Pattern> = patterns
-        .iter()
-        .map(|p| crate::script::Pattern::section(p.as_bytes()))
-        .collect();
+    let patterns = crate::output::liveness::Selectors::new(patterns);
     let descriptors = super::arch::Arch::of_files(refs.files) == Some(super::arch::Arch::Ppc64Be);
-    let mut matches: Vec<(crate::ids::SymbolId, SectionId)> = refs
+    let matches: Vec<(crate::ids::SymbolId, SectionId)> = refs
         .symbols
         .ids()
         .filter_map(|id| {
             let name = refs.symbols.name(id);
-            if !patterns.iter().any(|p| p.matches(name.bytes())) {
+            if !patterns.matches(name.bytes()) {
                 return None;
             }
             let target = refs.global_target(id, true);
@@ -398,10 +399,16 @@ pub fn report_why_live<F: crate::elf::read::ElfFormat>(
             Some((id, section))
         })
         .collect();
-    matches.sort_unstable();
+    // A single query can stop as soon as it reaches the symbol.
+    // For wildcard or repeated queries, visit the graph only once.
+    let tree = (matches.len() > 1).then(|| ReferenceTree::new(graph));
     for (id, section) in matches {
         let name = refs.symbols.name(id);
-        let message = match crate::passes::why_live(graph, section) {
+        let chain = match &tree {
+            Some(tree) => tree.chain(section),
+            None => crate::passes::why_live(graph, section),
+        };
+        let message = match chain {
             Some(chain) => {
                 let mut diagnostic = Diagnostic::new(
                     crate::diag::Severity::Note,

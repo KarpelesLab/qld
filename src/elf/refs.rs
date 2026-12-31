@@ -327,6 +327,39 @@ impl<'r, 'a, F: crate::elf::read::ElfFormat> FileTargets<'r, 'a, F> {
         self.ids.get(local).copied()
     }
 
+    /// Resolve just the section for GC. A reference's binding, TLS
+    /// type and value cannot change this answer. Keep the full path
+    /// for big-endian ELF64 where a dot symbol may name a descriptor.
+    #[inline]
+    pub(crate) fn gc_section(&self, index: usize) -> Option<SectionId> {
+        if F::WORD_SIZE == 8 && matches!(F::Endian::ENDIANNESS, Endianness::Big) {
+            return self.refs.target_section(&self.target(index)?);
+        }
+        let (file, symbols, slot) = if index < self.first_global {
+            (self.file, self.symbols, index)
+        } else {
+            if index >= self.symbols.len() {
+                return None;
+            }
+            let id = self.global_id(index)?;
+            let def = self.refs.symbols.definition(id);
+            if !matches!(def.kind, DefinitionKind::Regular | DefinitionKind::Weak)
+                || def.file == LINKER_FILE
+            {
+                return None;
+            }
+            let file = def.file.index();
+            let object = self.refs.files.get(file)?.object.as_ref()?;
+            let slot = object.first_global.checked_add(def.index as usize)?;
+            (file, object.elf.symbols(), slot)
+        };
+        let raw = symbols.get_raw(slot)?;
+        let SectionIndex::Section(section) = symbols.section_of(slot, &raw)? else {
+            return None;
+        };
+        self.refs.sections.id(file, section)
+    }
+
     /// Resolves symbol `index` of the file.
     #[inline(always)]
     #[must_use]

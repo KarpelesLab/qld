@@ -839,6 +839,34 @@ void _start(void) {
         stderr.contains("live symbol: used_function_qld"),
         "{stderr}"
     );
+    let wildcard = qld_ok(
+        &dir,
+        &[
+            "--gc-sections",
+            "--print-gc-sections",
+            "--why-live=*_function_qld",
+            "--why-live=used_function_qld",
+            "-o",
+            "out",
+            "main.o",
+        ],
+    );
+    assert_eq!(
+        stderr, wildcard,
+        "overlapping selectors must report each chain once"
+    );
+    let single = qld_ok(
+        &dir,
+        &[
+            "--gc-sections",
+            "--why-live=used_function_qld",
+            "-o",
+            "out",
+            "main.o",
+        ],
+    );
+    assert!(single.contains("kept alive by"), "{single}");
+    assert!(wildcard.contains(single.trim()), "{wildcard} vs {single}");
 }
 
 #[test]
