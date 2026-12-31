@@ -1027,7 +1027,16 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     let (dynamic, plan) = narrow.run(|| {
         rayon::join(
             || dynsym::plan_chosen(&input, chosen),
-            || symtab::plan(&refs, &linker, options, context.arch.kind(), version_names),
+            || {
+                symtab::plan(
+                    &refs,
+                    &linker,
+                    options,
+                    mode,
+                    context.arch.kind(),
+                    version_names,
+                )
+            },
         )
     });
     let dynamic = dynamic?;

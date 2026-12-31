@@ -31,7 +31,7 @@ use crate::symbols::{DefinitionKind, SymbolFlags};
 use super::defined::LinkerSymbols;
 use super::dso::{REF_REGULAR, REF_REGULAR_STRONG};
 use super::dynsym::shndx_of_address;
-use super::export::PREEMPTIBLE;
+use super::export::{Mode, PREEMPTIBLE};
 use super::refs::{Def, Refs};
 use super::values::Addresses;
 
@@ -207,6 +207,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     refs: &Refs<'_, '_, F>,
     linker: &LinkerSymbols,
     options: &LinkOptions,
+    mode: Mode,
     kind: ElfKind,
     versions: Vec<Vec<u8>>,
 ) -> SymtabPlan {
@@ -324,10 +325,18 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                 }
                 DefinitionKind::Undefined | DefinitionKind::Lazy => {
                     let flags = symbols.flags(id);
-                    ((flags.contains(SymbolFlags::WEAK_REFERENCED)
-                        && !flags.contains(SymbolFlags::REFERENCED))
-                        || (flags.contains(REF_REGULAR) && flags.contains(PREEMPTIBLE)))
-                        && (!options.gc_sections || live_import(flags))
+                    let weak = flags.contains(SymbolFlags::WEAK_REFERENCED)
+                        && !flags.contains(SymbolFlags::REFERENCED);
+                    // A weak symbol the link resolved to zero leaves no
+                    // trace, unless --emit-relocs still names it. (ncurses's
+                    // configure looks for one in a static executable.)
+                    let wanted = if weak {
+                        options.emit_relocs
+                            || super::dynsym::imports_undefined(flags, mode, options)
+                    } else {
+                        flags.contains(REF_REGULAR) && flags.contains(PREEMPTIBLE)
+                    };
+                    wanted && (!options.gc_sections || live_import(flags))
                 }
             };
             if !emit || descriptors && super::dynsym::is_import_code(symbols, id) {

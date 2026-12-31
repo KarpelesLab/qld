@@ -313,6 +313,45 @@ _start:
     }
 }
 
+/// A weak symbol the link resolves to zero is in `.symtab` only when the
+/// dynamic linker or a kept relocation needs it, as with GNU ld.
+#[test]
+fn resolved_weak_symbols_leave_the_symbol_table() {
+    require!("as", "readelf");
+    let dir = scratch("weak-symtab");
+    assemble(
+        &dir,
+        "main",
+        "
+    .globl _start
+    .weak nope_qld
+    .text
+_start:
+    mov nope_qld@GOTPCREL(%rip), %rax
+",
+    );
+    let cases: [(&[&str], bool); 6] = [
+        (&["-static"], false),
+        (&["-static", "-pie", "--no-dynamic-linker"], false),
+        (&["-static", "--emit-relocs"], true),
+        (&["-pie", "--dynamic-linker", "/lib/ld.so"], true),
+        (&["-shared"], true),
+        (&["-r"], true),
+    ];
+    for (flags, kept) in cases {
+        let mut args = vec!["-o", "out", "main.o"];
+        args.extend_from_slice(flags);
+        qld_ok(&dir, &args);
+        let symbols = readelf(&dir, &["-s", "out"]);
+        assert_eq!(symbols.contains("nope_qld"), kept, "{flags:?}: {symbols}");
+        if tool("ld.bfd").is_some() {
+            run_ok(&dir, "ld.bfd", &args);
+            let symbols = readelf(&dir, &["-s", "out"]);
+            assert_eq!(symbols.contains("nope_qld"), kept, "GNU ld {flags:?}");
+        }
+    }
+}
+
 #[test]
 fn duplicate_symbols_are_reported() {
     require!("as");

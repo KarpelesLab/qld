@@ -556,6 +556,19 @@ pub fn relaxed_tls_call(arch: Arch, symbols: &SymbolTable<'_>, id: SymbolId) -> 
         && symbols.name(id).bytes() == b"__tls_get_addr"
 }
 
+/// Whether a symbol nothing defines gets a `.dynsym` entry, for the dynamic
+/// linker to look up.
+#[must_use]
+pub fn imports_undefined(flags: SymbolFlags, mode: Mode, options: &LinkOptions) -> bool {
+    // As for imports, a reference from code --gc-sections removed does not
+    // count (GNU ld leaves it out).
+    let referenced =
+        flags.contains(REF_REGULAR) && (!options.gc_sections || flags.contains(REF_LIVE));
+    mode.dynamic
+        && flags.contains(PREEMPTIBLE)
+        && (flags.intersects(dynamic_needs()) || (mode.shared && referenced))
+}
+
 /// The version of a symbol defined by a shared object: `(file, name)`.
 /// For a symbol a shared library defines under a non-base version, the
 /// library's file index and the version name.
@@ -816,13 +829,7 @@ pub fn choose<F: crate::elf::read::ElfFormat>(
                     wanted.then_some((id, false))
                 }
                 DefinitionKind::Undefined | DefinitionKind::Lazy => {
-                    // As for imports, a reference from code --gc-sections
-                    // removed does not count (GNU ld leaves it out).
-                    let referenced = flags.contains(REF_REGULAR)
-                        && (!options.gc_sections || flags.contains(REF_LIVE));
-                    let wanted = flags.contains(PREEMPTIBLE)
-                        && (flags.intersects(needs) || (mode.shared && referenced));
-                    wanted.then_some((id, false))
+                    imports_undefined(flags, mode, options).then_some((id, false))
                 }
                 DefinitionKind::Regular | DefinitionKind::Weak | DefinitionKind::Common => {
                     (flags.contains(SymbolFlags::EXPORTED) && present(refs, id))
