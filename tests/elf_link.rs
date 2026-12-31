@@ -548,11 +548,19 @@ void _start(void) {
             "-no-pie",
             "-o",
             "out",
+            "-Wl,--why-extract=why,--print-archive-stats=stats",
             "main.o",
             "libown.a",
             "liblibrary.a",
         ],
     );
+    let why = fs::read_to_string(dir.join("why")).unwrap();
+    assert!(why.contains("libown.a(replacement.o)"), "{why}");
+    assert!(why.contains("liblibrary.a(first.o)"), "{why}");
+    assert!(why.contains("liblibrary.a(strftime.o)"), "{why}");
+    let stats = fs::read_to_string(dir.join("stats")).unwrap();
+    assert!(stats.contains("1\t1\tlibown.a\n"), "{stats}");
+    assert!(stats.contains("3\t2\tliblibrary.a\n"), "{stats}");
     assert_eq!(exit_code(&dir, "out"), 42);
 }
 
@@ -2945,6 +2953,12 @@ fn commons_extract_archive_definitions() {
     };
     let link = |args: &[&str]| agree_with_gnu(&dir, args, kind);
     assert_eq!(link(&["main.o", "libdata.a"]), ["D"]);
+    qld_ok(
+        &dir,
+        &["--why-extract=why", "main.o", "libdata.a", "-o", "common"],
+    );
+    let why = fs::read_to_string(dir.join("why")).unwrap();
+    assert!(why.contains("main.o\tlibdata.a(data.o)\tblk\n"), "{why}");
     // An archive before the common symbol, and members that hold no data
     // definition, do not count.
     assert_eq!(link(&["libdata.a", "main.o"]), ["B"]);
@@ -3749,4 +3763,63 @@ fn physical_image_base_sets_load_addresses() {
     // Read-only data ends long before the writable segment: packed.
     assert_eq!(table[2].2, 0x90_0000);
     assert!(table[2].3 < 0x80_3000, "{table:?}");
+}
+
+#[test]
+fn archive_report_files_and_lazy_members() {
+    require!("as", "ar");
+    let dir = scratch("archive-reports");
+    assemble(&dir, "user", ".globl _start\n_start: call first\n");
+    assemble(&dir, "first", ".globl first\nfirst: call second\n");
+    assemble(&dir, "second", ".globl second\nsecond: ret\n");
+    assemble(&dir, "unused", ".globl unused\nunused: ret\n");
+    run_ok(
+        &dir,
+        "ar",
+        &["crsT", "thin.a", "second.o", "first.o", "unused.o"],
+    );
+    run_ok(&dir, "ar", &["crs", "empty.a"]);
+    let invoke = |args: &[&str]| {
+        let mut cmd = vec![
+            "--why-extract=why",
+            "--print-archive-stats=stats",
+            "-o",
+            "image",
+            "user.o",
+        ];
+        cmd.extend_from_slice(args);
+        qld_ok(&dir, &cmd);
+        (
+            fs::read_to_string(dir.join("why")).unwrap(),
+            fs::read_to_string(dir.join("stats")).unwrap(),
+        )
+    };
+    let (why, stats) = invoke(&["thin.a", "empty.a"]);
+    assert_eq!(
+        why,
+        "reference\textracted\tsymbol\nthin.a(first.o)\tthin.a(second.o)\tsecond\nuser.o\tthin.a(first.o)\tfirst\n"
+    );
+    assert_eq!(
+        stats,
+        "members\textracted\tarchive\n3\t2\tthin.a\n0\t0\tempty.a\n"
+    );
+    let (why, stats) = invoke(&["--start-lib", "second.o", "first.o", "--end-lib"]);
+    assert!(why.contains("first.o\tsecond.o\tsecond\n"), "{why}");
+    assert_eq!(stats, "members\textracted\tarchive\n");
+    let (why, stats) = invoke(&["--whole-archive", "thin.a"]);
+    assert_eq!(why, "reference\textracted\tsymbol\n");
+    assert_eq!(stats, "members\textracted\tarchive\n");
+    for path in [
+        "--why-extract=absent/why",
+        "--print-archive-stats=absent/stats",
+    ] {
+        fs::write(dir.join("image"), "previous").unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_qld"))
+            .current_dir(&dir)
+            .args([path, "user.o", "thin.a", "-o", "image"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(fs::read(dir.join("image")).unwrap(), b"previous");
+    }
 }

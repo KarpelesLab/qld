@@ -636,3 +636,43 @@ fn pe_control_and_side_files_can_stay_in_memory() {
         assert!(!dir.join(file).exists(), "{file}");
     }
 }
+
+#[test]
+fn lazy_coff_archive_reports() {
+    let dir = scratch("lazy-coff-report");
+    let Some(_) = map_input(&dir) else { return };
+    let Some(ar) = tool("llvm-ar").or_else(|| tool("ar")) else {
+        skip("no archiver");
+        return;
+    };
+    let status = Command::new(ar)
+        .current_dir(&dir)
+        .args(["crs", "library.a", "simple.o"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for mode in [&["-r", "-u", "start"][..], &["-e", "start"]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_qld"))
+            .current_dir(&dir)
+            .args([
+                "-m",
+                "i386pep",
+                "--why-extract=why",
+                "--print-archive-stats=stats",
+                "-o",
+                "out",
+            ])
+            .args(mode)
+            .arg("library.a")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let why = std::fs::read_to_string(dir.join("why")).unwrap();
+        assert!(
+            why.contains("<internal>\tlibrary.a(simple.o)\tstart\n"),
+            "{why}"
+        );
+        let stats = std::fs::read_to_string(dir.join("stats")).unwrap();
+        assert_eq!(stats, "members\textracted\tarchive\n1\t1\tlibrary.a\n");
+    }
+}

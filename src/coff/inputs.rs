@@ -810,6 +810,8 @@ impl<'a> Walker<'a, '_> {
         if attrs.whole_archive {
             return Ok(());
         }
+        self.table
+            .record_archive(id, by_offset.len().saturating_add(consumed.len()));
         // An archive with an ARM64EC index names in it all that an ARM64EC
         // image may link, but for the native half of an ARM64X image. For
         // that, and in any other archive, the ordinary index has the names.

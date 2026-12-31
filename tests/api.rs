@@ -584,6 +584,8 @@ const _: () = {
     const fn error<T: std::error::Error + Send + Sync + 'static>() {}
 
     const fn reported<T: Send + Sync + Unpin + 'static + Clone + std::fmt::Debug + Eq>() {}
+    reported::<qld::args::ArchiveStats>();
+    reported::<qld::args::ArchiveExtraction>();
     reported::<qld::args::LinkReport>();
     reported::<qld::args::LinkSection>();
     reported::<qld::args::StageTiming>();
@@ -1451,4 +1453,53 @@ fn reports_are_local_to_concurrent_links_and_cancelled_calls() {
     ));
     options.cancel = None;
     assert_eq!(link_to_memory(&mut options).unwrap(), a);
+}
+
+#[test]
+fn archive_reports_match_the_reference_chain_and_preserve_duplicate_paths() {
+    let archive = objects::archive(&[
+        ("answer.o", &objects::answer_object(42), &["answer"]),
+        ("main.o", &objects::main_object(), &["_start"]),
+    ]);
+    let mut options = LinkOptions::new();
+    options.kind = OutputKind::Relocatable;
+    options.undefined.push("_start".into());
+    for _ in 0..2 {
+        options.push_input(
+            InputKind::bytes("lib.a", archive.clone()),
+            InputAttrs::default(),
+        );
+    }
+    let log = Arc::new(std::sync::Mutex::new(String::new()));
+    let copy = Arc::clone(&log);
+    options.map_output = Some(qld::TextOutput::new(move |s| {
+        copy.lock().unwrap().push_str(s)
+    }));
+    options.why_extract = Some("-".into());
+    options.print_archive_stats = Some("-".into());
+    let (bytes, report) = options.link_to_memory_with_report(&Collect::new()).unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        concat!(
+            "members\textracted\tarchive\n2\t2\tlib.a\n2\t0\tlib.a\n",
+            "reference\textracted\tsymbol\n",
+            "lib.a(main.o)\tlib.a(answer.o)\tanswer\n",
+            "<internal>\tlib.a(main.o)\t_start\n",
+        )
+    );
+    assert_eq!(report.archives.len(), 2);
+    assert_eq!(report.archives[0].members, 2);
+    assert_eq!(report.archives[0].extracted, 2);
+    assert_eq!(report.archives[1].extracted, 0);
+    assert_eq!(report.extractions.len(), 2);
+    assert_eq!(report.extractions[0].symbol, b"answer");
+    assert_eq!(report.extractions[0].reference, "lib.a(main.o)");
+    assert_eq!(report.extractions[1].reference, "<internal>");
+    options.map_output = None;
+    options.why_extract = None;
+    options.print_archive_stats = None;
+    let (again, silent) = options.link_to_memory_with_report(&Collect::new()).unwrap();
+    assert_eq!(bytes, again);
+    assert_eq!(report.archives, silent.archives);
+    assert_eq!(report.extractions, silent.extractions);
 }

@@ -134,12 +134,23 @@ impl InputFile {
     }
 }
 
+/// Archive occurrences are indexed by the file table, even when the
+/// command line names the same path multiple times. Preserve records
+/// across LTO, where the resolver's own file IDs can change.
+#[derive(Debug, Default)]
+pub(crate) struct ArchiveRecords {
+    pub(crate) members: Vec<(FileId, usize)>,
+    pub(crate) counts: hashbrown::HashMap<FileId, usize>,
+    pub(crate) reasons: Vec<crate::args::ArchiveExtraction>,
+}
+
 /// All inputs of a link, identified by [`FileId`].
 ///
 /// See the [module documentation](self).
 #[derive(Debug, Default)]
 pub struct FileTable {
     files: AppendVec<InputFile>,
+    pub(crate) archives: Option<Box<std::sync::Mutex<ArchiveRecords>>>,
     gcc_lto_probe: Option<GccLtoProbe>,
     /// Consulted before the file system for every path loaded.
     provider: Option<Arc<dyn InputProvider>>,
@@ -174,9 +185,24 @@ impl FileTable {
     #[must_use]
     pub fn for_link(options: &LinkOptions) -> Self {
         Self {
+            archives: (options.report.is_some()
+                || options.print_archive_stats.is_some()
+                || options.why_extract.is_some())
+            .then(Box::default),
             provider: options.input_provider.clone(),
             cancel: options.cancel.clone(),
             ..Self::default()
+        }
+    }
+
+    /// An archive searched lazily, even if none of its members are loaded.
+    pub(crate) fn record_archive(&self, id: FileId, members: usize) {
+        if let Some(records) = &self.archives {
+            records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .members
+                .push((id, members));
         }
     }
 

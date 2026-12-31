@@ -357,6 +357,17 @@ impl<'a> Resolution<'a> {
         &self.extracted
     }
 
+    /// Lazy inputs paired with the symbols that made them live. Walk each
+    /// resolution round once, without searching for individual members.
+    pub(crate) fn extractions(
+        &self,
+    ) -> impl Iterator<Item = impl Iterator<Item = (FileId, SymbolId)> + '_> {
+        self.extracted
+            .iter()
+            .zip(&self.extracted_for)
+            .map(|(files, symbols)| files.iter().copied().zip(symbols.iter().copied()))
+    }
+
     /// The symbol archive member `file` was extracted for, and the round
     /// that extracted it (an index into [`extracted`](Self::extracted); the
     /// reference is in a file that was live before). `None` for files that

@@ -28,6 +28,34 @@ pub struct LinkReport {
     /// Output sections in layout order, grouped by requested architecture
     /// for a universal Mach-O image. Includes zero-fill sections.
     pub sections: Vec<LinkSection>,
+    /// ELF and COFF lazy archives, in input order.
+    pub archives: Vec<ArchiveStats>,
+    /// Why ELF and COFF lazy inputs became live, including `--start-lib`.
+    pub extractions: Vec<ArchiveExtraction>,
+}
+
+/// Member counts for one occurrence of a lazy archive on the link line.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveStats {
+    /// Archive path or supplied name.
+    pub path: PathBuf,
+    /// Number of members, excluding archive metadata.
+    pub members: usize,
+    /// Number of members activated by symbol resolution.
+    pub extracted: usize,
+}
+
+/// A lazy input brought into an ELF or COFF link by symbol resolution.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveExtraction {
+    /// Display name of the referring input, or `<internal>` for linker roots.
+    pub reference: String,
+    /// Display name of the member, e.g. `lib.a(member.o)`.
+    pub extracted: String,
+    /// Symbol name as seen by the resolver, including any version suffix.
+    pub symbol: Vec<u8>,
 }
 
 /// One wall-clock interval within a link.
@@ -85,6 +113,8 @@ struct Progress {
     dependencies: Vec<PathBuf>,
     missing: Vec<PathBuf>,
     sections: Vec<LinkSection>,
+    archives: Vec<ArchiveStats>,
+    extractions: Vec<ArchiveExtraction>,
 }
 
 impl Recorder {
@@ -96,6 +126,8 @@ impl Recorder {
             dependencies: Vec::new(),
             missing: Vec::new(),
             sections: Vec::new(),
+            archives: Vec::new(),
+            extractions: Vec::new(),
         })))
     }
 
@@ -111,6 +143,16 @@ impl Recorder {
         let mut state = self.lock();
         state.dependencies = files;
         state.missing = missing;
+    }
+
+    pub(crate) fn archives(
+        &self,
+        archives: Vec<ArchiveStats>,
+        extractions: Vec<ArchiveExtraction>,
+    ) {
+        let mut state = self.lock();
+        state.archives = archives;
+        state.extractions = extractions;
     }
 
     fn finish(&self, options: &LinkOptions, start: Instant) -> Result<LinkReport> {
@@ -134,6 +176,8 @@ impl Recorder {
             elapsed,
             stages: std::mem::take(&mut state.stages),
             sections: std::mem::take(&mut state.sections),
+            archives: std::mem::take(&mut state.archives),
+            extractions: std::mem::take(&mut state.extractions),
             dependencies: std::mem::take(&mut state.dependencies),
             missing: std::mem::take(&mut state.missing),
         })

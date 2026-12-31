@@ -469,6 +469,26 @@ pub struct Inputs<'a, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le
     pub group_ends: Vec<u32>,
 }
 
+impl<'a, F: ElfFormat> Inputs<'a, F> {
+    pub(super) fn record_extractions(
+        &self,
+        options: &LinkOptions,
+        symbols: &crate::symbols::SymbolTable<'a>,
+        resolution: &crate::symbols::Resolution<'a>,
+    ) {
+        if let Some(input) = self.files.first() {
+            crate::output::archive::record(
+                options,
+                input.table(),
+                &self.files,
+                symbols,
+                resolution,
+                |input| input.file,
+            );
+        }
+    }
+}
+
 /// Owned strings the internal file borrows.
 #[derive(Debug, Default)]
 pub struct InternalNames {
@@ -1442,6 +1462,7 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
         if attrs.whole_archive {
             return Ok(());
         }
+        self.table.record_archive(id, by_offset.len());
         match archive.symbol_index() {
             Some(_) => {
                 by_offset.sort_unstable();

@@ -221,6 +221,7 @@ pub fn resolve_again<'a, F: crate::elf::read::ElfFormat>(
     let mut symbols = SymbolTable::new();
     let mut comdat = ComdatHook::new(options.timing.clone());
     let resolution = resolve_symbols_with(&mut symbols, rules, &mut inputs.files, &mut comdat)?;
+    inputs.record_extractions(options, &symbols, &resolution);
     Ok((symbols, resolution))
 }
 
@@ -246,6 +247,7 @@ pub fn resolve<'a, F: crate::elf::read::ElfFormat>(
     let mut symbols = SymbolTable::new();
     let mut comdat = ComdatHook::new(options.timing.clone());
     let resolution = resolve_symbols_with(&mut symbols, rules, &mut inputs.files, &mut comdat)?;
+    inputs.record_extractions(options, &symbols, &resolution);
     super::backrefs::warn(options, inputs, &symbols, &resolution, diagnostics);
     Ok((symbols, resolution, LtoLink::default()))
 }
@@ -913,6 +915,7 @@ mod plugin_link {
         // Before the generated objects join: they have no place in the
         // command line's order.
         crate::elf::backrefs::warn(options, inputs, &symbols, &resolution, diagnostics);
+        inputs.record_extractions(options, &symbols, &resolution);
         let Some(mut session) = driver.session.take() else {
             return Ok((symbols, resolution, LtoLink::default()));
         };
@@ -1035,6 +1038,7 @@ mod plugin_link {
         let mut symbols = SymbolTable::new();
         let mut comdat = ComdatHook::new(options.timing.clone());
         let resolution = resolve_symbols_with(&mut symbols, rules, &mut inputs.files, &mut comdat)?;
+        inputs.record_extractions(options, &symbols, &resolution);
         lap("second resolution");
         Ok((
             symbols,

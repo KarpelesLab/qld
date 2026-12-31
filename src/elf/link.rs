@@ -563,6 +563,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         if let Some(dependencies) = depfile::DependencyFile::new(options, scripts, table) {
             dependencies.write()?;
         }
+        crate::output::archive::write(options, table)?;
         report_times()?;
         if let Some(debug) = debug {
             debug.finish()?;

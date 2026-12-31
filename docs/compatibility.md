@@ -319,6 +319,17 @@ succeed. The error message names the missing search path.
   outputs can be a few percent larger.
 - **`--dependency-file`** lists each file once, where GNU ld repeats one that
   is named twice, and escapes spaces, `#` and `$` for make, as lld does.
+- **`--why-extract=FILE`** and **`--print-archive-stats=FILE`** write
+  tab-separated tables with lld's column names. Use `-` for standard
+  output (the library uses `LinkOptions::map_output`). The first table
+  names the referring file, extracted input and triggering symbol, including
+  lazy `--start-lib` objects. The second counts members and extractions for
+  each occurrence of a lazy archive, including empty and unused archives.
+  `--whole-archive` inputs are live from the start and appear in neither
+  table. qld lists members in input order within each resolution pass.
+  With several references, qld reports the first strong reference from an
+  earlier round, falling back to a common definition. A linker root such as
+  `-u` appears as `<internal>`. LTO and dependent libraries can add passes.
 - **`--retain-symbols-file`** has no effect together with `--emit-relocs`,
   whose relocations need their symbols, and in relocatable output.
 - **`--package-metadata`** does not check that the text is JSON; GNU ld built
@@ -790,6 +801,9 @@ Diagnostics, map files and `--print-*` output demangle names unless
   `--print-map-discarded` lists omitted input sections.
 - `--dependency-file` writes a make rule for objects, archives, scripts,
   included scripts and module definitions read during the link.
+- `--why-extract` and `--print-archive-stats` use the same tables as ELF.
+  A COFF short import contributes to the archive size. qld generates its
+  import tables separately, so only lazy object extractions count.
 - Input sections are ordered inside an output section by archive-member
   position; GNU ld uses extraction order. Addresses stay self-consistent.
 - `IMAGE_COMDAT_SELECT_LARGEST` picks the largest copy within one resolution

@@ -2002,6 +2002,12 @@ pub struct LinkOptions {
     pub print_map: bool,
     /// `--cref`: add a cross-reference table to the map.
     pub cref: bool,
+    /// `--why-extract=FILE`: list references that extracted lazy members.
+    /// With `-` the table goes to [`Self::map_output`].
+    pub why_extract: Option<PathBuf>,
+    /// `--print-archive-stats=FILE`: count members and extractions per
+    /// archive occurrence. With `-` the table goes to [`Self::map_output`].
+    pub print_archive_stats: Option<PathBuf>,
     /// `-t` / `--trace`: print each input file as it is processed.
     pub trace: bool,
     /// `-y` / `--trace-symbol` names.
@@ -2316,6 +2322,8 @@ impl LinkOptions {
             map_file: Default::default(),
             print_map: Default::default(),
             cref: Default::default(),
+            why_extract: None,
+            print_archive_stats: None,
             trace: Default::default(),
             trace_symbols: Default::default(),
             verbose: Default::default(),

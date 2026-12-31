@@ -36,6 +36,7 @@
 //! The Mach-O code signature and the fat header are not made here but by the
 //! Mach-O backend (`macho::codesign`, `macho::fat`).
 
+pub(crate) mod archive;
 pub mod build_id;
 mod chunks;
 pub mod depfile;

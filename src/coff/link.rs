@@ -319,6 +319,7 @@ fn link_once<'a>(
     // A retry may use a different set of inputs.
     let dependencies = || -> Result<()> {
         crate::diag::check_errors(options, diagnostics)?;
+        crate::output::archive::write(options, table)?;
         let definitions = pe
             .def_file
             .iter()
@@ -340,6 +341,9 @@ fn link_once<'a>(
     let mut symbols = SymbolTable::new();
     let mut hook = ComdatHook::new(options.timing.clone());
     let resolution = resolve_symbols_with(&mut symbols, &rules, files, &mut hook)?;
+    crate::output::archive::record(options, table, files, &symbols, &resolution, |input| {
+        input.file
+    });
     options.report_stage("resolution");
     if options.strip >= StripMode::Debug {
         for file in files.iter_mut() {

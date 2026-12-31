@@ -91,5 +91,5 @@ pub use parse::{
     select_flavor, usage, usage_for,
 };
 pub use print::PrintRequest;
-pub use report::{LinkReport, LinkSection, StageTiming};
+pub use report::{ArchiveExtraction, ArchiveStats, LinkReport, LinkSection, StageTiming};
 pub use response::{FileReader, FsReader, NoFiles};
