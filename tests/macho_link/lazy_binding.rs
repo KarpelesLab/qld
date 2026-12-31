@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use qld::macho::read::consts::{LC_DYLD_INFO_ONLY, LC_SEGMENT_64};
+use qld::macho::read::consts::{LC_DYLD_INFO_ONLY, LC_SEGMENT, LC_SEGMENT_64};
 use qld::macho::read::{MachOFile, Source};
 
 use super::{
@@ -41,7 +41,11 @@ fn compile(arch: &str, name: &str, source: &str) -> std::path::PathBuf {
     assert!(tool_works(
         "clang",
         &[
-            &format!("--target={arch}-apple-macos11"),
+            &if arch == "arm64_32" {
+                "--target=arm64_32-apple-watchos7".to_owned()
+            } else {
+                format!("--target={arch}-apple-macos11")
+            },
             "-O1",
             "-c",
             path.to_str().unwrap(),
@@ -90,13 +94,13 @@ fn uleb(data: &[u8], at: &mut usize) -> u64 {
 /// Follows every `__la_symbol_ptr` slot to its `__stub_helper` entry and
 /// from there to its record in the lazy binding stream, which must bind
 /// that slot. Returns the slot address of each symbol.
-fn lazy_slots(image: &[u8], arm64: bool) -> BTreeMap<String, u64> {
+fn lazy_slots(image: &[u8], arm64: bool, is64: bool) -> BTreeMap<String, u64> {
     let file = MachOFile::parse(image, Source::new(Path::new("out"))).unwrap();
     let mut segments = Vec::new();
     let mut sections = BTreeMap::new();
     for command in file.load_commands() {
         let command = command.unwrap();
-        if command.cmd == LC_SEGMENT_64 {
+        if matches!(command.cmd, LC_SEGMENT | LC_SEGMENT_64) {
             let segment = command.segment().unwrap();
             segments.push(segment.vmaddr);
             for section in segment.sections.iter() {
@@ -116,14 +120,15 @@ fn lazy_slots(image: &[u8], arm64: bool) -> BTreeMap<String, u64> {
     let stream = &image[stream_at..stream_at + u32_le(image, at + 36) as usize];
     let (pointers, pointers_at, pointers_size) = sections["__la_symbol_ptr"];
     let (helper, helper_at, helper_size) = sections["__stub_helper"];
+    let word = if is64 { 8 } else { 4 };
     let (header, entry) = if arm64 { (24, 12) } else { (16, 10) };
-    assert_eq!(helper_size, header + entry * (pointers_size / 8));
+    assert_eq!(helper_size, header + entry * (pointers_size / word));
 
     let mut out = BTreeMap::new();
-    for index in 0..pointers_size / 8 {
-        let slot = pointers + 8 * index as u64;
-        let at = pointers_at + 8 * index;
-        let target = u64::from_le_bytes(image[at..at + 8].try_into().unwrap());
+    for index in 0..pointers_size / word {
+        let slot = pointers + (word * index) as u64;
+        let at = pointers_at + word * index;
+        let target = super::pointer(image, at, is64);
         assert!(
             target >= helper + header as u64 && target < helper + helper_size as u64,
             "slot {index} points at {target:#x}, outside the __stub_helper entries"
@@ -172,7 +177,7 @@ fn lazy_slots(image: &[u8], arm64: bool) -> BTreeMap<String, u64> {
 
 #[test]
 fn legacy_lazy_binding() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in super::ARCHS {
         if !clang_for(arch) {
             skip(
                 "legacy_lazy_binding",
@@ -184,14 +189,16 @@ fn legacy_lazy_binding() {
         let object = compile(arch, "lazy", SOURCE);
         let mut args = base_args(arch);
         // macOS 11 predates chained fixups by default.
-        for (index, version) in [(4, "11.0"), (5, "11.0")] {
+        // (and watchOS 7 with them)
+        let version = if arch == "arm64_32" { "7.0" } else { "11.0" };
+        for index in [4, 5] {
             version.clone_into(&mut args[index]);
         }
         args.extend(strings(&[object.to_str().unwrap(), "-lSystem"]));
         let exe = dir.join(format!("lazy-{arch}"));
         let bytes = super::link_and_compare(&args, &exe);
 
-        let slots = lazy_slots(&bytes, arch == "arm64");
+        let slots = lazy_slots(&bytes, arch != "x86_64", arch != "arm64_32");
         let names: Vec<&str> = slots.keys().map(String::as_str).collect();
         assert_eq!(names, ["_getenv", "_printf", "_putchar", "_puts"], "{arch}");
         let sections: Vec<String> = section_list(&bytes).into_iter().map(|s| s.1).collect();
@@ -219,6 +226,15 @@ fn legacy_lazy_binding() {
                 && let Some(theirs) = binding_tables(&reference)
             {
                 assert_eq!(ours, theirs, "{arch}: binding tables, qld vs ld64.lld");
+                let theirs = std::fs::read(&reference).unwrap();
+                let names = |image: &[u8]| {
+                    section_list(image)
+                        .into_iter()
+                        .map(|s| s.1)
+                        .filter(|name| name != "__unwind_info" && name != "__eh_frame")
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+                assert_eq!(names(&bytes), names(&theirs), "{arch}: qld vs ld64.lld");
             }
         }
         if host_can_run(arch) {

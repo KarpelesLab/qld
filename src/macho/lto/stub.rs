@@ -222,7 +222,7 @@ mod tests {
     use super::*;
     use crate::input::archive::Archive;
     use crate::macho::object::LinkObject;
-    use crate::macho::read::consts::CPU_TYPE_ARM64;
+    use crate::macho::read::consts::{CPU_TYPE_ARM64, CPU_TYPE_ARM64_32};
     use crate::macho::read::{LinkerOptionHint, ObjectFile, Source};
     use crate::symbols::{DefinitionKind, SymbolUse};
 
@@ -256,63 +256,65 @@ mod tests {
                 kind: StubKind::Undefined { weak: true },
             },
         ];
-        let data = object(
-            (CPU_TYPE_ARM64, 0),
-            &symbols,
-            &[vec![b"-lz"], vec![b"-framework", b"Foundation"]],
-            true,
-        );
-        let file = ObjectFile::parse(&data, Source::new(Path::new("stub.o"))).unwrap();
-        assert!(
-            file.sections()
-                .iter()
-                .any(|s| s.sectname == b"__objc_catlist")
-        );
-        let hints = file.linker_option_hints().unwrap();
-        assert_eq!(
-            hints,
-            [
-                LinkerOptionHint::Library(b"z"),
-                LinkerOptionHint::Framework(b"Foundation")
-            ]
-        );
-        let object = LinkObject::new(file).unwrap();
-        let names: Vec<&[u8]> = object.names.iter().map(|n| n.bytes()).collect();
-        assert_eq!(
-            names,
-            [
-                b"_main".as_slice(),
-                b"_inline",
-                b"_tentative",
-                b"_puts",
-                b"_maybe"
-            ]
-        );
-        assert!(matches!(
-            object.uses[0],
-            SymbolUse::Definition {
-                kind: DefinitionKind::Regular,
-                ..
-            }
-        ));
-        assert!(matches!(
-            object.uses[1],
-            SymbolUse::Definition {
-                kind: DefinitionKind::Weak,
-                aux: 1
-            }
-        ));
-        assert!(matches!(
-            object.uses[2],
-            SymbolUse::Definition {
-                kind: DefinitionKind::Common,
-                ..
-            }
-        ));
-        assert_eq!(object.uses[3], SymbolUse::Reference { weak: false });
-        assert_eq!(object.uses[4], SymbolUse::Reference { weak: true });
-        let defined = LinkObject::defined_names(&object.file).unwrap();
-        assert_eq!(defined.len(), 3);
+        for cpu in [(CPU_TYPE_ARM64, 0), (CPU_TYPE_ARM64_32, 1)] {
+            let data = object(
+                cpu,
+                &symbols,
+                &[vec![b"-lz"], vec![b"-framework", b"Foundation"]],
+                true,
+            );
+            let file = ObjectFile::parse(&data, Source::new(Path::new("stub.o"))).unwrap();
+            assert!(
+                file.sections()
+                    .iter()
+                    .any(|s| s.sectname == b"__objc_catlist")
+            );
+            let hints = file.linker_option_hints().unwrap();
+            assert_eq!(
+                hints,
+                [
+                    LinkerOptionHint::Library(b"z"),
+                    LinkerOptionHint::Framework(b"Foundation")
+                ]
+            );
+            let object = LinkObject::new(file).unwrap();
+            let names: Vec<&[u8]> = object.names.iter().map(|n| n.bytes()).collect();
+            assert_eq!(
+                names,
+                [
+                    b"_main".as_slice(),
+                    b"_inline",
+                    b"_tentative",
+                    b"_puts",
+                    b"_maybe"
+                ]
+            );
+            assert!(matches!(
+                object.uses[0],
+                SymbolUse::Definition {
+                    kind: DefinitionKind::Regular,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                object.uses[1],
+                SymbolUse::Definition {
+                    kind: DefinitionKind::Weak,
+                    aux: 1
+                }
+            ));
+            assert!(matches!(
+                object.uses[2],
+                SymbolUse::Definition {
+                    kind: DefinitionKind::Common,
+                    ..
+                }
+            ));
+            assert_eq!(object.uses[3], SymbolUse::Reference { weak: false });
+            assert_eq!(object.uses[4], SymbolUse::Reference { weak: true });
+            let defined = LinkObject::defined_names(&object.file).unwrap();
+            assert_eq!(defined.len(), 3);
+        }
     }
 
     #[test]

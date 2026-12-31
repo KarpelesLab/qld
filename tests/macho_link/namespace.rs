@@ -23,7 +23,7 @@ fn link(args: &[String], output: &std::path::Path) -> Vec<u8> {
 
 #[test]
 fn force_flat_namespace() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in super::ARCHS {
         if !clang_for(arch) {
             skip(
                 "force_flat_namespace",
@@ -65,7 +65,7 @@ fn force_flat_namespace() {
 
 #[test]
 fn alias_list() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in super::ARCHS {
         if !clang_for(arch) {
             skip(
                 "alias_list",

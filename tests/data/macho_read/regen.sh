@@ -9,6 +9,8 @@ clang --target=x86_64-apple-macos13 -O1 -fcommon -c atoms.c -o atoms-x86_64.o
 clang --target=arm64-apple-macos13 -c alt_entry_arm64.s -o alt-entry-arm64.o
 clang++ --target=arm64-apple-macos13 -O1 -c eh.cpp -o eh-arm64.o
 clang++ --target=x86_64-apple-macos13 -O1 -femit-dwarf-unwind=always -c eh.cpp -o eh-dwarf-x86_64.o
+clang --target=arm64_32-apple-watchos8 -O1 -fcommon -c atoms.c -o atoms-arm64_32.o
+clang++ --target=arm64_32-apple-watchos8 -O1 -c eh.cpp -o eh-arm64_32.o
 clang --target=i386-apple-macos10.14 -O1 -c i386.c -o i386.o
 
 llvm-lipo -create atoms-arm64.o atoms-x86_64.o -output atoms-fat.o

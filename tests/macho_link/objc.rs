@@ -67,7 +67,10 @@ fn metadata(file: &Path) -> Option<Vec<(String, BTreeSet<String>)>> {
         if line.starts_with("Contents of") {
             flush(&mut entry, &mut sections);
             sections.push((line, BTreeSet::new()));
-        } else if line.len() >= 16 && line.bytes().take(16).all(|b| b.is_ascii_hexdigit()) {
+        } else if line.split(' ').next().is_some_and(|word| {
+            // 16 digits, or 8 for arm64_32.
+            matches!(word.len(), 8 | 16) && word.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
             // An entry: its address and the symbol there (lld names merged
             // categories differently), then its fields.
             flush(&mut entry, &mut sections);
@@ -121,13 +124,13 @@ fn same_metadata(
     }
 }
 
-/// Reads the 8-byte pointer at `address` in an image with rebase opcodes.
-fn pointer_at(data: &[u8], sections: &[(u64, u64, u64)], address: u64) -> Option<u64> {
+/// Reads the pointer (of `word` bytes) at `address` in an image with rebase opcodes.
+fn pointer_at(data: &[u8], sections: &[(u64, u64, u64)], address: u64, is64: bool) -> Option<u64> {
     let (addr, _, offset) = sections
         .iter()
         .find(|&&(a, size, _)| address >= a && address < a + size)?;
     let at = (offset + (address - addr)) as usize;
-    Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+    Some(super::pointer(data, at, is64))
 }
 
 fn string_at(data: &[u8], sections: &[(u64, u64, u64)], address: u64) -> Option<String> {
@@ -185,7 +188,8 @@ fn relative_methods(data: &[u8]) -> BTreeSet<String> {
                 place.wrapping_add(read32(offset + entry + n * 4) as i32 as i64 as u64)
             };
             let selref = field(0);
-            let name_address = pointer_at(data, &sections, selref).expect("selector reference");
+            let name_address =
+                pointer_at(data, &sections, selref, file.is64()).expect("selector reference");
             let selector = string_at(data, &sections, name_address).expect("selector");
             let types = string_at(data, &sections, field(1)).expect("types");
             let imp = field(2);
@@ -200,11 +204,33 @@ fn relative_methods(data: &[u8]) -> BTreeSet<String> {
     out
 }
 
+/// `ld64.lld` writes 8 bytes for each 4-byte lazy pointer of arm64_32, the
+/// last one over the start of the next section: the `isa` of the first
+/// class. Puts it back, so that the metadata can be compared.
+fn restore_first_isa(file: &Path) {
+    let mut data = std::fs::read(file).unwrap();
+    let address = |name| super::symbol_address(&data, name).unwrap();
+    let class = address("_OBJC_CLASS_$_Base");
+    let metaclass = u32::try_from(address("_OBJC_METACLASS_$_Base")).unwrap();
+    let parsed = MachOFile::parse(&data, Source::new(file)).unwrap();
+    let at = parsed
+        .load_commands()
+        .filter_map(|c| c.unwrap().segment().ok())
+        .flat_map(|s| s.sections.iter().collect::<Vec<_>>())
+        .find(|s| s.sectname == b"__objc_data" && s.addr == class)
+        .map(|s| s.offset as usize)
+        .expect("the class starts __objc_data");
+    let stored = super::u32_le(&data, at);
+    assert!(stored == 0 || stored == metaclass, "{stored:#x}");
+    data[at..at + 4].copy_from_slice(&metaclass.to_le_bytes());
+    std::fs::write(file, data).unwrap();
+}
+
 #[test]
 fn relative_method_lists_and_category_merging() {
     // The arm64 metadata of each variant, which x86_64's must match.
     let mut arm64_metadata = std::collections::HashMap::new();
-    for arch in ["arm64", "x86_64"] {
+    for arch in super::ARCHS {
         if !clang_for(arch) {
             skip(
                 "relative_method_lists_and_category_merging",
@@ -252,6 +278,12 @@ fn relative_method_lists_and_category_merging() {
                     "second i16@0:8 +[NSObject(Second) second]",
                     "load v16@0:8 +[Base(Loading) load]",
                 ] {
+                    // Frame offsets count pointers.
+                    let wanted = if arch == "arm64_32" {
+                        &wanted.replace("16@0:8", "8@0:4")
+                    } else {
+                        wanted
+                    };
                     assert!(
                         methods.contains(wanted),
                         "{arch} {variant}: {wanted} in {methods:#?}"
@@ -261,13 +293,16 @@ fn relative_method_lists_and_category_merging() {
             let ours = metadata(&legacy);
             if arch == "arm64" {
                 arm64_metadata.insert(variant, ours.clone());
-            } else if let (Some(ours), Some(Some(arm64))) = (&ours, arm64_metadata.get(variant)) {
+            } else if arch == "x86_64"
+                && let (Some(ours), Some(Some(arm64))) = (&ours, arm64_metadata.get(variant))
+            {
                 same_metadata(ours, arm64, &format!("{variant}: x86_64 vs arm64"));
             }
             if variant.ends_with("merged") {
                 // One category is left for NSObject and one for +load.
                 let catlist = super::section_contents(&bytes, "__objc_catlist").unwrap();
-                assert_eq!(catlist.len(), 16, "{arch} {variant}");
+                let word = if arch == "arm64_32" { 4 } else { 8 };
+                assert_eq!(catlist.len(), 2 * word, "{arch} {variant}");
             }
 
             let Some(lld) = ld64_lld() else {
@@ -275,6 +310,9 @@ fn relative_method_lists_and_category_merging() {
             };
             let reference = dir.join(format!("{variant}-{arch}-lld"));
             link_lld(&lld, &args, &reference);
+            if arch == "arm64_32" {
+                restore_first_isa(&reference);
+            }
             if relative {
                 let reference_bytes = std::fs::read(&reference).unwrap();
                 assert_eq!(

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{clang_for, ld64_lld, link_bytes, objdump, os, scratch, skip, syslibroot, tool_works};
+use super::{clang_for, ld64_lld, link_bytes, objdump, os, scratch, skip, tool_works};
 
 const SOURCE: &str = "\
 __attribute__((weak)) int shared_value = 3;
@@ -36,7 +36,7 @@ fn weak_binds(file: &std::path::Path) -> Option<BTreeSet<(String, String)>> {
 
 #[test]
 fn legacy_weak_binding() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in super::ARCHS {
         if !clang_for(arch) {
             skip(
                 "legacy_weak_binding",
@@ -51,7 +51,11 @@ fn legacy_weak_binding() {
         assert!(tool_works(
             "clang",
             &[
-                &format!("--target={arch}-apple-macos11"),
+                &if arch == "arm64_32" {
+                    "--target=arm64_32-apple-watchos7".to_owned()
+                } else {
+                    format!("--target={arch}-apple-macos11")
+                },
                 "-O1",
                 "-c",
                 source.to_str().unwrap(),
@@ -59,15 +63,20 @@ fn legacy_weak_binding() {
                 object.to_str().unwrap(),
             ]
         ));
-        let root = syslibroot();
+        let root = super::sdk_for(arch);
+        let (platform, version) = if arch == "arm64_32" {
+            ("watchos", "7.0")
+        } else {
+            ("macos", "11.0")
+        };
         let args = os(&[
             "-arch",
             arch,
             "-dylib",
             "-platform_version",
-            "macos",
-            "11.0",
-            "11.0",
+            platform,
+            version,
+            version,
             "-syslibroot",
             root.to_str().unwrap(),
             object.to_str().unwrap(),

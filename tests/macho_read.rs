@@ -18,9 +18,10 @@ use std::process::Command;
 use qld::input::archive::Archive;
 use qld::macho::read::consts::{
     self, ARM64_RELOC_ADDEND, ARM64_RELOC_PAGEOFF12, ARM64_RELOC_SUBTRACTOR,
-    ARM64_RELOC_TLVP_LOAD_PAGE21, CPU_TYPE_ARM64, CPU_TYPE_X86, CPU_TYPE_X86_64,
-    DICE_KIND_JUMP_TABLE32, GENERIC_RELOC_PAIR, MH_DYLIB, PLATFORM_MACOS, S_ATTR_NO_DEAD_STRIP,
-    S_THREAD_LOCAL_REGULAR, S_THREAD_LOCAL_VARIABLES, S_THREAD_LOCAL_ZEROFILL, X86_64_RELOC_TLV,
+    ARM64_RELOC_TLVP_LOAD_PAGE21, CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, CPU_TYPE_X86, CPU_TYPE_X86_64,
+    DICE_KIND_JUMP_TABLE32, GENERIC_RELOC_PAIR, MH_DYLIB, PLATFORM_MACOS, PLATFORM_WATCHOS,
+    S_ATTR_NO_DEAD_STRIP, S_THREAD_LOCAL_REGULAR, S_THREAD_LOCAL_VARIABLES,
+    S_THREAD_LOCAL_ZEROFILL, X86_64_RELOC_TLV,
 };
 use qld::macho::read::tbd::{StubLibrary, StubSymbolKind, StubTarget, TextStub};
 use qld::macho::read::{
@@ -350,7 +351,12 @@ fn compare_with_obj2yaml(path: &Path) -> bool {
                 } else {
                     assert_eq!(u64::from(version.minos.0), expected.num("version"));
                 }
-                assert_eq!(version.platform, PLATFORM_MACOS);
+                let platform = if name.to_string().contains("arm64_32") {
+                    PLATFORM_WATCHOS
+                } else {
+                    PLATFORM_MACOS
+                };
+                assert_eq!(version.platform, platform, "{name}");
             }
             "LC_LINKER_OPTION" => {
                 let strings = command.linker_option_strings().unwrap();
@@ -578,6 +584,8 @@ const OBJECT_FIXTURES: &[&str] = &[
     "eh-arm64.o",
     "eh-dwarf-x86_64.o",
     "i386.o",
+    "atoms-arm64_32.o",
+    "eh-arm64_32.o",
 ];
 
 #[test]
@@ -760,6 +768,7 @@ fn atomization_of_c_object() {
     for (name, cpu) in [
         ("atoms-arm64.o", CPU_TYPE_ARM64),
         ("atoms-x86_64.o", CPU_TYPE_X86_64),
+        ("atoms-arm64_32.o", CPU_TYPE_ARM64_32),
     ] {
         let data = fixture(name);
         let path = data_dir().join(name);
@@ -794,7 +803,8 @@ fn atomization_of_c_object() {
         // Compact unwind: one atom per record.
         let (unwind, section) = object.find_section(b"__LD", b"__compact_unwind").unwrap();
         let records = atoms.section_atoms(unwind);
-        assert_eq!(records.len() as u64, section.size / 32);
+        let record = if object.file().is64() { 32 } else { 20 };
+        assert_eq!(records.len() as u64, section.size / record);
         assert!(records.iter().all(|a| a.kind == AtomKind::CompactUnwind));
         let entries = compact_unwind_entries(&object).unwrap();
         assert_eq!(entries.len(), records.len());
@@ -834,9 +844,10 @@ fn atomization_of_c_object() {
         assert!(object.section_data(bss).unwrap().is_empty());
         let (vars, section) = object.find_section(b"__DATA", b"__thread_vars").unwrap();
         // Two descriptors of three words each, split at their symbols.
-        assert_eq!(section.size, 0x30);
+        let word = if object.file().is64() { 8 } else { 4 };
+        assert_eq!(section.size, 6 * word);
         assert_eq!(atoms.section_atoms(vars).len(), 2);
-        let tlv_type = if cpu == CPU_TYPE_ARM64 {
+        let tlv_type = if cpu != CPU_TYPE_X86_64 {
             ARM64_RELOC_TLVP_LOAD_PAGE21
         } else {
             X86_64_RELOC_TLV
@@ -1008,30 +1019,32 @@ fn compare_eh_frame_with_dwarfdump(path: &Path, object: &ObjectFile<'_>) {
 
 #[test]
 fn compact_unwind_and_eh_frame() {
-    let data = fixture("eh-arm64.o");
-    let path = data_dir().join("eh-arm64.o");
-    let object = ObjectFile::parse(&data, src(&path)).unwrap();
-    let entries = compact_unwind_entries(&object).unwrap();
-    assert_eq!(entries.len(), 4);
-    let with_lsda: Vec<_> = entries.iter().filter(|e| e.has_lsda()).collect();
-    assert_eq!(with_lsda.len(), 2);
-    for entry in &with_lsda {
-        let personality = entry.personality.relocation.unwrap();
-        assert_eq!(
-            symbol_name(&object, personality.relocation.symbol().unwrap()),
-            "___gxx_personality_v0"
-        );
-        let lsda = entry.lsda.relocation.unwrap();
-        assert!(!lsda.relocation.is_extern());
-        let section = object.section_by_ordinal(match lsda.relocation.target {
-            RelocationTarget::Section(n) => n,
-            _ => unreachable!(),
-        });
-        assert_eq!(section.unwrap().sectname, b"__gcc_except_tab");
-        assert!(!entry.needs_dwarf(CPU_TYPE_ARM64));
+    for name in ["eh-arm64.o", "eh-arm64_32.o"] {
+        let data = fixture(name);
+        let path = data_dir().join(name);
+        let object = ObjectFile::parse(&data, src(&path)).unwrap();
+        let entries = compact_unwind_entries(&object).unwrap();
+        assert_eq!(entries.len(), 4);
+        let with_lsda: Vec<_> = entries.iter().filter(|e| e.has_lsda()).collect();
+        assert_eq!(with_lsda.len(), 2);
+        for entry in &with_lsda {
+            let personality = entry.personality.relocation.unwrap();
+            assert_eq!(
+                symbol_name(&object, personality.relocation.symbol().unwrap()),
+                "___gxx_personality_v0"
+            );
+            let lsda = entry.lsda.relocation.unwrap();
+            assert!(!lsda.relocation.is_extern());
+            let section = object.section_by_ordinal(match lsda.relocation.target {
+                RelocationTarget::Section(n) => n,
+                _ => unreachable!(),
+            });
+            assert_eq!(section.unwrap().sectname, b"__gcc_except_tab");
+            assert!(!entry.needs_dwarf(object.header().cpu_type));
+        }
+        assert!(EhFrame::from_object(&object).unwrap().is_none());
+        compare_unwind_with_objdump(&path, &object);
     }
-    assert!(EhFrame::from_object(&object).unwrap().is_none());
-    compare_unwind_with_objdump(&path, &object);
 
     let data = fixture("eh-dwarf-x86_64.o");
     let path = data_dir().join("eh-dwarf-x86_64.o");
@@ -1416,6 +1429,8 @@ fn truncated_and_corrupted_inputs_never_panic() {
         "eh-arm64.o",
         "eh-dwarf-x86_64.o",
         "i386.o",
+        "atoms-arm64_32.o",
+        "eh-arm64_32.o",
         "atoms-fat.o",
         "libatoms-fat.a",
         "libqld-arm64.dylib",

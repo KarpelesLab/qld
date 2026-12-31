@@ -1885,6 +1885,21 @@ mod tests {
     }
 
     #[test]
+    fn arm64_32_has_32_bit_pointers() {
+        let version = ["-platform_version", "watchos", "8.0", "9.1"];
+        let options = parse_ok(&[&["-arch", "arm64_32", "a.o"][..], &version].concat());
+        assert_eq!(options.darwin.archs, [Arch::ARM64_32]);
+        let target = options.target.unwrap();
+        assert_eq!(target.arch, Architecture::Aarch64);
+        assert_eq!(target.pointer_width, PointerWidth::Bits32);
+        let platform = options.darwin.platform.unwrap();
+        assert_eq!(
+            platform.platform,
+            crate::macho::read::consts::PLATFORM_WATCHOS
+        );
+    }
+
+    #[test]
     fn relocatable_output() {
         let options = parse_ok(&["-r", "-arch", "arm64", "a.o", "b.o", "-o", "ab.o"]);
         assert_eq!(options.darwin.output_type, MachOutputType::Object);
@@ -1897,6 +1912,7 @@ mod tests {
     fn errors_name_the_problem() {
         assert!(parse_err(&["-frobnicate"]).contains("-frobnicate"));
         assert!(parse_err(&["-arch", "pdp11"]).contains("pdp11"));
+        assert!(parse_err(&["-arch", "armv7k"]).contains("armv7k"));
         assert!(parse_err(&["-arch"]).contains("missing"));
         assert!(parse_err(&["-undefined", "maybe"]).contains("maybe"));
         assert!(parse_err(&["-install_name", "x"]).contains("-dylib"));

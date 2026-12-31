@@ -278,7 +278,9 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
             0
         },
     );
-    push32(&mut header, 0);
+    if is64 {
+        push32(&mut header, 0);
+    }
 
     let vmsize = layout
         .sections
@@ -315,7 +317,9 @@ pub fn write(link: &Link<'_>, options: &LinkOptions) -> Result<Vec<u8>> {
         push32(&mut header, section.flags);
         push32(&mut header, 0);
         push32(&mut header, 0);
-        push32(&mut header, 0);
+        if is64 {
+            push32(&mut header, 0);
+        }
     }
     let platform = &link.config.platform;
     push32(&mut header, LC_BUILD_VERSION);

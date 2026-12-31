@@ -41,6 +41,8 @@ use qld::macho::read::consts::{
 use qld::macho::read::{ChainedFixups, MachOFile, Source};
 use qld::output::hash::Sha256;
 
+#[path = "macho_link/arm64_32.rs"]
+mod arm64_32;
 #[path = "macho_link/arm64e.rs"]
 mod arm64e;
 #[path = "macho_link/lazy_binding.rs"]
@@ -128,7 +130,21 @@ fn tool_works(tool: &str, args: &[&str]) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Whether clang can compile for `arch`-apple-macos.
+/// The architectures the tests link for: 64-bit ones for macOS, and
+/// arm64_32, which exists for watchOS only.
+const ARCHS: [&str; 3] = ["arm64", "x86_64", "arm64_32"];
+
+/// The clang target triple of `arch`: macOS 13, or watchOS 8 (the first
+/// whose default is chained fixups).
+fn triple(arch: &str) -> String {
+    if arch == "arm64_32" {
+        "arm64_32-apple-watchos8.0".to_owned()
+    } else {
+        format!("{arch}-apple-macos13")
+    }
+}
+
+/// Whether clang can compile for `arch` (see [`triple`]).
 fn clang_for(arch: &str) -> bool {
     let dir = scratch("probe");
     let source = dir.join("probe.c");
@@ -137,7 +153,7 @@ fn clang_for(arch: &str) -> bool {
     tool_works(
         "clang",
         &[
-            &format!("--target={arch}-apple-macos13"),
+            &format!("--target={}", triple(arch)),
             "-c",
             source.to_str().unwrap(),
             "-o",
@@ -158,7 +174,7 @@ fn compile(test: &str, source: &str, arch: &str, extra: &[&str]) -> PathBuf {
         "clang"
     };
     let status = Command::new(compiler)
-        .arg(format!("--target={arch}-apple-macos13"))
+        .arg(format!("--target={}", triple(arch)))
         .args(["-O1", "-c"])
         .args(extra)
         .arg(&input)
@@ -180,6 +196,32 @@ fn syslibroot() -> PathBuf {
         return PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
     }
     data_dir().join("sdk")
+}
+
+/// [`syslibroot`] for `arch`. arm64_32 always links against the stubs, as
+/// watchOS ones: the macOS SDK has no such target.
+fn sdk_for(arch: &str) -> PathBuf {
+    static WATCHOS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if arch != "arm64_32" {
+        return syslibroot();
+    }
+    WATCHOS
+        .get_or_init(|| {
+            let root = scratch("sdk-watchos");
+            let to = root.join("usr/lib");
+            std::fs::create_dir_all(&to).unwrap();
+            for entry in std::fs::read_dir(data_dir().join("sdk/usr/lib")).unwrap() {
+                let entry = entry.unwrap();
+                let text = std::fs::read_to_string(entry.path()).unwrap().replace(
+                    "[ x86_64-macos, arm64-macos, arm64e-macos ]",
+                    "[ arm64_32-watchos, arm64-watchos ]",
+                );
+                assert!(!text.contains("macos"), "{:?}", entry.path());
+                std::fs::write(to.join(entry.file_name()), text).unwrap();
+            }
+            root
+        })
+        .clone()
 }
 
 fn os(args: &[&str]) -> Vec<OsString> {
@@ -211,19 +253,8 @@ fn link_bytes(args: &[OsString]) -> Result<(Vec<u8>, Vec<String>), String> {
 
 /// Links `objects` into an executable for `arch` and writes it to `output`.
 fn link_executable(arch: &str, objects: &[&Path], extra: &[&str], output: &Path) -> Vec<u8> {
-    let root = syslibroot();
-    let mut args = os(&[
-        "-arch",
-        arch,
-        "-platform_version",
-        "macos",
-        "13.0",
-        "13.0",
-        "-syslibroot",
-        root.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
+    let mut args: Vec<OsString> = base_args(arch).iter().map(OsString::from).collect();
+    args.extend(os(&["-o", output.to_str().unwrap()]));
     for object in objects {
         args.push(object.into());
     }
@@ -257,6 +288,15 @@ fn load_commands(data: &[u8]) -> Vec<(u32, usize, usize)> {
 
 fn u32_le(data: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+}
+
+/// The pointer at `at`: 8 bytes, or 4 for arm64_32.
+fn pointer(data: &[u8], at: usize, is64: bool) -> u64 {
+    if is64 {
+        u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+    } else {
+        u64::from(u32_le(data, at))
+    }
 }
 
 fn u32_be(data: &[u8], at: usize) -> u32 {
@@ -295,7 +335,7 @@ fn check_signature(data: &[u8]) {
     }
 }
 
-/// A `nlist_64` record of `LC_SYMTAB`.
+/// A `nlist_64` (or `nlist`) record of `LC_SYMTAB`.
 #[derive(Debug)]
 struct Nlist {
     name: String,
@@ -314,7 +354,7 @@ impl Nlist {
     }
 }
 
-/// The symbol table of a 64-bit little-endian image, read with qld's reader
+/// The symbol table of a little-endian image, read with qld's reader
 /// (not `nm`, whose output differs between LLVM, Xcode and GNU binutils).
 fn symbols(data: &[u8]) -> Vec<Nlist> {
     let file = MachOFile::parse(data, Source::new(Path::new("out"))).unwrap();
@@ -325,13 +365,14 @@ fn symbols(data: &[u8]) -> Vec<Nlist> {
     let strtab = &data[symtab.stroff as usize..][..symtab.strsize as usize];
     (0..symtab.nsyms as usize)
         .map(|i| {
-            let at = symtab.symoff as usize + i * 16;
+            let size = if file.is64() { 16 } else { 12 };
+            let at = symtab.symoff as usize + i * size;
             let strx = u32_le(data, at) as usize;
             let name = strtab[strx..].split(|&b| b == 0).next().unwrap();
             Nlist {
                 name: String::from_utf8_lossy(name).into_owned(),
                 n_type: data[at + 4],
-                n_value: u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap()),
+                n_value: pointer(data, at + 8, file.is64()),
             }
         })
         .collect()
@@ -425,7 +466,19 @@ struct Summary {
     unwind: Vec<String>,
 }
 
+/// `sections` without those of lazy binding: they come and go with the
+/// fixup format.
+fn lazy_sections_removed(mut sections: BTreeSet<String>) -> BTreeSet<String> {
+    for name in ["__la_symbol_ptr", "__stub_helper", "__got", "__data"] {
+        sections.remove(name);
+    }
+    sections
+}
+
 fn summarize(file: &Path) -> Option<Summary> {
+    let data = std::fs::read(file).ok()?;
+    let parsed = MachOFile::parse(&data, Source::new(file)).ok()?;
+    let cpu_type = parsed.header().cpu_type;
     let headers = objdump(&["--macho", "--section-headers"], file)?;
     let sections = headers
         .lines()
@@ -456,12 +509,29 @@ fn summarize(file: &Path) -> Option<Summary> {
         .filter_map(|l| l.split_whitespace().nth(1).map(str::to_owned))
         .filter(|n| n.starts_with('_'))
         .collect();
-    let fixups = objdump(&["--macho", "--dyld-info"], file)?;
-    let imports = fixups
-        .lines()
-        .filter(|l| l.contains("bind"))
-        .filter_map(|l| l.split_whitespace().last().map(str::to_owned))
-        .collect();
+    let imports = if parsed.is64() {
+        objdump(&["--macho", "--dyld-info"], file)?
+            .lines()
+            .filter(|l| l.contains("bind"))
+            .filter_map(|l| l.split_whitespace().last().map(str::to_owned))
+            .collect()
+    } else if parsed.find_command(LC_DYLD_CHAINED_FIXUPS).ok()?.is_some() {
+        // llvm-objdump does not know DYLD_CHAINED_PTR_32.
+        chained_imports(&data).into_iter().map(|i| i.name).collect()
+    } else {
+        // ld64.lld writes opcodes for arm64_32 whatever the target.
+        // `dyld_stub_binder` comes with them, not from the program.
+        let tables = ["--macho", "--bind", "--lazy-bind", "--weak-bind"];
+        objdump(&tables, file)?
+            .lines()
+            .filter(|l| l.starts_with("__"))
+            // The name comes last, but for a `(weak_import)` note.
+            .filter_map(|l| l.split_whitespace().rfind(|w| !w.starts_with('(')))
+            .filter(|&name| name != "dyld_stub_binder")
+            .map(str::to_owned)
+            .collect()
+    };
+    let imports: BTreeSet<String> = imports;
     let dylibs = objdump(&["--macho", "--dylibs-used"], file)?
         .lines()
         .skip(1)
@@ -469,12 +539,7 @@ fn summarize(file: &Path) -> Option<Summary> {
         .collect();
     // DWARF encodings hold an `__eh_frame` offset, which depends on which
     // CIEs a linker keeps.
-    let data = std::fs::read(file).ok()?;
-    let arm64 = MachOFile::parse(&data, Source::new(file))
-        .ok()?
-        .header()
-        .cpu_type
-        == qld::macho::read::consts::CPU_TYPE_ARM64;
+    let arm64 = cpu_type != qld::macho::read::consts::CPU_TYPE_X86_64;
     let dwarf_mode = if arm64 { 0x0300_0000 } else { 0x0400_0000 };
     let unwind = objdump(&["--macho", "--unwind-info"], file)?
         .lines()
@@ -489,6 +554,17 @@ fn summarize(file: &Path) -> Option<Summary> {
             })
         })
         .collect();
+    let (sections, imports, unwind) = if parsed.is64() {
+        (sections, imports, unwind)
+    } else {
+        // ld64.lld takes arm64_32's frame encodings for x86_64's DWARF
+        // ones and drops them, with their personality functions
+        // (`arm64_32::unwind_information` checks qld's), and it always
+        // binds lazily.
+        let mut imports = imports;
+        imports.remove("___gxx_personality_v0");
+        (lazy_sections_removed(sections), imports, Vec::new())
+    };
     Some(Summary {
         sections,
         exports,
@@ -593,7 +669,7 @@ fn in_memory_inputs_link_like_files() {
 
 #[test]
 fn hello_executables() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "hello_executables",
@@ -643,9 +719,7 @@ fn hello_executables() {
         if let Some(lld) = ld64_lld() {
             let reference = dir.join(format!("hello-{arch}-lld"));
             let status = Command::new(lld)
-                .args(["-arch", arch, "-platform_version", "macos", "13.0", "13.0"])
-                .arg("-syslibroot")
-                .arg(syslibroot())
+                .args(base_args(arch))
                 .arg(&object)
                 .arg("-lSystem")
                 .arg("-o")
@@ -730,15 +804,20 @@ fn link_and_compare(args: &[String], output: &Path) -> Vec<u8> {
 }
 
 fn base_args(arch: &str) -> Vec<String> {
+    let (platform, version) = if arch == "arm64_32" {
+        ("watchos", "8.0")
+    } else {
+        ("macos", "13.0")
+    };
     [
         "-arch",
         arch,
         "-platform_version",
-        "macos",
-        "13.0",
-        "13.0",
+        platform,
+        version,
+        version,
         "-syslibroot",
-        syslibroot().to_str().unwrap(),
+        sdk_for(arch).to_str().unwrap(),
     ]
     .iter()
     .map(|s| (*s).to_owned())
@@ -751,7 +830,7 @@ fn strings(args: &[&str]) -> Vec<String> {
 
 #[test]
 fn dylib_and_client() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "dylib_and_client",
@@ -838,7 +917,7 @@ fn dylib_and_client() {
 
 #[test]
 fn thread_local_variables() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "thread_local_variables",
@@ -874,7 +953,7 @@ fn thread_local_variables() {
 
 #[test]
 fn cxx_exceptions() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "cxx_exceptions",
@@ -945,7 +1024,7 @@ fn dwarf_unwind_information() {
 
 #[test]
 fn dead_stripping() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "dead_stripping",
@@ -1343,7 +1422,7 @@ fn bundles_and_export_lists() {
 
 #[test]
 fn objective_c() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "objective_c",
@@ -1377,7 +1456,7 @@ fn objective_c() {
 /// references and method names synthesized by the linker.
 #[test]
 fn objective_c_selector_stubs() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "objective_c_selector_stubs",
@@ -1387,7 +1466,8 @@ fn objective_c_selector_stubs() {
         }
         let object = compile(
             "selector_stubs",
-            &format!("selector_stubs-{arch}.s"),
+            // arm64_32 has the same instructions.
+            &format!("selector_stubs-{}.s", arch.trim_end_matches("_32")),
             arch,
             &[],
         );
@@ -1398,7 +1478,13 @@ fn objective_c_selector_stubs() {
                 args.push("-dead_strip".to_owned());
             }
             let exe = scratch("selector_stubs").join(format!("stubs-{arch}-{dead_strip}"));
-            let bytes = link_and_compare(&args, &exe);
+            let bytes = if arch == "arm64_32" {
+                // ld64.lld does not implement them; see
+                // `arm64_32::selector_stub_code`.
+                link_executable(arch, &[&object], &["-lobjc"], &exe)
+            } else {
+                link_and_compare(&args, &exe)
+            };
             let file = MachOFile::parse(&bytes, Source::new(&exe)).unwrap();
             let mut sections = BTreeSet::new();
             for command in file.load_commands() {
@@ -1412,10 +1498,11 @@ fn objective_c_selector_stubs() {
                     }
                 }
             }
-            let stub_size = if arch == "arm64" { 32 } else { 13 };
+            let stub_size = if arch == "x86_64" { 13 } else { 32 };
+            let word = if arch == "arm64_32" { 4 } else { 8 };
             for wanted in [
                 ("__TEXT", "__objc_stubs", 2 * stub_size),
-                ("__DATA", "__objc_selrefs", 16),
+                ("__DATA", "__objc_selrefs", 2 * word),
                 ("__TEXT", "__objc_methname", 27),
             ] {
                 let wanted = (wanted.0.to_owned(), wanted.1.to_owned(), wanted.2);
@@ -1633,8 +1720,8 @@ fn section_list(data: &[u8]) -> Vec<(String, String, usize, usize)> {
     let mut sections = Vec::new();
     for command in file.load_commands() {
         let command = command.unwrap();
-        if command.cmd == qld::macho::read::consts::LC_SEGMENT_64 {
-            for section in command.segment().unwrap().sections.iter() {
+        if let Ok(segment) = command.segment() {
+            for section in segment.sections.iter() {
                 sections.push((
                     String::from_utf8_lossy(section.segname).into_owned(),
                     String::from_utf8_lossy(section.sectname).into_owned(),
@@ -1673,7 +1760,7 @@ fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 /// bytes before it.
 #[test]
 fn pcrel_immediate_stores() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "pcrel_immediate_stores",
@@ -1709,7 +1796,7 @@ fn pcrel_immediate_stores() {
 /// name is a local symbol with the arm64 top-bit addend.
 #[test]
 fn local_type_info() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "local_type_info",
@@ -1748,7 +1835,7 @@ fn local_type_info() {
 /// objects' references resolve to it.
 #[test]
 fn literal_deduplication() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "literal_deduplication",
@@ -1802,15 +1889,8 @@ fn literal_deduplication() {
 
 /// Merges `objects` with `-r` into `output` and returns the bytes.
 fn link_relocatable(arch: &str, objects: &[&Path], output: &Path) -> Vec<u8> {
-    let mut args = os(&[
-        "-arch",
-        arch,
-        "-platform_version",
-        "macos",
-        "13.0",
-        "13.0",
-        "-r",
-    ]);
+    let mut args: Vec<OsString> = base_args(arch).iter().map(OsString::from).collect();
+    args.push("-r".into());
     for object in objects {
         args.push(object.into());
     }
@@ -1863,7 +1943,7 @@ fn check_object(data: &[u8], subsections: bool) {
 #[test]
 fn relocatable_output() {
     const EXPECTED: &str = "hello from a total -50 counter 3 local 5 tls 7 flag 1\n";
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "relocatable_output",
@@ -2198,7 +2278,7 @@ fn run_with(binary: &Path, args: &[&Path]) -> Option<String> {
 /// calls back into it.
 #[test]
 fn bundle_loader() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "bundle_loader",
@@ -2250,7 +2330,7 @@ fn bundle_loader() {
 /// `ld64.lld` ignores `-init`, so only the rest is compared with it.
 #[test]
 fn init_and_alias() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "init_and_alias",
@@ -2279,9 +2359,12 @@ fn init_and_alias() {
         let bytes = link_and_compare(&args, &dylib);
         let (_, at, _) = load_commands(&bytes)
             .into_iter()
-            .find(|c| c.0 == qld::macho::read::consts::LC_ROUTINES_64)
+            .find(|c| {
+                use qld::macho::read::consts::{LC_ROUTINES, LC_ROUTINES_64};
+                matches!(c.0, LC_ROUTINES | LC_ROUTINES_64)
+            })
             .expect("LC_ROUTINES_64");
-        let init_address = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+        let init_address = pointer(&bytes, at + 8, arch != "arm64_32");
         assert_eq!(Some(init_address), symbol_address(&bytes, "_lib_init"));
         assert_eq!(
             symbol_address(&bytes, "_lib_ready_alias"),
@@ -2319,7 +2402,7 @@ fn init_and_alias() {
 /// `MH_TWOLEVEL` nor `MH_NOUNDEFS`, as with ld64 and lld.
 #[test]
 fn flat_namespace() {
-    for arch in ["arm64", "x86_64"] {
+    for arch in ARCHS {
         if !clang_for(arch) {
             skip(
                 "flat_namespace",
