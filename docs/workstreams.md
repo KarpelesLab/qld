@@ -671,13 +671,11 @@ still compared byte for byte.
 - **W56 (incompatible libraries):** done in W60. PE/COFF only changed its
   message names.
 
-- **W55 (Hunk/m68k):** a Hunk-specific section→hunk placement rule (vlink
-  gives each input section name its own hunk); Hunk object output
-  (`HUNK_UNIT`/`HUNK_EXT`), overlays and Hunk input; chip/fast memory
-  attributes, which need an option since no ELF section header carries
-  them; `HUNK_RELOC32SHORT` selection. m68k Linux dynamic output and TLS
-  are done (`src/elf/arch/m68k.rs`, `tests/m68k.rs`); what is left is in
-  `ROADMAP.md` (the oracle run, the CPU32/ColdFire PLT forms, multi-GOT).
+- **W55 (Hunk/m68k):** done: a hunk per section name, memory attributes,
+  short relocations, Hunk objects and libraries as input and Hunk objects
+  as `-r` output; the m68k PLT forms and `--got=` models. The hooks outside
+  `src/hunk/` are `RuleSet::by_name`, the conversion in the file table
+  (`src/input/table.rs`), and the `-r` branch in `src/elf/link.rs`.
 
 - **W51 (diagnostics):** the GNU wording is done (W60); a truncated object
   still gets qld's more precise `malformed …` message (documented).

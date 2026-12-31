@@ -321,7 +321,8 @@ qld/
 │   ├── output/             # output file writer, build-id, post-write steps
 │   ├── elf/                # ELF backend (read, layout, synth, arch/)
 │   ├── coff/               # PE/COFF backend
-│   ├── hunk/              # AmigaOS Hunk load files, rendered from the image
+│   ├── hunk/              # AmigaOS Hunk: load files and objects rendered from
+│   │                      # ELF output, Hunk inputs converted to ELF
 │   ├── macho/              # Mach-O backend, .tbd, fat binaries, code signing
 │   ├── arch/               # instruction-level helpers shared across formats
 │   ├── debug/              # DWARF: compression, indexes, line lookup

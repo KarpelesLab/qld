@@ -127,25 +127,35 @@ every output format:
 | Determinism | fixed timestamp unless `--insert-timestamp` is given |
 | Resources | `.rsrc` from GNU windres objects, `.rsrc$01`/`.rsrc$02` from `cvtres`/`llvm-windres` |
 
-## AmigaOS Hunk output (`--oformat amigahunk`)
+## AmigaOS Hunk (`--oformat amigahunk`)
 
-A load file rendered from the finished ELF image, as `--oformat binary` is.
+A load file rendered from the finished ELF image, as `--oformat binary` is,
+or with `-r` a Hunk object file. Hunk objects and libraries are also inputs,
+next to ELF m68k ones and to any output; they are converted to ELF as they
+are loaded (`src/hunk/object.rs`).
 
 | Item | Scope |
 | --- | --- |
-| Blocks | `HUNK_HEADER`, `HUNK_CODE`, `HUNK_DATA`, `HUNK_BSS`, `HUNK_RELOC32`, `HUNK_SYMBOL`, `HUNK_END` |
-| Hunks | one per allocated output section, ordered code, data, bss |
-| Relocations | `HUNK_RELOC32`, hunk-relative, grouped by target hunk |
+| Load file blocks | `HUNK_HEADER`, `HUNK_CODE`, `HUNK_DATA`, `HUNK_BSS`, `HUNK_RELOC32`, `HUNK_SYMBOL`, `HUNK_END` |
+| Hunks | one per input section name, or per output section with a linker script; code, data, then bss, each in order of first appearance |
+| Relocations | `HUNK_RELOC32`, hunk-relative, grouped by target hunk; with `--hunk-short-relocs`, 16-bit entries in block 1015 (AmigaOS 2.04 and later) for offsets that fit |
 | Sizes | longwords; a block omits trailing all-zero longwords, except one a relocation names |
 | Symbols | `HUNK_SYMBOL`: globals first, then locals, each in address order |
-| Memory | `MEMF_PUBLIC` only; chip and fast attributes need an option qld does not have |
+| Memory | chip, fast or any `MEMF_*` mask, from section names (`.data_chip`, `data_c`, `.data.MEMF_CHIP`) or `--hunkattr SECTION=MASK` |
+| Object output (`-r`) | one `HUNK_UNIT`: `HUNK_NAME`, contents, `HUNK_RELOC32`/`16`/`8`, `HUNK_RELRELOC32`, `HUNK_ABSRELOC16`, `HUNK_EXT`, `HUNK_SYMBOL` |
+| Object input | `HUNK_UNIT` files; several units in one file, `HUNK_LIB` with `HUNK_INDEX`, and Hunk members of `ar` archives link like an archive |
+| Not supported | base-relative (`HUNK_DREL*`, `EXT_DEXT*`) relocations in a load file, PowerPC hunks, overlays |
 
 Validated against vlink 0.18a with objects from vasm 2.0f: the whole load
 file, including relocated code and data bytes, is compared byte for byte
 (`tests/data/hunk/`). In CI, amitools checks what qld writes as well:
 `hunktool` validates and relocates every load file, and a program built
 with GNU as runs under `vamos` to the exit status it computes
-(`tests/data/hunk-run/`).
+(`tests/data/hunk-run/`). Placement, memory attributes, short relocations,
+`-r` and Hunk input came after vasm and vlink were withdrawn: they follow
+vlink's and vasm's manuals and are checked with amitools, on object files
+the tests write themselves (`tests/hunk/`), and by relinking the vlink
+corpus through Hunk objects.
 
 ## Relocatable output
 

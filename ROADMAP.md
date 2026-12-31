@@ -23,13 +23,6 @@ parts of M4, M5 and M9.
 `qemu-user`, and a Debian or Alpine userland package set builds with qld as
 its linker.
 
-### AmigaOS Hunk output
-
-- A Hunk-specific section→hunk placement rule (vlink gives each input
-  section name its own hunk).
-- Hunk object output (`HUNK_UNIT`/`HUNK_EXT`), overlays, Hunk input,
-  chip/fast memory attributes, `HUNK_RELOC32SHORT` selection.
-
 ## M5: Performance
 
 - Benchmark suite: chromium, gold, `librustc_driver` and per-commit

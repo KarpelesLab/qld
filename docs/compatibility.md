@@ -900,10 +900,44 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
 
 ## AmigaOS Hunk and m68k
 
-- **Section to hunk:** qld applies GNU ld's output-section rules, so
-  `.text.late` merges into `.text`; vlink gives every distinct input
-  section name its own hunk. The same for `.text`, `.rodata`, `.data` and
-  `.bss`, which is what vasm and vbcc emit.
+vlink is the reference for the output format, GNU ld for the command line.
+
+- **Section to hunk:** every distinct input section name gets a hunk of its
+  own, as with vlink, so `.text.late` is not merged into `.text` as GNU
+  ld's rules would. Code compiled with `-ffunction-sections` thus needs
+  absolute calls between functions or a linker script, which takes over the
+  placement: one hunk per output section.
+- **Entry point:** AmigaDOS starts the first hunk, which is the first code
+  section of the first object. A missing `_start` is not reported, that
+  section is a `--gc-sections` root, and `-e` naming another place gives a
+  warning.
+- **Memory attributes** come from section names, since ELF has no flag for
+  them: `elf2hunk`'s suffixes `.MEMF_CHIP`, `.MEMF_FAST`, `.MEMF_LOCAL` and
+  `.MEMF_KICK`, qld's own `.MEMF_0x<mask>`, and vasm's `data_c`, `bss_f` and
+  the like, also spelled `.data_chip` or `.datachip`. vlink takes them from
+  its Hunk inputs and from `-hunkattr`, which qld has as `--hunkattr`.
+- **Short relocations:** `--hunk-short-relocs` is vlink's `-Rshort`, which
+  GNU ld's `-R` option would swallow. An offset or hunk number that does
+  not fit 16 bits gets a long entry.
+- **Hunk input:** an object with several units is a library, whose units are
+  linked only when needed. Hunk objects are taken as they are found, without
+  an option, and hunks named `CODE` and `.text` are different hunks. An 8-
+  or 16-bit PC-relative field holds its addend relative to the field, as in
+  ELF. An absolute definition over 16 bits that only `HUNK_INDEX` holds is
+  left undefined.
+- **Hunk objects written by `-r`** have no weak symbols, visibility or
+  symbol types, and no alignment above a longword; a weak definition or
+  reference becomes an ordinary one. Sections that are not loaded, such as
+  debugging information, are left out.
+- **Base-relative data** (`HUNK_DREL16`, `EXT_DEXT16`, "small data") is not
+  linked: a module that uses it is an error when it is needed, and `-r` with
+  Hunk output passes it through.
+- **Overlays** (`HUNK_OVERLAY`) are a non-goal. The overlay table is only
+  half of the scheme: the program has to carry the overlay supervisor that
+  reads it, and which symbols go through it is chosen by the overlay tree of
+  the original Amiga linkers' control files. vlink documents no option for
+  them, and GNU ld's `OVERLAY` script command describes sections that share
+  an address, not a load file's tree, so there are no semantics to follow.
 - **Out-of-range PC-relative branches are an error**, where vlink silently
   truncates a `bsr.w` that cannot reach. There are no range-extension
   thunks, and none are planned: GNU ld's m68k backend has no stubs either
@@ -911,9 +945,6 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   source (`bsr.l` on a 68020, `jsr` on a 68000).
 - Gaps in m68k code are zero-filled, as GNU ld's m68k backend leaves them,
   not `nop`-filled.
-- Hunk object output, overlays and Hunk input are not implemented; `-r` on
-  a Hunk target reports "not implemented yet". Chip and fast memory
-  attributes are always `MEMF_PUBLIC`.
 
 ### m68k Linux ELF (`m68kelf`)
 
