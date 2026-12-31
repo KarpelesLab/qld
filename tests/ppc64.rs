@@ -2223,6 +2223,154 @@ fn words_of(elf: &elf::Elf, name: &str) -> Vec<u32> {
         .collect()
 }
 
+/// `R_PPC64_REL24_P9NOTOC`, which GNU as writes for `bl f@notoc` when it
+/// assembles for processors before Power10, is `R_PPC64_REL24_NOTOC` with a
+/// wish about the stub: no Power10 instructions, which qld's have never.
+/// The type is patched in, so this does not depend on the assembler.
+#[test]
+fn p9_notoc_calls_are_notoc_calls() {
+    const NOTOC: u32 = 116;
+    const P9NOTOC: u32 = 124;
+    let tools = require!();
+    let dir = scratch("p9-notoc");
+    let source = [
+        "\t.abiversion 2\n\t.text\n".to_string(),
+        "\t.globl _start\n\t.type _start, @function\n_start:\n\t.localentry _start, 1\n\
+         \tbl uses_toc@notoc\n\tbl plain@notoc\n\tbl lib_func@notoc\n\tbl far@notoc\n\tblr\n\
+         \t.size _start, .-_start\n"
+            .to_string(),
+        framed("uses_toc", "\tnop\n"),
+        "\t.globl plain\n\t.type plain, @function\nplain:\n\tblr\n\t.size plain, .-plain\n"
+            .to_string(),
+        "\t.section .far, \"ax\", @progbits\n\t.skip 0x2100000\n".to_string(),
+        framed("far", "\tnop\n"),
+    ]
+    .concat();
+    compile(tools, &dir, "calls.s", &source, &[]);
+    compile(tools, &dir, "lib.s", &framed("lib_func", "\tnop\n"), &[]);
+    qld_ok(&dir, &["-shared", "-o", "lib.so", "lib.o"]);
+    let object = elf::Elf::read(&dir.join("calls.o"));
+    let original = fs::read(dir.join("calls.o")).unwrap();
+    let mut outputs = Vec::new();
+    for (name, wanted) in [("notoc", NOTOC), ("p9notoc", P9NOTOC)] {
+        let mut data = original.clone();
+        let mut patched = 0;
+        for section in object.sections.iter().filter(|s| s.sh_type == 4) {
+            for entry in 0..section.size / 24 {
+                let at = (section.offset + entry * 24 + 8) as usize;
+                let r_type = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+                if r_type == NOTOC || r_type == P9NOTOC {
+                    data[at..at + 4].copy_from_slice(&wanted.to_le_bytes());
+                    patched += 1;
+                }
+            }
+        }
+        assert_eq!(patched, 4);
+        fs::write(dir.join("patched.o"), data).unwrap();
+        qld_ok(
+            &dir,
+            &["-o", name, "--build-id=none", "patched.o", "lib.so"],
+        );
+        outputs.push(fs::read(dir.join(name)).unwrap());
+    }
+    assert!(outputs[0] == outputs[1], "the two types link the same");
+    let image = elf::Elf::read(&dir.join("p9notoc"));
+    let words = words_of(&image, "_start");
+    let start = image.symbols.iter().find(|s| s.name == "_start").unwrap();
+    let plain = image.symbols.iter().find(|s| s.name == "plain").unwrap();
+    let target = |index: usize| {
+        let displacement = i64::from((words[index] << 6) as i32 >> 6) & !3;
+        (start.value + index as u64 * 4).wrapping_add_signed(displacement)
+    };
+    // The callee without a TOC pointer is called directly; the others
+    // through stubs that find r12 from their own address: no `addis` from
+    // r2, and no prefixed instruction (primary opcode 1).
+    assert_eq!(target(1), plain.value);
+    for index in [0, 2, 3] {
+        for word in (0..10).filter_map(|i| image.word(target(index) + i * 4)) {
+            assert_ne!(word >> 26, 1, "call {index}: prefixed instruction");
+            assert_ne!(word >> 16, 0x3d82, "call {index}: addis r12, r2");
+            if word == 0x4e80_0420 {
+                break;
+            }
+        }
+    }
+}
+
+/// `--plt-localentry`: the stub of a function with one entry point does not
+/// save `r2`, `DT_PPC64_OPT` tells the dynamic linker to check, and nothing
+/// is bound lazily, as the resolver changes `r2`. `.dynsym` says which
+/// functions have two entry points, as GNU ld's does.
+#[test]
+fn plt_localentry_calls_do_not_save_the_toc_pointer() {
+    const DT_PPC64_OPT: i64 = 0x7000_0003;
+    const DT_FLAGS: i64 = 30;
+    const STD_R2_24_R1: u32 = 0xf841_0018;
+    let tools = require!();
+    let dir = scratch("plt-localentry");
+    let library = [
+        "\t.abiversion 2\n\t.text\n\t.globl one\n\t.type one, @function\none:\n\tblr\n\
+         \t.size one, .-one\n"
+            .to_string(),
+        framed("two", "\tnop\n"),
+    ]
+    .concat();
+    compile(tools, &dir, "lib.s", &library, &[]);
+    qld_ok(&dir, &["-shared", "-o", "lib.so", "lib.o"]);
+    let calls = "\tbl one\n\tnop\n\tbl two\n\tnop\n";
+    let source = "\t.abiversion 2\n\t.text\n".to_string() + &framed("_start", calls);
+    compile(tools, &dir, "main.s", &source, &[]);
+    let link = |options: &[&str]| {
+        let mut args = vec!["-o", "main", "main.o", "lib.so"];
+        args.extend_from_slice(options);
+        qld_ok(&dir, &args);
+        let image = elf::Elf::read(&dir.join("main"));
+        let start = image.symbols.iter().find(|s| s.name == "_start").unwrap();
+        let words = words_of(&image, "_start");
+        let stubs: Vec<u64> = words
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| *word >> 26 == 18)
+            .map(|(index, word)| {
+                let displacement = i64::from((word << 6) as i32 >> 6) & !3;
+                (start.value + index as u64 * 4).wrapping_add_signed(displacement)
+            })
+            .collect();
+        let saves: Vec<bool> = stubs
+            .iter()
+            .map(|&stub| image.word(stub) == Some(STD_R2_24_R1))
+            .collect();
+        let restores: Vec<bool> = words
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| *word >> 26 == 18)
+            .map(|(index, _)| words[index + 1] == 0xe841_0018)
+            .collect();
+        assert_eq!(saves, restores, "{options:?}");
+        (image, stubs, saves)
+    };
+    let (image, stubs, saves) = link(&[]);
+    assert_eq!(saves, [true, true]);
+    assert_eq!(image.dynamic_value(DT_PPC64_OPT), Some(0));
+    assert_eq!(stubs[1] - stubs[0], 20);
+    for symbol in &image.dynsyms {
+        let bits = if symbol.name == "two" { 0x60 } else { 0 };
+        assert_eq!(symbol.other & 0xe0, bits, "{}", symbol.name);
+    }
+    let (image, _, saves) = link(&["--plt-localentry"]);
+    assert_eq!(saves, [false, true]);
+    assert_eq!(image.dynamic_value(DT_PPC64_OPT), Some(4));
+    assert_eq!(image.dynamic_value(DT_FLAGS).unwrap_or(0) & 8, 8);
+    let (_, _, saves) = link(&["--plt-localentry", "--no-plt-localentry"]);
+    assert_eq!(saves, [true, true]);
+    let (_, stubs, _) = link(&["--plt-align"]);
+    assert_eq!((stubs[0] % 32, stubs[1] - stubs[0]), (0, 32));
+    let bad = qld(&dir, &["-o", "main", "main.o", "lib.so", "--plt-align=9"]);
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("invalid --plt-align `9'"), "{stderr}");
+}
+
 const PPC_NOP: u32 = 0x6000_0000;
 const PPC_BCTRL: u32 = 0x4e80_0421;
 

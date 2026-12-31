@@ -756,25 +756,218 @@ fn stub_slot(image: &elf::Elf, stub: u64) -> u64 {
     let slot = toc
         .wrapping_add_signed(low(word(1)) << 16)
         .wrapping_add_signed(low(word(2)));
-    if word(3) >> 16 == 0x396b {
-        // The second word is out of reach of the same `addis`.
-        assert_eq!(low(word(3)), low(word(2)), "{stub:#x}: addi r11, r11, lo");
-        assert_eq!(word(4), 0x7d89_03a6, "{stub:#x}: mtctr r12");
-        assert_eq!(word(5), 0xe84b_0008, "{stub:#x}: ld r2, 8(r11)");
-        assert_eq!(word(6), 0x4e80_0420, "{stub:#x}: bctr");
-    } else {
-        assert_eq!(word(3), 0x7d89_03a6, "{stub:#x}: mtctr r12");
-        assert_eq!(word(4), 0x7d82_6278, "{stub:#x}: xor r2, r12, r12");
-        assert_eq!(word(5), 0x7d6b_1214, "{stub:#x}: add r11, r11, r2");
-        assert_eq!(word(6) >> 16, 0xe84b, "{stub:#x}: ld r2, lo+8(r11)");
-        assert_eq!(
-            low(word(6)),
-            low(word(2)) + 8,
-            "{stub:#x}: the TOC pointer is the descriptor's second word"
-        );
-        assert_eq!(word(7), 0x4e80_0420, "{stub:#x}: bctr");
-    }
+    // `ldu` when the second word is out of reach of the same `addis`: the
+    // load leaves the descriptor's address in r11.
+    let update = word(2) & 3 == 1;
+    let slot = if update { slot - 1 } else { slot };
+    let second = if update { 8 } else { low(word(2)) + 8 };
+    assert_eq!(word(3), 0x7d89_03a6, "{stub:#x}: mtctr r12");
+    assert_eq!(word(4), 0x7d82_6278, "{stub:#x}: xor r2, r12, r12");
+    assert_eq!(word(5), 0x7d6b_1214, "{stub:#x}: add r11, r11, r2");
+    assert_eq!(word(6) >> 16, 0xe84b, "{stub:#x}: ld r2, lo+8(r11)");
+    assert_eq!(
+        low(word(6)),
+        second,
+        "{stub:#x}: the TOC pointer is the descriptor's second word"
+    );
+    assert_eq!(word(7), 0x4e80_0420, "{stub:#x}: bctr");
     slot
+}
+
+/// Assembly for a function as compilers before GCC 4 wrote it: descriptor
+/// `name`, and code `.name`, both global.
+fn dotted(name: &str, body: &str) -> String {
+    format!(
+        "\t.globl {name}, .{name}\n\t.type .{name}, @function\n\
+         \t.section .opd, \"aw\"\n\t.p2align 3\n{name}:\n\
+         \t.quad .{name}, .TOC.@tocbase, 0\n\t.size {name}, 24\n\
+         \t.text\n\t.p2align 2\n.{name}:\n{body}\tblr\n"
+    )
+}
+
+/// Calls to `.name`, the code of `name`: a preemptible one binds through
+/// the descriptor's symbol, and one nothing defines is the code of a
+/// function that has only a descriptor symbol. As GNU ld does, the output
+/// neither exports nor imports a code symbol without a descriptor.
+#[test]
+fn dot_symbols_stand_for_their_descriptors() {
+    let tools = require!();
+    let dir = scratch("dot-symbols");
+    let head = "\t.abiversion 1\n";
+    let call = |name: &str| format!("\tbl {name}\n\tnop\n");
+    let library = [
+        head.to_string(),
+        dotted("inner", "\tli 3, 40\n"),
+        dotted("outer", &(call(".inner") + &call("inner"))),
+        dotted("hid", "\tli 3, 1\n"),
+        "\t.hidden hid, .hid\n".to_string(),
+        dotted("user", &(call(".hid") + &call(".bare"))),
+        "\t.globl .bare\n\t.type .bare, @function\n.bare:\n\tblr\n".to_string(),
+    ]
+    .concat();
+    compile(tools, &dir, "lib.s", &library, &[]);
+    // Only the descriptor has a symbol, as current compilers write it.
+    compile(
+        tools,
+        &dir,
+        "modern.s",
+        "\t.abiversion 1\n\t.globl modern\n\t.type modern, @function\n\
+         \t.section .opd, \"aw\"\n\t.p2align 3\nmodern:\n\
+         \t.quad .L.modern, .TOC.@tocbase, 0\n\t.size modern, 24\n\
+         \t.text\n\tnop\n.L.modern:\n\tblr\n",
+        &[],
+    );
+    let main = head.to_string()
+        + &dotted("_start", &(call(".outer") + &call(".modern")))
+        + "\t.data\n\t.p2align 3\n\t.globl pointer\npointer:\n\t.quad .modern\n";
+    compile(tools, &dir, "main.s", &main, &[]);
+
+    let slots = |image: &elf::Elf| -> Vec<(String, u64)> {
+        image
+            .relocs(".rela.plt")
+            .into_iter()
+            .map(|r| (r.symbol, r.offset))
+            .collect()
+    };
+    let names = |image: &elf::Elf| -> Vec<(String, bool, u8)> {
+        let mut names: Vec<_> = image
+            .dynsym()
+            .into_iter()
+            .filter(|s| !s.name.is_empty())
+            .map(|s| (s.name, s.shndx != 0, s.kind))
+            .collect();
+        names.sort();
+        names
+    };
+    let mut linkers = vec![(
+        PathBuf::from(env!("CARGO_BIN_EXE_qld")),
+        vec!["-m", "elf64ppc"],
+    )];
+    if let Some(ld) = &tools.reference {
+        linkers.push((ld.clone(), Vec::new()));
+    }
+    for (linker, mode) in &linkers {
+        let link = |args: &[&str]| run_ok(&dir, linker, &[mode, args].concat());
+        link(&["-shared", "-soname", "lib.so", "-o", "lib.so", "lib.o"]);
+        link(&["-o", "exe", "main.o", "modern.o", "lib.so"]);
+        link(&[
+            "-shared",
+            "-soname",
+            "modern.so",
+            "-o",
+            "modern.so",
+            "modern.o",
+        ]);
+        let main = ["-o", "exe2", "main.o", "modern.so", "lib.so"];
+        link(&main);
+        let lib = elf::Elf::read(&dir.join("lib.so"));
+        let exe = elf::Elf::read(&dir.join("exe"));
+        let exe2 = elf::Elf::read(&dir.join("exe2"));
+        let modern = elf::Elf::read(&dir.join("modern.so"));
+        let what = linker.display();
+        let bound = slots(&lib);
+        assert_eq!(bound.len(), 1, "{what}: {bound:?}");
+        assert_eq!(bound[0].0, "inner", "{what}");
+        let function = |name: &str, defined: bool| (name.to_string(), defined, 2);
+        assert_eq!(
+            names(&lib),
+            [
+                function(".inner", true),
+                function(".outer", true),
+                function(".user", true),
+                function("inner", true),
+                function("outer", true),
+                function("user", true),
+            ],
+            "{what}"
+        );
+        assert_eq!(names(&modern), [function("modern", true)], "{what}");
+        assert_eq!(names(&exe), [function("outer", false)], "{what}");
+        assert_eq!(
+            slots(&exe).iter().map(|s| &s.0).collect::<Vec<_>>(),
+            ["outer"],
+            "{what}"
+        );
+        let mut both: Vec<String> = slots(&exe2).into_iter().map(|s| s.0).collect();
+        both.sort();
+        assert_eq!(both, ["modern", "outer"], "{what}");
+        // The pointer is to the code, not to the descriptor.
+        let code = exe.word(exe.symbols["modern"].value);
+        assert_eq!(exe.word(exe.symbols["pointer"].value), code, "{what}");
+        assert_eq!(calls_of(&exe, "_start")[1].1, code, "{what}");
+        if mode.is_empty() {
+            continue; // GNU ld's stubs have other shapes.
+        }
+        for (_, target) in calls_of(&lib, "outer") {
+            assert_eq!(stub_slot(&lib, target), bound[0].1);
+        }
+        let user = calls_of(&lib, "user");
+        let text = lib.section(".text");
+        for (at, target) in user {
+            let direct = (text.addr..text.addr + text.size).contains(&target);
+            assert!(direct, "direct call at {at:#x}");
+        }
+        assert_eq!(
+            stub_slot(&exe, calls_of(&exe, "_start")[0].1),
+            slots(&exe)[0].1
+        );
+    }
+}
+
+/// `--plt-align`, `--plt-static-chain` and `--no-plt-thread-safe` change
+/// the call stubs. (GNU ld 2.42 writes the same instructions after the
+/// first two, which it lays out per stub.)
+#[test]
+fn plt_options_change_the_stubs() {
+    let tools = require!();
+    let dir = scratch("plt-options");
+    let source =
+        "\t.abiversion 1\n".to_string() + &dotted("user", "\tbl one\n\tnop\n\tbl two\n\tnop\n");
+    compile(tools, &dir, "user.s", &source, &[]);
+    let stubs = |options: &[&str]| {
+        let mut args = vec!["-m", "elf64ppc", "-shared", "-o", "user.so", "user.o"];
+        args.extend_from_slice(options);
+        qld_ok(&dir, &args);
+        let image = elf::Elf::read(&dir.join("user.so"));
+        let calls: Vec<u64> = calls_of(&image, "user").iter().map(|c| c.1).collect();
+        // From `mtctr` to `bctr`: which registers are set, in order.
+        let mut words = Vec::new();
+        for at in (calls[0] + 12..).step_by(4) {
+            let word = image.insn(at);
+            words.push(if word >> 26 == 58 { word >> 16 } else { word });
+            if word == 0x4e80_0420 {
+                break;
+            }
+        }
+        (calls, words)
+    };
+    const MTCTR: u32 = 0x7d89_03a6;
+    const XOR: u32 = 0x7d82_6278;
+    const ADD: u32 = 0x7d6b_1214;
+    const LD_R2: u32 = 0xe84b;
+    const LD_R11: u32 = 0xe96b;
+    const BCTR: u32 = 0x4e80_0420;
+    let (calls, words) = stubs(&[]);
+    assert_eq!(words, [MTCTR, XOR, ADD, LD_R2, BCTR]);
+    assert_eq!(calls[1] - calls[0], 32);
+    assert_eq!(stubs(&["--plt-thread-safe"]).1, words);
+    let (calls, words) = stubs(&["--no-plt-thread-safe"]);
+    assert_eq!(words, [MTCTR, LD_R2, BCTR]);
+    assert_eq!(calls[1] - calls[0], 24);
+    let (calls, words) = stubs(&["--plt-static-chain"]);
+    assert_eq!(words, [MTCTR, XOR, ADD, LD_R2, LD_R11, BCTR]);
+    assert_eq!(calls[1] - calls[0], 36);
+    assert_eq!(
+        stubs(&["--plt-static-chain", "--no-plt-static-chain"])
+            .1
+            .len(),
+        5
+    );
+    let (calls, _) = stubs(&["--plt-align=6", "--plt-static-chain"]);
+    assert_eq!((calls[0] % 64, calls[1] - calls[0]), (0, 64));
+    // No stub crosses a 32-byte boundary it need not.
+    let (calls, _) = stubs(&["--plt-align=-5", "--no-plt-thread-safe"]);
+    assert_eq!((calls[0] % 32, calls[1] - calls[0]), (0, 32));
 }
 
 /// The `bl`s of the function whose descriptor is `name`, up to its `blr`:
@@ -1116,7 +1309,7 @@ fn executables_bind_library_functions() {
 /// From PLT index 0x8000 on, a lazy `.glink` entry needs three instructions
 /// to load the index, which is how glibc counts them; and a stub whose PLT
 /// entry straddles a 64 KiB boundary of the TOC forms the address with an
-/// `addi`.
+/// `ldu`.
 #[test]
 fn large_plts_use_long_lazy_entries() {
     let tools = require!();
@@ -1142,11 +1335,11 @@ fn large_plts_use_long_lazy_entries() {
     let mut slots: Vec<u64> = (0..COUNT as u64)
         .map(|index| stub_slot(&image, stubs.addr + 32 * index))
         .collect();
-    let with_addi = (0..COUNT as u64)
-        .filter(|index| image.insn(stubs.addr + 32 * index + 12) >> 16 == 0x396b)
+    let with_update = (0..COUNT as u64)
+        .filter(|index| image.insn(stubs.addr + 32 * index + 8) & 3 == 1)
         .count();
     assert!(
-        with_addi > 0,
+        with_update > 0,
         "some PLT entry must straddle a 64 KiB boundary"
     );
     slots.sort_unstable();
