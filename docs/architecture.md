@@ -452,7 +452,7 @@ addresses never reach it).
 
 It is off by default: `QLD_ALLOC=qld` in the environment turns it on. The
 condition for making it the default, a peak RSS at or below glibc's at 1, 8
-and 16 threads, is missed by 0.3 % on one thread; the numbers are in
+and 16 threads, is missed by less than 1 % on one thread; the numbers are in
 [bench.md](../tests/projects/bench.md).
 
 Linux is told not to back the arena with huge pages: when qld asked for

@@ -28,7 +28,7 @@ its linker.
   instructions of parsing an object and of `--gc-sections`.
 - Decide whether the binary's allocator (`QLD_ALLOC=qld`,
   `src/bin_alloc.rs`) becomes the default: its peak RSS is below glibc's at
-  8 and 16 threads and within 0.3 % of it, on either side, on one thread.
+  8 and 16 threads and within 1 % of it, on either side, on one thread.
 - The allocator, the 64-byte `InputSection` and the shorter relocation
   loops were measured on synthetic links only: run the benchmark suite
   again.

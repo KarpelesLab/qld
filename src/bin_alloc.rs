@@ -66,7 +66,7 @@
 //! is in the environment (`QLD_ALLOC=system` is the default, spelled out).
 //! The condition for turning it on is a peak RSS at or below glibc's at 1,
 //! 8 and 16 threads. It holds with 8 and 16 threads; on one thread the
-//! peak is within 0.3% of glibc's, but above it on a debug link. The
+//! peak is within 1% of glibc's, but above it on a debug link. The
 //! numbers are in `tests/projects/bench.md`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
