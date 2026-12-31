@@ -1506,7 +1506,7 @@ impl<F: crate::elf::read::ElfFormat> EvalContext for Engine<'_, '_, '_, F> {
 }
 
 /// Calls `f` on every node of an expression.
-fn walk_expr(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
+pub(crate) fn walk_expr(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(expr);
     match expr {
         Expr::Unary(_, a)

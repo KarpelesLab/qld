@@ -28,6 +28,7 @@
 //! | [`binary_input`] | `-b binary` inputs wrapped as objects |
 //! | [`default_script`] | `--verbose`: the built-in layout written as a linker script |
 //! | [`defined`] | Linker-defined symbols (`_end`, `_DYNAMIC`, `__start_SEC`, `--defsym`, …) |
+//! | [`absolute`] | Which assigned symbols are numbers rather than addresses, before the relocation scan |
 //! | [`ehframe`] | `.eh_frame` records: GC edges, FDE liveness, CIE deduplication |
 //! | [`gc`] | 7: `--gc-sections` graph and roots, `--print-gc-sections`, `--why-live` |
 //! | [`reloc`] | 6, 11: per-relocation decisions shared by the scan and the writer |
@@ -69,6 +70,7 @@
 //! (a thread per core) is never started. Results never depend on the thread
 //! count; fixtures check this byte for byte.
 
+pub mod absolute;
 pub mod arch;
 pub mod binary_input;
 pub mod common;

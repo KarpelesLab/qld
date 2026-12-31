@@ -399,12 +399,6 @@ pub fn register<F: crate::elf::read::ElfFormat>(
             && symbols.definition(id).file.index() == 0
         {
             let assignment = defsym_assignment(name, expr).ok();
-            if assignment
-                .as_ref()
-                .is_none_or(|a| defsym_is_absolute(symbols, files, a))
-            {
-                symbols.set_flags(id, ABSOLUTE);
-            }
             if let Some(source) = assignment
                 .as_ref()
                 .and_then(|a| a.expr.type_source())
@@ -487,7 +481,7 @@ fn register_script<F: crate::elf::read::ElfFormat>(
 }
 
 /// Where symbol `id` is defined, for script expressions.
-fn symbol_def<F: crate::elf::read::ElfFormat>(
+pub(super) fn symbol_def<F: crate::elf::read::ElfFormat>(
     symbols: &SymbolTable<'_>,
     files: &[ElfInput<'_, F>],
     id: SymbolId,
@@ -609,7 +603,9 @@ pub fn visibility(value: Value, options: &LinkOptions) -> u8 {
 
 /// Backend flag: the symbol's value is an absolute number, not an address
 /// in the image (`--defsym name=0x1234`), so position-independent output
-/// does not relocate it.
+/// does not relocate it. [`super::absolute`] sets it before the relocation
+/// scan where layout cannot change the answer, and
+/// [`super::values::Addresses`] once values are known.
 pub const ABSOLUTE: SymbolFlags = SymbolFlags::backend(7);
 
 /// The parsed `--defsym` expression for slot value `Defsym(index)`, when
@@ -1048,72 +1044,4 @@ fn defsym_values<F: crate::elf::read::ElfFormat>(
             (*id, value.resolve(&context), absolute)
         })
         .collect()
-}
-
-/// Whether a `--defsym` expression gives an absolute value, decided before
-/// layout (the relocation scan needs it) from how its symbols are defined:
-/// GNU ld's rules make every expression but a lone symbol, `.`, `ADDR` and
-/// the like absolute outside output sections.
-fn defsym_is_absolute<F: crate::elf::read::ElfFormat>(
-    symbols: &SymbolTable<'_>,
-    files: &[ElfInput<'_, F>],
-    assignment: &Assignment,
-) -> bool {
-    /// Values are irrelevant here, only the sections results end up in.
-    struct Classify<'c, 's, 'f, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le> {
-        symbols: &'c SymbolTable<'s>,
-        files: &'c [ElfInput<'f, F>],
-    }
-    impl<F: crate::elf::read::ElfFormat> EvalContext for Classify<'_, '_, '_, F> {
-        type Section = ();
-        fn section_vma(&self, _section: ()) -> u64 {
-            0
-        }
-        fn dot(&self) -> std::result::Result<u64, EvalError> {
-            Ok(0)
-        }
-        fn symbol(&mut self, name: &[u8]) -> std::result::Result<ExprValue<()>, EvalError> {
-            let Some(id) = self.symbols.lookup(&SymbolName::new(name)) else {
-                return Ok(ExprValue::absolute(0));
-            };
-            Ok(match symbol_def(self.symbols, self.files, id) {
-                SymbolDef::Absolute(_) | SymbolDef::Undefined => ExprValue::absolute(0),
-                SymbolDef::Linker if self.symbols.flags(id).contains(ABSOLUTE) => {
-                    ExprValue::absolute(0)
-                }
-                _ => ExprValue::relative((), 0),
-            })
-        }
-        fn is_defined(&mut self, name: &[u8]) -> bool {
-            self.symbols
-                .lookup(&SymbolName::new(name))
-                .is_some_and(|id| {
-                    matches!(
-                        self.symbols.definition_kind(id),
-                        DefinitionKind::Regular | DefinitionKind::Weak | DefinitionKind::Common
-                    )
-                })
-        }
-        fn section_addr(&mut self, _name: &[u8]) -> std::result::Result<ExprValue<()>, EvalError> {
-            Ok(ExprValue::relative((), 0))
-        }
-        fn section_load_addr(&mut self, _name: &[u8]) -> std::result::Result<u64, EvalError> {
-            Ok(0)
-        }
-        fn section_size(&mut self, _name: &[u8]) -> std::result::Result<u64, EvalError> {
-            Ok(0)
-        }
-        fn section_alignment(&mut self, _name: &[u8]) -> std::result::Result<u64, EvalError> {
-            Ok(1)
-        }
-        fn max_page_size(&self) -> std::result::Result<u64, EvalError> {
-            Ok(0x1000)
-        }
-        fn common_page_size(&self) -> std::result::Result<u64, EvalError> {
-            Ok(0x1000)
-        }
-    }
-    let mut context = Classify { symbols, files };
-    eval_symbol_assignment(assignment, &mut context)
-        .map_or(true, |v| !matches!(v.section, ValueSection::Relative(())))
 }

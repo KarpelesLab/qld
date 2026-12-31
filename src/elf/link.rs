@@ -702,6 +702,9 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     }
     let linker =
         narrow.run(|| defined::register(symbols, files, &placement, options, mode.dynamic, always));
+    super::absolute::mark(
+        symbols, files, &sections, &placement, script, options, &linker,
+    );
     let (mut version_script, dynamic_patterns) = export::read_scripts(options)?;
     if version_script.is_none()
         && let Some(nodes) = script.map(|s| &s.version).filter(|v| !v.is_empty())

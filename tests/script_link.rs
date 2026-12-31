@@ -1505,6 +1505,96 @@ fn defsym_expressions_with_a_script() {
     compare_defsyms(&dir, &args);
 }
 
+/// Symbols with absolute values are numbers in a PIE too, whether the
+/// linker script engine or the default layout evaluates them: narrow fields
+/// can hold them, and neither data nor the GOT needs a dynamic relocation.
+/// (GNU ld's x86 backend rejects the narrow fields here, its Arm backend
+/// accepts them; lld accepts them on both.) A number assigned inside an
+/// output section is relative to it.
+#[test]
+fn absolute_symbols_in_a_pie_are_not_relocated() {
+    require_tools!();
+    let dir = scratch("absolute-pie");
+    assemble(
+        &dir,
+        "a",
+        "\t.globl _start\n_start:\tmov d_num@GOTPCREL(%rip), %rax\n\tret\nother: ret\n\
+         \t.globl other\n\t.data\n\t.quad d_num\n\t.long d_num\n\t.short d_later\n\
+         \t.short d_cond\n\t.quad d_diff\n\t.quad d_rel\n",
+    );
+    fs::write(
+        dir.join("t.ld"),
+        "SECTIONS {
+  . = SIZEOF_HEADERS;
+  .text : { *(.text) }
+  . = ALIGN(0x1000);
+  .dynamic : { *(.dynamic) }
+  .got : { *(.got) }
+  d_num = 0x1234;
+  d_later = d_after + 1;
+  d_cond = SIZEOF(.text) > 4 ? 5 : 6;
+  d_diff = other - _start;
+  d_after = 0x10;
+  .data : { d_rel = 0; *(.data) }
+}
+",
+    )
+    .unwrap();
+    let options: &[&[&str]] = &[
+        &["-T", "t.ld"],
+        &[
+            "--section-start=.data=0x500000",
+            "--defsym=d_num=0x1234",
+            "--defsym=d_later=d_after+1",
+            "--defsym=d_cond=SIZEOF(.text)>4?5:6",
+            "--defsym=d_diff=other-_start",
+            "--defsym=d_after=0x10",
+            "--defsym=d_rel=ADDR(.data)",
+        ],
+        &[
+            "--defsym=d_num=0x1234",
+            "--defsym=d_later=d_after+1",
+            "--defsym=d_cond=SIZEOF(.text)>4?5:6",
+            "--defsym=d_diff=other-_start",
+            "--defsym=d_after=0x10",
+            "--defsym=d_rel=ADDR(.data)",
+        ],
+    ];
+    let expected = [
+        0x34, 0x12, 0, 0, 0, 0, 0, 0, 0x34, 0x12, 0, 0, 0x11, 0, 5, 0, 8, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    for extra in options {
+        let mut args = vec!["-pie", "--no-dynamic-linker", "a.o", "-o", "out"];
+        args.extend_from_slice(extra);
+        let (ok, stderr) = qld_only(&dir, &args);
+        assert!(ok, "{extra:?}: {stderr}");
+        let relocations = stdout_ok(&dir, "readelf", &["-rW", "out"]);
+        assert_eq!(
+            relocations.matches("R_X86_64_").count(),
+            1,
+            "{extra:?}: only d_rel is an address\n{relocations}"
+        );
+        assert!(relocations.contains("R_X86_64_RELATIVE"), "{relocations}");
+        stdout_ok(
+            &dir,
+            "objcopy",
+            &["-O", "binary", "-j", ".data", "out", "data.bin"],
+        );
+        let data = fs::read(dir.join("data.bin")).unwrap();
+        assert_eq!(data.get(..24), Some(&expected[..]), "{extra:?}");
+        stdout_ok(
+            &dir,
+            "objcopy",
+            &["-O", "binary", "-j", ".got", "out", "got.bin"],
+        );
+        let got = fs::read(dir.join("got.bin")).unwrap();
+        assert!(
+            got.chunks(8).any(|w| w == 0x1234u64.to_le_bytes()),
+            "{extra:?}: {got:x?}"
+        );
+    }
+}
+
 /// Relocatable output: values relative to sections or absolute, and copied
 /// types, as GNU ld writes them.
 #[test]
