@@ -2041,6 +2041,7 @@ fn got_dtprel_source(global: bool) -> String {
         r#"
 	.abiversion 2
 	.text
+	.p2align 2
 	.globl	get
 	.type	get,@function
 get:
@@ -2447,7 +2448,9 @@ fn inline_plt_calls_to_local_functions_become_direct() {
         .concat()
     };
     compile_inline_plt(tools, &dir, "inline.s", &source(true));
-    compile(tools, &dir, "direct.s", &source(false), &[]);
+    // Earlier CPUs make GNU as emit R_PPC64_REL24_P9NOTOC, which
+    // lld cannot link. The p9_notoc test compares that variant separately.
+    compile(tools, &dir, "direct.s", &source(false), &["-mcpu=power10"]);
     // lld branches to the next instruction instead of dropping the call of
     // an undefined weak function, so that one is compared with qld alone.
     let weak = |call: String| {

@@ -76,6 +76,9 @@ pub struct Fixture {
     /// `expect.readelf_arch.aarch64."libfoo.so" = [...]` for another file.
     /// Relocation names differ between architectures; the program does not.
     pub expect_readelf_arch: Vec<(String, Option<String>, Vec<String>)>,
+    /// Additional expectations for a specific linker, e.g. for a
+    /// relaxation that the other linkers do not perform.
+    pub expect_readelf_linker: Vec<(Linker, Option<String>, Vec<String>)>,
     /// Arguments given to `readelf -W` for pattern checks (default `-a`).
     pub readelf_args: Vec<String>,
     /// Targets the fixture applies to (empty: the host, if it is Linux).
@@ -148,6 +151,7 @@ impl Fixture {
             expect_readelf: Vec::new(),
             expect_readelf_files: Vec::new(),
             expect_readelf_arch: Vec::new(),
+            expect_readelf_linker: Vec::new(),
             readelf_args: vec!["-a".to_string()],
             targets: Vec::new(),
             determinism: false,
@@ -271,6 +275,17 @@ impl Fixture {
                     Some((*file).to_string()),
                     strings()?,
                 )),
+                ["expect", "readelf_linker", name, file @ ..] if file.len() <= 1 => {
+                    let linker = Linker::parse(name);
+                    if matches!(linker, Linker::Custom(_)) || name.is_empty() {
+                        return Err(at(format!("unknown linker {name:?}")));
+                    }
+                    fixture.expect_readelf_linker.push((
+                        linker,
+                        file.first().map(|s| (*s).to_owned()),
+                        strings()?,
+                    ));
+                }
                 ["diff", "ignore"] => fixture.diff_ignore = strings()?,
                 ["diff", "ignore_arch", arch] => fixture
                     .diff_ignore_arch
@@ -1061,10 +1076,11 @@ pub fn check_run(fixture: &Fixture, output: &Output, problems: &mut Vec<String>)
 }
 
 /// Checks `expect.readelf`, `expect.readelf_arch` (for architecture
-/// `arch`) and `expect.readelf_files` in `dir`.
+/// `arch`), `expect.readelf_linker` and `expect.readelf_files` in `dir`.
 pub fn check_readelf(
     fixture: &Fixture,
     arch: &str,
+    linker: &Linker,
     dir: &Path,
     problems: &mut Vec<String>,
 ) -> Result<(), Status> {
@@ -1079,6 +1095,14 @@ pub fn check_readelf(
     {
         let file = file.clone().unwrap_or_else(|| fixture.main_output());
         checks.push((file, patterns));
+    }
+    for (wanted, file, patterns) in &fixture.expect_readelf_linker {
+        if wanted == linker {
+            checks.push((
+                file.clone().unwrap_or_else(|| fixture.main_output()),
+                patterns,
+            ));
+        }
     }
     for (file, patterns) in &fixture.expect_readelf_files {
         checks.push((file.clone(), patterns));
@@ -1267,7 +1291,13 @@ fn run_job_inner(
     if let Some(output) = run_program(fixture, &env, &work, log)? {
         check_run(fixture, &output, &mut problems);
     }
-    check_readelf(fixture, &env.triple.arch, &work, &mut problems)?;
+    check_readelf(
+        fixture,
+        &env.triple.arch,
+        &options.linker,
+        &work,
+        &mut problems,
+    )?;
 
     let mut note = None;
     if fixture.determinism && problems.is_empty() {

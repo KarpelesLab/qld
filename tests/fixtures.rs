@@ -192,6 +192,35 @@ fn readelf_patterns_per_architecture() {
     );
 }
 
+#[test]
+fn readelf_patterns_per_linker() {
+    let dir = common::scratch::scratch_dir("fixtures", "readelf-linker");
+    let toml = dir.join("test.toml");
+    std::fs::write(
+        &toml,
+        r#"
+link = "-o out input.o"
+expect.readelf_linker.qld = ["GNU_RELRO"]
+expect.readelf_linker.bfd."lib.so" = ["!TEXTREL"]
+"#,
+    )
+    .unwrap();
+    let fixture = Fixture::load(&dir).unwrap();
+    assert_eq!(
+        fixture.expect_readelf_linker,
+        [
+            (Linker::Qld, None, vec!["GNU_RELRO".into()]),
+            (
+                Linker::GnuLd,
+                Some("lib.so".into()),
+                vec!["!TEXTREL".into()]
+            ),
+        ]
+    );
+    std::fs::write(&toml, r#"expect.readelf_linker.qdl = ["DYN"]"#).unwrap();
+    assert!(Fixture::load(&dir).unwrap_err().contains("unknown linker"));
+}
+
 /// `diff.ignore_arch.<arch>` only widens the differential's ignores on that
 /// architecture.
 #[test]

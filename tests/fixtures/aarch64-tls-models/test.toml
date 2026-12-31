@@ -34,11 +34,11 @@ expect.readelf_files."out-trad" = [
   "TLS",
   "!R_AARCH64_TLS_DTPMOD64",
   "!R_AARCH64_TLS_TPREL64",
-  "!__tls_get_addr@GLIBC_2.17 + 0",
 ]
+# GNU ld 2.45 and 2.46 can leave the unused PLT entry behind.
+expect.readelf_linker.qld."out-trad" = ["!__tls_get_addr@GLIBC_2.17 + 0"]
 targets = ["aarch64-linux-gnu"]
 determinism = true
 # GNU ld 2.42 (Ubuntu 24.04) does not relax the traditional general-dynamic
-# sequences to local-exec in an executable; 2.45 relaxes them as qld does
-# but still gives `__tls_get_addr` a PLT slot that nothing calls.
-gnu_ld_min_version = "2.46"
+# sequences to local-exec in an executable.
+gnu_ld_min_version = "2.45"

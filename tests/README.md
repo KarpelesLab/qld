@@ -114,6 +114,9 @@ expect.readelf_files."libfoo.so" = ["Library soname: [libfoo.so]"]
 # Only when linking for that architecture (named as in Triple::arch):
 expect.readelf_arch.x86_64 = ["R_X86_64_RELATIVE"]
 expect.readelf_arch.aarch64."libfoo.so" = ["R_AARCH64_TLSDESC"]
+# Additional expectations for one linker (qld, bfd, lld, mold, gold).
+expect.readelf_linker.qld = ["!R_X86_64_COPY"]
+expect.readelf_linker.qld."libfoo.so" = ["GNU_RELRO"]
 expect.readelf_args = "-a"   # arguments after `readelf -W` (default -a)
 
 targets = ["x86_64-linux-gnu"]  # default: the host, if it is Linux

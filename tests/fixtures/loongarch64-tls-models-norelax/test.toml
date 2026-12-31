@@ -4,7 +4,9 @@
 description = "LoongArch64 TLS models in a PIE, without linker relaxation"
 compile = ["cc -O2 -fPIE -mno-relax -c tls.c -o tls-norelax.o"]
 driver = "cc"
-link = "-pie -o out-norelax tls-norelax.o"
+# Disable relaxation for the startup objects too. GNU ld 2.42 and 2.46
+# can report overlapping FDEs if only the compiler disables relaxation.
+link = "-pie -Wl,--no-relax -o out-norelax tls-norelax.o"
 output = "out-norelax"
 run = "./out-norelax"
 expect.stdout = "tls 31\n"
@@ -16,7 +18,3 @@ expect.readelf = [
 ]
 targets = ["loongarch64-linux-gnu"]
 determinism = true
-# GNU ld 2.42 (Ubuntu 24.04) fails the reference link of this -mno-relax
-# object with ".eh_frame_hdr refers to overlapping FDEs". 2.43 is the next
-# release; the exact first fixed version has not been verified.
-gnu_ld_min_version = "2.43"
