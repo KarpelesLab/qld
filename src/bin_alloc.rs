@@ -75,7 +75,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Allocator;
 
 /// Whether the allocator is on when `QLD_ALLOC` does not say.
-const ON_BY_DEFAULT: bool = false;
+const ON_BY_DEFAULT: bool = true;
 
 /// Whether new blocks come from `pool`: set by [`configure`].
 static ON: AtomicBool = AtomicBool::new(ON_BY_DEFAULT);
@@ -196,20 +196,27 @@ mod pool {
     use std::alloc::Layout;
     use std::cell::UnsafeCell;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
     use oscall::mem::{self, Protection};
 
-    /// Size classes up to 256 KiB, served from the shards.
-    const SMALL_CLASSES: usize = 96;
-    /// All the classes a `Layout` can need: eight per power of two up to
-    /// `2^(BITS - 1)`.
-    const CLASSES: usize = 8 + 8 * (usize::BITS as usize - 8);
-    /// The largest alignment a small block is carved at.
-    const SMALL_ALIGN_MAX: usize = 4096;
-    /// What a shard takes from the arena at a time.
-    const CHUNK: usize = 2 << 20;
-    /// Shards of small blocks.
+    /// The largest small block: small blocks are served from slabs.
+    pub(super) const SMALL_MAX: usize = 1024;
+    /// Small size classes: multiples of 16 bytes.
+    const SMALL_CLASSES: usize = SMALL_MAX / 16;
+    /// The largest medium block: medium blocks are served from the shards'
+    /// heaps. Anything larger is large.
+    pub(super) const MEDIUM_MAX: usize = 256 << 10;
+    /// Medium blocks are multiples of this, and aligned to it.
+    const GRANULE: usize = 64;
+    /// The size and alignment of segments, which slabs and medium heaps are
+    /// made of.
+    const SEGMENT: usize = 4 << 20;
+    /// The size of a slab. The first one's worth of a slab segment holds
+    /// its descriptors.
+    const SLAB: usize = 64 << 10;
+    const SLABS: usize = SEGMENT / SLAB;
+    /// Shards of small and medium blocks.
     const SHARDS: usize = 64;
     /// Free ranges of the arena the allocator keeps track of; a range
     /// freed when they are all taken is not reused.
@@ -223,62 +230,40 @@ mod pool {
     #[cfg(target_pointer_width = "64")]
     const RESERVE_SIZES: [usize; 6] = [64 << 30, 16 << 30, 4 << 30, 1 << 30, 256 << 20, 64 << 20];
     #[cfg(not(target_pointer_width = "64"))]
-    const RESERVE_SIZES: [usize; 4] = [256 << 20, 64 << 20, 16 << 20, 4 << 20];
+    const RESERVE_SIZES: [usize; 4] = [256 << 20, 64 << 20, 16 << 20, 8 << 20];
     /// Reservations [`owns`] knows about; when they are all used, new
     /// memory comes from the system allocator.
     const MAX_RESERVATIONS: usize = 64;
 
-    /// The size class of a block of `size` bytes: `(size - 1) / 16` up to
-    /// 128 bytes, then eight classes per power of two. Never more than
-    /// `CLASSES - 1` for a size up to `2^(BITS - 1)`.
-    pub(super) fn class_of(size: usize) -> usize {
-        let size = size.max(1);
-        if size <= 128 {
-            return (size - 1) >> 4;
-        }
-        // `size - 1 >= 128`, so `k >= 7`, and `size` is in `(2^k, 2^(k+1)]`.
-        let k = (usize::BITS - 1 - (size - 1).leading_zeros()) as usize;
-        let base = 1usize << k;
-        let step = base >> 3;
-        let index = (size - base).div_ceil(step);
-        8 + (k - 7) * 8 + index - 1
+    /// How a `Layout` is served. It depends on nothing else, so a block is
+    /// freed the way it was allocated.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Class {
+        /// From a slab of blocks of `16 * (class + 1)` bytes.
+        Small(usize),
+        /// This many granules of a shard's heap.
+        Medium(usize),
+        /// Whole pages of the arena, this many bytes.
+        Large(usize),
+        /// Not at all: the size overflows.
+        TooLarge,
     }
 
-    /// The size of the blocks of a class, or `None` past the last class.
-    pub(super) fn class_size(class: usize) -> Option<usize> {
-        if class < 8 {
-            return Some(16 * (class + 1));
+    /// How `layout` is served.
+    pub(super) fn class_of(layout: Layout) -> Class {
+        let (size, align) = (layout.size(), layout.align());
+        if align <= SMALL_MAX {
+            // Slabs are aligned to their size, so a block whose size is a
+            // multiple of a power of two is aligned to it.
+            let size = size.max(1).next_multiple_of(align.max(16));
+            if size <= SMALL_MAX {
+                return Class::Small(size / 16 - 1);
+            }
         }
-        if class >= CLASSES {
-            return None;
+        if size <= MEDIUM_MAX && align <= SLAB {
+            return Class::Medium(size.max(1).div_ceil(GRANULE));
         }
-        let k = 7 + (class - 8) / 8;
-        let index = (class - 8) % 8 + 1;
-        (1usize << k).checked_add(index << (k - 3))
-    }
-
-    /// The alignment of the blocks of a small class.
-    fn class_align(class: usize) -> usize {
-        class_size(class).map_or(SMALL_ALIGN_MAX, |size| {
-            (1usize << size.trailing_zeros()).min(SMALL_ALIGN_MAX)
-        })
-    }
-
-    /// The class of the blocks `layout` is served from. Small classes are
-    /// below `SMALL_CLASSES`.
-    pub(super) fn class_for(layout: Layout) -> usize {
-        let align = layout.align();
-        // A block aligned to `align` is at least that large.
-        let class = class_of(layout.size().max(align));
-        if align > SMALL_ALIGN_MAX {
-            return class.max(SMALL_CLASSES);
-        }
-        // Powers of two are classes, so this stops at the next one.
-        let mut class = class;
-        while class < SMALL_CLASSES && class_align(class) < align {
-            class += 1;
-        }
-        class
+        round_up(size.max(1), mem::page_size()).map_or(Class::TooLarge, Class::Large)
     }
 
     /// A lock that spins: critical sections here are a few instructions,
@@ -298,15 +283,20 @@ mod pool {
                     .is_ok()
         }
 
-        fn lock(&self) {
-            let mut spins = 0u32;
-            while !self.try_lock() {
-                spins = spins.wrapping_add(1);
-                if spins.is_multiple_of(64) {
-                    std::thread::yield_now();
-                } else {
-                    std::hint::spin_loop();
+        /// Tries for a short while.
+        fn lock_briefly(&self) -> bool {
+            for _ in 0..64 {
+                if self.try_lock() {
+                    return true;
                 }
+                std::hint::spin_loop();
+            }
+            false
+        }
+
+        fn lock(&self) {
+            while !self.lock_briefly() {
+                std::thread::yield_now();
             }
         }
 
@@ -321,9 +311,8 @@ mod pool {
         data: UnsafeCell<T>,
     }
 
-    // SAFETY: `data` is only reached through `with`, which holds the lock;
-    // what it holds (pointers to memory of this process) may move between
-    // threads.
+    // SAFETY: `data` is only reached with the lock held; what it holds
+    // (pointers to memory of this process) may move between threads.
     unsafe impl<T> Sync for Locked<T> {}
 
     impl<T> Locked<T> {
@@ -337,6 +326,16 @@ mod pool {
         /// Runs `f` on the data, holding the lock.
         fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
             self.lock.lock();
+            // SAFETY: the lock was just taken.
+            unsafe { self.with_locked(f) }
+        }
+
+        /// Runs `f` on the data and releases the lock.
+        ///
+        /// # Safety
+        ///
+        /// The caller has just taken the lock.
+        unsafe fn with_locked<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
             // SAFETY: the lock is held, so this is the only reference.
             let result = f(unsafe { &mut *self.data.get() });
             self.lock.unlock();
@@ -346,16 +345,35 @@ mod pool {
 
     // ---- The arena -------------------------------------------------------
 
-    /// A free range of the arena: committed memory with stale contents.
+    /// A free range of the arena: committed memory.
     #[derive(Clone, Copy)]
     struct Range {
         start: *mut u8,
         len: usize,
+        /// How much of it was written, so takes memory: an estimate.
+        used: usize,
+        /// Whether all of it reads as zero.
+        clean: bool,
+        /// When the last of it was freed.
+        freed: u64,
+    }
+
+    impl Range {
+        /// Makes `self` as large as both.
+        fn join(&mut self, other: Range) {
+            self.len = self.len.saturating_add(other.len);
+            self.used = self.used.saturating_add(other.used);
+            self.clean &= other.clean;
+            self.freed = self.freed.max(other.freed);
+        }
     }
 
     const NO_RANGE: Range = Range {
         start: ptr::null_mut(),
         len: 0,
+        used: 0,
+        clean: true,
+        freed: 0,
     };
 
     /// The reservations blocks are carved from, and the large blocks freed.
@@ -372,6 +390,10 @@ mod pool {
         /// reservation. The first `count` are set.
         free: [Range; FREE_RANGES],
         count: usize,
+        /// The sum of `used` over the free ranges.
+        kept: usize,
+        /// How many ranges were freed.
+        clock: u64,
     }
 
     static ARENA: Locked<Arena> = Locked::new(Arena {
@@ -381,6 +403,8 @@ mod pool {
         len: 0,
         free: [NO_RANGE; FREE_RANGES],
         count: 0,
+        kept: 0,
+        clock: 0,
     });
 
     /// The address ranges of every reservation made, `[start, end)`; the
@@ -407,6 +431,17 @@ mod pool {
         reservation(a).is_some() && reservation(a) == reservation(b.wrapping_sub(1))
     }
 
+    /// Keeps Linux from backing the arena with huge pages where it does so
+    /// unasked: finding them took more time than they save, and a segment
+    /// used in part would take 2 MiB at a time.
+    fn no_huge_pages(start: *mut u8, len: usize) {
+        #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+        // A refusal changes nothing.
+        let _ = mem::linux::huge_pages(start, len, false);
+        #[cfg(not(any(target_os = "linux", target_os = "fullrust")))]
+        let _ = (start, len);
+    }
+
     fn round_up(value: usize, to: usize) -> Option<usize> {
         value.checked_next_multiple_of(to)
     }
@@ -422,8 +457,8 @@ mod pool {
         /// they may hold stale data: a free range if one fits, else fresh
         /// memory, which reads as zero.
         fn take(&mut self, len: usize, align: usize) -> Option<(*mut u8, bool)> {
-            if let Some(block) = self.take_free(len, align) {
-                return Some((block, true));
+            if let Some((block, clean)) = self.take_free(len, align) {
+                return Some((block, !clean));
             }
             if let Some(block) = self.carve(len, align) {
                 return Some((block, false));
@@ -432,10 +467,12 @@ mod pool {
             Some((self.carve(len, align)?, false))
         }
 
-        /// The best-fitting free range for `len` bytes aligned to `align`.
-        fn take_free(&mut self, len: usize, align: usize) -> Option<*mut u8> {
+        /// The best-fitting free range for `len` bytes aligned to `align`,
+        /// one that takes memory already if there is one, and whether it
+        /// reads as zero.
+        fn take_free(&mut self, len: usize, align: usize) -> Option<(*mut u8, bool)> {
             let full = self.count >= FREE_RANGES;
-            let mut best: Option<(usize, usize, usize)> = None;
+            let mut best: Option<(usize, usize, (bool, usize))> = None;
             for (index, range) in self.free.iter().take(self.count).enumerate() {
                 let pad = pad_to(range.start.addr(), align);
                 let Some(need) = pad.checked_add(len) else {
@@ -446,40 +483,51 @@ mod pool {
                 if need > range.len || (full && pad != 0 && need != range.len) {
                     continue;
                 }
-                let waste = range.len - need;
+                let waste = (range.used < len, range.len - need);
                 if best.is_none_or(|(_, _, least)| waste < least) {
                     best = Some((index, pad, waste));
-                    if waste == 0 {
+                    if waste == (false, 0) {
                         break;
                     }
                 }
             }
-            let (index, pad, rest) = best?;
+            let (index, pad, (_, rest)) = best?;
             let range = *self.free.get(index)?;
             // SAFETY: `pad + len <= range.len`, within the range.
             let block = unsafe { range.start.add(pad) };
             // SAFETY: as above.
             let after = unsafe { block.add(len) };
-            match (pad, rest) {
-                (0, 0) => self.remove(index),
-                (0, _) => self.set(index, after, rest),
-                (_, 0) => self.set(index, range.start, pad),
-                (_, _) => {
-                    self.set(index, range.start, pad);
-                    self.insert(index + 1, after, rest);
-                }
+            self.remove(index);
+            // The used part is taken to be the block first, then the end.
+            let used = range.used.saturating_sub(len);
+            if rest != 0 {
+                self.insert(
+                    index,
+                    Range {
+                        start: after,
+                        len: rest,
+                        used: used.min(rest),
+                        ..range
+                    },
+                );
             }
-            Some(block)
-        }
-
-        fn set(&mut self, index: usize, start: *mut u8, len: usize) {
-            if let Some(range) = self.free.get_mut(index) {
-                *range = Range { start, len };
+            if pad != 0 {
+                self.insert(
+                    index,
+                    Range {
+                        len: pad,
+                        used: used.saturating_sub(rest).min(pad),
+                        ..range
+                    },
+                );
             }
+            Some((block, range.clean))
         }
 
         fn remove(&mut self, index: usize) {
             if index < self.count {
+                let used = self.free.get(index).map_or(0, |range| range.used);
+                self.kept = self.kept.saturating_sub(used);
                 self.free.copy_within(index + 1..self.count, index);
                 self.count -= 1;
             }
@@ -487,47 +535,70 @@ mod pool {
 
         /// Inserts a range at `index`; drops it if the table is full (the
         /// memory is then not reused).
-        fn insert(&mut self, index: usize, start: *mut u8, len: usize) {
+        fn insert(&mut self, index: usize, range: Range) {
             if self.count >= FREE_RANGES || index > self.count {
                 return;
             }
             self.free.copy_within(index..self.count, index + 1);
             self.count += 1;
-            self.set(index, start, len);
+            if let Some(slot) = self.free.get_mut(index) {
+                *slot = range;
+                self.kept = self.kept.saturating_add(range.used);
+            }
         }
 
         /// Returns `[start, start + len)` to the free ranges, merged with
-        /// its neighbours in the same reservation.
-        fn give(&mut self, start: *mut u8, len: usize) {
-            let addr = start.addr();
-            let Some(end) = addr.checked_add(len) else {
+        /// its neighbours in the same reservation. `clean` if it reads as
+        /// zero and was not written.
+        fn give(&mut self, start: *mut u8, len: usize, clean: bool) {
+            let Some(end) = start.addr().checked_add(len) else {
                 return;
             };
+            self.clock = self.clock.wrapping_add(1);
+            let mut whole = Range {
+                start,
+                len,
+                used: if clean { 0 } else { len },
+                clean,
+                freed: self.clock,
+            };
             let free = self.free.get(..self.count).unwrap_or(&[]);
-            let index = free.partition_point(|range| range.start.addr() < addr);
-            let previous = index.checked_sub(1).and_then(|i| free.get(i).copied());
-            let next = free.get(index).copied();
-            let joins_previous = previous.is_some_and(|range| {
-                range.start.addr().checked_add(range.len) == Some(addr)
-                    && one_reservation(range.start.addr(), end)
-            });
-            let joins_next = next.is_some_and(|range| {
-                range.start.addr() == end && one_reservation(addr, end.saturating_add(range.len))
-            });
-            match (previous, next) {
-                (Some(previous), Some(next)) if joins_previous && joins_next => {
-                    let len = previous.len.saturating_add(len).saturating_add(next.len);
-                    self.set(index - 1, previous.start, len);
-                    self.remove(index);
-                }
-                (Some(previous), _) if joins_previous => {
-                    self.set(index - 1, previous.start, previous.len.saturating_add(len));
-                }
-                (_, Some(next)) if joins_next => {
-                    self.set(index, start, len.saturating_add(next.len));
-                }
-                _ => self.insert(index, start, len),
+            let mut index = free.partition_point(|range| range.start.addr() < start.addr());
+            if let Some(next) = free.get(index).copied()
+                && next.start.addr() == end
+                && one_reservation(start.addr(), end.saturating_add(next.len))
+            {
+                whole.join(next);
+                self.remove(index);
             }
+            if let Some(before) = index.checked_sub(1)
+                && let Some(previous) = self.free.get(before).copied()
+                && previous.start.addr().checked_add(previous.len) == Some(start.addr())
+                && one_reservation(previous.start.addr(), end)
+            {
+                whole.join(previous);
+                whole.start = previous.start;
+                self.remove(before);
+                index = before;
+            }
+            self.insert(index, whole);
+        }
+
+        /// If the free ranges take more than `keep` bytes of memory, takes
+        /// out the one freed first of those that take any.
+        fn oldest(&mut self, keep: usize) -> Option<Range> {
+            if self.kept <= keep {
+                return None;
+            }
+            let free = self.free.get(..self.count)?;
+            let (index, range) = free
+                .iter()
+                .enumerate()
+                .filter(|(_, range)| range.used != 0)
+                .min_by_key(|(_, range)| range.freed)?;
+            let range = *range;
+            self.remove(index);
+            Some(range)
         }
 
         /// Carves `len` fresh bytes aligned to `align` from the current
@@ -544,6 +615,11 @@ mod pool {
                 return None;
             }
             self.commit_to(end)?;
+            let pad = start - self.used;
+            if pad != 0 {
+                // SAFETY: `used` is within the reservation.
+                self.give(unsafe { self.base.add(self.used) }, pad, true);
+            }
             self.used = end;
             // SAFETY: `start` is within the reservation.
             Some(unsafe { self.base.add(start) })
@@ -587,6 +663,7 @@ mod pool {
                     .filter(|&&len| len >= need)
                     .find_map(|&len| mem::reserve(len).ok().map(|base| (base, len)))?
             };
+            no_huge_pages(base, len);
             let (start, end) = RESERVED.get(index)?;
             start.store(base.addr(), Ordering::Relaxed);
             end.store(base.addr().wrapping_add(len), Ordering::Relaxed);
@@ -594,7 +671,7 @@ mod pool {
             if !self.base.is_null() && self.committed > self.used {
                 // SAFETY: `used <= committed <= len`: within the old one.
                 let rest = unsafe { self.base.add(self.used) };
-                self.give(rest, self.committed - self.used);
+                self.give(rest, self.committed - self.used, true);
             }
             self.base = base;
             self.used = 0;
@@ -618,11 +695,17 @@ mod pool {
                 && range.len >= more
                 && one_reservation(ptr.addr(), end.saturating_add(more))
             {
-                if range.len == more {
-                    self.remove(index);
-                } else {
-                    // SAFETY: `more < range.len`: within the range.
-                    self.set(index, unsafe { range.start.add(more) }, range.len - more);
+                self.remove(index);
+                if range.len != more {
+                    let len = range.len - more;
+                    let rest = Range {
+                        // SAFETY: `more < range.len`: within the range.
+                        start: unsafe { range.start.add(more) },
+                        len,
+                        used: range.used.saturating_sub(more).min(len),
+                        ..range
+                    };
+                    self.insert(index, rest);
                 }
                 return true;
             }
@@ -643,117 +726,912 @@ mod pool {
         }
     }
 
-    // ---- Small blocks ----------------------------------------------------
-
-    /// A shard of small blocks.
-    struct Shard {
-        /// Where the next block is carved.
-        bump: *mut u8,
-        /// Bytes left after `bump` in the current chunk.
-        left: usize,
-        /// Whether the current chunk may hold stale data.
-        dirty: bool,
-        /// Free blocks of each class, linked through their first word.
-        free: [*mut u8; SMALL_CLASSES],
+    /// How much memory the free ranges may take before what was freed first
+    /// goes back to the system: enough for each thread to find the buffer
+    /// it just freed again.
+    fn keep() -> usize {
+        let threads = THREAD_COUNT.load(Ordering::Relaxed);
+        (4 + threads).min(16) << 20
     }
 
-    /// One shard, on a cache line of its own.
-    #[repr(align(128))]
-    struct Padded(Locked<Shard>);
+    /// Frees whole pages of the arena. What was freed last is kept for the
+    /// next block of its size; beyond [`keep`], what was freed first goes
+    /// back to the system.
+    ///
+    /// # Safety
+    ///
+    /// They are (the end of) a live large block.
+    unsafe fn free_large(start: *mut u8, len: usize) {
+        let keep = keep();
+        if len > keep / 2 {
+            // SAFETY: the caller's contract.
+            unsafe { give_back(start, len) };
+            return;
+        }
+        let mut old = ARENA.with(|arena| {
+            arena.give(start, len, false);
+            arena.oldest(keep)
+        });
+        while let Some(range) = old {
+            // SAFETY: the range was taken out of the free ranges, so it is
+            // this thread's.
+            unsafe { give_back(range.start, range.len) };
+            old = ARENA.with(|arena| arena.oldest(keep));
+        }
+    }
 
-    static SHARD: [Padded; SHARDS] = [const {
-        Padded(Locked::new(Shard {
-            bump: ptr::null_mut(),
-            left: 0,
-            dirty: false,
-            free: [ptr::null_mut(); SMALL_CLASSES],
-        }))
+    /// Gives the memory of whole pages of the arena back to the system, and
+    /// the pages to the free ranges.
+    ///
+    /// # Safety
+    ///
+    /// They are the caller's, and nobody uses what is in them.
+    unsafe fn give_back(start: *mut u8, len: usize) {
+        // SAFETY: the caller's contract.
+        if unsafe { renew(start, len) } {
+            ARENA.with(|arena| arena.give(start, len, true));
+        }
+        // On failure, what the range is now is not known: it is not used
+        // again.
+    }
+
+    /// Replaces committed pages with fresh ones, which take no memory until
+    /// they are written and read as zero.
+    ///
+    /// # Safety
+    ///
+    /// The pages are the caller's, and nobody uses what is in them.
+    #[cfg(not(windows))]
+    unsafe fn renew(start: *mut u8, len: usize) -> bool {
+        use oscall::mem::unix::MapOptionsExt;
+        // SAFETY: the caller's contract; the pages are whole, in a
+        // reservation of ours.
+        unsafe {
+            mem::MapOptions::new()
+                .protection(Protection::READ_WRITE)
+                .replace_at(start)
+                .map_anonymous(len)
+                .is_ok_and(|start| {
+                    no_huge_pages(start, len);
+                    true
+                })
+        }
+    }
+
+    /// As above.
+    ///
+    /// # Safety
+    ///
+    /// As above.
+    #[cfg(windows)]
+    unsafe fn renew(start: *mut u8, len: usize) -> bool {
+        // SAFETY: the caller's contract; the pages are whole, in a
+        // reservation of ours.
+        unsafe {
+            mem::decommit(start, len).is_ok()
+                && mem::commit(start, len, Protection::READ_WRITE).is_ok()
+        }
+    }
+
+    // ---- Slabs: small blocks ----------------------------------------------
+
+    /// One slab: 64 KiB of blocks of one size class. All but `owner` belongs
+    /// to the owning shard and is only touched with its lock held.
+    struct Slab {
+        /// The shard the slab belongs to. Set before a block of the slab is
+        /// handed out, and constant while one is live.
+        owner: AtomicUsize,
+        class: usize,
+        /// The first byte of the slab.
+        start: *mut u8,
+        /// Free blocks, linked through their first word.
+        free: *mut Node,
+        /// Bytes from `start` that were ever handed out.
+        carved: usize,
+        /// Live blocks.
+        used: usize,
+        /// Whether the part not yet carved may hold stale data.
+        dirty: bool,
+        /// Neighbours in the shard's list of slabs of the class that have
+        /// free blocks.
+        next: *mut Slab,
+        previous: *mut Slab,
+    }
+
+    /// The start of a slab segment. The descriptors are of `SLABS` slabs;
+    /// the first is not used, since its slab is this header.
+    struct SlabSegment {
+        slabs: [Slab; SLABS],
+        /// Slabs not in use, one bit each, and those of them never used.
+        free: u64,
+        fresh: u64,
+        /// Whether the segment was made of memory used before.
+        dirty: bool,
+        /// Neighbours in the pool's list of segments with free slabs.
+        next: *mut SlabSegment,
+        previous: *mut SlabSegment,
+    }
+
+    const _: () = assert!(size_of::<SlabSegment>() <= SLAB && SLABS == 64);
+
+    /// The bits of the slabs of a segment that hold blocks.
+    const ALL_SLABS: u64 = !1;
+
+    /// The slab segments with free slabs.
+    struct SlabPool {
+        first: *mut SlabSegment,
+    }
+
+    static SLAB_POOL: Locked<SlabPool> = Locked::new(SlabPool {
+        first: ptr::null_mut(),
+    });
+
+    /// The start of the segment `ptr` lies in.
+    fn segment_of(ptr: *mut u8) -> *mut u8 {
+        ptr.map_addr(|addr| addr & !(SEGMENT - 1))
+    }
+
+    /// The descriptor of the slab `block`, a small block, lies in.
+    fn slab_of(block: *mut u8) -> *mut Slab {
+        let segment = segment_of(block).cast::<SlabSegment>();
+        let index = (block.addr() % SEGMENT) / SLAB;
+        // SAFETY: a small block lies in a slab segment, which starts with a
+        // `SlabSegment`; `index` is below `SLABS`.
+        unsafe { (&raw mut (*segment).slabs).cast::<Slab>().add(index) }
+    }
+
+    impl SlabPool {
+        /// A slab of `class` for shard `owner`, with no block handed out.
+        fn take(&mut self, class: usize, owner: usize) -> Option<*mut Slab> {
+            if self.first.is_null() {
+                let (start, dirty) = ARENA.with(|arena| arena.take(SEGMENT, SEGMENT))?;
+                let segment = start.cast::<SlabSegment>();
+                // SAFETY: the segment is ours, large enough and aligned; the
+                // descriptors need no value until their slab is taken.
+                unsafe {
+                    (&raw mut (*segment).free).write(ALL_SLABS);
+                    (&raw mut (*segment).fresh).write(ALL_SLABS);
+                    (&raw mut (*segment).dirty).write(dirty);
+                    (&raw mut (*segment).next).write(ptr::null_mut());
+                    (&raw mut (*segment).previous).write(ptr::null_mut());
+                }
+                self.first = segment;
+            }
+            let segment = self.first;
+            // SAFETY: segments in the list are initialized, have a free
+            // slab, and are only reached with the pool's lock, which is
+            // held. The descriptor of a free slab is nobody else's.
+            unsafe {
+                // One used before if there is one: its pages are there.
+                let used = (*segment).free & !(*segment).fresh;
+                let from = if used != 0 { used } else { (*segment).free };
+                let index = from.trailing_zeros() as usize % SLABS;
+                let bit = 1u64 << index;
+                let dirty = (*segment).dirty || (*segment).fresh & bit == 0;
+                (*segment).free &= !bit;
+                (*segment).fresh &= !bit;
+                if (*segment).free == 0 {
+                    self.unlink(segment);
+                }
+                let slab = (&raw mut (*segment).slabs).cast::<Slab>().add(index);
+                slab.write(Slab {
+                    owner: AtomicUsize::new(owner),
+                    class,
+                    start: segment.cast::<u8>().add(index * SLAB),
+                    free: ptr::null_mut(),
+                    carved: 0,
+                    used: 0,
+                    dirty,
+                    next: ptr::null_mut(),
+                    previous: ptr::null_mut(),
+                });
+                Some(slab)
+            }
+        }
+
+        /// Takes back a slab without live blocks, for any class; a segment
+        /// left without any goes back to the arena if another has room.
+        fn give(&mut self, slab: *mut Slab) {
+            // SAFETY: the slab's segment is initialized, and only reached
+            // with the pool's lock, which is held.
+            unsafe {
+                let start = (*slab).start;
+                let segment = segment_of(start).cast::<SlabSegment>();
+                let index = (start.addr() % SEGMENT) / SLAB;
+                if (*segment).free == 0 {
+                    (*segment).next = self.first;
+                    (*segment).previous = ptr::null_mut();
+                    if !self.first.is_null() {
+                        (*self.first).previous = segment;
+                    }
+                    self.first = segment;
+                }
+                (*segment).free |= 1u64 << index;
+                let alone = self.first == segment && (*segment).next.is_null();
+                if (*segment).free == ALL_SLABS && !alone {
+                    self.unlink(segment);
+                    ARENA.with(|arena| arena.give(segment.cast(), SEGMENT, false));
+                }
+            }
+        }
+
+        /// Takes a segment out of the list.
+        ///
+        /// # Safety
+        ///
+        /// The segment is in the list.
+        unsafe fn unlink(&mut self, segment: *mut SlabSegment) {
+            // SAFETY: the segment and its neighbours are initialized.
+            unsafe {
+                let (next, previous) = ((*segment).next, (*segment).previous);
+                if previous.is_null() {
+                    self.first = next;
+                } else {
+                    (*previous).next = next;
+                }
+                if !next.is_null() {
+                    (*next).previous = previous;
+                }
+            }
+        }
+    }
+
+    // ---- Heaps: medium blocks ----------------------------------------------
+
+    /// Granules of a segment.
+    const GRANULES: usize = SEGMENT / GRANULE;
+
+    /// The start of a heap segment: 4 MiB of medium blocks and free runs.
+    /// All but `owner` belongs to the owning shard.
+    struct HeapSegment {
+        /// The shard the segment belongs to, constant.
+        owner: usize,
+        /// Whether the segment was made of memory used before.
+        dirty: bool,
+        /// The first granule never handed out; the rest is free, and in no
+        /// bin while the segment is the shard's current one.
+        top: usize,
+        /// Granules handed out and not freed.
+        live: usize,
+        /// For the first and the last granule of every free run, a set bit.
+        /// The bits of all others are clear.
+        ends: Ends,
+    }
+
+    /// The first granule after the header.
+    const HEAP_START: usize = size_of::<HeapSegment>().div_ceil(GRANULE);
+
+    /// What the first bytes of a free run hold. Its last word holds its
+    /// length too.
+    struct Run {
+        next: *mut Run,
+        previous: *mut Run,
+        /// Granules.
+        len: usize,
+    }
+
+    const _: () = assert!(size_of::<Run>() + size_of::<usize>() <= GRANULE);
+
+    /// Bins of free runs by length: one per granule up to 32, then 16 per
+    /// power of two up to a whole segment.
+    const BINS: usize = 32 + 16 * 12;
+
+    /// The bin a run of `len` granules, `0 < len <= GRANULES`, is in.
+    fn bin_of(len: usize) -> usize {
+        if len < 32 {
+            return len;
+        }
+        let k = (usize::BITS - 1 - len.leading_zeros()) as usize;
+        (32 + (k - 5) * 16 + ((len >> (k - 4)) & 15)).min(BINS - 1)
+    }
+
+    /// The granule `ptr` starts in its segment.
+    fn granule_of(ptr: *mut u8) -> usize {
+        (ptr.addr() % SEGMENT) / GRANULE
+    }
+
+    /// A bit per granule of a segment.
+    struct Ends([u64; GRANULES / 64]);
+
+    impl Ends {
+        fn get(&self, granule: usize) -> bool {
+            self.0
+                .get(granule / 64)
+                .is_some_and(|word| word >> (granule % 64) & 1 != 0)
+        }
+
+        fn set(&mut self, granule: usize, on: bool) {
+            if let Some(word) = self.0.get_mut(granule / 64) {
+                let bit = 1u64 << (granule % 64);
+                *word = if on { *word | bit } else { *word & !bit };
+            }
+        }
+    }
+
+    /// A shard's heap of medium blocks: segments cut into blocks and free
+    /// runs of granules. Runs are merged with their neighbours when they are
+    /// freed, and found by length through the bins.
+    struct Heap {
+        /// The segment whose untouched end new blocks are cut from.
+        current: *mut HeapSegment,
+        bins: [*mut Run; BINS],
+        /// The bins that hold a run.
+        filled: [u64; BINS.div_ceil(64)],
+    }
+
+    impl Heap {
+        const fn new() -> Self {
+            Self {
+                current: ptr::null_mut(),
+                bins: [ptr::null_mut(); BINS],
+                filled: [0; BINS.div_ceil(64)],
+            }
+        }
+
+        /// The granules of `segment` from `start`, `len` of them, become a
+        /// free run.
+        ///
+        /// # Safety
+        ///
+        /// They lie in the segment, which is this heap's, nobody uses them,
+        /// and the granules around them are not free.
+        unsafe fn insert(&mut self, segment: *mut HeapSegment, start: usize, len: usize) {
+            let bin = bin_of(len);
+            // SAFETY: the run is ours to write, and holds a `Run` and a word
+            // after it.
+            unsafe {
+                let bytes = segment.cast::<u8>().add(start * GRANULE);
+                let run = bytes.cast::<Run>();
+                let head = self.bins.get(bin).copied().unwrap_or(ptr::null_mut());
+                run.write(Run {
+                    next: head,
+                    previous: ptr::null_mut(),
+                    len,
+                });
+                bytes.add(len * GRANULE).cast::<usize>().sub(1).write(len);
+                if !head.is_null() {
+                    (*head).previous = run;
+                }
+                if let Some(slot) = self.bins.get_mut(bin) {
+                    *slot = run;
+                }
+                if let Some(word) = self.filled.get_mut(bin / 64) {
+                    *word |= 1 << (bin % 64);
+                }
+                (*segment).ends.set(start, true);
+                (*segment).ends.set(start + len - 1, true);
+            }
+        }
+
+        /// Takes a free run out of its bin; returns its length.
+        ///
+        /// # Safety
+        ///
+        /// `run` is a free run of this heap.
+        unsafe fn remove(&mut self, run: *mut Run) -> usize {
+            // SAFETY: a free run starts with a `Run`, and so do its
+            // neighbours in the bin.
+            unsafe {
+                let Run {
+                    next,
+                    previous,
+                    len,
+                } = run.read();
+                if !next.is_null() {
+                    (*next).previous = previous;
+                }
+                if !previous.is_null() {
+                    (*previous).next = next;
+                } else {
+                    let bin = bin_of(len);
+                    if let Some(slot) = self.bins.get_mut(bin) {
+                        *slot = next;
+                    }
+                    if next.is_null()
+                        && let Some(word) = self.filled.get_mut(bin / 64)
+                    {
+                        *word &= !(1 << (bin % 64));
+                    }
+                }
+                let segment = segment_of(run.cast()).cast::<HeapSegment>();
+                let start = granule_of(run.cast());
+                (*segment).ends.set(start, false);
+                (*segment).ends.set(start + len - 1, false);
+                len
+            }
+        }
+
+        /// A free run of at least `len` granules.
+        fn find(&self, len: usize) -> Option<*mut Run> {
+            // Runs in the bin of `len` may be shorter: look at a few.
+            let bin = bin_of(len);
+            let mut run = *self.bins.get(bin)?;
+            for _ in 0..8 {
+                if run.is_null() {
+                    break;
+                }
+                // SAFETY: runs in a bin are free runs of this heap.
+                unsafe {
+                    if (*run).len >= len {
+                        return Some(run);
+                    }
+                    run = (*run).next;
+                }
+            }
+            // Those in the bins after it are all longer.
+            let from = bin + 1;
+            let mut mask = !0u64 << (from % 64);
+            for (index, word) in self.filled.iter().enumerate().skip(from / 64) {
+                let set = word & mask;
+                if set != 0 {
+                    let bin = index * 64 + set.trailing_zeros() as usize;
+                    return self.bins.get(bin).copied().filter(|run| !run.is_null());
+                }
+                mask = !0;
+            }
+            None
+        }
+
+        /// `len` granules aligned to `align` (a power of two), and whether
+        /// they may hold stale data.
+        fn alloc(&mut self, len: usize, align: usize, owner: usize) -> Option<(*mut u8, bool)> {
+            let slack = (align / GRANULE).saturating_sub(1);
+            if let Some(run) = self.find(len + slack) {
+                let segment = segment_of(run.cast()).cast::<HeapSegment>();
+                // SAFETY: `run` is a free run of this heap; its first
+                // granules up to `pad`, the block and the rest are apart and
+                // within it.
+                unsafe {
+                    let found = self.remove(run);
+                    let start = granule_of(run.cast());
+                    let pad = pad_to(run.addr(), align) / GRANULE;
+                    if pad != 0 {
+                        self.insert(segment, start, pad);
+                    }
+                    let rest = found - pad - len;
+                    if rest != 0 {
+                        self.insert(segment, start + pad + len, rest);
+                    }
+                    (*segment).live += len;
+                    return Some((run.cast::<u8>().add(pad * GRANULE), true));
+                }
+            }
+            let room = |segment: *mut HeapSegment| {
+                // SAFETY: the current segment is initialized.
+                !segment.is_null() && GRANULES - unsafe { (*segment).top } >= len + slack
+            };
+            if !room(self.current) {
+                let (start, dirty) = ARENA.with(|arena| arena.take(SEGMENT, SEGMENT))?;
+                self.retire();
+                let segment = start.cast::<HeapSegment>();
+                // SAFETY: the segment is ours, large enough and aligned.
+                unsafe {
+                    if dirty {
+                        segment.write_bytes(0, 1);
+                    }
+                    // The rest of it is zero: no free run, nothing live.
+                    (&raw mut (*segment).owner).write(owner);
+                    (&raw mut (*segment).dirty).write(dirty);
+                    (&raw mut (*segment).top).write(HEAP_START);
+                }
+                self.current = segment;
+            }
+            let segment = self.current;
+            // SAFETY: the segment has `len + slack` granules from `top`.
+            unsafe {
+                let top = (*segment).top;
+                let bytes = segment.cast::<u8>().add(top * GRANULE);
+                let pad = pad_to(bytes.addr(), align) / GRANULE;
+                (*segment).top = top + pad + len;
+                (*segment).live += len;
+                if pad != 0 {
+                    self.free_run(segment, top, pad);
+                }
+                Some((bytes.add(pad * GRANULE), (*segment).dirty))
+            }
+        }
+
+        /// Puts the untouched end of the current segment in a bin.
+        fn retire(&mut self) {
+            let segment = self.current;
+            self.current = ptr::null_mut();
+            if segment.is_null() {
+                return;
+            }
+            // SAFETY: the segment is this heap's, and nobody uses what is
+            // after `top`.
+            unsafe {
+                let top = (*segment).top;
+                (*segment).top = GRANULES;
+                if top < GRANULES {
+                    self.free_run(segment, top, GRANULES - top);
+                }
+            }
+        }
+
+        /// Frees `len` granules at `block`.
+        ///
+        /// # Safety
+        ///
+        /// They are (the end of) a live block of this heap.
+        unsafe fn free(&mut self, block: *mut u8, len: usize) {
+            let segment = segment_of(block).cast::<HeapSegment>();
+            // SAFETY: the caller's contract.
+            unsafe {
+                (*segment).live -= len;
+                if (*segment).live == 0 && segment != self.current {
+                    self.release(segment, granule_of(block), len);
+                } else {
+                    self.free_run(segment, granule_of(block), len);
+                }
+            }
+        }
+
+        /// Makes granules a free run, merged with the free runs around it.
+        ///
+        /// # Safety
+        ///
+        /// They lie in the segment, which is this heap's, and nobody uses
+        /// them.
+        unsafe fn free_run(&mut self, segment: *mut HeapSegment, start: usize, len: usize) {
+            // SAFETY: a set bit next to the granules is the last granule of
+            // the run before them, whose last word is its length, or the
+            // first of the run after them.
+            unsafe {
+                let (start, len) = self.merge(segment, start, len);
+                if segment == self.current && start + len == (*segment).top && (*segment).live == 0
+                {
+                    // Nothing is left in it: start over.
+                    (*segment).dirty = true;
+                    (*segment).top = start;
+                    return;
+                }
+                self.insert(segment, start, len);
+            }
+        }
+
+        /// Takes the free runs around granules out of their bins, and
+        /// returns the whole.
+        ///
+        /// # Safety
+        ///
+        /// As [`free_run`](Self::free_run).
+        unsafe fn merge(
+            &mut self,
+            segment: *mut HeapSegment,
+            mut start: usize,
+            mut len: usize,
+        ) -> (usize, usize) {
+            // SAFETY: as `free_run`.
+            unsafe {
+                let bytes = segment.cast::<u8>();
+                if (*segment).ends.get(start + len) {
+                    len += self.remove(bytes.add((start + len) * GRANULE).cast());
+                }
+                if (*segment).ends.get(start - 1) {
+                    let before = bytes.add(start * GRANULE).cast::<usize>().sub(1).read();
+                    start -= before;
+                    len += self.remove(bytes.add(start * GRANULE).cast());
+                }
+            }
+            (start, len)
+        }
+
+        /// Gives a segment with no live block back to the arena, once the
+        /// block that was its last is merged with the runs around it.
+        ///
+        /// # Safety
+        ///
+        /// The segment is this heap's, is not the current one, and has no
+        /// live block; `start` and `len` are the last one freed.
+        unsafe fn release(&mut self, segment: *mut HeapSegment, start: usize, len: usize) {
+            // SAFETY: the caller's contract. Nothing being live, the merged
+            // run is all of the segment, so none of it is in a bin.
+            unsafe { self.merge(segment, start, len) };
+            ARENA.with(|arena| arena.give(segment.cast(), SEGMENT, false));
+        }
+
+        /// Grows a block from `old` to `new` granules where it is, into the
+        /// free run after it or the end of the current segment.
+        ///
+        /// # Safety
+        ///
+        /// `block` is a live block of `old` granules of this heap.
+        unsafe fn grow(&mut self, block: *mut u8, old: usize, new: usize) -> bool {
+            let segment = segment_of(block).cast::<HeapSegment>();
+            let end = granule_of(block) + old;
+            let more = new - old;
+            // SAFETY: the caller's contract; a set bit after the block is
+            // the first granule of a free run.
+            unsafe {
+                if (*segment).ends.get(end) {
+                    let run = segment.cast::<u8>().add(end * GRANULE).cast::<Run>();
+                    if (*run).len < more {
+                        return false;
+                    }
+                    let len = self.remove(run);
+                    if len != more {
+                        self.insert(segment, end + more, len - more);
+                    }
+                } else if segment == self.current && end == (*segment).top && GRANULES - end >= more
+                {
+                    (*segment).top += more;
+                } else {
+                    return false;
+                }
+                (*segment).live += more;
+            }
+            true
+        }
+    }
+
+    // ---- Shards ------------------------------------------------------------
+
+    /// What the first two words of a free small block, or of a block on its
+    /// way to its shard, hold.
+    struct Node {
+        next: *mut Node,
+        /// Granules of a medium block, 0 for a small one. Set in an inbox
+        /// only.
+        len: usize,
+    }
+
+    /// The small and medium blocks of (mostly) one thread.
+    struct Shard {
+        /// Slabs with free blocks, by class.
+        slabs: [*mut Slab; SMALL_CLASSES],
+        heap: Heap,
+    }
+
+    /// One shard, on cache lines of its own.
+    #[repr(align(128))]
+    struct Home {
+        shard: Locked<Shard>,
+        /// Blocks freed while the shard was locked, to be freed by whoever
+        /// needs memory of it next.
+        inbox: Inbox,
+    }
+
+    #[repr(align(128))]
+    struct Inbox(AtomicPtr<Node>);
+
+    static HOMES: [Home; SHARDS] = [const {
+        Home {
+            shard: Locked::new(Shard {
+                slabs: [ptr::null_mut(); SMALL_CLASSES],
+                heap: Heap::new(),
+            }),
+            inbox: Inbox(AtomicPtr::new(ptr::null_mut())),
+        }
     }; SHARDS];
 
-    /// The shard this thread starts from: a hash of its stack address, in
-    /// steps of 1 MiB, which stays the same for a thread as long as its
-    /// stack does not move across a boundary, and differs between threads.
+    /// Entries of [`THREADS`].
+    const THREAD_SLOTS: usize = 256;
+    /// Which shard the thread with its stack in a MiB of address space uses:
+    /// the number of the MiB, shifted, and the shard, in a table hashed by
+    /// the former. 0 for a free entry.
+    static THREADS: [AtomicUsize; THREAD_SLOTS] = [const { AtomicUsize::new(0) }; THREAD_SLOTS];
+    /// How many entries were made.
+    static THREAD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    /// The shard this thread starts from. Threads are told apart by the MiB
+    /// their stack pointer is in: no thread-local storage, which allocates
+    /// on some targets. A thread whose stack crosses into another MiB has
+    /// two shards, which is harmless.
     fn home_shard() -> usize {
         let probe = 0u8;
-        let page = (ptr::from_ref(&probe).addr() >> 20) as u64;
-        (page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+        let page = ptr::from_ref(&probe).addr() >> 20;
+        let entry = |shard: usize| page << 8 | shard;
+        let hash = ((page as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+        for step in 0..8 {
+            let Some(slot) = THREADS.get((hash + step) % THREAD_SLOTS) else {
+                break;
+            };
+            let mut found = slot.load(Ordering::Relaxed);
+            if found == 0 {
+                let shard = THREAD_COUNT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+                match slot.compare_exchange(0, entry(shard), Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => return shard,
+                    Err(other) => found = other,
+                }
+            }
+            if found >> 8 == page {
+                return found % SHARDS;
+            }
+        }
+        hash % SHARDS
     }
 
-    /// Runs `f` on a shard: this thread's, or the next free one.
-    fn with_shard<R>(f: impl FnOnce(&mut Shard) -> R) -> R {
-        let home = home_shard();
-        let shard = (0..4)
-            .map(|step| &SHARD[(home + step) % SHARDS].0)
-            .find(|shard| shard.lock.try_lock())
-            .unwrap_or_else(|| {
-                let Padded(shard) = &SHARD[home % SHARDS];
-                shard.lock.lock();
-                shard
-            });
-        // SAFETY: the lock is held, so this is the only reference.
-        let result = f(unsafe { &mut *shard.data.get() });
-        shard.lock.unlock();
-        result
+    /// Runs `f` on a shard, given its number: this thread's, or the next
+    /// free one.
+    fn with_shard<R>(f: impl FnOnce(&mut Shard, usize) -> R) -> R {
+        let first = home_shard();
+        for step in 0..4 {
+            let index = (first + step) % SHARDS;
+            let Home { shard, .. } = &HOMES[index];
+            if shard.lock.lock_briefly() {
+                // SAFETY: the lock was just taken.
+                return unsafe { shard.with_locked(|shard| f(shard, index)) };
+            }
+        }
+        HOMES[first % SHARDS]
+            .shard
+            .with(|shard| f(shard, first % SHARDS))
     }
 
     impl Shard {
-        /// A block of `class`, and whether it may hold stale data.
-        fn alloc(&mut self, class: usize) -> Option<(*mut u8, bool)> {
-            let head = *self.free.get(class)?;
-            if !head.is_null() {
-                // SAFETY: a free block of ours, whose first word links to
-                // the next free block of the class.
-                let next = unsafe { head.cast::<*mut u8>().read() };
-                *self.free.get_mut(class)? = next;
-                return Some((head, true));
+        /// Frees the blocks in the shard's inbox.
+        fn empty_inbox(&mut self, index: usize) {
+            let Home { inbox, .. } = &HOMES[index % SHARDS];
+            if inbox.0.load(Ordering::Relaxed).is_null() {
+                return;
             }
-            let size = class_size(class)?;
-            let align = class_align(class);
-            let mut pad = pad_to(self.bump.addr(), align);
-            if self.bump.is_null() || self.left < pad.checked_add(size)? {
-                let (chunk, dirty) = ARENA.with(|arena| arena.take(CHUNK, SMALL_ALIGN_MAX))?;
-                self.bump = chunk;
-                self.left = CHUNK;
-                self.dirty = dirty;
-                pad = 0;
+            let mut node = inbox.0.swap(ptr::null_mut(), Ordering::Acquire);
+            while !node.is_null() {
+                // SAFETY: blocks in the inbox are blocks of this shard that
+                // their owner gave up, starting with a `Node`.
+                unsafe {
+                    let Node { next, len } = node.read();
+                    self.free(node.cast(), len);
+                    node = next;
+                }
             }
-            // SAFETY: `pad + size` bytes are left in the chunk.
-            let block = unsafe { self.bump.add(pad) };
-            // SAFETY: as above.
-            self.bump = unsafe { block.add(size) };
-            self.left -= pad + size;
-            Some((block, self.dirty))
         }
 
-        fn free(&mut self, block: *mut u8, class: usize) {
-            let Some(head) = self.free.get_mut(class) else {
+        /// A small block of `class`, and whether it may hold stale data.
+        fn alloc_small(&mut self, class: usize, index: usize) -> Option<(*mut u8, bool)> {
+            if self.slabs.get(class)?.is_null() {
+                self.empty_inbox(index);
+            }
+            let mut slab = *self.slabs.get(class)?;
+            if slab.is_null() {
+                slab = SLAB_POOL.with(|pool| pool.take(class, index))?;
+                *self.slabs.get_mut(class)? = slab;
+            }
+            let size = 16 * (class + 1);
+            // SAFETY: slabs in the list are this shard's, of this class, and
+            // have a block that is free or not yet carved.
+            unsafe {
+                let block = (*slab).free;
+                let result = if block.is_null() {
+                    let block = (*slab).start.add((*slab).carved);
+                    (*slab).carved += size;
+                    (block, (*slab).dirty)
+                } else {
+                    (*slab).free = (*block).next;
+                    (block.cast(), true)
+                };
+                (*slab).used += 1;
+                if (*slab).free.is_null() && SLAB - (*slab).carved < size {
+                    self.unlink(slab);
+                }
+                Some(result)
+            }
+        }
+
+        /// Frees a block of `len` granules, or a small one if `len` is 0.
+        ///
+        /// # Safety
+        ///
+        /// `block` is such a block, of this shard, and nobody uses it.
+        unsafe fn free(&mut self, block: *mut u8, len: usize) {
+            if len != 0 {
+                // SAFETY: the caller's contract.
+                unsafe { self.heap.free(block, len) };
                 return;
-            };
-            // SAFETY: `block` is a free block of the class, at least 16
-            // bytes and aligned to 16: its first word is ours to use.
-            unsafe { block.cast::<*mut u8>().write(*head) };
-            *head = block;
+            }
+            let slab = slab_of(block);
+            // SAFETY: the slab of a small block is initialized and, being
+            // this shard's, ours to change; the block is ours to write.
+            unsafe {
+                let size = 16 * ((*slab).class + 1);
+                let full = (*slab).free.is_null() && SLAB - (*slab).carved < size;
+                let node = block.cast::<Node>();
+                (&raw mut (*node).next).write((*slab).free);
+                (*slab).free = node;
+                (*slab).used -= 1;
+                if full {
+                    let Some(head) = self.slabs.get_mut((*slab).class) else {
+                        return;
+                    };
+                    (*slab).next = *head;
+                    (*slab).previous = ptr::null_mut();
+                    if !head.is_null() {
+                        (**head).previous = slab;
+                    }
+                    *head = slab;
+                }
+                // An empty slab goes back for any class to use, unless it is
+                // the last of its own.
+                if (*slab).used == 0 && !((*slab).next.is_null() && (*slab).previous.is_null()) {
+                    self.unlink(slab);
+                    SLAB_POOL.with(|pool| pool.give(slab));
+                }
+            }
+        }
+
+        /// Takes a slab out of the list of its class.
+        ///
+        /// # Safety
+        ///
+        /// The slab is in the list.
+        unsafe fn unlink(&mut self, slab: *mut Slab) {
+            // SAFETY: the slab and its neighbours are this shard's.
+            unsafe {
+                let (next, previous) = ((*slab).next, (*slab).previous);
+                if !previous.is_null() {
+                    (*previous).next = next;
+                } else if let Some(head) = self.slabs.get_mut((*slab).class) {
+                    *head = next;
+                }
+                if !next.is_null() {
+                    (*next).previous = previous;
+                }
+                (*slab).next = ptr::null_mut();
+                (*slab).previous = ptr::null_mut();
+            }
+        }
+    }
+
+    /// Frees a small (`len` 0) or medium block: at once if its shard can be
+    /// locked, else through the shard's inbox.
+    ///
+    /// # Safety
+    ///
+    /// `block` is a live block of `len` granules, or a small one.
+    unsafe fn free_block(block: *mut u8, len: usize) {
+        // SAFETY: the owner is set before a block is handed out and stays
+        // while one is live; the caller got the block from the thread that
+        // allocated it, so sees it.
+        let owner = unsafe {
+            if len == 0 {
+                (*slab_of(block)).owner.load(Ordering::Relaxed)
+            } else {
+                (*segment_of(block).cast::<HeapSegment>()).owner
+            }
+        };
+        let Home { shard, inbox } = &HOMES[owner % SHARDS];
+        if shard.lock.try_lock() {
+            // SAFETY: the lock was just taken, and the block is the shard's.
+            unsafe { shard.with_locked(|shard| shard.free(block, len)) };
+            return;
+        }
+        let node = block.cast::<Node>();
+        let mut head = inbox.0.load(Ordering::Relaxed);
+        loop {
+            // SAFETY: the block is the caller's to give up, and holds a
+            // `Node`; nobody sees it before the exchange.
+            unsafe { node.write(Node { next: head, len }) };
+            // `Release` pairs with the `Acquire` in `empty_inbox`. The whole
+            // list is taken at once there, so a head seen twice is no
+            // problem.
+            match inbox
+                .0
+                .compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(other) => head = other,
+            }
         }
     }
 
     // ---- Entry points ----------------------------------------------------
 
-    /// The length of the large block for `layout`, whole pages.
-    fn large_len(layout: Layout) -> Option<usize> {
-        round_up(layout.size().max(1), mem::page_size())
-    }
-
     /// A block for `layout`, zero-filled if `zero`; `None` if the system
     /// refuses memory.
     pub(super) fn alloc(layout: Layout, zero: bool) -> Option<*mut u8> {
-        let class = class_for(layout);
-        let (block, dirty) = if class < SMALL_CLASSES {
-            with_shard(|shard| shard.alloc(class))?
-        } else {
-            let len = large_len(layout)?;
-            let align = layout.align().max(mem::page_size());
-            ARENA.with(|arena| arena.take(len, align))?
-        };
+        let (block, dirty) = match class_of(layout) {
+            Class::Small(class) => with_shard(|shard, index| shard.alloc_small(class, index)),
+            Class::Medium(len) => with_shard(|shard, index| {
+                shard.empty_inbox(index);
+                shard.heap.alloc(len, layout.align(), index)
+            }),
+            Class::Large(len) => {
+                let align = layout.align().max(mem::page_size());
+                ARENA.with(|arena| arena.take(len, align))
+            }
+            Class::TooLarge => None,
+        }?;
         if zero && dirty {
             // SAFETY: the block is ours and holds at least `layout.size()`
             // bytes.
@@ -768,41 +1646,51 @@ mod pool {
     ///
     /// `ptr` is a live block of this allocator, allocated with `layout`.
     pub(super) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
-        let class = class_for(layout);
-        if class < SMALL_CLASSES {
-            with_shard(|shard| shard.free(ptr, class));
-        } else if let Some(len) = large_len(layout) {
-            ARENA.with(|arena| arena.give(ptr, len));
+        match class_of(layout) {
+            // SAFETY: the caller's contract.
+            Class::Small(_) => unsafe { free_block(ptr, 0) },
+            // SAFETY: the caller's contract.
+            Class::Medium(len) => unsafe { free_block(ptr, len) },
+            // SAFETY: the caller's contract.
+            Class::Large(len) => unsafe { free_large(ptr, len) },
+            Class::TooLarge => {}
         }
     }
 
     /// Whether the block at `ptr`, allocated with `old`, can serve `new`
-    /// (same alignment) where it is: its class holds it, or, for a large
-    /// block, it shrinks or the memory after it is free.
+    /// (same alignment) where it is: it has the same class, or it is not
+    /// small, stays medium or large, and shrinks or has free memory after
+    /// it.
     ///
     /// # Safety
     ///
     /// `ptr` is a live block of this allocator, allocated with `old`.
     pub(super) unsafe fn resize_in_place(ptr: *mut u8, old: Layout, new: Layout) -> bool {
-        let old_class = class_for(old);
-        let new_class = class_for(new);
-        if old_class < SMALL_CLASSES || new_class < SMALL_CLASSES {
-            return old_class == new_class;
+        match (class_of(old), class_of(new)) {
+            (old, new) if old == new => old != Class::TooLarge,
+            (Class::Medium(old), Class::Medium(new)) if new < old => {
+                // SAFETY: the end of the block, which nobody uses any more.
+                unsafe { free_block(ptr.add(new * GRANULE), old - new) };
+                true
+            }
+            (Class::Medium(old), Class::Medium(new)) => {
+                // SAFETY: medium blocks lie in heap segments.
+                let owner = unsafe { (*segment_of(ptr).cast::<HeapSegment>()).owner };
+                let Home { shard, .. } = &HOMES[owner % SHARDS];
+                shard.lock.lock_briefly()
+                    // SAFETY: the lock was just taken, and the block is the
+                    // shard's, live, of `old` granules.
+                    && unsafe { shard.with_locked(|shard| shard.heap.grow(ptr, old, new)) }
+            }
+            (Class::Large(old), Class::Large(new)) if new < old => {
+                // SAFETY: `new < old`: within the block, whose tail nobody
+                // uses any more.
+                unsafe { free_large(ptr.add(new), old - new) };
+                true
+            }
+            (Class::Large(old), Class::Large(new)) => ARENA.with(|arena| arena.grow(ptr, old, new)),
+            _ => false,
         }
-        let (Some(old_len), Some(new_len)) = (large_len(old), large_len(new)) else {
-            return false;
-        };
-        if new_len == old_len {
-            return true;
-        }
-        if new_len < old_len {
-            // SAFETY: `new_len < old_len`: within the block, whose tail
-            // nobody uses any more.
-            let tail = unsafe { ptr.add(new_len) };
-            ARENA.with(|arena| arena.give(tail, old_len - new_len));
-            return true;
-        }
-        ARENA.with(|arena| arena.grow(ptr, old_len, new_len))
     }
 }
 
@@ -903,19 +1791,24 @@ mod tests {
 
     #[test]
     fn classes() {
-        let mut previous = 0;
-        for class in 0..120 {
-            let size = pool::class_size(class).unwrap();
-            assert!(size > previous);
-            assert_eq!(pool::class_of(size), class, "size {size}");
-            assert_eq!(pool::class_of(previous + 1), class, "size {}", previous + 1);
-            previous = size;
-        }
-        assert_eq!(pool::class_size(95), Some(256 << 10));
-        let last = pool::class_of(isize::MAX as usize);
-        assert!(pool::class_size(last).is_some());
-        assert!(pool::class_size(last + 1).is_none());
-        assert_eq!(pool::class_of(0), 0);
+        use pool::Class;
+        let class = |size, align| pool::class_of(Layout::from_size_align(size, align).unwrap());
+        assert_eq!(class(0, 1), Class::Small(0));
+        assert_eq!(class(16, 8), Class::Small(0));
+        assert_eq!(class(17, 1), Class::Small(1));
+        assert_eq!(class(17, 64), Class::Small(3));
+        assert_eq!(class(pool::SMALL_MAX, 1), Class::Small(63));
+        assert_eq!(class(1, pool::SMALL_MAX), Class::Small(63));
+        assert_eq!(class(pool::SMALL_MAX + 1, 1), Class::Medium(17));
+        assert_eq!(class(1, 4096), Class::Medium(1));
+        assert_eq!(class(pool::MEDIUM_MAX, 1), Class::Medium(4096));
+        let pages = 3 * pool::MEDIUM_MAX;
+        assert_eq!(class(pages, 1), Class::Large(pages));
+        assert!(matches!(class(1, 1 << 20), Class::Large(_)));
+        assert_eq!(
+            class(isize::MAX as usize, 1),
+            Class::Large(1 << (usize::BITS - 1))
+        );
     }
 
     #[test]
