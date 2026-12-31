@@ -816,3 +816,55 @@ fn missing_libraries_are_reported() {
     let error = qld_link(&tools, &args).unwrap_err();
     assert!(error.contains("-lto_library"), "{error}");
 }
+
+/// The archive is thin in both cases. Compile its bitcode with each
+/// LTO mode, and mix in a native object as in the regular archive test.
+#[test]
+fn thin_archives_with_mixed_lto_members() {
+    let arch = "x86_64";
+    let Some(tools) = toolchain(arch) else {
+        skip("thin archives", "no clang and libLTO for x86_64");
+        return;
+    };
+    for (mode, flag) in [("full", "-flto"), ("thin", "-flto=thin")] {
+        let dir = scratch(&format!("thin-archive-{mode}"));
+        let program = program(&tools, &dir, arch, flag);
+        let mut archive = b"!<thin>\n".to_vec();
+        let mut paths = Vec::new();
+        for (short, source, flags) in [
+            ("bc.o", "lib_bc.c", &[flag][..]),
+            ("native.o", "lib_native.c", &[][..]),
+            ("unused.o", "lib_never.c", &[flag][..]),
+        ] {
+            let object = compile(&tools, &dir, source, arch, flags);
+            let path = program.library_dir.join(short);
+            let size = std::fs::copy(object, &path).unwrap();
+            paths.push(path);
+            archive.extend_from_slice(
+                format!(
+                    "{:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
+                    format!("{short}/"),
+                    0,
+                    0,
+                    0,
+                    "100644"
+                )
+                .as_bytes(),
+            );
+        }
+        let path = program.library_dir.join("libmixed.a");
+        std::fs::write(&path, archive).unwrap();
+        let deps = dir.join("dependencies");
+        let mut args = program.args(arch);
+        args.push("-dependency_info".into());
+        args.push(deps.clone().into());
+        let bytes = link(&tools, &args, &dir.join("app"));
+        check_program(mode, &bytes);
+        let records = std::fs::read(deps).unwrap();
+        paths.push(path);
+        for path in paths {
+            let record = [&[0x10][..], path.as_os_str().as_encoded_bytes()].concat();
+            assert!(records.split(|&b| b == 0).any(|v| v == record), "{path:?}");
+        }
+    }
+}

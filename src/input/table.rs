@@ -46,8 +46,11 @@ pub enum Source {
 /// registered as a file of its own.
 #[derive(Debug)]
 pub struct InputFile {
-    path: PathBuf,
-    member: Option<String>,
+    // Share the path of a container across its members. For a thin
+    // archive, keep both the filesystem dependency and the container.
+    path: Arc<Path>,
+    thin_archive: Option<Arc<Path>>,
+    member: Option<Box<str>>,
     parent: Option<FileId>,
     backing: Arc<Backing>,
     start: usize,
@@ -58,11 +61,18 @@ pub struct InputFile {
 }
 
 impl InputFile {
-    /// The file's path. For an archive member, the archive's path; for an
-    /// in-memory input, its name.
+    /// The physical input path. Inline members share the archive's
+    /// path. External members use their own path. In-memory inputs
+    /// use the supplied name.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The archive's path for both inline and external members, or
+    /// the input name for a standalone file.
+    pub(crate) fn container_path(&self) -> &Path {
+        self.thin_archive.as_deref().unwrap_or(&self.path)
     }
 
     /// The member name, when this entry is an archive member.
@@ -117,8 +127,8 @@ impl InputFile {
     /// Creates an [`Error::Malformed`] naming this file (and member).
     pub fn malformed(&self, offset: u64, what: impl Into<String>) -> Error {
         Error::Malformed {
-            file: self.path.clone(),
-            member: self.member.clone(),
+            file: self.container_path().to_owned(),
+            member: self.member().map(str::to_owned),
             offset,
             what: what.into(),
         }
@@ -264,17 +274,18 @@ impl FileTable {
         }
     }
 
-    fn whole(&self, path: PathBuf, backing: Backing) -> Result<InputFile> {
+    fn whole(&self, path: &Path, backing: Backing) -> Result<InputFile> {
         let disk_input = !matches!(backing, Backing::Shared(_));
         let mut backing = backing;
         let mut format = identify_with(backing.bytes(), self.gcc_lto_probe);
         let converted = format == FileFormat::Hunk;
         if converted {
-            (backing, format) = self.convert_hunk(backing.bytes(), &path)?;
+            (backing, format) = self.convert_hunk(backing.bytes(), path)?;
         }
         let end = backing.bytes().len();
         Ok(InputFile {
-            path,
+            path: Arc::from(path),
+            thin_archive: None,
             member: None,
             parent: None,
             backing: Arc::new(backing),
@@ -302,14 +313,14 @@ impl FileTable {
     /// Returns [`Error::Io`] if the file cannot be opened or read.
     pub fn load_path(&self, path: &Path) -> Result<FileId> {
         let backing = self.open(path)?;
-        self.push(self.whole(path.to_path_buf(), backing)?)
+        self.push(self.whole(path, backing)?)
     }
 
     /// Adds an intermediate file produced by this link, such as a plugin's
     /// native object. Its temporary path is not a build dependency.
     #[cfg(feature = "plugin")]
     pub(crate) fn load_generated(&self, path: &Path) -> Result<FileId> {
-        let mut file = self.whole(path.to_path_buf(), self.open(path)?)?;
+        let mut file = self.whole(path, self.open(path)?)?;
         file.disk_input = false;
         self.push(file)
     }
@@ -321,7 +332,7 @@ impl FileTable {
     /// Fails only when the table is full (more than `u32::MAX` entries).
     pub fn add_bytes(&self, name: impl Into<PathBuf>, data: Arc<[u8]>) -> Result<FileId> {
         self.check_cancelled()?;
-        self.push(self.whole(name.into(), Backing::Shared(data))?)
+        self.push(self.whole(&name.into(), Backing::Shared(data))?)
     }
 
     /// Adds a [`Source`].
@@ -369,15 +380,16 @@ impl FileTable {
                 repeat.is_none().then(|| match source {
                     Source::Path(path) => self
                         .open(path)
-                        .and_then(|backing| self.whole(path.clone(), backing)),
+                        .and_then(|backing| self.whole(path, backing)),
                     Source::Bytes { name, data } => self
                         .check_cancelled()
-                        .and_then(|()| self.whole(name.clone(), Backing::Shared(Arc::clone(data)))),
+                        .and_then(|()| self.whole(name, Backing::Shared(Arc::clone(data)))),
                 })
             })
             .collect();
         let copy = |file: &InputFile| InputFile {
-            path: file.path.clone(),
+            path: Arc::clone(&file.path),
+            thin_archive: None,
             member: None,
             parent: None,
             backing: Arc::clone(&file.backing),
@@ -397,7 +409,7 @@ impl FileTable {
                     // Loading again reports the same problem.
                     (Err(_), Source::Path(path)) => self
                         .open(path)
-                        .and_then(|backing| self.whole(path.clone(), backing)),
+                        .and_then(|backing| self.whole(path, backing)),
                     (Err(_), Source::Bytes { .. }) => {
                         Err(Error::Internal("repeated in-memory input".into()))
                     }
@@ -460,7 +472,7 @@ impl FileTable {
                 "archive file ID",
             ));
         };
-        let name = member.display_name();
+        let name = member.display_name().into_boxed_str();
         let file = match member.data {
             MemberData::Inline { offset, bytes } => {
                 let bad = || parent.malformed(member.header_offset, "archive member range");
@@ -479,7 +491,8 @@ impl FileTable {
                 if format == FileFormat::Hunk {
                     let (backing, format) = self.convert_hunk(data, &parent.path)?;
                     return Ok(MemberEntry(InputFile {
-                        path: parent.path.clone(),
+                        path: Arc::clone(&parent.path),
+                        thin_archive: None,
                         member: Some(name),
                         parent: Some(archive),
                         end: backing.bytes().len(),
@@ -491,7 +504,8 @@ impl FileTable {
                     }));
                 }
                 InputFile {
-                    path: parent.path.clone(),
+                    path: Arc::clone(&parent.path),
+                    thin_archive: None,
                     member: Some(name),
                     parent: Some(archive),
                     backing: Arc::clone(&parent.backing),
@@ -505,7 +519,8 @@ impl FileTable {
             MemberData::External { .. } => {
                 let path = member.external_path().unwrap_or_default();
                 let backing = self.open(&path)?;
-                let mut file = self.whole(path, backing)?;
+                let mut file = self.whole(&path, backing)?;
+                file.thin_archive = Some(Arc::clone(&parent.path));
                 file.member = Some(name);
                 file.parent = Some(archive);
                 file

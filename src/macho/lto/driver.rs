@@ -17,7 +17,7 @@ use crate::diag::{Collect, Diagnostic, DiagnosticSink, Severity};
 use crate::error::{Error, Result};
 use crate::ids::FileId;
 use crate::input::FileTable;
-use crate::input::archive::Archive;
+use crate::input::archive::{Archive, MAGIC, THIN_MAGIC};
 use crate::macho::config::Config;
 use crate::macho::inputs::{self, InputKind, InternalNames, SearchPaths};
 use crate::macho::read::consts::{CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, CPU_TYPE_X86_64};
@@ -177,7 +177,8 @@ fn may_hold_bitcode(path: &Path) -> bool {
     let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic));
     read.is_ok()
         && (is_bitcode(&magic)
-            || magic.starts_with(crate::input::archive::MAGIC)
+            || magic.starts_with(MAGIC)
+            || magic.starts_with(THIN_MAGIC)
             || magic.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
             || magic.starts_with(&[0xca, 0xfe, 0xba, 0xbf]))
 }
@@ -229,22 +230,30 @@ fn scan<'t>(candidates: &'t [Candidate], table: &'t FileTable, arch: Arch) -> Re
             });
             continue;
         }
-        if !data.starts_with(crate::input::archive::MAGIC) {
+        if !data.starts_with(MAGIC) && !data.starts_with(THIN_MAGIC) {
             continue;
         }
         let archive = Archive::parse(&candidate.path, data)?;
         let mut members = Vec::new();
         for member in archive.members() {
-            members.push(member?);
+            let member = member?;
+            // Thin members live alongside the archive. Keep the mappings
+            // in the same table through code generation and register
+            // their own dependencies along with the archive's.
+            let bytes = if let Some(inline) = member.bytes() {
+                inline
+            } else if let Some(path) = member.external_path() {
+                table.data(table.load_path(&path)?)
+            } else {
+                continue;
+            };
+            members.push((member, bytes));
         }
-        if !members.iter().any(|m| m.bytes().is_some_and(is_bitcode)) {
+        if !members.iter().any(|(_, bytes)| is_bitcode(bytes)) {
             continue;
         }
         let mut pieces = Vec::with_capacity(members.len());
-        for member in &members {
-            let Some(bytes) = member.bytes() else {
-                continue;
-            };
+        for (member, bytes) in members {
             let date = member_date(data, member.header_offset);
             if is_bitcode(bytes) {
                 scan.modules.push((

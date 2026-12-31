@@ -48,14 +48,12 @@ fn references<'a, F: ResolveFile<'a>>(
     }
 }
 
-fn display(table: &FileTable, file: Option<&InputFile>) -> String {
+fn display(file: Option<&InputFile>) -> String {
     let Some(file) = file else {
         return "<internal>".into();
     };
-    if let Some(parent) = file.parent().and_then(|id| table.get(id))
-        && let Some(name) = file.member()
-    {
-        format!("{}({name})", parent.path().display())
+    if let Some(name) = file.member() {
+        format!("{}({name})", file.container_path().display())
     } else {
         file.path().display().to_string()
     }
@@ -117,8 +115,8 @@ pub(crate) fn record<'a, F: ResolveFile<'a>>(
                 member,
                 ArchiveExtraction {
                     arch: None,
-                    reference: display(table, reference),
-                    extracted: display(table, file),
+                    reference: display(reference),
+                    extracted: display(file),
                     symbol: spelling,
                 },
             ));

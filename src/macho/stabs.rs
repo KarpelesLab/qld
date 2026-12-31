@@ -288,7 +288,8 @@ fn object_path(addresses: &Addresses<'_, '_>, file: usize) -> Vec<u8> {
     let Some(input) = addresses.link.files.get(file).and_then(|f| f.file) else {
         return Vec::new();
     };
-    let path = std::path::absolute(input.path()).unwrap_or_else(|_| input.path().to_path_buf());
+    let path = input.container_path();
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
     if let Some(member) = input.member() {
         bytes.push(b'(');

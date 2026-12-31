@@ -119,7 +119,7 @@ impl<'a> MachInput<'a> {
         match (self.kind, self.file) {
             (InputKind::Internal, _) => "<internal>".into(),
             (_, Some(file)) => match file.member() {
-                Some(member) => format!("{}({member})", file.path().display()),
+                Some(member) => format!("{}({member})", file.container_path().display()),
                 None => file.path().display().to_string(),
             },
             _ => "<dylib>".into(),
@@ -172,7 +172,7 @@ impl<'a> ResolveFile<'a> for MachInput<'a> {
 #[must_use]
 pub fn source_of(file: &InputFile) -> MachSource<'_> {
     match file.member() {
-        Some(member) => MachSource::member(file.path(), member),
+        Some(member) => MachSource::member(file.container_path(), member),
         None => MachSource::new(file.path()),
     }
 }
@@ -988,11 +988,7 @@ impl<'t> Walker<'_, 't> {
                 }
                 self.add(slice_id, input)
             }
-            FileFormat::Archive => self.add_archive(id, input),
-            FileFormat::ThinArchive => Err(Error::Unimplemented(format!(
-                "thin archive {} in a Mach-O link",
-                file.path().display()
-            ))),
+            FileFormat::Archive | FileFormat::ThinArchive => self.add_archive(id, input),
             FileFormat::Text(TextKind::Tbd) => {
                 let path = file.path().to_path_buf();
                 let stub = TextStub::parse(file.data(), source_of(file))?;
@@ -1060,7 +1056,7 @@ impl<'t> Walker<'_, 't> {
                 if matches!(member_file.format(), FileFormat::LlvmBitcode(_)) {
                     return Err(Error::Unimplemented(format!(
                         "LLVM bitcode member {}({}) (Mach-O LTO)",
-                        member_file.path().display(),
+                        member_file.container_path().display(),
                         member_file.member().unwrap_or("")
                     )));
                 }

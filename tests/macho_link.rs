@@ -3365,3 +3365,75 @@ fn darwin_archive_reports_follow_requested_slice_order() {
         assert_eq!(*text.lock().unwrap(), expected);
     }
 }
+
+#[test]
+fn darwin_thin_archive_uses_container_names_and_external_dependencies() {
+    if !clang_for("x86_64") {
+        skip("thin-archive", "no x86_64 Apple target");
+        return;
+    }
+    let member = compile("thin-archive", "far.c", "x86_64", &["-g"]);
+    let dir = member.parent().unwrap();
+    let archive = dir.join("libfar.a");
+    let name = "far-x86_64.o";
+    let size = std::fs::metadata(&member).unwrap().len();
+    let bytes = format!(
+        "!<thin>\n{:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
+        format!("{name}/"),
+        0,
+        0,
+        0,
+        "100644"
+    )
+    .into_bytes();
+    std::fs::write(&archive, &bytes).unwrap();
+    let map = dir.join("thin.map");
+    let args = os(&[
+        "ld64.qld",
+        "-arch",
+        "x86_64",
+        "-platform_version",
+        "macos",
+        "13",
+        "13",
+        "-dylib",
+        "-undefined",
+        "dynamic_lookup",
+        "-u",
+        "_far_function",
+        "-map",
+        map.to_str().unwrap(),
+        archive.to_str().unwrap(),
+    ]);
+    let ParseOutcome::Link(parsed) = parse_darwin(&args).unwrap() else {
+        panic!("expected link");
+    };
+    let mut options = parsed.into_options();
+    let link = |options: &qld::LinkOptions| options.link_to_memory_with_report(&Collect::new());
+    let (image, report) = link(&options).unwrap();
+    for file in [&archive, &member] {
+        assert!(report.dependencies.contains(file));
+    }
+    let display = format!("{}({name})", archive.display());
+    assert_eq!(report.extractions[0].extracted, display);
+    assert!(std::fs::read_to_string(map).unwrap().contains(&display));
+    assert!(
+        image
+            .windows(display.len())
+            .any(|s| s == display.as_bytes())
+    );
+    let contents = std::fs::read(&member).unwrap();
+    std::fs::remove_file(&member).unwrap();
+    let error = link(&options).unwrap_err();
+    assert!(error.to_string().contains(name), "{error}");
+    std::fs::remove_file(&archive).unwrap();
+    options.input_provider = Some(std::sync::Arc::new(
+        qld::MemoryFiles::new()
+            .with(&archive, bytes)
+            .with(&member, contents),
+    ));
+    let (virtual_image, virtual_report) = link(&options).unwrap();
+    assert_eq!(image, virtual_image);
+    assert!(virtual_report.dependencies.is_empty());
+    assert_eq!(report.extractions, virtual_report.extractions);
+}

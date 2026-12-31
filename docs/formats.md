@@ -32,6 +32,11 @@ Archive variant notes:
 - **COFF** archives (MSVC, `llvm-ar --format=coff`) have a second `/` linker
   member with a sorted index, and NUL-terminated long names.
 - **Thin** archives store member paths relative to the archive's directory.
+  The ELF and Mach-O readers resolve external members through the
+  input provider first. Dependency files record both the archive and
+  external members read from disk. Mach-O supports native objects and
+  mixed bitcode archives with full LTO or ThinLTO. Its map, STABS debug
+  records and load trace use `archive(member)` for either storage format.
 
 Compressed input sections (`SHF_COMPRESSED` with zlib or zstd, and the legacy
 `.zdebug_*`) are decompressed on demand, in parallel, only for sections that
