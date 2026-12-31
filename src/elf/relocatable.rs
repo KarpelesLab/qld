@@ -2305,6 +2305,10 @@ fn plan_globals<F: crate::elf::read::ElfFormat>(
         })
         .collect();
 
+    let alignments = input
+        .commons
+        .is_none()
+        .then(|| super::common::alignments(refs));
     let globals: Vec<Option<Global>> = (0..symbols.len())
         .into_par_iter()
         .map(|index| {
@@ -2344,7 +2348,15 @@ fn plan_globals<F: crate::elf::read::ElfFormat>(
                             base.wrapping_add(block.offset(id).unwrap_or(0)),
                             (STB_GLOBAL << 4) | STT_OBJECT,
                         ),
-                        _ => (Place::Common, raw.st_value, raw.st_info),
+                        _ => (
+                            Place::Common,
+                            alignments
+                                .as_ref()
+                                .and_then(|map| map.get(&id))
+                                .copied()
+                                .unwrap_or(raw.st_value),
+                            raw.st_info,
+                        ),
                     };
                     Some(Global {
                         id,

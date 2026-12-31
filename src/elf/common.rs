@@ -2,7 +2,8 @@
 //!
 //! A common symbol that wins resolution gets space at the end of `.bss`,
 //! with the size of the largest tentative definition (resolution already
-//! picked it) and the alignment its `st_value` gives. Symbols are laid out
+//! picked it) and the largest alignment any live declaration needs.
+//! Symbols are laid out
 //! in input order of their winning definitions, so the layout does not
 //! depend on symbol IDs or threads.
 
@@ -80,28 +81,69 @@ pub fn undefine<F: crate::elf::read::ElfFormat>(
         .for_each(|id| symbols.replace_definition(id, &Definition::undefined()));
 }
 
+/// Maximum alignment across *all* live common declarations, independent
+/// of the size winner. Most files have none, so skip their symbol tables.
+pub(crate) fn alignments<F: crate::elf::read::ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+) -> hashbrown::HashMap<SymbolId, u64, foldhash::fast::FixedState> {
+    let mut alignments = hashbrown::HashMap::with_hasher(foldhash::fast::FixedState::default());
+    for (index, file) in refs.files.iter().enumerate() {
+        let file = match file.object.as_ref() {
+            Some(object) if object.has_common => object,
+            _ => continue,
+        };
+        let id = FileId::new(index);
+        if !refs.resolution.is_live(id) {
+            continue;
+        }
+        let ids = refs.resolution.symbol_ids(id);
+        let table = file.elf.symbols();
+        for (local, (use_, &symbol)) in file.uses.iter().zip(ids).enumerate() {
+            if !matches!(
+                use_,
+                SymbolUse::Definition {
+                    kind: DefinitionKind::Common,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let Some(raw) = local
+                .checked_add(file.first_global)
+                .and_then(|i| table.get_raw(i))
+            else {
+                continue;
+            };
+            let align = if raw.st_value.is_power_of_two() {
+                raw.st_value
+            } else {
+                1
+            };
+            let max = alignments.entry(symbol).or_insert(1u64);
+            *max = (*max).max(align);
+        }
+    }
+    alignments
+}
+
 /// Lays out the common symbols that won resolution, in input order or, with
 /// `--sort-common`, by alignment first.
 #[must_use]
 pub fn allocate<F: crate::elf::read::ElfFormat>(
     refs: &Refs<'_, '_, F>,
     sort: Option<SortCommon>,
+    gc: bool,
 ) -> Commons {
     let symbols = refs.symbols;
-    let mut winners: Vec<(u64, u32, SymbolId, u64, u64)> = symbols
-        .ids()
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .filter_map(|id| {
+    let mut winners: Vec<(u64, u32, SymbolId, u64, u64)> = alignments(refs)
+        .into_iter()
+        .filter_map(|(id, align)| {
             let def = symbols.definition(id);
-            if def.kind != DefinitionKind::Common {
+            if def.kind != DefinitionKind::Common
+                || (gc && !symbols.flags(id).contains(super::scan::REF_LIVE))
+            {
                 return None;
             }
-            let object = refs.files.get(def.file.index())?.object.as_ref()?;
-            let index = (def.index as usize).checked_add(object.first_global)?;
-            let raw = object.elf.symbols().get_raw(index)?;
-            let align = raw.st_value.max(1);
-            let align = if align.is_power_of_two() { align } else { 1 };
             Some((
                 def.position.raw(),
                 def.index,

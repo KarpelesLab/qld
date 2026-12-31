@@ -316,7 +316,10 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
             let id = SymbolId::new(index);
             let kind = symbols.definition_kind(id);
             let emit = match kind {
-                DefinitionKind::Regular | DefinitionKind::Weak | DefinitionKind::Common => {
+                DefinitionKind::Common => {
+                    !options.gc_sections || symbols.flags(id).contains(super::scan::REF_LIVE)
+                }
+                DefinitionKind::Regular | DefinitionKind::Weak => {
                     let target = refs.global_target(id, true);
                     match target.def {
                         Def::Section { file, section, .. } => {

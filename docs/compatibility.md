@@ -417,6 +417,10 @@ succeed. The error message names the missing search path.
 - Of a copy-relocated variable, every alias the library defines is exported.
   GNU ld leaves out some weak ones: a program that uses only `environ` has
   `__environ` but not `_environ` in its `.dynsym`.
+- **COMMON symbols.** Size and alignment use independent maxima across
+  live declarations. In final links, `--gc-sections` discards unused
+  commons individually as lld does. GNU ld can keep every common in a
+  file when one is referenced. `KEEP(*(COMMON))` retains the common block.
 - **`-r`:** `SHF_MERGE` sections are concatenated, not deduplicated; with `--gc-sections`, unreferenced
   common symbols are kept; `--defsym x=sym+off` makes `x` relative to
   `sym`'s section (GNU makes it absolute).

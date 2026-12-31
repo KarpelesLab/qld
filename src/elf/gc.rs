@@ -187,6 +187,15 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
         .iter()
         .map(|glob| Pattern::file(glob.as_bytes()))
         .collect();
+    // COMMON has no input section to mark. Record its explicit roots in
+    // the same flag the scan sets for references from live sections.
+    let keep_common = placement.script.as_ref().is_some_and(|p| p.keep_common);
+    let root_section = |target: &super::refs::Target| {
+        if let Def::Common(id) = target.def {
+            refs.symbols.set_flags(id, super::scan::REF_LIVE);
+        }
+        refs.target_section(target)
+    };
     roots.par_extend(
         refs.symbols
             .ids()
@@ -197,16 +206,19 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
                 flags.contains(exported)
                     || flags.contains(super::dso::REF_DYNAMIC)
                     || keep_visible(flags)
+                    || (keep_common
+                        && refs.symbols.definition_kind(id)
+                            == crate::symbols::DefinitionKind::Common)
                     || globs
                         .iter()
                         .any(|glob| glob.matches(refs.symbols.name(id).bytes()))
             })
-            .filter_map(|id| refs.target_section(&refs.global_target(id, true))),
+            .filter_map(|id| root_section(&refs.global_target(id, true))),
     );
     for (name, _) in &internal.names {
         if let Some(id) = refs.symbols.lookup(&SymbolName::new(name)) {
             let target = refs.global_target(id, false);
-            if let Some(section) = refs.target_section(&target) {
+            if let Some(section) = root_section(&target) {
                 roots.push(section);
             }
         }

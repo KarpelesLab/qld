@@ -43,8 +43,9 @@ use super::reloc::{self, Context, Dynamic, LocalNeed, Problem};
 pub const NEEDS_IPLT: SymbolFlags = SymbolFlags::backend(0);
 
 /// Backend flag: a relocation of a live allocated section refers to the
-/// symbol. After `--gc-sections`, imports without it are left out of the
-/// symbol tables, as GNU ld hides symbols only dead code refers to.
+/// symbol, or the symbol is a common marked as a GC root. After
+/// `--gc-sections`, unused imports and commons are left out of the
+/// symbol tables.
 pub const REF_LIVE: SymbolFlags = SymbolFlags::backend(2);
 
 /// Backend flag: a GOT entry holding the symbol's offset in its module's

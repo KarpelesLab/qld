@@ -156,6 +156,8 @@ pub struct ScriptPlacement {
     pub orphans: Vec<OutputStmt>,
     /// Where linker-generated sections go.
     pub synthetic: Vec<SyntheticPlace>,
+    /// A KEEP directive selected the common block.
+    pub keep_common: bool,
     /// Whether each output statement is used (not dropped by a constraint).
     pub enabled: Vec<bool>,
     /// What `--section-order` does besides, each step before the statement
@@ -1433,6 +1435,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     // 4. Linker-generated sections.
     let mut synthetic = Vec::new();
     let mut synthetic_orphans = Vec::new();
+    let mut keep_common = false;
     let dynamic =
         crate::elf::export::Mode::new(options, files.iter().any(|f| f.shared.is_some())).dynamic;
     for &kind in SYNTHETIC_KINDS {
@@ -1443,6 +1446,9 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                 .iter()
                 .any(|name| matches_desc(d.description, b"", None, name, sh_flags))
         });
+        if kind == Synthetic::Common {
+            keep_common = found.is_some_and(|desc| desc.keep && !discard_output(desc.output));
+        }
         match found {
             Some(desc) if discard_output(desc.output) => synthetic.push(SyntheticPlace {
                 kind,
@@ -1691,6 +1697,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         statements: placer.statements,
         orphans: placer.orphans,
         synthetic,
+        keep_common,
         enabled: placer.enabled,
         order_steps: Vec::new(),
         unordered: Vec::new(),

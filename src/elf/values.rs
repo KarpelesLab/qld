@@ -154,7 +154,9 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
             .layout
             .synthetic(Synthetic::Common)
             .map_or(0, |(addr, ..)| addr);
-        base.wrapping_add(self.commons.offset(id).unwrap_or(0))
+        self.commons
+            .offset(id)
+            .map_or(0, |offset| base.wrapping_add(offset))
     }
 
     fn linker_value(&self, value: Value, placement: &Placement<'_>) -> u64 {

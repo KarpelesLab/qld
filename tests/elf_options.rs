@@ -1544,3 +1544,102 @@ fn failed_side_outputs_do_not_publish_the_executable() {
     assert!(!output.status.success());
     assert!(fs::read(out).unwrap().starts_with(b"\x7fELF"));
 }
+
+#[test]
+fn common_size_and_alignment_are_independent() {
+    require!("as", "readelf", "ar");
+    let dir = scratch("common-alignment");
+    assemble(&dir, "lo", ".bss\n.space 1\n.comm x,12,4\n.comm y,4,4");
+    assemble(&dir, "hi", ".comm x,4,64\n.comm y,4,64");
+    assemble(&dir, "lazy", ".comm x,4,256\n.comm y,4,256");
+    run_ok(&dir, "ar", &["rcs", "lazy.a", "lazy.o"]);
+    for linker in linkers("ld.bfd") {
+        for order in [["lo.o", "hi.o"], ["hi.o", "lo.o"]] {
+            for mode in [&["-r"][..], &["-r", "-d"], &["-e", "x"]] {
+                run_ok(
+                    &dir,
+                    linker,
+                    &[mode, &order, &["lazy.a", "-o", "out"]].concat(),
+                );
+                let table = run_ok(&dir, "readelf", &["-Ws", "out"]);
+                let rows: Vec<_> = table
+                    .lines()
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>())
+                    .collect();
+                for (name, size) in [("x", "12"), ("y", "4")] {
+                    let row = rows.iter().find(|s| s.last() == Some(&name)).unwrap();
+                    let value = u64::from_str_radix(row[1], 16).unwrap();
+                    assert_eq!(row[2], size, "{linker} {table}");
+                    if mode == ["-r"] {
+                        assert_eq!(row[6], "COM");
+                        assert_eq!(value, 64, "{linker} {table}");
+                    } else {
+                        assert_ne!(row[6], "COM");
+                        assert_eq!(value % 64, 0, "{linker} {table}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn common_symbols_follow_gc_roots_and_references() {
+    require!("as", "nm");
+    let dir = scratch("common-gc");
+    assemble(
+        &dir,
+        "main",
+        r#"
+        .globl _start
+        _start: lea used(%rip), %rax; ret
+        .section .text.dead,"ax"
+        lea gone(%rip), %rax
+        .comm used,4,4
+        .comm forced,4,16
+        .comm gone,4,64
+        .comm hidden,4,32
+        .hidden hidden
+    "#,
+    );
+    fs::write(
+        dir.join("keep.ld"),
+        "SECTIONS { . = 0x400000; .text : { *(.text*) } .bss : { KEEP(*(COMMON)) } }",
+    )
+    .unwrap();
+    let check = |linker: &str, extra: &[&str], expected: &[&str]| {
+        run_ok(
+            &dir,
+            linker,
+            &[&["--gc-sections", "-o", "out", "main.o"][..], extra].concat(),
+        );
+        let table = run_ok(&dir, "nm", &["out"]);
+        for name in ["used", "gone", "forced", "hidden"] {
+            let found = table
+                .lines()
+                .any(|l| l.split_whitespace().last() == Some(name));
+            assert_eq!(
+                found,
+                expected.contains(&name),
+                "{linker} {extra:?} {table}"
+            );
+        }
+    };
+    for linker in linkers("ld.lld") {
+        check(linker, &[], &["used"]);
+        check(linker, &["-u", "forced"], &["used", "forced"]);
+        check(
+            linker,
+            &["-T", "keep.ld"],
+            &["used", "forced", "gone", "hidden"],
+        );
+    }
+    check(QLD, &["--require-defined=forced"], &["used", "forced"]);
+    check(QLD, &["--undefined-glob=for*"], &["used", "forced"]);
+    check(QLD, &["--gc-keep-exported"], &["used", "forced", "gone"]);
+    check(
+        QLD,
+        &["-pie", "--export-dynamic-symbol=forced"],
+        &["used", "forced"],
+    );
+}

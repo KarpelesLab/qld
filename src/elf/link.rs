@@ -1094,7 +1094,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     lap("scan");
     options.check_cancelled()?;
 
-    let commons = narrow.run(|| common::allocate(&refs, options.sort_common));
+    let commons = narrow.run(|| common::allocate(&refs, options.sort_common, options.gc_sections));
     let mut merged = merged?;
     lap("merge");
     options.check_cancelled()?;
@@ -1702,7 +1702,7 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
     };
     let commons = options
         .define_common
-        .then(|| common::allocate(&refs, options.sort_common));
+        .then(|| common::allocate(&refs, options.sort_common, false));
     let script_layout = match (script, &script_placement) {
         (Some(script), Some(placement)) => Some(super::script_layout::relocatable::layout(
             script, placement, files, &sections, symbols, options,

@@ -320,6 +320,8 @@ pub struct ObjectInput<'a, F: ElfFormat = Elf64Le> {
     pub names: Vec<SymbolName<'a>>,
     /// How each global symbol takes part in resolution.
     pub uses: Vec<SymbolUse>,
+    /// Whether any global declaration has SHN_COMMON alignment.
+    pub has_common: bool,
     /// The global symbols of type `STT_TLS`, as indices into
     /// [`names`](Self::names).
     pub tls: Vec<u32>,
@@ -662,6 +664,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
         let mut tls = Vec::new();
         let mut has_default_versions = false;
         let mut slim = false;
+        let mut has_common = false;
         for index in first_global..symbols.len() {
             let Some(raw) = symbols.get_raw(index) else {
                 break;
@@ -676,13 +679,16 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                 SectionIndex::Undefined => {
                     (config.wrap.redirect(name), SymbolUse::Reference { weak })
                 }
-                SectionIndex::Common => (
-                    name,
-                    SymbolUse::Definition {
-                        kind: DefinitionKind::Common,
-                        aux: raw.st_size & !AUX_COMDAT,
-                    },
-                ),
+                SectionIndex::Common => {
+                    has_common = true;
+                    (
+                        name,
+                        SymbolUse::Definition {
+                            kind: DefinitionKind::Common,
+                            aux: raw.st_size & !AUX_COMDAT,
+                        },
+                    )
+                }
                 SectionIndex::Absolute => (name, definition(weak, false)),
                 SectionIndex::Section(s) => {
                     let section = usize::try_from(s)
@@ -714,6 +720,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             first_global,
             names,
             uses,
+            has_common,
             tls,
             sections,
             decompressed,
