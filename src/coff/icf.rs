@@ -371,7 +371,6 @@ fn extras(index: &Index<'_, '_>) -> HashMap<usize, Extra> {
         }
         if section.name.starts_with(b".pdata") {
             let mut described: Vec<usize> = gc::relocations(parsed, section)
-                .into_iter()
                 .filter_map(|(_, _, record)| index.target_section(file, record))
                 .filter(|&target| {
                     index.get(target).is_some_and(|(_, target)| {
@@ -388,7 +387,7 @@ fn extras(index: &Index<'_, '_>) -> HashMap<usize, Extra> {
                 }
             }
         } else if section.name.starts_with(b".eh_frame") {
-            let relocs = gc::relocations(parsed, section);
+            let relocs: Vec<_> = gc::relocations(parsed, section).collect();
             let Some(frames) = gc::read_frames((file, number), &section.data, &relocs) else {
                 for (_, _, record) in relocs {
                     if let Some(code) = index.target_section(file, record) {
@@ -534,7 +533,6 @@ fn find(index: &Index<'_, '_>, print: bool) -> Result<Found> {
                 target,
             };
             let mut row: Vec<IcfReloc> = gc::relocations(parsed, section)
-                .into_iter()
                 .map(|(offset, r_type, record)| {
                     let target = index.target(file, record);
                     reloc(offset as usize, u32::from(r_type), target)
@@ -573,6 +571,7 @@ fn find(index: &Index<'_, '_>, print: bool) -> Result<Found> {
     let place = |id: SectionId| index.sections.get(id.index()).copied();
     let mut folds = Vec::new();
     let mut edits: Vec<Edit> = Vec::new();
+    let mut by_section = HashMap::new();
     for (id, &kept) in result.fold_into().iter().enumerate() {
         let own = SectionId::new(id);
         let (Some(from), Some(to)) = (place(own), place(kept)) else {
@@ -583,14 +582,22 @@ fn find(index: &Index<'_, '_>, print: bool) -> Result<Found> {
         }
         folds.push((from, to));
         for &(section, entry) in extras.get(&id).iter().flat_map(|extra| &extra.entries) {
-            match edits.iter_mut().find(|edit| edit.section == section) {
-                Some(edit) => edit.dead.push(entry),
-                None => edits.push(Edit {
+            let at = *by_section.entry(section).or_insert_with(|| {
+                let at = edits.len();
+                edits.push(Edit {
                     section,
-                    dead: vec![entry],
-                }),
+                    dead: Vec::new(),
+                });
+                at
+            });
+            if let Some(edit) = edits.get_mut(at) {
+                edit.dead.push(entry);
             }
         }
+    }
+    // Code section order can differ from the corresponding frame order.
+    for edit in &mut edits {
+        edit.dead.sort_unstable();
     }
     let mut messages = Vec::new();
     if print {

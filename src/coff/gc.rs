@@ -233,29 +233,30 @@ struct Marker<'r, 'a> {
 }
 
 /// The relocations of a section: offset, type and symbol record.
-pub(super) fn relocations(
-    parsed: &ParsedObject<'_>,
-    section: &InputSection<'_>,
-) -> Vec<(u32, u16, u32)> {
-    if section.synthetic {
-        return section
-            .relocs
-            .iter()
-            .map(|reloc| (reloc.offset, reloc.r_type, reloc.target))
-            .collect();
-    }
-    let Some(object) = &parsed.object else {
-        return Vec::new();
+pub(super) fn relocations<'s>(
+    parsed: &'s ParsedObject<'_>,
+    section: &'s InputSection<'_>,
+) -> impl Iterator<Item = (u32, u16, u32)> + 's {
+    // Stream regular and synthetic records in place. Most callers only
+    // need the target index and visit each record exactly once.
+    let (synthetic, raw) = if section.synthetic {
+        (section.relocs.as_slice(), None)
+    } else {
+        // A malformed table is reported when the section is relocated.
+        let raw = parsed
+            .object
+            .as_ref()
+            .and_then(|object| object.relocations(&section.header).ok());
+        (&[][..], raw)
     };
-    // A malformed table is reported when the section is relocated.
-    object
-        .relocations(&section.header)
-        .map(|list| {
-            list.iter()
-                .map(|r| (r.virtual_address, r.r_type, r.symbol_table_index))
-                .collect()
-        })
-        .unwrap_or_default()
+    synthetic
+        .iter()
+        .map(|r| (r.offset, r.r_type, r.target))
+        .chain(
+            raw.unwrap_or_default()
+                .iter()
+                .map(|r| (r.virtual_address, r.r_type, r.symbol_table_index)),
+        )
 }
 
 /// Finds the sections the image does not need.
@@ -417,7 +418,7 @@ impl<'r, 'a> Marker<'r, 'a> {
         parsed: &'r ParsedObject<'a>,
         section: &InputSection<'a>,
     ) {
-        let relocs = relocations(parsed, section);
+        let relocs: Vec<_> = relocations(parsed, section).collect();
         let frames = read_frames(own, &section.data, &relocs).unwrap_or_default();
         if frames.is_empty() {
             self.section(own);
@@ -761,7 +762,12 @@ pub(super) fn neutralize(files: &mut [CoffInput<'_>], edits: &[Edit]) {
         };
         // An entry whose address field is 0 is how the unwinder knows the
         // function is not there.
-        let is_dead = |at: u32| edit.dead.iter().any(|&(pc, end)| at >= pc && at < end);
+        // GC visits entries in section order. ICF sorts its entries after
+        // grouping them by section. Input relocations may be unordered.
+        let is_dead = |at: u32| {
+            let index = edit.dead.partition_point(|&(_, end)| end <= at);
+            edit.dead.get(index).is_some_and(|&(pc, _)| pc <= at)
+        };
         let mut data = section.data.to_vec();
         let mut kept = Vec::new();
         for (offset, r_type, target) in relocations(parsed, section) {
