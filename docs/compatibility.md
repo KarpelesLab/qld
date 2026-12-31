@@ -653,9 +653,9 @@ The readers exist; linking PE output is M7. Behaviour already fixed by them:
   it leaves those units out, and writes no section when no input has one.
   There is no option for it, because a link whose units are all indexed does
   not change. The entries follow DWARF 5 section 6.1.1.1 and are the ones
-  Clang's `-gpubnames` writes, plus enumerators, which debuggers look up by
-  name but neither the standard nor Clang lists, and the
-  `DW_ATE_*` base types Clang makes for expressions and forgets.
+  Clang's `-gpubnames` writes, plus the `DW_ATE_*` base types Clang makes for
+  expressions and forgets. Enumerators have no entries, as the standard and
+  Clang have it.
   - Units that cannot be read are left out with a warning. Split DWARF
     skeletons, units with nothing to index, and DWARF 4 type units
     (`.debug_types`, which the format cannot refer to) are left out silently.

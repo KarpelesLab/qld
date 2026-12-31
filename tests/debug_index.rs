@@ -1119,8 +1119,6 @@ fn verify_names_but_call_sites(dir: &Path, file: &str) {
     }
 }
 
-const DW_TAG_ENUMERATOR: u64 = 0x28;
-
 /// Whether `clang` indexes type units correctly: Clang 18 lists the
 /// declarations that stand for them in the compilation unit as well.
 fn indexes_type_units(clang: &Path) -> bool {
@@ -1130,15 +1128,6 @@ fn indexes_type_units(clang: &Path) -> bool {
         .split_once("clang version ")
         .and_then(|(_, rest)| rest.split('.').next()?.parse::<u32>().ok());
     major.is_some_and(|major| major >= 19)
-}
-
-/// `index` without its enumerators, which Clang does not index.
-fn without_enumerators(mut index: NameIndex) -> NameIndex {
-    for entries in index.names.values_mut() {
-        entries.retain(|(tag, _)| *tag != DW_TAG_ENUMERATOR);
-    }
-    index.names.retain(|_, entries| !entries.is_empty());
-    index
 }
 
 fn assert_same_names(ours: &NameIndex, theirs: &NameIndex, what: &str) {
@@ -1184,21 +1173,19 @@ fn debug_names_from_dies_match_clang() {
         };
         let theirs = link([&indexed[0], &indexed[1]], "indexed");
         let built = link([&plain[0], &plain[1]], "built");
-        assert!(built.names["AA"].iter().all(|e| e.0 == DW_TAG_ENUMERATOR));
-        assert!(!theirs.names.contains_key("AA"));
-        assert_same_names(&without_enumerators(built), &theirs, &what);
+        assert_same_names(&built, &theirs, &what);
         // One object with an index and one without: one table for both.
         let first = link([&indexed[0], &plain[1]], "first");
-        assert_same_names(&without_enumerators(first), &theirs, &what);
+        assert_same_names(&first, &theirs, &what);
         let second = link([&plain[0], &indexed[1]], "second");
-        assert_same_names(&without_enumerators(second), &theirs, &what);
+        assert_same_names(&second, &theirs, &what);
         // One object with an index for half of its units.
         let half = format!("{what}-half.o");
         qld(&dir, &["-r", &indexed[0], &plain[1], "-o", &half]);
         let (half, stderr) = link_names(&dir, &[&half], &[], "half.out");
         assert_eq!(stderr, "");
         verify_names(&dir, "half.out");
-        assert_same_names(&without_enumerators(half), &theirs, &what);
+        assert_same_names(&half, &theirs, &what);
     }
 }
 
@@ -1261,8 +1248,6 @@ fn debug_names_index_the_host_compilers_objects() {
             ("ns", 0x39),
             ("v1", 0x39),
             ("(anonymous namespace)", 0x39),
-            ("K2", DW_TAG_ENUMERATOR),
-            ("BB", DW_TAG_ENUMERATOR),
             ("again", 0x0a),
             ("helper", 0x1d),
         ] {
@@ -1272,8 +1257,8 @@ fn debug_names_index_the_host_compilers_objects() {
                 tags(name)
             );
         }
-        // Not locals, members or parameters.
-        for name in ["x", "sh", "z", "two"] {
+        // Not locals, members, parameters or enumerators.
+        for name in ["x", "sh", "z", "two", "K2", "AA", "BB", "On"] {
             assert!(!index.names.contains_key(name), "{prefix}: {name}");
         }
         // The parent of an entry is its parent DIE's entry.

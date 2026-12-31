@@ -16,12 +16,11 @@
 //! `DW_AT_abstract_origin` or `DW_AT_specification` refers to. As Clang
 //! does, namespace aliases, constants (`DW_AT_const_value`) outside
 //! functions, the linkage names of variables and the selectors of
-//! Objective-C methods are listed too. Enumerators, which neither the
-//! standard nor Clang lists, are also entries: debuggers look them up by
-//! name, and a unit that is in the index is not searched otherwise.
+//! Objective-C methods are listed too.
 //!
-//! Call sites and parameter packs are not listed, whatever `llvm-dwarfdump
-//! --verify` says of the GNU tags for them.
+//! Enumerators are not listed: the standard does not ask for them, and
+//! Clang writes none. Nor are call sites and parameter packs, whatever
+//! `llvm-dwarfdump --verify` says of the GNU tags for them.
 //!
 //! `DW_IDX_parent` follows LLVM: the parent's entry if it has one, a flag
 //! if it has none, and no attribute when the parent is a declaration.
@@ -72,7 +71,6 @@ const DW_TAG_LABEL: u64 = 0x0a;
 const DW_TAG_LEXICAL_BLOCK: u64 = 0x0b;
 const DW_TAG_MEMBER: u64 = 0x0d;
 const DW_TAG_INLINED_SUBROUTINE: u64 = 0x1d;
-const DW_TAG_ENUMERATOR: u64 = 0x28;
 const DW_TAG_SUBPROGRAM: u64 = 0x2e;
 const DW_TAG_VARIABLE: u64 = 0x34;
 const DW_TAG_NAMESPACE: u64 = 0x39;
@@ -124,8 +122,7 @@ enum Class {
     /// A variable: indexed if its location is static.
     Variable,
     Namespace,
-    /// A type, an enumerator or a namespace alias: indexed if it has a
-    /// name.
+    /// A type or a namespace alias: indexed if it has a name.
     Named,
     /// Not indexed.
     Other,
@@ -138,7 +135,7 @@ fn class(tag: u64) -> Class {
         }
         DW_TAG_VARIABLE => Class::Variable,
         DW_TAG_NAMESPACE => Class::Namespace,
-        DW_TAG_ENUMERATOR | DW_TAG_IMPORTED_DECLARATION | DW_TAG_IMPORTED_MODULE => Class::Named,
+        DW_TAG_IMPORTED_DECLARATION | DW_TAG_IMPORTED_MODULE => Class::Named,
         tag if TYPES.contains(&tag) => Class::Named,
         _ => Class::Other,
     }
