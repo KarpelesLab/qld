@@ -5,7 +5,7 @@
 //! first of the two pages and follows a 32-bit instruction that is not a
 //! branch. As GNU ld does, qld sends such a branch through a stub in
 //! another page, which branches to where it went. The stubs are thunks
-//! ([`super::thunk_key`], [`super::thunk_kind`]) in the first pool after
+//! ([`super::special_key`], [`super::thunk_use`]) in the first pool after
 //! the branch, and other thunks such a branch goes through are put there
 //! too: one in its own page would have the same problem.
 //!

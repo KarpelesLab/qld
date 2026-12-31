@@ -13,14 +13,14 @@
 //!
 //! The veneers are one more input object, which [`gateways`] writes after
 //! symbol resolution has found the functions; what the other objects call
-//! `<name>` becomes `__acle_se_<name>` ([`redirect`]), and the symbols are
+//! `<name>` becomes `__acle_se_<name>` (`redirect`), and the symbols are
 //! resolved again.
 //!
 //! `--out-implib` writes the *import library*, a relocatable object of
 //! absolute symbols that non-secure code links with ([`write_implib`]):
 //! with `--cmse-implib` the entry functions, otherwise every global symbol
 //! of the output. `--in-implib` is the import library of the previous
-//! link, whose veneers stay where they were ([`Slots`]).
+//! link, whose veneers stay where they were (`Slots`).
 
 #![deny(clippy::arithmetic_side_effects)]
 
