@@ -1468,8 +1468,8 @@ fn arm64x_runtime_lists() {
         }
         text
     };
-    let lists = "\t.section .ctors,\"dw\"\n\t.p2align 3, 0\n\t.quad CTOR\n\
-         \t.section .CRT$XCU,\"dr\"\n\t.p2align 3, 0\n\t.quad CTOR\n\
+    let lists = "\t.section .ctors,\"dw\"\n\t.p2align 3, 0\n\t.quad FUNCTION\n\
+         \t.section .CRT$XCU,\"dr\"\n\t.p2align 3, 0\n\t.quad FUNCTION\n\
          \t.section .CRT$XCA,\"dr\"\n\t.p2align 3, 0\n\t.globl crt_start\ncrt_start:\n\t.quad 0\n\
          \t.section .CRT$XCZ,\"dr\"\n\t.p2align 3, 0\n\t.globl crt_end\ncrt_end:\n\t.quad 0\n\
          \t.data\n\t.p2align 3, 0\n\t.globl PREFIXlists\nPREFIXlists:\n\
@@ -1477,7 +1477,7 @@ fn arm64x_runtime_lists() {
          \t.quad __RUNTIME_PSEUDO_RELOC_LIST__, __RUNTIME_PSEUDO_RELOC_LIST_END__\n\
          \t.globl PREFIXsite\nPREFIXsite:\n\t.quad shared_data\n";
     let half = |prefix: &str, ctor: &str, entry: &str| {
-        functions([entry, ctor]) + &lists.replace("PREFIX", prefix).replace("CTOR", ctor)
+        functions([entry, ctor]) + &lists.replace("PREFIX", prefix).replace("FUNCTION", ctor)
     };
     let alias = "\t.weak_anti_dep mainCRTStartup\n.set mainCRTStartup, \"#mainCRTStartup\"\n";
     let data = "\t.data\n\t.globl shared_data\nshared_data:\n\t.word 1\n\
