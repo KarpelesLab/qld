@@ -1929,6 +1929,15 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 - `--print-symbol-counts=FILE` reports global definitions and loaded
   members from the last native resolution pass in each slice. This
   report includes eager loads, including `-ObjC` and `-all_load`.
+- `--print-dependencies` lists references between input sections before
+  dead stripping, in the same tab-separated format as ELF. qld names
+  sections by segment and section and prints an architecture comment
+  at the start of each slice's table.
+- `--print-map` sends the ld64 map to standard output. `--cref` adds a
+  GNU-style cross-reference table per slice, or prints just the tables if
+  no map was requested. These options also work with `-r`.
+- `-print_statistics` and `--stats` print stage timings and the total time
+  through report generation to standard error.
 - `--time-trace[=FILE]` writes a JSON trace in the same format as ELF.
   The default name appends `.time-trace` to the output path.
   `--time-trace-granularity=US` sets a minimum stage length. The

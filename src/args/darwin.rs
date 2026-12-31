@@ -431,6 +431,10 @@ enum Act {
     WhyExtract,
     ArchiveStats,
     SymbolCounts,
+    PrintDependencies,
+    PrintMap,
+    Cref,
+    Stats,
 }
 
 const fn opt(name: &'static str, arg: DarwinArg, action: Act, help: &'static str) -> DarwinOption {
@@ -1002,7 +1006,26 @@ pub(crate) const DARWIN_OPTIONS: &[DarwinOption] = &[
         Act::SymbolCounts,
         "Write definition counts per input file and member counts per archive",
     ),
-    ignored("print_statistics", Flag),
+    opt(
+        "-print-dependencies",
+        Flag,
+        Act::PrintDependencies,
+        "List symbol dependencies between input sections before dead stripping",
+    ),
+    opt("-print-map", Flag, Act::PrintMap, "Print an ld64 link map"),
+    opt(
+        "-cref",
+        Flag,
+        Act::Cref,
+        "Print a symbol cross-reference table",
+    ),
+    opt(
+        "print_statistics",
+        Flag,
+        Act::Stats,
+        "Print link stage timings",
+    ),
+    opt("-stats", Flag, Act::Stats, "Print link stage timings"),
     opt(
         "-time-trace",
         Flag,
@@ -1639,6 +1662,10 @@ impl Parser<'_> {
             Act::WhyExtract => self.options.why_extract = Some(PathBuf::from(first)),
             Act::ArchiveStats => self.options.print_archive_stats = Some(PathBuf::from(first)),
             Act::SymbolCounts => self.options.print_symbol_counts = Some(PathBuf::from(first)),
+            Act::PrintDependencies => self.options.print_dependencies = true,
+            Act::PrintMap => self.options.print_map = true,
+            Act::Cref => self.options.cref = true,
+            Act::Stats => self.options.stats = true,
         }
         Ok(())
     }
@@ -1871,6 +1898,7 @@ mod tests {
             "--time-trace-granularity=",
             "--why-extract=",
             "--print-archive-stats=",
+            "--print-symbol-counts=",
         ] {
             assert!(
                 parse_err(&[name, "main.o"]).contains("missing argument"),
@@ -1878,6 +1906,14 @@ mod tests {
             );
         }
         assert!(parse_err(&["--time-trace-granularity=x"]).contains("malformed number"));
+    }
+
+    #[test]
+    fn darwin_stage_timings() {
+        for flag in ["-print_statistics", "--stats"] {
+            assert!(parse_ok(&[flag, "test.o"]).stats);
+        }
+        assert!(!parse_ok(&["test.o"]).stats);
     }
 
     #[test]

@@ -96,7 +96,8 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
         options.print_text(&reports.trace);
     }
     reports.archives.write(options)?;
-    crate::output::map::write(options, None, || reports.map)?;
+    let cref = options.cref.then_some(reports.cref.as_str());
+    crate::output::map::write(options, cref, || reports.map)?;
     timer.stage("reports");
     timer.write()?;
     options.check_cancelled()?;
@@ -142,6 +143,7 @@ fn print_version(options: &LinkOptions, search: &inputs::SearchPaths) {
 #[derive(Default)]
 struct Reports {
     map: String,
+    cref: String,
     trace: String,
     archives: crate::output::archive::Summary,
 }
@@ -193,6 +195,7 @@ fn link_to_bytes(
         .map(|slice| {
             let (slice, part) = slice?;
             reports.map.push_str(&part.map);
+            reports.cref.push_str(&part.cref);
             reports.trace.push_str(&part.trace);
             reports.archives.append(part.archives);
             Ok(slice)
@@ -490,6 +493,12 @@ fn link_arch_once(
         }
     }
     collected.trace(&mut reports.trace, options, &link);
+    if options.cref {
+        super::map::cross_reference(&mut reports.cref, options, &link);
+    }
+    if options.print_dependencies {
+        super::map::print_dependencies(&mut reports.trace, &link);
+    }
     link.mark_and_explain(options, &mut reports.trace)?;
     link.report_live_undefined(options, diagnostics)?;
     super::objc::plan(&mut link)?;

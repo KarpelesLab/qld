@@ -201,7 +201,8 @@ pub(super) fn print_dependencies(
         (!file.generated && file.object().is_some() && resolution.is_live(FileId::new(index)))
             .then(|| file.display())
     });
-    let mut report = crate::output::cref::Dependencies::new(options, symbols, names);
+    let mut report =
+        crate::output::cref::Dependencies::new(|text| options.print_text(text), symbols, names);
     let target = |mut id, _| {
         for _ in 0..16 {
             let def = symbols.definition(id);

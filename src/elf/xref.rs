@@ -239,7 +239,11 @@ pub(super) fn print_dependencies<F: crate::elf::read::ElfFormat>(
         (file.role != InputRole::Internal && refs.resolution.is_live(FileId::new(index)))
             .then(|| file.display())
     });
-    let mut report = crate::output::cref::Dependencies::new(options, refs.symbols, names);
+    let mut report = crate::output::cref::Dependencies::new(
+        |text| options.print_text(text),
+        refs.symbols,
+        names,
+    );
     let target = |id, weak| {
         let (file, section): (_, Option<&[u8]>) = match refs.global_target(id, weak).def {
             Def::Section { file, section, .. } => {

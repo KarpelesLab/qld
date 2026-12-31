@@ -1,4 +1,4 @@
-//! Symbol cross-reference and dependency tables shared by ELF and COFF.
+//! Symbol cross-reference and dependency tables for input files and sections.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -112,8 +112,8 @@ pub(crate) fn render<'a, F: ResolveFile<'a>>(
 /// A mold-style dependency report. Keep input and relocation order, with
 /// one line per symbol and referring section. A generation number per
 /// symbol avoids allocating a new set for each section.
-pub(crate) struct Dependencies<'r, 'a> {
-    options: &'r LinkOptions,
+pub(crate) struct Dependencies<'r, 'a, W> {
+    write: W,
     symbols: &'r SymbolTable<'a>,
     names: Vec<Option<String>>,
     seen: Vec<usize>,
@@ -121,14 +121,14 @@ pub(crate) struct Dependencies<'r, 'a> {
     text: String,
 }
 
-impl<'r, 'a> Dependencies<'r, 'a> {
+impl<'r, 'a, W: FnMut(&str)> Dependencies<'r, 'a, W> {
     pub(crate) fn new(
-        options: &'r LinkOptions,
+        write: W,
         symbols: &'r SymbolTable<'a>,
         names: impl Iterator<Item = Option<String>>,
     ) -> Self {
         Self {
-            options,
+            write,
             symbols,
             names: names.collect(),
             seen: vec![0; symbols.len()],
@@ -182,15 +182,15 @@ impl<'r, 'a> Dependencies<'r, 'a> {
             let kind = if weak { 'w' } else { 'u' };
             let _ = writeln!(self.text, "\t{kind}\t{}", self.symbols.name(id).display());
             if self.text.len() >= 64 * 1024 {
-                self.options.print_text(&self.text);
+                (self.write)(&self.text);
                 self.text.clear();
             }
         }
     }
 
-    pub(crate) fn finish(self) {
+    pub(crate) fn finish(mut self) {
         if !self.text.is_empty() {
-            self.options.print_text(&self.text);
+            (self.write)(&self.text);
         }
     }
 }

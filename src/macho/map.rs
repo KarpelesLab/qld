@@ -225,3 +225,118 @@ pub(super) fn render(
         }
     }
 }
+
+/// Render a table for each architecture, including a dylib only for
+/// symbols that at least one input object mentions.
+pub(super) fn cross_reference(text: &mut String, options: &LinkOptions, link: &Link<'_>) {
+    use super::inputs::InputKind;
+
+    let table = crate::output::cref::render(
+        &link.files,
+        &link.symbols,
+        &link.resolution,
+        options,
+        |file| match file.kind {
+            InputKind::Internal => None,
+            InputKind::Object => Some(true),
+            InputKind::Dylib(_) => Some(false),
+        },
+        |file| match file.kind {
+            InputKind::Dylib(index) => link
+                .dylibs
+                .get(index)
+                .map_or_else(|| file.display(), |lib| lib.path.display().to_string()),
+            _ => file.display(),
+        },
+    );
+    if let Some(table) = table {
+        let _ = writeln!(
+            text,
+            "# Arch: {}",
+            link.config.arch.name().unwrap_or("unknown")
+        );
+        text.push_str(&table);
+    }
+}
+
+/// Print dependencies into this slice's trace so that parallel universal
+/// links keep the command line's architecture order.
+pub(super) fn print_dependencies(text: &mut String, link: &Link<'_>) {
+    use super::read::RelocationTarget;
+    use crate::ids::FileId;
+
+    let _ = writeln!(
+        text,
+        "# architecture {}",
+        link.config.arch.name().unwrap_or("unknown")
+    );
+    let names = link
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| link.object(index).map(|_| file.display()))
+        .chain(
+            link.dylibs
+                .iter()
+                .map(|lib| Some(lib.path.display().to_string())),
+        );
+    let mut report =
+        crate::output::cref::Dependencies::new(|chunk| text.push_str(chunk), &link.symbols, names);
+    // Section names alone are ambiguous in Mach-O. Format each input
+    // section's segment and name once, even for many references to it.
+    let sections: Vec<Vec<Vec<u8>>> = (0..link.files.len())
+        .map(|file| {
+            link.object(file)
+                .into_iter()
+                .flat_map(|object| object.file.sections())
+                .map(|section| [section.segname, b",", section.sectname].concat())
+                .collect()
+        })
+        .collect();
+    let target = |id, _| {
+        let id = link.follow(id);
+        match *link.defs.get(id.index())? {
+            SymbolDef::Object { file, symbol } => {
+                let file = file as usize;
+                let object = link.object(file)?;
+                let section = object
+                    .atoms
+                    .symbol_atom(symbol)
+                    .and_then(|atom| object.atoms.atoms().get(atom))
+                    .and_then(|info| sections.get(file)?.get(info.section as usize));
+                Some((file, section.map(Vec::as_slice)))
+            }
+            SymbolDef::Common { file, .. } => Some((file as usize, Some(&b"__DATA,__common"[..]))),
+            SymbolDef::Dylib { dylib, .. } => {
+                Some((link.files.len().checked_add(dylib as usize)?, None))
+            }
+            _ => None,
+        }
+    };
+    for (file, names) in sections.iter().enumerate() {
+        let Some(object) = link.object(file) else {
+            continue;
+        };
+        let ids = link.resolution.symbol_ids(FileId::new(file));
+        for (name, relocations) in names.iter().zip(&object.relocations) {
+            if relocations.is_empty() {
+                continue;
+            }
+            let uses = relocations
+                .iter()
+                .flat_map(|entry| {
+                    let r = &entry.relocation;
+                    r.subtractor.into_iter().chain([r.relocation]).chain(r.pair)
+                })
+                .filter_map(|rel| {
+                    let RelocationTarget::Symbol(index) = rel.target else {
+                        return None;
+                    };
+                    let slot = *object.global_of_symbol.get(index as usize)? as usize;
+                    Some((*ids.get(slot)?, *object.uses.get(slot)?))
+                });
+            report.section(file, Some(name), uses, target);
+        }
+    }
+    report.finish();
+}

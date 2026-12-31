@@ -3293,6 +3293,7 @@ fn darwin_archive_load_reports() {
         "--why-extract=-",
         "--print-archive-stats=-",
         "--print-symbol-counts=-",
+        "--print-dependencies",
         main,
         path,
     ]);
@@ -3306,6 +3307,34 @@ fn darwin_archive_load_reports() {
         tables.contains(&format!("{main}\t{member}\t_far_function\n")),
         "{tables}"
     );
+    assert!(
+        tables.contains(&format!(
+            "{main}:(__TEXT,__text)\t{member}:(__TEXT,__text)\tu\t_far_function\n"
+        )),
+        "{tables}"
+    );
+    let (cref, _) = invoke(&["--cref", main, path]);
+    assert!(
+        cref.starts_with("# Arch: x86_64\n\nCross Reference Table"),
+        "{cref}"
+    );
+    let mut rows = cref
+        .lines()
+        .skip_while(|line| !line.starts_with("_far_function"));
+    assert!(rows.next().unwrap().ends_with(&member), "{cref}");
+    assert_eq!(rows.next().unwrap().trim(), main);
+    let output = dir.join("map.txt");
+    let (combined, _) = invoke(&[
+        "--cref",
+        "--print-map",
+        "-map",
+        output.to_str().unwrap(),
+        main,
+        path,
+    ]);
+    assert!(combined.starts_with("# Path: "), "{combined}");
+    assert!(combined.ends_with(&cref), "{combined}");
+    assert_eq!(std::fs::read_to_string(output).unwrap(), combined);
     for flag in ["-all_load", "-force_load"] {
         let (text, report) = invoke(&["-whyload", flag, path]);
         assert_eq!(text, format!("{flag} forced load of {member}\n"));
@@ -3350,6 +3379,7 @@ fn darwin_archive_reports_follow_requested_slice_order() {
             "13",
             "-r",
             "-t",
+            "--print-dependencies",
             "-u",
             "_far_function",
             archive.to_str().unwrap(),
@@ -3381,6 +3411,10 @@ fn darwin_archive_reports_follow_requested_slice_order() {
             assert_eq!(reason.extracted, member);
             expected.push_str(&member);
             expected.push('\n');
+            expected.push_str(&format!(
+                "# architecture {}\n# source\ttarget\ttype\tsymbol\n",
+                arch.name().unwrap()
+            ));
         }
         assert_eq!(*text.lock().unwrap(), expected);
     }
