@@ -57,12 +57,6 @@ for every benchmark.
 - Linker scripts: the PE driver refuses a `-T` script that holds more than
   `OUTPUT_FORMAT`/`OUTPUT_ARCH` (`src/coff/inputs.rs`).
 
-## Releases and fullrust
-
-- The Linux release binaries are fullrust builds (static, no libc). Open:
-  confirm the `fullrust` CI job and that the release binaries are linked by
-  qld itself (the second build in `release.yml`).
-
 ## M9: Library API stabilization and 1.0
 
 - **Exit criteria:** every milestone's exit criteria still pass, and the API
