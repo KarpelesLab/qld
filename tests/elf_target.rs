@@ -317,3 +317,80 @@ fn binary_inputs_take_the_target() {
         assert_eq!(e_machine, machine, "{emulation}");
     }
 }
+
+#[test]
+fn providers_scripts_and_archives_select_the_target() {
+    let Some(clang) = need(in_path("clang"), "clang") else {
+        return;
+    };
+    let dir = scratch("target-sources");
+    fs::write(dir.join("a.s"), ".globl _start\n_start: ret\n").unwrap();
+    run_ok(
+        &dir,
+        &clang,
+        &["--target=i386-linux-gnu", "-c", "a.s", "-o", "a.o"],
+    );
+    let object = fs::read(dir.join("a.o")).unwrap();
+    // A path on disk with a different machine must never decide the class.
+    let shadow = dir.join("shadow.o");
+    run_ok(
+        &dir,
+        &clang,
+        &["--target=x86_64-linux-gnu", "-c", "a.s", "-o", "shadow.o"],
+    );
+    let files = qld::MemoryFiles::new()
+        .with(shadow.clone(), object.clone())
+        .with("virtual.o", object)
+        .with("obj.ld", &b"GROUP(virtual.o)"[..]);
+    for input in [shadow, "obj.ld".into()] {
+        let mut opts = qld::LinkOptions::new();
+        opts.input_provider = Some(std::sync::Arc::new(files.clone()));
+        opts.push_input(qld::InputKind::File(input), qld::InputAttrs::default());
+        let image = qld::link_to_memory(&opts, &qld::diag::Collect::new()).unwrap();
+        assert_eq!((image[4], image[18]), (1, 3));
+    }
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(dir.join("outer.ld"), "GROUP(sub/inner.ld)").unwrap();
+    fs::write(dir.join("sub/inner.ld"), "INPUT(../a.o)").unwrap();
+    let mut inputs: Vec<&[&str]> = vec![&["a.o"], &["outer.ld"], &["-T", "outer.ld"]];
+    if let Some(ar) = in_path("llvm-ar").or_else(|| in_path("ar")) {
+        run_ok(&dir, &ar, &["rcsT", "libthin.a", "a.o"]);
+        inputs.push(&["--whole-archive", "libthin.a"]);
+        inputs.push(&["--whole-archive", "-L.", "-lthin"]);
+    }
+    for input in inputs {
+        let args = [&["--print-output-format", "-o", "out"][..], input].concat();
+        let output = qld(&dir, &args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, b"elf32-i386\n", "{args:?}");
+        assert_eq!(class_and_machine(&dir.join("out")), (1, 3));
+    }
+    let wrong = qld(
+        &dir,
+        &[
+            "-m",
+            "elf_i386",
+            "--oformat=elf64-x86-64",
+            "a.o",
+            "-o",
+            "wrong",
+        ],
+    );
+    assert!(!wrong.status.success());
+    assert!(!dir.join("wrong").exists());
+}
+
+#[test]
+fn script_only_target_selection() {
+    let dir = scratch("script-target");
+    for command in ["OUTPUT_ARCH(i386)", "OUTPUT_FORMAT(elf32-i386)"] {
+        fs::write(
+            dir.join("a.ld"),
+            format!("{command} SECTIONS {{ .text 0x1000 : {{ BYTE(0xc3) }} }}"),
+        )
+        .unwrap();
+        let output = qld(&dir, &["-T", "a.ld", "-o", "out"]);
+        assert!(output.status.success(), "{command}: {output:?}");
+        assert_eq!(class_and_machine(&dir.join("out")), (1, 3));
+    }
+}

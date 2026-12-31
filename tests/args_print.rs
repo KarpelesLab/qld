@@ -724,5 +724,29 @@ fn every_elf_emulation_prints_a_script_qld_reads() {
         );
         let (expected, _) = printed(&qld(&dir, &["-m", emulation, "--print-output-format"]));
         assert_eq!(format, expected, "{emulation}");
+        // Actually link through the script as well. Parsing alone does
+        // not exercise format validation or the emitted ELF header.
+        fs::write(dir.join("blob"), b"test").unwrap();
+        let output = qld(
+            &dir,
+            &[
+                "-m", emulation, "-T", &script, "-b", "binary", "blob", "-o", "out",
+            ],
+        );
+        if format.trim() == "elf64-bigaarch64" {
+            assert!(!output.status.success(), "{emulation}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("elf64-bigaarch64"));
+            continue;
+        }
+        assert!(output.status.success(), "{emulation}: {output:?}");
+        let image = fs::read(dir.join("out")).unwrap();
+        let width = if format.starts_with("elf32") { 1 } else { 2 };
+        let big = format.contains("big")
+            || matches!(format.trim(), "elf64-powerpc" | "elf64-s390" | "elf32-m68k");
+        assert_eq!(image[4], width, "{emulation}");
+        assert_eq!(image[5], if big { 2 } else { 1 }, "{emulation}");
+        if emulation == "elf_iamcu" {
+            assert_eq!(image[18..20], 6u16.to_le_bytes());
+        }
     }
 }

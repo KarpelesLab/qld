@@ -91,7 +91,6 @@ pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> R
     for warning in &prepared.warnings {
         diagnostics.emit(Diagnostic::warning(warning.clone()));
     }
-    super::arch::Arch::apply_byte_order(&mut prepared.options);
     check_supported(&prepared.options)?;
     add_package_note(&mut prepared.options, diagnostics)?;
     if prepared.options.kind == OutputKind::Relocatable && crate::hunk::wanted(&prepared.options) {
@@ -151,80 +150,10 @@ fn link_prepared(
     }
 }
 
-/// The ELF class and byte order of the link: the emulation's (`-m`) when one
-/// was given, else the first input's named on the command line that names
-/// one (an object, a GCC LTO object, LLVM bitcode, or the first such member
-/// of an archive; never a `-b binary` input), else the default target's
-/// ([`super::target`]).
+/// The ELF class and byte order after scripts and inputs selected a target.
 pub(crate) fn input_kind(options: &LinkOptions) -> ElfKind {
-    if let Some(arch) = options.target.and_then(super::arch::Arch::from_target) {
-        return arch.kind();
-    }
-    options
-        .inputs
-        .iter()
-        // A `-b binary` input is data, whatever its contents look like.
-        .filter(|input| input.attrs.format != crate::args::InputFormat::Binary)
-        .find_map(|input| match &input.kind {
-            crate::args::InputKind::File(path) => sniff_file(path),
-            crate::args::InputKind::Bytes { data, .. } => sniff_bytes(data),
-            _ => None,
-        })
-        .or_else(|| {
-            super::arch::Arch::from_target(super::target::default_target())
-                .map(super::arch::Arch::kind)
-        })
-        .unwrap_or(ElfKind::Elf64Le)
-}
-
-/// The ELF kind of `data`: an ELF file's (a GCC LTO object's included) or
-/// the one LLVM bitcode's triple names, or its first such member's if it is
-/// an archive.
-fn sniff_bytes(data: &[u8]) -> Option<ElfKind> {
-    let one = |data: &[u8]| {
-        // AmigaOS Hunk objects are linked as ELF m68k ones.
-        if crate::input::identify(data) == crate::input::FileFormat::Hunk {
-            return Some(ElfKind::Elf32Be);
-        }
-        // `EM_NONE` objects (`-b binary` inputs) name no target.
-        let neutral = data.get(18..20) == Some(&[0, 0]);
-        let elf = ElfKind::identify(data).filter(|_| !neutral);
-        elf.or_else(|| {
-            super::target::of_bitcode(data)
-                .and_then(super::arch::Arch::from_target)
-                .map(super::arch::Arch::kind)
-        })
-    };
-    if let Some(kind) = one(data) {
-        return Some(kind);
-    }
-    let archive = crate::input::archive::Archive::parse(std::path::Path::new(""), data).ok()?;
-    archive
-        .members()
-        .filter_map(core::result::Result::ok)
-        .find_map(|member| member.bytes().and_then(one))
-}
-
-/// [`sniff_bytes`] for a file on disk, reading as little of it as it can.
-fn sniff_file(path: &std::path::Path) -> Option<ElfKind> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut head = [0u8; 8];
-    file.read_exact(&mut head).ok()?;
-    if let Some(kind) = ElfKind::identify(&head) {
-        return Some(kind);
-    }
-    if crate::input::identify(&head) == crate::input::FileFormat::Hunk {
-        return Some(ElfKind::Elf32Be);
-    }
-    let bitcode =
-        head.starts_with(b"BC\xc0\xde") || head.starts_with(&0x0b17_c0de_u32.to_le_bytes());
-    if &head != b"!<arch>\n" && !bitcode {
-        return None;
-    }
-    // An archive or bitcode: read it whole.
-    let data = std::fs::read(path).ok()?;
-    sniff_bytes(&data)
+    super::arch::Arch::from_target(options.target.unwrap_or_else(super::target::default_target))
+        .map_or(ElfKind::Elf64Le, super::arch::Arch::kind)
 }
 
 fn link_as<F: crate::elf::read::ElfFormat>(
@@ -431,14 +360,34 @@ fn check_supported(options: &LinkOptions) -> Result<()> {
             ));
         }
     }
-    if let Some(format) = &options.output_format
-        && !matches!(
-            format.name(),
-            "elf64-x86-64" | "elf64-x86_64" | "binary" | "ihex" | "srec"
-        )
-        && format.name() != crate::hunk::FORMAT_NAME
+    let target = options.target.unwrap_or_else(super::target::default_target);
+    let kind = input_kind(options);
+    if kind.endianness() != target.endian
+        || kind.pointer_width() != target.pointer_width
+        || super::arch::Arch::from_target(target).is_none()
     {
-        return Err(Error::Unimplemented(format!("--oformat {}", format.name())));
+        return Err(Error::Unimplemented(format!(
+            "ELF output for {}",
+            crate::args::print::bfd_target_name(target)
+        )));
+    }
+    if let Some(crate::args::OutputFormat::Bfd(name)) = &options.output_format
+        && name != crate::hunk::FORMAT_NAME
+    {
+        let Some(requested) = super::target::from_format(name) else {
+            return Err(Error::Unimplemented(format!("--oformat {name}")));
+        };
+        if requested.arch != target.arch
+            || requested.endian != target.endian
+            || requested.pointer_width != target.pointer_width
+            || crate::args::print::bfd_target_name(requested)
+                != crate::args::print::bfd_target_name(target)
+        {
+            return Err(Error::Option(format!(
+                "output format {name} is incompatible with {}",
+                crate::args::print::bfd_target_name(target)
+            )));
+        }
     }
     if options.no_define_common && options.kind != OutputKind::Shared {
         // Also `INHIBIT_COMMON_ALLOCATION` in a script.

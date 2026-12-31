@@ -997,7 +997,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     // `-m`, else the first object's, else the default (`-b binary` inputs
     // alone name no machine).
     let arch = crate::elf::arch::Arch::of(input.options, files);
-    let machine = arch.machine();
+    let machine = arch.output_machine(input.options);
     let flags = arch.output_flags(files);
     let attributes = merged_attributes(arch, refs);
     let mut kept: KeptGroups<'a> =

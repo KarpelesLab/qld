@@ -25,9 +25,17 @@ then the basename of `argv[0]`, then `gnu`.
    `armelf_linux_eabi`, `armelfb_linux_eabi`, `elf64lppc`, `elf64ppc`, `elf64loongarch`, `elf64_s390`,
    `m68kelf`,
    `i386pep`, `i386pe`, `arm64pe`, `arm64ecpe`, `arm64xpe`, …)
-2. Otherwise, the machine type of the first object file input (as lld does)
-3. Otherwise, `OUTPUT_FORMAT`/`OUTPUT_ARCH` from a linker script
-4. Otherwise, the host target
+2. The first input that names a target, including library searches, regular
+   and thin archive members, nested `INPUT` and `GROUP` lists, and LLVM
+   bitcode. The probe uses the link's input provider. Raw binary inputs
+   never select the target.
+3. An ELF `--oformat`, `OUTPUT_FORMAT` or `OUTPUT_ARCH` from a linker script
+4. The host target
+
+When an ELF output format names a different architecture, class or byte
+order from the selected target, qld reports the mismatch. Big-endian
+AArch64 and RISC-V output are unsupported. IAMCU uses the i386 relocation
+backend and writes the distinct `EM_IAMCU` machine ID.
 
 `--oformat` with a PE BFD name (`pei-i386`/`pe-i386`, `pei-x86-64`/
 `pe-x86-64`, `pei-aarch64-little`/`pe-aarch64-little`) and no `-m` selects

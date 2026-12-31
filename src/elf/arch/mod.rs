@@ -538,7 +538,9 @@ impl Arch {
             EM_RISCV => Some(Self::RiscV64),
             EM_LOONGARCH => Some(Self::LoongArch64),
             EM_PPC64 => Some(Self::Ppc64),
-            crate::elf::read::consts::EM_386 => Some(Self::I386),
+            crate::elf::read::consts::EM_386 | crate::elf::read::consts::EM_IAMCU => {
+                Some(Self::I386)
+            }
             crate::elf::read::consts::EM_S390 => Some(Self::S390x),
             crate::elf::read::consts::EM_ARM => Some(Self::Arm),
             crate::elf::read::consts::EM_68K => Some(Self::M68k),
@@ -579,13 +581,11 @@ impl Arch {
         }
     }
 
-    /// Lets `-EB` and `-EL` pick the byte order of an Arm emulation
-    /// (`-m`), as in GNU ld: `gcc -mbig-endian` passes `-EB` with the
-    /// emulation of its default byte order. Everything after this reads
-    /// the byte order from the target.
+    /// Apply the byte order selected by `-EB` or `-EL` consistently
+    /// with `--print-output-format` on bi-endian architectures.
     pub fn apply_byte_order(options: &mut LinkOptions) {
         if let (Some(target), Some(endian)) = (options.target.as_mut(), options.endian)
-            && target.arch == Architecture::Arm
+            && crate::args::print::bi_endian(target.arch)
         {
             target.endian = endian;
         }
@@ -856,6 +856,19 @@ impl Arch {
             self.kind().rel_size()
         } else {
             self.kind().rela_size()
+        }
+    }
+
+    /// IAMCU uses i386 relocations but names a separate ELF machine.
+    pub(crate) fn output_machine(self, options: &LinkOptions) -> u16 {
+        if self == Self::I386
+            && options
+                .target
+                .is_some_and(|t| t.os == crate::target::OperatingSystem::None)
+        {
+            crate::elf::read::consts::EM_IAMCU
+        } else {
+            self.machine()
         }
     }
 

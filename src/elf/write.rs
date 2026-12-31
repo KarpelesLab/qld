@@ -666,7 +666,7 @@ fn write_file_header<F: ElfFormat>(
         },
         abi_version: 0,
         e_type: if pic { ET_DYN } else { ET_EXEC },
-        e_machine: input.context.arch.machine(),
+        e_machine: input.context.arch.output_machine(input.options),
         e_version: 1,
         e_entry: input.entry,
         e_phoff: phoff,

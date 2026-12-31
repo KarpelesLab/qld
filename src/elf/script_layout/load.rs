@@ -396,20 +396,18 @@ impl Loader<'_> {
 
 /// A `-b binary` input, `data` named `path`, wrapped in an object
 /// ([`crate::elf::binary_input`]) that takes `spec`'s place. The class and
-/// byte order are the link's, which is decided from the same inputs
-/// (`elf::link::input_kind`, which skips binary inputs). The object is
+/// byte order come from the other inputs or the scripts. The object is
 /// identified by its contents from here on.
 fn binary_input(
-    options: &LinkOptions,
+    kind: crate::elf::read::ElfKind,
     spec: &InputSpec,
     path: &Path,
     data: &[u8],
 ) -> Result<InputSpec> {
     let name = path.as_os_str().as_encoded_bytes();
-    let object =
-        crate::elf::read::format::with_format!(crate::elf::link::input_kind(options), |F| {
-            crate::elf::binary_input::convert::<F>(name, data)?
-        });
+    let object = crate::elf::read::format::with_format!(kind, |F| {
+        crate::elf::binary_input::convert::<F>(name, data)?
+    });
     let mut attrs = spec.attrs.clone();
     attrs.format = InputFormat::Auto;
     Ok(InputSpec {
@@ -498,20 +496,14 @@ pub(crate) fn prepare_with(
                 }
                 loader.scripts.push((script, true));
             }
+            // Defer wrapping until later inputs and scripts have selected
+            // the class and byte order. The raw data never names a target.
             InputKind::File(path) if spec.attrs.format == InputFormat::Binary => {
-                let data = read_file(&provider, path)?;
                 loader.binaries.push(path.clone());
-                loader
-                    .out
-                    .inputs
-                    .push(binary_input(options, &spec, path, &data)?);
+                loader.out.inputs.push(spec.clone());
             }
-            // `-b binary` applies to an in-memory input as to a file.
-            InputKind::Bytes { name, data } if spec.attrs.format == InputFormat::Binary => {
-                loader
-                    .out
-                    .inputs
-                    .push(binary_input(options, &spec, name, data)?);
+            InputKind::Bytes { .. } if spec.attrs.format == InputFormat::Binary => {
+                loader.out.inputs.push(spec.clone());
             }
             InputKind::File(path)
                 if !looks_like_binary_input(path)
@@ -613,6 +605,35 @@ pub(crate) fn prepare_with(
     }
     if loader.out.output_format.is_none() {
         loader.out.output_format = loader.output_format.take();
+    }
+
+    if loader.out.target.is_none() {
+        loader.out.target = crate::elf::inputs::infer_target(&loader.out)
+            .or_else(|| crate::elf::target::from_format(loader.out.output_format.as_ref()?.name()))
+            .or_else(|| {
+                loader
+                    .scripts
+                    .iter()
+                    .flat_map(|(s, _)| &s.commands)
+                    .find_map(|command| match &command.kind {
+                        CommandKind::OutputArch(name) => crate::elf::target::from_arch(name),
+                        _ => None,
+                    })
+            });
+    }
+    crate::elf::arch::Arch::apply_byte_order(&mut loader.out);
+    let kind = crate::elf::link::input_kind(&loader.out);
+    for spec in &mut loader.out.inputs {
+        if spec.attrs.format == InputFormat::Binary {
+            match &spec.kind {
+                InputKind::File(path) => {
+                    let bytes = read_file(&provider, path)?;
+                    *spec = binary_input(kind, spec, path, &bytes)?;
+                }
+                InputKind::Bytes { name, data } => *spec = binary_input(kind, spec, name, data)?,
+                _ => {}
+            }
+        }
     }
 
     let explicit_override = loader.scripts.iter().any(|(script, explicit)| {

@@ -130,6 +130,22 @@ impl PrintRequest {
         }
         let options = &self.parsed.options;
         let scripts = read_scripts(options)?;
+        let mut resolved;
+        let options = if options.target.is_none() {
+            resolved = options.clone();
+            resolved.target = crate::elf::inputs::infer_target(options).or_else(|| {
+                scripts
+                    .iter()
+                    .flat_map(|file| &file.script.commands)
+                    .find_map(|command| match &command.kind {
+                        CommandKind::OutputArch(name) => crate::elf::target::from_arch(name),
+                        _ => None,
+                    })
+            });
+            &resolved
+        } else {
+            options
+        };
         let mut text = Vec::new();
         if options.verbose {
             text.extend_from_slice(crate::version_line().as_bytes());

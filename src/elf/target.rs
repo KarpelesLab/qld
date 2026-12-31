@@ -37,12 +37,52 @@ fn target_for(arch: Architecture, endian: Endianness) -> Target {
     target.arch = arch;
     target.endian = endian;
     target.pointer_width = match arch {
-        Architecture::X86_64X32 | Architecture::X86 | Architecture::Arm | Architecture::Riscv32 => {
-            PointerWidth::Bits32
-        }
+        Architecture::X86_64X32
+        | Architecture::X86
+        | Architecture::Arm
+        | Architecture::Riscv32
+        | Architecture::M68k => PointerWidth::Bits32,
         _ => PointerWidth::Bits64,
     };
     target
+}
+
+/// The target named by an ELF `OUTPUT_FORMAT` or `--oformat`.
+pub(crate) fn from_format(name: &str) -> Option<Target> {
+    let (arch, pointer_width, endian) = super::inputs::elf_format(name.as_bytes())?;
+    let mut target = Target {
+        arch,
+        endian,
+        pointer_width,
+        ..Target::X86_64_LINUX
+    };
+    if name == "elf32-iamcu" {
+        target.os = crate::target::OperatingSystem::None;
+    }
+    Some(target)
+}
+
+/// BFD architecture names in `OUTPUT_ARCH`, used only when neither
+/// emulation, inputs nor output format specify the target.
+pub(crate) fn from_arch(name: &[u8]) -> Option<Target> {
+    let arch = match name {
+        b"riscv" => Architecture::Riscv64,
+        b"powerpc" | b"powerpc:common" => Architecture::PowerPc64,
+        b"loongarch" => Architecture::LoongArch64,
+        _ => crate::args::emulation::EMULATIONS
+            .iter()
+            .find_map(|(_, target)| {
+                (target.format == crate::target::BinaryFormat::Elf
+                    && crate::input::identify::bfd_architecture_name(target.arch).as_bytes()
+                        == name)
+                    .then_some(target.arch)
+            })?,
+    };
+    let endian = match arch {
+        Architecture::S390x | Architecture::M68k | Architecture::PowerPc64 => Endianness::Big,
+        _ => Endianness::Little,
+    };
+    Some(target_for(arch, endian))
 }
 
 /// The target an LLVM target triple (`aarch64-unknown-linux-gnu`) names,

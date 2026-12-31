@@ -837,7 +837,7 @@ fn mismatch<F: ElfFormat>(ident: &ElfIdent, target: Option<Target>) -> bool {
 /// The architecture, class and byte order of the ELF target that BFD
 /// calls `name` (`elf32-i386`, `elf64-littleaarch64`), as a linker script's
 /// `OUTPUT_FORMAT` names it; `None` for any other name.
-fn elf_format(
+pub(super) fn elf_format(
     name: &[u8],
 ) -> Option<(
     crate::target::Architecture,
@@ -848,7 +848,7 @@ fn elf_format(
     use crate::target::Endianness::{Big, Little};
     use crate::target::PointerWidth::{Bits32, Bits64};
     Some(match name {
-        b"elf64-x86-64" => (A::X86_64, Bits64, Little),
+        b"elf64-x86-64" | b"elf64-x86_64" => (A::X86_64, Bits64, Little),
         b"elf32-x86-64" => (A::X86_64X32, Bits32, Little),
         b"elf32-i386" | b"elf32-iamcu" => (A::X86, Bits32, Little),
         b"elf64-littleaarch64" => (A::Aarch64, Bits64, Little),
@@ -1033,19 +1033,7 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
         if self.target.is_some() {
             return;
         }
-        self.target = match file.format() {
-            FileFormat::Elf(ident) | FileFormat::GccLtoIr(ident) => {
-                ident.architecture().map(|arch| {
-                    let mut target = Target::X86_64_LINUX;
-                    target.arch = arch;
-                    target.endian = ident.endian;
-                    target.pointer_width = ident.class;
-                    target
-                })
-            }
-            FileFormat::LlvmBitcode(_) => super::target::of_bitcode(file.data()),
-            _ => None,
-        };
+        self.target = object_target(file.format(), file.data());
     }
 
     /// Whether an ELF file with `ident` is built for another machine, class
@@ -1531,8 +1519,12 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
                 let mut entry_attrs = attrs.clone();
                 entry_attrs.lazy |= lazy;
                 entry_attrs.as_needed |= entry.as_needed;
-                let source =
-                    self.resolve_script_input(&entry.name, file.path(), entry_attrs.clone())?;
+                let source = resolve_script_input(
+                    &self.search,
+                    &entry.name,
+                    file.path(),
+                    entry_attrs.static_only,
+                )?;
                 let found_as = match (&entry.name, &source) {
                     (InputName::Library(_), Source::Path(path)) => base_name_of(path),
                     (InputName::Path(path), _) => path.clone(),
@@ -1557,59 +1549,146 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
         self.depth = self.depth.saturating_sub(1);
         Ok(())
     }
+}
 
-    fn resolve_script_input(
-        &self,
-        name: &InputName,
-        script: &Path,
-        attrs: InputAttrs,
-    ) -> Result<Source> {
-        match name {
-            InputName::Library(lib) => {
-                let lib = String::from_utf8_lossy(lib).into_owned();
-                self.search
-                    .find_library(&lib, attrs.static_only)
-                    .map(Source::Path)
-                    .ok_or_else(|| Error::NotFound(format!("cannot find -l{lib}")))
-            }
-            InputName::Path(path) => {
-                let path = PathBuf::from(String::from_utf8_lossy(path).into_owned());
-                let fs = self.table;
-                // GNU ld: an absolute path in a script that itself lies in
-                // the sysroot is looked up under the sysroot. Without this a
-                // cross link picks up the host's `/lib64/libc.so.6`.
-                if path.is_absolute()
-                    && let Some(sysroot) = self.search.sysroot
-                    && script.starts_with(sysroot)
-                {
-                    let mut inside = sysroot.to_path_buf();
-                    inside.extend(path.components().skip(1));
-                    if crate::input::FileSystem::is_file(&fs, &inside) {
-                        return Ok(Source::Path(inside));
-                    }
-                }
-                let resolved = crate::input::search::apply_sysroot(&path, self.search.sysroot);
-                if crate::input::FileSystem::is_file(&fs, &resolved) {
-                    return Ok(Source::Path(resolved));
-                }
-                if path.is_relative() {
-                    if let Some(dir) = script.parent() {
-                        let beside = dir.join(&path);
-                        if crate::input::FileSystem::is_file(&fs, &beside) {
-                            return Ok(Source::Path(beside));
-                        }
-                    }
-                    if let Some(found) = self.search.find_exact(&path.to_string_lossy()) {
-                        return Ok(Source::Path(found));
-                    }
-                }
-                Err(Error::NotFound(format!(
-                    "cannot find {} (named in {})",
-                    path.display(),
-                    script.display()
-                )))
-            }
+/// Resolve a script member identically during target selection and input loading.
+fn resolve_script_input(
+    search: &SearchContext<'_>,
+    name: &InputName,
+    script: &Path,
+    static_only: bool,
+) -> Result<Source> {
+    match name {
+        InputName::Library(lib) => {
+            let lib = String::from_utf8_lossy(lib).into_owned();
+            search
+                .find_library(&lib, static_only)
+                .map(Source::Path)
+                .ok_or_else(|| Error::NotFound(format!("cannot find -l{lib}")))
         }
+        InputName::Path(path) => {
+            let path = PathBuf::from(String::from_utf8_lossy(path).into_owned());
+            let fs = search.fs;
+            // GNU ld: an absolute path in a script that itself lies in
+            // the sysroot is looked up under the sysroot. Without this a
+            // cross link picks up the host's `/lib64/libc.so.6`.
+            if path.is_absolute()
+                && let Some(sysroot) = search.sysroot
+                && script.starts_with(sysroot)
+            {
+                let mut inside = sysroot.to_path_buf();
+                inside.extend(path.components().skip(1));
+                if fs.is_file(&inside) {
+                    return Ok(Source::Path(inside));
+                }
+            }
+            let resolved = crate::input::search::apply_sysroot(&path, search.sysroot);
+            if fs.is_file(&resolved) {
+                return Ok(Source::Path(resolved));
+            }
+            if path.is_relative() {
+                if let Some(dir) = script.parent() {
+                    let beside = dir.join(&path);
+                    if fs.is_file(&beside) {
+                        return Ok(Source::Path(beside));
+                    }
+                }
+                if let Some(found) = search.find_exact(&path.to_string_lossy()) {
+                    return Ok(Source::Path(found));
+                }
+            }
+            Err(Error::NotFound(format!(
+                "cannot find {} (named in {})",
+                path.display(),
+                script.display()
+            )))
+        }
+    }
+}
+
+/// Target of a single object, including a compiler's IR wrapper.
+fn object_target(format: FileFormat, data: &[u8]) -> Option<Target> {
+    match format {
+        FileFormat::Elf(ident) | FileFormat::GccLtoIr(ident) => Some(Target {
+            arch: ident.architecture()?,
+            endian: ident.endian,
+            pointer_width: ident.class,
+            os: if ident.machine == crate::elf::read::consts::EM_IAMCU {
+                crate::target::OperatingSystem::None
+            } else {
+                crate::target::OperatingSystem::Linux
+            },
+            ..Target::X86_64_LINUX
+        }),
+        FileFormat::LlvmBitcode(_) => super::target::of_bitcode(data),
+        _ => None,
+    }
+}
+
+/// Probe just enough inputs to select the pipeline's ELF class and byte
+/// order. Use the normal provider, mapping, thin member and search rules.
+/// The input pass reports any errors, with its full path context.
+pub(crate) fn infer_target(options: &LinkOptions) -> Option<Target> {
+    if let Some(target) = options.target {
+        return Some(target);
+    }
+    let table = FileTable::for_link(options);
+    let fs = &table;
+    let search = SearchContext {
+        search_paths: &options.search_paths,
+        sysroot: options.sysroot.as_deref(),
+        naming: LibraryNaming::Elf,
+        fs: &fs,
+    };
+    options
+        .inputs
+        .iter()
+        .filter(|spec| spec.attrs.format != crate::args::InputFormat::Binary)
+        .find_map(|spec| {
+            let source = search.resolve(spec).ok()?;
+            probe_target(&table, &search, &source, spec.attrs.static_only, 0)
+        })
+}
+
+fn probe_target(
+    table: &FileTable,
+    search: &SearchContext<'_>,
+    source: &Source,
+    static_only: bool,
+    depth: u32,
+) -> Option<Target> {
+    if depth > 16 {
+        return None;
+    }
+    let id = table.load(source).ok()?;
+    let file = table.get(id)?;
+    match file.format() {
+        FileFormat::Archive | FileFormat::ThinArchive => file
+            .archive()
+            .ok()?
+            .members()
+            .filter_map(Result::ok)
+            .find_map(|member| {
+                let entry = table.member_entry(id, &member).ok()?;
+                object_target(entry.format(), entry.data())
+            }),
+        FileFormat::Text(_) => {
+            let script =
+                script::parse_script(file.data(), file.path(), &mut script::NoIncludes).ok()?;
+            script.commands.iter().find_map(|command| {
+                let (CommandKind::Input(list) | CommandKind::Group(list) | CommandKind::Lib(list)) =
+                    &command.kind
+                else {
+                    return None;
+                };
+                list.iter().find_map(|entry| {
+                    let source =
+                        resolve_script_input(search, &entry.name, file.path(), static_only).ok()?;
+                    probe_target(table, search, &source, static_only, depth.saturating_add(1))
+                })
+            })
+        }
+        format => object_target(format, file.data()),
     }
 }
 

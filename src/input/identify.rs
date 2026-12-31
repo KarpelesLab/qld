@@ -124,7 +124,7 @@ impl ElfIdent {
         Some(match (self.machine, is64) {
             (62, true) => Architecture::X86_64,
             (62, false) => Architecture::X86_64X32,
-            (3, false) => Architecture::X86,
+            (3 | 6, false) => Architecture::X86,
             (183, true) => Architecture::Aarch64,
             (40, false) => Architecture::Arm,
             (243, true) => Architecture::Riscv64,
