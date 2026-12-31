@@ -17,7 +17,7 @@ use super::resolve::definition_site;
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::elf::read::ElfFormat;
 use crate::ids::{FileId, SymbolId};
-use crate::symbols::{DefinitionKind, Resolution, SymbolTable, SymbolUse};
+use crate::symbols::{DefinitionKind, Resolution, SymbolFlags, SymbolTable, SymbolUse};
 
 /// The indices of `file`'s thread-local names.
 fn tls_names<'f, F: ElfFormat>(file: &'f ElfInput<'_, F>) -> &'f [u32] {
@@ -60,7 +60,9 @@ pub fn report<F: ElfFormat>(
     demangle: bool,
     diagnostics: &dyn DiagnosticSink,
 ) -> usize {
-    // One bit per symbol: its definition is thread-local.
+    let referenced = SymbolFlags::REFERENCED | SymbolFlags::WEAK_REFERENCED;
+    // One bit per symbol: something refers to it, and its definition is
+    // thread-local.
     let mut defined_tls: Vec<u64> = Vec::new();
     let place = |id: SymbolId| (id.index() / 64, 1u64 << (id.index() % 64));
     let is_tls = |bits: &[u64], id: SymbolId| {
@@ -79,7 +81,15 @@ pub fn report<F: ElfFormat>(
                 continue;
             };
             let def = symbols.definition(id);
-            if is_defined(files, symbols, id) && def.file == file_id && def.index == local {
+            // The C library defines thread-local symbols in every link, but
+            // few programs refer to one: without a reference there is
+            // nothing to compare, and the walk over every object's symbols
+            // below is not needed.
+            if symbols.flags(id).intersects(referenced)
+                && is_defined(files, symbols, id)
+                && def.file == file_id
+                && def.index == local
+            {
                 let (word, bit) = place(id);
                 if defined_tls.len() <= word {
                     defined_tls.resize(word.saturating_add(1), 0);
