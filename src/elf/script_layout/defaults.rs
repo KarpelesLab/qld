@@ -239,12 +239,12 @@ PROVIDE (etext = .);
 ",
     );
     if options.bind_now && options.relro {
-        s.push_str(".got : { *(.got.plt) *(.igot.plt) *(.got) *(.igot) }\n");
+        s.push_str(".got : { *(.got.plt) *(.igot.plt) *(.got .toc) *(.igot) }\n");
         if data_segment {
             s.push_str(". = DATA_SEGMENT_RELRO_END (0, .);\n");
         }
     } else {
-        s.push_str(".got : { *(.got) *(.igot) }\n");
+        s.push_str(".got : { *(.got .toc) *(.igot) }\n");
         if data_segment {
             s.push_str(". = DATA_SEGMENT_RELRO_END (SIZEOF (.got.plt) >= 24 ? 24 : 0, .);\n");
         }
