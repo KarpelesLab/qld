@@ -1,4 +1,4 @@
-//! Focused integration tests for the ELF link driver (workstream W8).
+//! Focused integration tests for the ELF link driver.
 //!
 //! Inputs are assembled with the system `as` or compiled with `cc -c`, linked
 //! with the `qld` binary under test, run, and inspected with `readelf`. A

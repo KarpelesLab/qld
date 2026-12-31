@@ -1,6 +1,6 @@
 //! LTO through the GNU linker plugin API.
 //!
-//! **Workstream W17** (roadmap M6). This is the only part of qld that uses
+//! This is the only part of qld that uses
 //! FFI: it `dlopen`s the plugin the compiler toolchain supplies
 //! (`liblto_plugin.so` for GCC, `LLVMgold.so` for LLVM) and implements the
 //! linker half of the plugin interface. Building qld still requires no C

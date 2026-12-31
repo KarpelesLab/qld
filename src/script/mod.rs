@@ -1,6 +1,6 @@
 //! GNU linker script lexer, parser and evaluator.
 //!
-//! **Workstream W3.** This module reads the full GNU ld script language:
+//! This module reads the full GNU ld script language:
 //!
 //! - Top-level commands: `ENTRY`, `INPUT`/`GROUP`/`LIB` with `AS_NEEDED`,
 //!   `OUTPUT`, `SEARCH_DIR`, `STARTUP`, `OUTPUT_FORMAT`, `OUTPUT_ARCH`,
@@ -24,7 +24,7 @@
 //!
 //! Scripts also appear as *inputs* (glibc's `libc.so` is a `GROUP(...)`
 //! script), so nothing here depends on layout. Errors carry a file, line and
-//! column, and malformed scripts never cause a panic. See `ROADMAP.md` M3.
+//! column, and malformed scripts never cause a panic.
 //!
 //! MRI scripts (`-c`) are not supported.
 

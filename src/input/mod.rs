@@ -1,6 +1,6 @@
 //! Input files: mapping, format identification and archives.
 //!
-//! **Workstream W2.** This module owns stages 2 and 3 of the pipeline in
+//! This module owns stages 2 and 3 of the pipeline in
 //! `docs/architecture.md`: it turns input specifications into bytes, and the
 //! bytes into a format identity.
 //!

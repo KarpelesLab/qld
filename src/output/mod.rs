@@ -1,6 +1,6 @@
 //! Output file writing and post-write steps.
 //!
-//! **Workstream W5.** Responsibilities:
+//! Responsibilities:
 //!
 //! - Create the output next to its final path and set its length. Contents
 //!   are written with positional writes by default ([`Backing::Written`]);
@@ -33,8 +33,8 @@
 //! Mapping lives in a private submodule that is the only code here allowed to
 //! use `unsafe`.
 //!
-//! Not implemented yet: the Mach-O code signature and the fat header
-//! (roadmap M8).
+//! The Mach-O code signature and the fat header are not made here but by the
+//! Mach-O backend (`macho::codesign`, `macho::fat`).
 
 pub mod build_id;
 mod chunks;

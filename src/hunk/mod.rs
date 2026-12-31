@@ -1,6 +1,6 @@
 //! AmigaOS Hunk backend: Motorola 68000 load files (`--oformat amigahunk`).
 //!
-//! **Workstream W55.** See `docs/formats.md`.
+//! See `docs/formats.md`.
 //!
 //! A Hunk load file is what AmigaDOS executes. It has no headers beyond a
 //! table of hunk sizes, no segments and no dynamic linking: the loader

@@ -1,4 +1,4 @@
-//! Linker-script-driven layout (workstream W19, roadmap M3).
+//! Linker-script-driven layout.
 //!
 //! Each test assembles inputs with the system `as`, links them with GNU ld
 //! and with the `qld` binary under test using the same script and options,

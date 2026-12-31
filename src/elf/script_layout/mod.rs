@@ -1,6 +1,6 @@
-//! Linker-script-driven layout (roadmap M3).
+//! Linker-script-driven layout.
 //!
-//! **Workstream W19.** This module runs layout from a linker script, the way
+//! This module runs layout from a linker script, the way
 //! GNU ld does, while the rest of the ELF pipeline stays the same:
 //!
 //! 1. [`prepare`] ([`load`]) reads `-T` scripts, `--default-script`,

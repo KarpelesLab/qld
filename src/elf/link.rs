@@ -77,12 +77,12 @@ const MAX_REFERENCES: usize = 3;
 ///
 /// # Errors
 ///
-/// Returns [`Error::Unimplemented`] for output kinds of later milestones,
+/// Returns [`Error::Unimplemented`] for output formats qld does not write,
 /// [`Error::Reported`] when errors were reported to `diagnostics`, and any
 /// I/O or parse error.
 pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     // `-plugin` needs no check here: compiler drivers always pass it, and
-    // an IR input is reported as Unimplemented (M6) when it is loaded.
+    // an IR input that no plugin claims is reported when it is loaded.
     let mut prepared = super::script_layout::prepare(options)?;
     for warning in &prepared.warnings {
         diagnostics.emit(Diagnostic::warning(warning.clone()));

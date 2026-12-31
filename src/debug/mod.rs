@@ -1,7 +1,6 @@
 //! DWARF handling.
 //!
-//! **Workstream W10.** Roadmap M1 (relocation and tombstones) through M5
-//! (compression, indexes). Scope: `.debug_*` relocation with the right
+//! Scope: `.debug_*` relocation with the right
 //! tombstone values, zlib and zstd compression and decompression,
 //! `--gdb-index` and `--debug-names`, and the lazy line-table lookup that
 //! turns an input offset into `file:line` for a diagnostic. See
@@ -15,9 +14,9 @@
 //!   compressed output sections.
 //! - [`tombstone`]: values for relocations whose target was discarded.
 //! - [`dwarf`]: lazy `file:line` lookup for diagnostics.
-//! - [`gdb_index`]: `--gdb-index` (W29), and the object DWARF reader the
+//! - [`gdb_index`]: `--gdb-index`, and the object DWARF reader the
 //!   index builders share.
-//! - [`debug_names`]: `--debug-names` (W29).
+//! - [`debug_names`]: `--debug-names`.
 //!
 //! # Using it from a format backend
 //!

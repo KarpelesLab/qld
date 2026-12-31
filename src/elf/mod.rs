@@ -1,8 +1,6 @@
 //! ELF backend: parsing, resolution rules, layout and relocations.
 //!
-//! **Workstreams W7 (reading), W8 (static layout, writing and the driver)
-//! and W11 (dynamic linking).** See `ROADMAP.md` M1 and M2, and
-//! `docs/formats.md`.
+//! See `docs/formats.md`.
 //!
 //! # Submodules
 //!
@@ -10,7 +8,7 @@
 //!
 //! | Module | Role |
 //! | --- | --- |
-//! | [`read`] | Zero-copy parsing of objects and shared objects (W7) |
+//! | [`read`] | Zero-copy parsing of objects and shared objects |
 //! | [`link`](mod@link) | The driver: sequences the stages below |
 //! | [`inputs`] | 2–3: `-l` search, archives with lazy members, shared objects, input scripts, target inference |
 //! | [`target`](mod@target) | The target without `-m`: from the first ELF, GCC LTO or bitcode input, else the host |
@@ -22,9 +20,9 @@
 //! | [`export`] | 5: output mode, merged visibility, exports, preemptibility, version scripts |
 //! | [`sections`] | Dense input section numbering, liveness and the ICF fold map |
 //! | [`refs`] | Relocation targets: from a symbol index in a file to its definition |
-//! | [`rules`] | GNU ld's default x86-64 layout as data (a `SECTIONS` script can replace it, M3) |
+//! | [`rules`] | GNU ld's default layout as data (a `SECTIONS` script can replace it) |
 //! | [`place`] | 10a: output section assignment and orphan placement |
-//! | [`script_layout`] | Linker-script-driven placement, address assignment and segments (M3) |
+//! | [`script_layout`] | Linker-script-driven placement, address assignment and segments |
 //! | [`binary_input`] | `-b binary` inputs wrapped as objects |
 //! | [`default_script`] | `--verbose`: the built-in layout written as a linker script |
 //! | [`defined`] | Linker-defined symbols (`_end`, `_DYNAMIC`, `__start_SEC`, `--defsym`, …) |
@@ -48,14 +46,13 @@
 //! | [`map`] | `-Map` and `-M`, and where the `--cref` table goes |
 //! | [`rawout`] | `--oformat binary`, `ihex` and `srec` images |
 //! | [`relocatable`] | 10–11 for `-r`: combined sections, groups, symbol table and rewritten relocations |
-//! | [`arch`] | Per-architecture relocation classification, relaxation and PLT encodings (x86-64) |
+//! | [`arch`] | Per-architecture relocation classification, relaxation, thunks and PLT encodings |
 //!
 //! # Scope
 //!
-//! x86-64 static executables (roadmap M1), and dynamic executables, PIEs,
-//! static PIEs, shared objects linked against shared libraries, and
-//! relocatable output (M2). Other architectures return
-//! [`Error::Unimplemented`](crate::Error::Unimplemented) naming M4.
+//! Static and dynamic executables, PIEs, static PIEs, shared objects and
+//! relocatable output for the architectures of [`arch::Arch`]. What qld does
+//! not support is an [`Error::Unimplemented`](crate::Error::Unimplemented).
 //!
 //! GOT and PLT entries are owned by global symbols or local (file, symbol)
 //! pairs and planned from the [`SymbolFlags`](crate::symbols::SymbolFlags)

@@ -590,8 +590,8 @@ fn base_name_of(path: &Path) -> Vec<u8> {
 /// # Errors
 ///
 /// Returns [`Error::NotFound`] for missing libraries, [`Error::Io`] for files
-/// that cannot be read, [`Error::Unimplemented`] for inputs that need a later
-/// milestone, and parse errors for malformed archives and scripts.
+/// that cannot be read, [`Error::Unimplemented`] for inputs qld
+/// does not support, and parse errors for malformed archives and scripts.
 pub fn collect<'a, F: crate::elf::read::ElfFormat>(
     options: &LinkOptions,
     table: &'a FileTable,
@@ -619,7 +619,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
             }
             InputKind::Script(path) => {
                 // `-T`: a script that may drive layout. Input-only scripts
-                // are expanded below; anything else waits for M3.
+                // are expanded below.
                 let source = search.resolve(spec)?;
                 pending.push(Pending {
                     source,

@@ -1,6 +1,6 @@
 //! String interning and the global symbol table.
 //!
-//! **Workstream W4.** This module owns:
+//! This module owns:
 //!
 //! - [`SymbolName`]: symbol names as `&[u8]` slices borrowed from the input
 //!   mappings, plus an optional version, with a deterministic `foldhash` hash

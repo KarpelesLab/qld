@@ -508,7 +508,7 @@ pub fn usage() -> String {
     text.push_str("\n  @FILE                       Read options from FILE\n");
     // libtool decides whether the linker can build shared libraries by
     // looking for ": supported targets:.* elf" in `ld --help`. List only what
-    // qld links today; later milestones extend these lines.
+    // qld links.
     text.push_str(
         "qld: supported targets: elf64-x86-64 elf32-x86-64 elf32-i386 \
          elf64-littleaarch64 elf32-littlearm elf64-littleriscv elf32-littleriscv \
@@ -1276,7 +1276,7 @@ impl GnuParser {
     /// target is, and only a PE link reads them.
     fn apply_pe(&mut self, m: &Matched, action: PeAction) -> Result<()> {
         let pe = &mut self.options.pe;
-        // Options whose default depends on the emulation (W33).
+        // Options whose default depends on the emulation.
         match action {
             PeAction::Flag(PeFlag::LargeAddressAware, _) => pe.explicit.large_address_aware = true,
             PeAction::MajorOsVersion | PeAction::MinorOsVersion => pe.explicit.os_version = true,

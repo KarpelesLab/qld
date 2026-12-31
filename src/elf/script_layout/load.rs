@@ -61,7 +61,7 @@ impl Prepared {
     /// with the built-in relocatable layout of `arch`
     /// ([`super::defaults::relocatable_script`]), which the driver uses in
     /// place of [`Prepared::script`] once the inputs tell the
-    /// architecture. `None` when the architecture has none.
+    /// architecture. `None` for other links.
     ///
     /// # Errors
     ///

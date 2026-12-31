@@ -1,6 +1,6 @@
 //! Motorola 68000 (`EM_68K`, ELF32 big-endian) relocations and PLT.
 //!
-//! **Workstream W55.** The backend serves two outputs: AmigaOS Hunk load
+//! The backend serves two outputs: AmigaOS Hunk load
 //! files ([`crate::hunk`]), which need only the absolute and PC-relative
 //! fields, and Linux ELF (`m68kelf`), static or dynamic.
 //!

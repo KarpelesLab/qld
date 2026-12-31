@@ -1,6 +1,6 @@
 //! The m68k GOT: which entry goes where, and what `%a5` points at.
 //!
-//! **Workstream W55.** An m68k object reaches its GOT entries by the offset
+//! An m68k object reaches its GOT entries by the offset
 //! from the GOT pointer it loaded, and `-fpic` code has only 16 bits for
 //! it, hand-written code sometimes 8. Entry order therefore matters, and a
 //! large link may need more than one GOT. GNU ld has three models,

@@ -1,6 +1,6 @@
 //! Where input bytes come from: the file system, or a library caller.
 //!
-//! **Workstream W36.** A library caller supplies inputs that exist only in
+//! A library caller supplies inputs that exist only in
 //! memory in one of two ways:
 //!
 //! - **Anonymous inputs**: [`InputKind::Bytes`](crate::args::InputKind::Bytes)

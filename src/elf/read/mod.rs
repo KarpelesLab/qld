@@ -1,6 +1,6 @@
 //! Zero-copy ELF reading.
 //!
-//! **Workstream W7.** This module parses relocatable objects and shared
+//! This module parses relocatable objects and shared
 //! objects straight out of the input mapping:
 //!
 //! - [`format`](mod@format): the [`ElfFormat`] trait and its four instantiations

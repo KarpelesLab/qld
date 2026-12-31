@@ -1,6 +1,6 @@
 //! Format-neutral passes that run between resolution and layout.
 //!
-//! **Workstream W6.** Responsibilities:
+//! Responsibilities:
 //!
 //! - Garbage collection (`--gc-sections`): a parallel mark over the section
 //!   graph from the root set, with atomic mark bits. See [`gc`].

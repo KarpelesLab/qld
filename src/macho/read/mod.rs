@@ -1,6 +1,6 @@
 //! Zero-copy Mach-O reading.
 //!
-//! **Workstream W15.** This module parses the inputs of an ld64-flavor link
+//! This module parses the inputs of an ld64-flavor link
 //! straight out of the input mapping:
 //!
 //! - [`FatFile`]: universal binaries, and slice selection by architecture

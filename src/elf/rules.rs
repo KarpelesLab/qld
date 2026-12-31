@@ -8,9 +8,9 @@
 //! section that matches nothing is an *orphan*, placed after the output
 //! section whose flags it resembles, as GNU ld does.
 //!
-//! Patterns use the linker script matcher ([`crate::script::Pattern`]), so a
-//! parsed `SECTIONS` command (roadmap M3) can produce the same [`RuleSet`]
-//! and drive the rest of layout unchanged.
+//! Patterns use the linker script matcher ([`crate::script::Pattern`]), so
+//! both layouts match names alike. A link with a `SECTIONS` command places
+//! its sections through [`crate::elf::script_layout`] instead.
 
 #![deny(clippy::arithmetic_side_effects)]
 

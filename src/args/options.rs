@@ -663,9 +663,9 @@ pub enum InputFormat {
 /// them on the command line.
 ///
 /// Build one with [`InputAttrs::default`] and set the fields you need: the
-/// struct is `#[non_exhaustive]`, because later milestones keep adding
-/// positional options. It is not `Copy`, so that one of those may carry
-/// text (and [`InputFormat`] is not `Copy` either).
+/// struct is `#[non_exhaustive]`, because new positional options are added
+/// to it. It is not `Copy`, so that one of those may carry text (and
+/// [`InputFormat`] is not `Copy` either).
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct InputAttrs {

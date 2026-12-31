@@ -2,7 +2,7 @@
 //! API ([`crate::plugin`]), resolved together with the regular objects,
 //! compiled by the plugin, and replaced by the native objects it returns.
 //!
-//! **Workstream W18** (roadmap M6). See `docs/optimizations.md` ("LTO").
+//! See `docs/optimizations.md` ("LTO").
 //!
 //! # Flow
 //!
