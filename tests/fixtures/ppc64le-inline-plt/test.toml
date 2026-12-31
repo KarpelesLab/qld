@@ -2,6 +2,9 @@
 # the PLT entry's word and call through ctr (R_PPC64_PLT16_*, PLTSEQ,
 # PLTCALL). The calls into the library stay so; the one to a function of the
 # executable becomes a bl.
+# GNU ld 2.42 redirects the library's inline call of __tls_get_addr to
+# __tls_get_addr_opt without the stub that needs, and the program crashes;
+# --no-tls-get-addr-optimize keeps it from doing that.
 description = "PowerPC64 LE inline PLT calls (-fno-plt, -mlongcall)"
 compile = [
   "cc -O2 -fPIC -fno-plt -c lib.c",
@@ -9,7 +12,7 @@ compile = [
 ]
 driver = "cc"
 link = [
-  "-shared -o libinline.so lib.o",
+  "-shared -o libinline.so lib.o -Wl,--no-tls-get-addr-optimize",
   "-pie -o out main.o -L. -linline -Wl,-rpath,$ORIGIN",
 ]
 run = "./out"

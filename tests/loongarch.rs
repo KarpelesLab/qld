@@ -2110,6 +2110,44 @@ tv:
 	.dword	0
 "#;
 
+/// GNU as marks the `add.d` of a local-exec access as relaxable in code
+/// built with `-mno-relax` too, and only that: all three instructions stay.
+#[test]
+fn a_lone_relaxable_add_of_a_local_exec_access_stays() {
+    let tools = require!();
+    let dir = scratch("le-add");
+    let source = r#"
+	.text
+	.globl	_start
+_start:
+	lu12i.w	$a0, %le_hi20_r(tv)
+	add.d	$a0, $a0, $tp, %le_add_r(tv)
+	.reloc	.-4, R_LARCH_RELAX
+	addi.d	$a0, $a0, %le_lo12_r(tv)
+	ret
+	.section .tbss,"awT",@nobits
+	.globl	tv
+tv:
+	.dword	0
+"#;
+    // Older assemblers write the mark themselves; then there are two.
+    compile(&tools, &dir, "le", source, &["-mno-relax"]);
+    run_ok(
+        &dir,
+        Path::new(env!("CARGO_BIN_EXE_qld")),
+        &["-static", "-o", "exe", "-e", "_start", "le.o"],
+    );
+    let elf = Elf::read(&dir.join("exe"));
+    assert_eq!(
+        insns(&elf, symbol(&elf, "_start"), 3),
+        [
+            0x1400_0004, // lu12i.w $a0, 0
+            0x0010_8884, // add.d $a0, $a0, $tp
+            0x02c0_0084, // addi.d $a0, $a0, 0
+        ]
+    );
+}
+
 #[test]
 fn tls_sequences_and_tail_calls_shrink() {
     let tools = require!();

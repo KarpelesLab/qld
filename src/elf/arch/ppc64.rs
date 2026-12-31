@@ -183,7 +183,7 @@ pub fn classify<E: Endian>(
         R_PPC64_REL16_HIGHERA => class(K::Pc, F::Highera),
         R_PPC64_REL16_HIGHEST => class(K::Pc, F::Highest),
         R_PPC64_REL16_HIGHESTA => class(K::Pc, F::Highesta),
-        R_PPC64_REL24 | R_PPC64_REL24_NOTOC => class(K::Pc, F::Rel24),
+        R_PPC64_REL24 | R_PPC64_REL24_NOTOC | R_PPC64_REL24_P9NOTOC => class(K::Pc, F::Rel24),
         R_PPC64_REL14 | R_PPC64_REL14_BRTAKEN | R_PPC64_REL14_BRNTAKEN => class(K::Pc, F::Rel14),
         R_PPC64_PCREL34 => class(K::Pc, F::Prefixed34),
         R_PPC64_REL16DX_HA => class(K::Pc, F::RelDxHa),
@@ -467,7 +467,9 @@ pub fn annotate(rel: Relocation, next: Option<&Relocation>) -> Relocation {
         return rel;
     }
     let hint = match next.map(|next| next.r_type) {
-        Some(R_PPC64_REL24_NOTOC | R_PPC64_PLTCALL_NOTOC) => PCREL_CALL_HINT,
+        Some(R_PPC64_REL24_NOTOC | R_PPC64_REL24_P9NOTOC | R_PPC64_PLTCALL_NOTOC) => {
+            PCREL_CALL_HINT
+        }
         Some(R_PPC64_PLT_PCREL34 | R_PPC64_PLT_PCREL34_NOTOC) => PLT_PREFIXED_HINT,
         Some(R_PPC64_PLTCALL) | None => 0,
         Some(next) if is_inline_plt(next) => PLT_INSN_HINT,
@@ -638,12 +640,14 @@ pub fn relax_pcrel_opt<E: Endian>(
 }
 
 /// The type of the direct call an inline PLT call becomes when its callee
-/// is not reached through the PLT: that of the `bl` to it. Other types stay.
+/// is not reached through the PLT: that of the `bl` to it. Other types stay,
+/// except that `R_PPC64_REL24_P9NOTOC`, which only forbids a stub to use
+/// Power10 instructions, is `R_PPC64_REL24_NOTOC`: qld's stubs never do.
 #[must_use]
 pub const fn call_type(r_type: u32) -> u32 {
     match r_type {
         R_PPC64_PLTCALL => R_PPC64_REL24,
-        R_PPC64_PLTCALL_NOTOC => R_PPC64_REL24_NOTOC,
+        R_PPC64_PLTCALL_NOTOC | R_PPC64_REL24_P9NOTOC => R_PPC64_REL24_NOTOC,
         _ => r_type,
     }
 }

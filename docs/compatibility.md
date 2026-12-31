@@ -1318,7 +1318,8 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   function that needs its TOC pointer; lld also sets it for PC-relative
   calls that only need a range-extension thunk. `PPC64_OPT_TLS` and
   `PPC64_OPT_LOCALENTRY` (GNU ld's `__tls_get_addr_opt` and
-  `--plt-localentry`) are never set.
+  `--plt-localentry`) are never set, so `--no-tls-get-addr-optimize` is
+  accepted and changes nothing.
 
 ## LoongArch64
 

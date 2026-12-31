@@ -431,7 +431,9 @@ fn got_models_work_like_gnu_ld() {
             .sum();
         (size, own_types(&image))
     });
-    assert_eq!(qld, gnu, "--got=negative: GOT size and relocations");
+    assert_eq!(qld.1, gnu.1, "--got=negative: GOT relocations");
+    // GNU ld 2.42 leaves two words between the entries unused.
+    assert!(qld.0 <= gnu.0, "GOT size: {} and {}", qld.0, gnu.0);
     // Which objects share a GOT depends in GNU ld on a hash table's order,
     // so only the accesses are compared, not the number of entries.
     for image in link_both(

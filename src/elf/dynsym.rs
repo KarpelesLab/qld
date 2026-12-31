@@ -44,8 +44,9 @@ use crate::elf::read::format::with_format;
 use crate::elf::read::{DynEntry, ElfFormat, ElfKind, RawRecord, RawSymbol};
 use crate::error::{Error, Result};
 use crate::ids::SymbolId;
-use crate::symbols::{DefinitionKind, SymbolFlags};
+use crate::symbols::{DefinitionKind, SymbolFlags, SymbolTable};
 
+use super::arch::Arch;
 use super::dso::{Needed, REF_REGULAR, REF_REGULAR_STRONG};
 use super::export::{Exports, Mode, PREEMPTIBLE, merged_visibility};
 use super::refs::{Def, LINKER_FILE, Refs};
@@ -540,6 +541,21 @@ pub struct PlanInput<'p, 'r, 'a, F: crate::elf::read::ElfFormat = crate::elf::re
     pub soname: Option<Vec<u8>>,
 }
 
+/// Whether import `id` is a `__tls_get_addr` that nothing calls any more:
+/// relaxed thread-local accesses leave only their relocations for it
+/// behind. On PowerPC64 GNU ld then drops it from both symbol tables.
+#[must_use]
+pub fn relaxed_tls_call(arch: Arch, symbols: &SymbolTable<'_>, id: SymbolId) -> bool {
+    matches!(arch, Arch::Ppc64 | Arch::Ppc64Be)
+        && !symbols.flags(id).intersects(
+            SymbolFlags::NEEDS_GOT
+                | SymbolFlags::NEEDS_PLT
+                | SymbolFlags::NEEDS_DYNSYM
+                | SymbolFlags::NEEDS_COPY_RELOC,
+        )
+        && symbols.name(id).bytes() == b"__tls_get_addr"
+}
+
 /// The version of a symbol defined by a shared object: `(file, name)`.
 /// For a symbol a shared library defines under a non-base version, the
 /// library's file index and the version name.
@@ -774,7 +790,9 @@ pub fn choose<F: crate::elf::read::ElfFormat>(
                 DefinitionKind::Shared => {
                     let referenced = flags.contains(REF_REGULAR)
                         && (!options.gc_sections || flags.contains(REF_LIVE));
-                    (referenced || flags.intersects(needs)).then_some((id, false))
+                    let wanted = flags.intersects(needs)
+                        || (referenced && !relaxed_tls_call(input.synth.arch, symbols, id));
+                    wanted.then_some((id, false))
                 }
                 DefinitionKind::Undefined | DefinitionKind::Lazy => {
                     // As for imports, a reference from code --gc-sections

@@ -33,7 +33,7 @@ jobs:
       - run: cargo build --release
 
   fixtures-gnu-ld:
-    name: fixtures validated against GNU ld
+    name: fixtures linked with GNU ld and with qld
     runs-on: ubuntu-24.04
     env:
       QLD_REQUIRE_TOOLS: "1"
@@ -59,6 +59,8 @@ jobs:
           sudo ln -sf /usr/bin/loongarch64-linux-gnu-gcc-14 /usr/local/bin/loongarch64-linux-gnu-gcc
           sudo ln -sf /usr/bin/loongarch64-linux-gnu-g++-14 /usr/local/bin/loongarch64-linux-gnu-g++
       - run: cargo test --all-features --test fixtures -- --ignored --nocapture
+      # the same fixtures linked with qld, for every target above
+      - run: cargo test --all-features --test fixtures -- --nocapture
       # target inference from GCC LTO objects and LLVM bitcode (LLVMgold.so)
       - run: sudo apt-get install -y clang llvm-18-linker-tools
       - run: cargo test --all-features --test elf_target -- --nocapture

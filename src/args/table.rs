@@ -1605,6 +1605,8 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     ign("power10-stubs", OV),
     ign("no-power10-stubs", F),
     ign("toc-sort", F),
+    ign("tls-get-addr-optimize", F),
+    ign("no-tls-get-addr-optimize", F),
     uns("plt-align", OV, NOT_YET),
     uns("plt-localentry", F, NOT_YET),
     uns("plt-static-chain", F, NOT_YET),

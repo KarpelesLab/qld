@@ -48,6 +48,29 @@ fn relaxable(relocs: &[Relocation], index: usize) -> bool {
         .is_some_and(|next| next.r_type == R_LARCH_RELAX && next.offset == rel.offset)
 }
 
+/// Whether the `add.d` of a local-exec access may go: only with the
+/// `lu12i.w` before it. GNU as up to at least 2.42 writes `R_LARCH_RELAX`
+/// after `R_LARCH_TLS_LE_ADD_R` with `-mno-relax` too, where the
+/// `R_LARCH_TLS_LE_LO12_R` still uses the sum.
+fn le_add_relaxable(relocs: &[Relocation], index: usize) -> bool {
+    relaxable(relocs, index)
+        && relocs.get(index).is_some_and(|add| {
+            // Keeping the `add.d` is always right, so a short search will do.
+            let is_hi = |at: &usize| {
+                relocs.get(*at).is_some_and(|rel| {
+                    rel.r_type == R_LARCH_TLS_LE_HI20_R
+                        && rel.symbol == add.symbol
+                        && rel.addend == add.addend
+                })
+            };
+            let window = index.saturating_sub(256)..index;
+            window
+                .rev()
+                .find(is_hi)
+                .is_some_and(|hi| relaxable(relocs, hi))
+        })
+}
+
 /// Whether the relocation at `index` and the one two places later are both
 /// relaxable and four bytes apart: the `pcalau12i` + `addi.d`/`ld.d` shape
 /// the assembler writes (lld's `isPairRelaxable`).
@@ -210,7 +233,11 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
             }
             R_LARCH_TLS_LE_HI20_R | R_LARCH_TLS_LE_ADD_R
                 if pass.relax
-                    && relaxable(relocs, index)
+                    && (if rel.r_type == R_LARCH_TLS_LE_ADD_R {
+                        le_add_relaxable(relocs, index)
+                    } else {
+                        relaxable(relocs, index)
+                    })
                     && tpoff().is_some_and(|value| insn::fits_signed(value, 12)) =>
             {
                 remove = 4;
@@ -382,6 +409,27 @@ mod tests {
         assert_eq!(align_trim(0, 12, 0x1008), Some((12, Some(4))));
         assert_eq!(align_trim(0, 28, 0x1000), Some((28, Some(28))));
         assert_eq!(align_trim(0, 0, 0x1000), None);
+    }
+
+    #[test]
+    fn the_add_of_a_local_exec_access_goes_with_its_lu12i() {
+        let rel = |offset, r_type| Relocation {
+            offset,
+            r_type,
+            symbol: 1,
+            addend: 0,
+        };
+        let full = [
+            rel(0, R_LARCH_TLS_LE_HI20_R),
+            rel(0, R_LARCH_RELAX),
+            rel(4, R_LARCH_TLS_LE_ADD_R),
+            rel(4, R_LARCH_RELAX),
+        ];
+        assert!(le_add_relaxable(&full, 2));
+        // -mno-relax: only the `add.d` is marked.
+        assert!(!le_add_relaxable(&[full[0], full[2], full[3]], 1));
+        assert!(!le_add_relaxable(&full[2..], 0));
+        assert!(!le_add_relaxable(&full[..3], 2));
     }
 
     #[test]

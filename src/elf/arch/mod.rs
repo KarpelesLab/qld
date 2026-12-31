@@ -1701,6 +1701,7 @@ impl Arch {
                     r_type,
                     p64::R_PPC64_REL24
                         | p64::R_PPC64_REL24_NOTOC
+                        | p64::R_PPC64_REL24_P9NOTOC
                         | p64::R_PPC64_PLTCALL
                         | p64::R_PPC64_PLTCALL_NOTOC
                 )

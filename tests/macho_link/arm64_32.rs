@@ -821,7 +821,18 @@ fn matches_apple_ld() {
         let (left, right) = (summarize(&output).unwrap(), summarize(&reference).unwrap());
         assert_eq!(left.exports, right.exports, "{name}: qld vs ld");
         assert_eq!(left.imports, right.imports, "{name}: qld vs ld");
-        assert_eq!(left.dylibs, right.dylibs, "{name}: qld vs ld");
+        // `ld` puts the libraries it adds for re-exports last; qld, as lld,
+        // beside the library that re-exports them.
+        let sorted = |dylibs: &[_]| {
+            let mut dylibs = dylibs.to_vec();
+            dylibs.sort();
+            dylibs
+        };
+        assert_eq!(
+            sorted(&left.dylibs),
+            sorted(&right.dylibs),
+            "{name}: qld vs ld"
+        );
 
         let merged = dir.join(format!("{name}-merged.o"));
         let mut args = arguments(&inputs, &["-r"], &merged);

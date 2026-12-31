@@ -221,7 +221,8 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     // PowerPC64 ELFv1: the symbol of a function that is not in the output
     // is in `.opd`, which is, but goes with the function and its descriptor,
     // as with GNU ld.
-    let descriptors = super::arch::Arch::of_files(refs.files) == Some(super::arch::Arch::Ppc64Be);
+    let arch = super::arch::Arch::of_files(refs.files);
+    let descriptors = arch == Some(super::arch::Arch::Ppc64Be);
     let dead_descriptor = |target: Option<super::refs::Target>| {
         descriptors
             && target
@@ -317,7 +318,9 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                 }
                 DefinitionKind::Shared => {
                     let flags = symbols.flags(id);
-                    flags.contains(REF_REGULAR) && (!options.gc_sections || live_import(flags))
+                    flags.contains(REF_REGULAR)
+                        && (!options.gc_sections || live_import(flags))
+                        && !arch.is_some_and(|a| super::dynsym::relaxed_tls_call(a, symbols, id))
                 }
                 DefinitionKind::Undefined | DefinitionKind::Lazy => {
                     let flags = symbols.flags(id);

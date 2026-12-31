@@ -150,9 +150,6 @@ pub enum Field {
     /// sequence ([`Field::Hi20Round`]), which becomes a `nop` when the
     /// offset fits 12 bits.
     TpHi20Relax,
-    /// The `add.d …, $tp` of that sequence: a `nop` when the offset fits 12
-    /// bits, unchanged otherwise.
-    TpAddRelax,
     /// Its last instruction ([`Field::Lo12`]), which then addresses from
     /// `$tp` directly.
     TpLo12Relax,
@@ -355,7 +352,6 @@ impl Field {
             Self::Call36
             | Self::Call36Relax
             | Self::TpHi20Relax
-            | Self::TpAddRelax
             | Self::TpLo12Relax
             | Self::Data6
             | Self::Uleb128 => Err(Overflow),

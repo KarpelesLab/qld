@@ -2450,7 +2450,14 @@ fn unique_sections() {
     let list = |args: &[&str]| {
         let mut all = vec!["a.o", "b.o"];
         all.extend_from_slice(args);
-        agree_with_gnu(&dir, &all, |file| section_list(&dir, file))
+        agree_with_gnu(&dir, &all, |file| {
+            let mut sections = section_list(&dir, file);
+            // Where `-r` puts orphans changed between GNU ld 2.42 and 2.46.
+            if args.contains(&"-r") {
+                sections.sort();
+            }
+            sections
+        })
     };
     let count = |list: &[String], name: &str| {
         list.iter()

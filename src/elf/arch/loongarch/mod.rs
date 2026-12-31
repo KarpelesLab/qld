@@ -274,7 +274,9 @@ pub fn classify(
         R_LARCH_TLS_LE64_HI12 => class(K::TpOff, field(F::Hi12)),
         R_LARCH_TLS_LE_HI20_R if hint => class(K::TpOff, field(F::TpHi20Relax)),
         R_LARCH_TLS_LE_HI20_R => class(K::TpOff, field(F::Hi20Round)),
-        R_LARCH_TLS_LE_ADD_R if hint => class(K::TpOff, field(F::TpAddRelax)),
+        // Kept even if the other two instructions are rewritten, which do not
+        // need it then: GNU as marks this one as relaxable in code that is
+        // otherwise not (`relax::le_add_relaxable`).
         R_LARCH_TLS_LE_ADD_R => class(K::None, W::None),
         R_LARCH_TLS_LE_LO12_R if hint => class(K::TpOff, field(F::TpLo12Relax)),
         R_LARCH_TLS_LE_LO12_R => class(K::TpOff, field(F::Lo12)),
@@ -478,13 +480,6 @@ pub fn write_field(
                 put(out, offset, NOP)
             } else {
                 patch(out, offset, Field::Hi20Round, signed)
-            }
-        }
-        Field::TpAddRelax => {
-            if insn::fits_signed(signed, 12) {
-                put(out, offset, NOP)
-            } else {
-                Ok(())
             }
         }
         Field::TpLo12Relax => {
@@ -1093,15 +1088,13 @@ mod tests {
         let seq = [0x1400_0004, 0x0010_8884, 0x02c0_0084];
         let mut data = code(&seq);
         write_field(&mut data, 0, Field::TpHi20Relax, 0x40).unwrap();
-        write_field(&mut data, 4, Field::TpAddRelax, 0x40).unwrap();
         write_field(&mut data, 8, Field::TpLo12Relax, 0x40).unwrap();
         assert_eq!(
             words(&data),
-            [NOP, NOP, insn::rri12(ADDI_D, R_A0, R_TP, 0x40)]
+            [NOP, seq[1], insn::rri12(ADDI_D, R_A0, R_TP, 0x40)]
         );
         let mut data = code(&seq);
         write_field(&mut data, 0, Field::TpHi20Relax, 0x1800).unwrap();
-        write_field(&mut data, 4, Field::TpAddRelax, 0x1800).unwrap();
         write_field(&mut data, 8, Field::TpLo12Relax, 0x1800).unwrap();
         assert_eq!(
             words(&data),
