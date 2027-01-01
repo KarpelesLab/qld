@@ -34,56 +34,10 @@ use super::defined::LinkerSymbols;
 use super::dso::{REF_REGULAR, REF_REGULAR_STRONG};
 use super::dynsym::shndx_of_address;
 use super::export::{Mode, PREEMPTIBLE};
+use super::positions::Positions;
 use super::refs::{Def, Refs};
 use super::synth::Owner;
 use super::values::Addresses;
-
-/// For large, reasonably dense lists, a relocation can look up its
-/// symbol's position without a binary search. Keep offsets relative to
-/// each list, since layout can still insert section and mapping symbols.
-#[derive(Debug, Default)]
-struct Positions {
-    first: u32,
-    slots: Box<[u32]>,
-}
-
-impl Positions {
-    const MIN: usize = 1024;
-
-    fn build<T: Copy>(sorted: &[T], key: impl Fn(T) -> u32) -> Self {
-        if sorted.len() < Self::MIN {
-            return Self::default();
-        }
-        let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
-            return Self::default();
-        };
-        let first = key(first);
-        let span = key(last).saturating_sub(first) as usize;
-        // Bound extra storage by eight bytes per kept symbol, regardless
-        // of the number of discarded or lazy symbols in the inputs.
-        if span >= sorted.len().saturating_mul(2) {
-            return Self::default();
-        }
-        let mut slots = vec![u32::MAX; span.saturating_add(1)].into_boxed_slice();
-        for (index, &symbol) in sorted.iter().enumerate() {
-            if let Some(slot) = slots.get_mut(key(symbol).wrapping_sub(first) as usize) {
-                *slot = index as u32;
-            }
-        }
-        Self { first, slots }
-    }
-
-    #[inline]
-    fn find<T: Ord>(&self, sorted: &[T], symbol: T, key: impl Fn(T) -> u32) -> Option<usize> {
-        if self.slots.is_empty() {
-            return sorted.binary_search(&symbol).ok();
-        }
-        let slot = *self
-            .slots
-            .get(key(symbol).wrapping_sub(self.first) as usize)?;
-        (slot != u32::MAX).then_some(slot as usize)
-    }
-}
 
 /// Which symbols the output table holds.
 #[derive(Debug, Default)]
@@ -1110,29 +1064,4 @@ fn put_name(out: &mut [u8], at: usize, name: &[u8]) -> usize {
         dest.copy_from_slice(name);
     }
     end.saturating_add(1)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Positions;
-
-    #[test]
-    fn symbol_positions_preserve_binary_search_results() {
-        for (length, step) in [(32, 1), (8192, 1), (2048, 2), (4096, 5)] {
-            let sorted: Vec<_> = (0..length)
-                .map(|i: u32| 51u32.saturating_add(i.saturating_mul(step)))
-                .collect();
-            let positions = Positions::build(&sorted, |n| n);
-            assert_eq!(
-                !positions.slots.is_empty(),
-                length >= Positions::MIN as u32 && step <= 2
-            );
-            for value in (0..21_000).chain([u32::MAX]) {
-                assert_eq!(
-                    positions.find(&sorted, value, |n| n),
-                    sorted.binary_search(&value).ok()
-                );
-            }
-        }
-    }
 }

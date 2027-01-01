@@ -45,6 +45,7 @@ use crate::symbols::SymbolFlags;
 use super::arch::{Arch, DynKind, PltFlags};
 use super::export::{Mode, PREEMPTIBLE};
 use super::inputs::ElfInput;
+use super::positions::Positions;
 use super::refs::{Def, Refs};
 use super::rules::Synthetic;
 use super::scan::{NEEDS_IPLT, ScanResult};
@@ -68,10 +69,20 @@ pub enum Owner {
 #[derive(Debug, Default)]
 pub struct EntryList {
     globals: Vec<SymbolId>,
+    positions: Positions,
     locals: Vec<(u32, u32)>,
 }
 
 impl EntryList {
+    fn new(globals: Vec<SymbolId>, locals: Vec<(u32, u32)>) -> Self {
+        let positions = Positions::build(&globals, SymbolId::as_u32);
+        Self {
+            globals,
+            positions,
+            locals,
+        }
+    }
+
     /// Number of entries.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -88,7 +99,7 @@ impl EntryList {
     #[must_use]
     pub fn index(&self, owner: Owner) -> Option<usize> {
         match owner {
-            Owner::Global(id) => self.globals.binary_search(&id).ok(),
+            Owner::Global(id) => self.positions.find(&self.globals, id, SymbolId::as_u32),
             Owner::Local { file, symbol } => self
                 .locals
                 .binary_search(&(file, symbol))
@@ -363,48 +374,24 @@ impl Synth {
             gotdtpoff,
             global_entry_list,
         ] = flagged;
-        self.got = EntryList {
-            globals: got,
-            locals: locals(|f| &f.got_locals),
-        };
-        self.tlsgd = EntryList {
-            globals: tlsgd,
-            locals: locals(|f| &f.tlsgd_locals),
-        };
-        self.gottpoff = EntryList {
-            globals: gottpoff,
-            locals: locals(|f| &f.gottpoff_locals),
-        };
-        self.tlsdesc = EntryList {
-            globals: tlsdesc,
-            locals: locals(|f| &f.tlsdesc_locals),
-        };
-        self.gotdtpoff = EntryList {
-            globals: gotdtpoff,
-            locals: locals(|f| &f.gotdtpoff_locals),
-        };
+        self.got = EntryList::new(got, locals(|f| &f.got_locals));
+        self.tlsgd = EntryList::new(tlsgd, locals(|f| &f.tlsgd_locals));
+        self.gottpoff = EntryList::new(gottpoff, locals(|f| &f.gottpoff_locals));
+        self.tlsdesc = EntryList::new(tlsdesc, locals(|f| &f.tlsdesc_locals));
+        self.gotdtpoff = EntryList::new(gotdtpoff, locals(|f| &f.gotdtpoff_locals));
         self.tlsld = scan.tls_ld();
-        self.iplt = EntryList {
-            globals: iplt,
-            locals: locals(|f| &f.iplt_locals),
-        };
-        self.plt = EntryList {
-            globals: plt,
-            locals: Vec::new(),
-        };
+        self.iplt = EntryList::new(iplt, locals(|f| &f.iplt_locals));
+        self.plt = EntryList::new(plt, Vec::new());
         // The scan does not tell which local IFUNCs only calls refer to.
-        self.global_entries = EntryList {
-            globals: global_entry_list,
-            locals: if global_entries {
+        self.global_entries = EntryList::new(
+            global_entry_list,
+            if global_entries {
                 self.iplt.locals.clone()
             } else {
                 Vec::new()
             },
-        };
-        self.plt_got = EntryList {
-            globals: plt_got_list,
-            locals: Vec::new(),
-        };
+        );
+        self.plt_got = EntryList::new(plt_got_list, Vec::new());
         self.plan_copies(refs, copies);
         let has_got_plt = !self.got.is_empty()
             || !self.plt.is_empty()

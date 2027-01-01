@@ -192,6 +192,12 @@ The format backend creates its linker-generated content: GOT, PLT, `.dynamic`,
 relocations, Mach-O stubs, fixups and `__unwind_info`. At this point each one
 knows its size, or at least an upper bound.
 
+ELF relocation writers look up global GOT and PLT entries by symbol ID.
+These tables and the `--emit-relocs` symbol lists share a reverse index.
+Dense lists use direct offsets, sparser lists use a base and presence mask
+per 32 IDs. Small lists and those that would cost more than eight extra
+bytes per entry use binary search.
+
 ### 10. Layout
 
 - **Output section assignment** uses the default rules, or the linker script

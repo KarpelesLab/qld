@@ -96,6 +96,7 @@ pub mod merge;
 pub mod object;
 pub mod ordering;
 pub mod place;
+mod positions;
 pub mod rawout;
 pub mod read;
 pub mod refs;
