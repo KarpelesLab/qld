@@ -1765,6 +1765,9 @@ pub struct LinkOptions {
     pub combine_relocs: bool,
     /// `-z pack-relative-relocs` or `--pack-dyn-relocs=relr`: emit `DT_RELR`.
     pub pack_relative_relocs: bool,
+    /// Use the original Android ELF section type and tags for RELR.
+    /// Independent of whether relative relocation packing is enabled.
+    pub android_relr_tags: bool,
     /// `--gnu-tls-tag` (default) / `--no-gnu-tls-tag`: add the
     /// `GLIBC_ABI_GNU_TLS` version dependency to an output that keeps GNU
     /// general-dynamic or local-dynamic TLS, when a needed library defines
@@ -2270,6 +2273,7 @@ impl LinkOptions {
             copy_relocs: Default::default(),
             combine_relocs: Default::default(),
             pack_relative_relocs: Default::default(),
+            android_relr_tags: false,
             gnu_tls_tag: Default::default(),
             gnu2_tls_tag: Default::default(),
             apply_dynamic_relocs: Default::default(),

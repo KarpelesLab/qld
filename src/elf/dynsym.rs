@@ -659,7 +659,10 @@ fn glibc_abi_versions<F: crate::elf::read::ElfFormat>(
             found.push((file, version));
         }
     };
-    want(synth.relr_count() > 0, GLIBC_ABI_DT_RELR);
+    want(
+        !synth.android_relr_tags && synth.relr_count() > 0,
+        GLIBC_ABI_DT_RELR,
+    );
     want(
         options.gnu_tls_tag && (!synth.tlsgd.is_empty() || synth.tlsld),
         GLIBC_ABI_GNU_TLS,
@@ -1741,9 +1744,15 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
         entries.push((count, Value(relative)));
     }
     if synth.relr_count() > 0 {
-        entries.push((DT_RELR, Address(Synthetic::RelrDyn)));
-        entries.push((DT_RELRSZ, Size(Synthetic::RelrDyn)));
-        entries.push((DT_RELRENT, Value(plan.kind.word_size())));
+        use crate::elf::read::consts::{DT_ANDROID_RELR, DT_ANDROID_RELRENT, DT_ANDROID_RELRSZ};
+        let (address, size, entry_size) = if synth.android_relr_tags {
+            (DT_ANDROID_RELR, DT_ANDROID_RELRSZ, DT_ANDROID_RELRENT)
+        } else {
+            (DT_RELR, DT_RELRSZ, DT_RELRENT)
+        };
+        entries.push((address, Address(Synthetic::RelrDyn)));
+        entries.push((size, Size(Synthetic::RelrDyn)));
+        entries.push((entry_size, Value(plan.kind.word_size())));
     }
     // GNU ld sizes `.dynamic` before it knows the relative count: room for
     // the tags known then, the null tag and the spare entries (five by

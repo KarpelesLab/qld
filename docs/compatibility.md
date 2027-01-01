@@ -420,6 +420,14 @@ succeed. The error message names the missing search path.
   placed as lld does it. lld does this by default; qld, like GNU ld, only
   when asked, and otherwise copies the section to the output. The names in
   LLVM bitcode are read from the objects LTO makes of it.
+- **`--use-android-relr-tags`** with `--pack-dyn-relocs=relr` or
+  `-z pack-relative-relocs` writes `SHT_ANDROID_RELR` and the
+  `DT_ANDROID_RELR`, `DT_ANDROID_RELRSZ` and `DT_ANDROID_RELRENT` tags.
+  The encoded words are identical to standard RELR. Use this only with
+  a loader that recognizes the pre-standard Android tags.
+  `--no-use-android-relr-tags` restores the standard ELF identifiers.
+  Packing remains opt-in. The separate Android APS2 formats
+  (`--pack-dyn-relocs=android` or `android+relr`) are unsupported.
 - **`--audit=LIB` and `--depaudit=LIB`** build colon-separated
   `DT_AUDIT` and `DT_DEPAUDIT` strings. `-P LIB` is another spelling of
   `--depaudit`. As in GNU ld, a named shared object's `DT_AUDIT` also

@@ -195,6 +195,8 @@ pub struct Synth {
     /// Relative relocations go to `.relr.dyn` (`-z pack-relative-relocs`
     /// in position-independent output).
     pub relr: bool,
+    /// Use the pre-standard Android RELR section type and dynamic tags.
+    pub android_relr_tags: bool,
     /// The planned size of `.relr.dyn`, fixed by the layout loop.
     pub relr_size: u64,
     /// Size of the build-id, if one is written.

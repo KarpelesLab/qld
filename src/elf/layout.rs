@@ -2379,7 +2379,12 @@ pub(crate) fn set_links(sections: &mut [OutSection<'_>], synth: &Synth) {
                         section.sh_type = crate::elf::read::consts::SHT_REL;
                     }
                 }
-                Synthetic::RelrDyn => section.entsize = class.word_size(),
+                Synthetic::RelrDyn => {
+                    section.entsize = class.word_size();
+                    if synth.android_relr_tags {
+                        section.sh_type = crate::elf::read::consts::SHT_ANDROID_RELR;
+                    }
+                }
                 Synthetic::Dynamic => {
                     section.link = dynstr;
                     section.entsize = class.dyn_size();

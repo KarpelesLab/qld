@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The ELF reader recognizes Android RELR sections. The linker accepts
+  `--use-android-relr-tags` for loaders using the pre-standard tags.
 - ELF dynamic links support `--audit`, `--depaudit`, `-P` and
   `-z globalaudit`.
 - `--shuffle-sections` and `--reverse-sections` vary ELF input section

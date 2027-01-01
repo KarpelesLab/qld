@@ -1129,6 +1129,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     // DT_RELR is for position-independent output; GNU ld ignores the
     // option otherwise.
     synth.relr = options.pack_relative_relocs && mode.pic;
+    synth.android_relr_tags = synth.relr && options.android_relr_tags;
     synth.relr_size = synth
         .relr_count()
         .div_ceil(32)

@@ -446,7 +446,7 @@ impl<'a, F: ElfFormat> ElfFile<'a, F> {
         }))
     }
 
-    /// Reads an `SHT_RELR` section.
+    /// Reads an `SHT_RELR` or `SHT_ANDROID_RELR` section.
     ///
     /// Returns `Ok(None)` for other section types.
     ///
@@ -455,7 +455,7 @@ impl<'a, F: ElfFormat> ElfFile<'a, F> {
     /// Returns `Error::Malformed` if the contents are out of bounds or not
     /// a whole number of words.
     pub fn relr_section(&self, header: &SectionHeader) -> Result<Option<RelrSlice<'a, F>>> {
-        if header.sh_type != SHT_RELR {
+        if !matches!(header.sh_type, SHT_RELR | super::consts::SHT_ANDROID_RELR) {
             return Ok(None);
         }
         let words = self.section_records::<F::Word>(header, "RELR relocation section")?;

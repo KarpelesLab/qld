@@ -4454,3 +4454,80 @@ fn audit_libraries_propagate_from_named_dsos() {
     );
     assert!(!readelf(&dir, &["-S", "static"]).contains(".dynamic"));
 }
+
+#[test]
+fn android_relr_tags_change_the_container_only() {
+    use qld::elf::read::{Elf64Le, SharedObject, Source};
+    require!("as");
+    let dir = scratch("android-relr");
+    assemble(
+        &dir,
+        "pointers",
+        ".data\n.balign 8\n.rept 80\n.quad .data\n.endr\n",
+    );
+    let mut results = Vec::new();
+    for (name, flags, kind, tags) in [
+        (
+            "android",
+            &["--use-android-relr-tags"][..],
+            0x6fff_ff00,
+            [0x6fff_e000, 0x6fff_e001, 0x6fff_e003],
+        ),
+        (
+            "standard",
+            &["--use-android-relr-tags", "--no-use-android-relr-tags"],
+            19,
+            [36, 35, 37],
+        ),
+    ] {
+        let mut args = vec![
+            "-shared",
+            "--pack-dyn-relocs=relr",
+            "pointers.o",
+            "-o",
+            name,
+        ];
+        args.extend_from_slice(flags);
+        qld_ok(&dir, &args);
+        let bytes = fs::read(dir.join(name)).unwrap();
+        let shared = SharedObject::<Elf64Le>::parse(&bytes, Source::new(Path::new(name))).unwrap();
+        let elf = shared.elf();
+        let (_, header) = elf.section_by_name(b".relr.dyn").unwrap();
+        assert_eq!(header.sh_type, kind);
+        let entries: Vec<_> = shared
+            .dynamic_entries()
+            .filter(|e| matches!(e.tag, 35..=37 | 0x6fff_e000..=0x6fff_e003))
+            .map(|e| (e.tag, e.value))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (tags[0], header.sh_addr),
+                (tags[1], header.sh_size),
+                (tags[2], 8)
+            ]
+        );
+        let words = elf.relr_section(&header).unwrap().unwrap();
+        let addresses = words.iter().collect::<Vec<_>>();
+        let (_, data) = elf.section_by_name(b".data").unwrap();
+        assert_eq!(
+            addresses,
+            (0..80).map(|n| data.sh_addr + n * 8).collect::<Vec<_>>()
+        );
+        results.push(elf.section_data(&header).unwrap().to_vec());
+    }
+    assert_eq!(results[0], results[1]);
+    qld_ok(
+        &dir,
+        &[
+            "-shared",
+            "--use-android-relr-tags",
+            "pointers.o",
+            "-o",
+            "plain",
+        ],
+    );
+    let bytes = fs::read(dir.join("plain")).unwrap();
+    let shared = SharedObject::<Elf64Le>::parse(&bytes, Source::new(Path::new("plain"))).unwrap();
+    assert!(shared.elf().section_by_name(b".relr.dyn").is_none());
+}

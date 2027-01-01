@@ -139,6 +139,7 @@ fn prefix(name: &str) -> &'static [&'static str] {
         "end-lib" => &["--start-lib"],
         "pop-state" => &["--push-state"],
         "no-define-common" => &["-shared"],
+        "no-use-android-relr-tags" => &["--use-android-relr-tags"],
         "plugin-opt" => &["-plugin", "plugin.so"],
         _ => &[],
     }

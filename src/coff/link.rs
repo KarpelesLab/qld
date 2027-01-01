@@ -1526,6 +1526,7 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
         (options.dynamic_flags.global_audit, "-z globalaudit"),
         (!options.audit.is_empty(), "--audit"),
         (!options.depaudit.is_empty(), "--depaudit"),
+        (options.android_relr_tags, "--use-android-relr-tags"),
         (options.s390_pgste, "--s390-pgste"),
     ] {
         if given {

@@ -495,6 +495,12 @@ pub const DT_RELRSZ: i64 = 35;
 pub const DT_RELR: i64 = 36;
 /// Size of one RELR entry.
 pub const DT_RELRENT: i64 = 37;
+/// Address of the pre-standard Android RELR table.
+pub const DT_ANDROID_RELR: i64 = 0x6fff_e000;
+/// Size of the pre-standard Android RELR table.
+pub const DT_ANDROID_RELRSZ: i64 = 0x6fff_e001;
+/// Word size of the pre-standard Android RELR table.
+pub const DT_ANDROID_RELRENT: i64 = 0x6fff_e003;
 /// Address of the GNU hash table.
 pub const DT_GNU_HASH: i64 = 0x6fff_fef5;
 /// Address of the symbol version table.
