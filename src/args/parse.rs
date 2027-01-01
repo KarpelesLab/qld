@@ -1462,6 +1462,7 @@ impl GnuParser {
             Action::ErrorRwxSegments(on) => o.error_rwx_segments = on,
             Action::NoinhibitExec => o.noinhibit_exec = true,
             Action::AtomicOutput(value) => o.atomic_output = value,
+            Action::OutputBacking(backing) => o.output_backing = Some(backing),
             Action::DependencyFile => o.dependency_file = Some(path(m)?),
             Action::PrintMemoryUsage => o.print_memory_usage = true,
             Action::CheckSections(on) => o.no_check_sections = !on,

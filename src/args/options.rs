@@ -2210,8 +2210,9 @@ pub struct LinkOptions {
     /// [`LinkOptions::use_process_defaults`].
     pub zero_ar_date: bool,
     /// How the output image is held while it is written. `None`, the
-    /// default, leaves the choice to the writer; `QLD_OUTPUT_BACKING` sets
-    /// it for the `qld` binary. See [`LinkOptions::use_process_defaults`].
+    /// default, leaves the choice to the writer. `--mmap-output-file` and
+    /// `--no-mmap-output-file` take precedence over `QLD_OUTPUT_BACKING`.
+    /// See [`LinkOptions::use_process_defaults`].
     pub output_backing: Option<OutputBacking>,
 }
 
@@ -2506,7 +2507,7 @@ impl LinkOptions {
     /// - [`zero_ar_date`](Self::zero_ar_date) from `ZERO_AR_DATE`, which
     ///   ld64 and lld also read;
     /// - [`output_backing`](Self::output_backing) from
-    ///   `QLD_OUTPUT_BACKING`, a benchmarking knob.
+    ///   `QLD_OUTPUT_BACKING` if no backing was selected.
     ///
     /// [`parse_gnu`]: crate::args::parse_gnu
     /// [`parse_darwin`]: crate::args::parse_darwin
@@ -2526,9 +2527,11 @@ impl LinkOptions {
         }
         self.zero_ar_date =
             std::env::var_os("ZERO_AR_DATE").is_some_and(|v| !v.is_empty() && v != "0");
-        self.output_backing = std::env::var("QLD_OUTPUT_BACKING")
-            .ok()
-            .and_then(|value| OutputBacking::from_name(value.trim()));
+        if self.output_backing.is_none() {
+            self.output_backing = std::env::var("QLD_OUTPUT_BACKING")
+                .ok()
+                .and_then(|value| OutputBacking::from_name(value.trim()));
+        }
     }
 
     /// Read a small auxiliary input through the same overlay as objects.

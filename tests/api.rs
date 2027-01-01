@@ -506,6 +506,27 @@ fn mach_o_search_paths_go_to_a_caller_supplied_writer() {
     assert!(text.contains("\nFramework search paths:\n"), "{text}");
 }
 
+#[test]
+fn explicit_output_backing_survives_process_defaults() {
+    use qld::args::{NoFiles, OutputBacking, parse_gnu_with};
+
+    let map = "--mmap-output-file";
+    let write = "--no-mmap-output-file";
+    for (flags, expected) in [
+        ([write, map], OutputBacking::Mapped),
+        ([map, write], OutputBacking::Written),
+    ] {
+        let argv = ["ld", flags[0], flags[1], "a.o"];
+        let Ok(qld::ParseOutcome::Link(parsed)) = parse_gnu_with(&argv, &NoFiles) else {
+            panic!("cannot parse {argv:?}");
+        };
+        let mut options = parsed.into_options();
+        assert_eq!(options.output_backing, Some(expected));
+        options.use_process_defaults();
+        assert_eq!(options.output_backing, Some(expected));
+    }
+}
+
 /// `use_process_defaults` is the only door to the environment and to the
 /// process's streams, and options that did not go through it have neither.
 #[test]

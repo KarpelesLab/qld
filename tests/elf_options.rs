@@ -1604,6 +1604,21 @@ fn dynamic_export_files_use_dynamic_list_syntax() {
 }
 
 #[test]
+fn output_backings_agree_on_build_ids_and_file_contents() {
+    require!("as");
+    let dir = scratch("backing");
+    assemble(&dir, "start", &function("_start", &[]));
+    for (flag, name) in [
+        ("--mmap-output-file", "mapped"),
+        ("--no-mmap-output-file", "written"),
+    ] {
+        run_ok(&dir, QLD, &["--build-id=sha1", "start.o", flag, "-o", name]);
+    }
+    let read = |name: &str| fs::read(dir.join(name)).unwrap();
+    assert_eq!(read("mapped"), read("written"));
+}
+
+#[test]
 fn failed_side_outputs_do_not_publish_the_executable() {
     require!("as");
     let dir = scratch("late-errors");

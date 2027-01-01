@@ -19,8 +19,8 @@
 //! except names starting with `o`, which need two.
 
 use crate::args::options::{
-    DiscardMode, MagicMode, PropertyReport, SeparateCode, StripMode, SymbolicMode, V4bxFix,
-    WarnExecStack,
+    DiscardMode, MagicMode, OutputBacking, PropertyReport, SeparateCode, StripMode, SymbolicMode,
+    V4bxFix, WarnExecStack,
 };
 use crate::target::Endianness;
 
@@ -311,6 +311,7 @@ pub(crate) enum Action {
     ErrorRwxSegments(bool),
     NoinhibitExec,
     AtomicOutput(bool),
+    OutputBacking(OutputBacking),
     DependencyFile,
     PrintMemoryUsage,
     DiscardSframe,
@@ -2604,8 +2605,20 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     ign("thread-count-initial", V),
     ign("thread-count-middle", V),
     ign("thread-count-final", V),
-    ign("mmap-output-file", F),
-    ign("no-mmap-output-file", F),
+    imp(
+        "mmap-output-file",
+        F,
+        A::OutputBacking(OutputBacking::Mapped),
+        "",
+        "Map the output file writable",
+    ),
+    imp(
+        "no-mmap-output-file",
+        F,
+        A::OutputBacking(OutputBacking::Written),
+        "",
+        "Use positional writes for regular output files (default)",
+    ),
     ign("detach", F),
     ign("no-detach", F),
     imp(
