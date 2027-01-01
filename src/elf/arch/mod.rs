@@ -1616,6 +1616,28 @@ impl Arch {
         !matches!(self, Self::Ppc64 | Self::Ppc64Be)
     }
 
+    /// The plain absolute relocation of pointer width. Also the number
+    /// written for a symbolic dynamic relocation of that width.
+    #[inline]
+    pub(crate) fn pointer_reloc(self) -> u32 {
+        use crate::elf::read::consts::{
+            aarch64 as a64, i386, ppc64 as p64, riscv as rv, x86_64 as x64,
+        };
+        match self {
+            Self::X86_64 => x64::R_X86_64_64,
+            Self::AArch64 => a64::R_AARCH64_ABS64,
+            Self::RiscV64 => rv::R_RISCV_64,
+            Self::LoongArch64 => loongarch::R_LARCH_64,
+            Self::Ppc64 | Self::Ppc64Be => p64::R_PPC64_ADDR64,
+            Self::S390x => s390x::R_390_64,
+            Self::I386 => i386::R_386_32,
+            Self::X32 => x64::R_X86_64_32,
+            Self::RiscV32 => rv::R_RISCV_32,
+            Self::Arm | Self::ArmBe => arm::R_ARM_ABS32,
+            Self::M68k => m68k::R_68K_32,
+        }
+    }
+
     /// The number written for dynamic relocation `kind`.
     #[must_use]
     pub fn dyn_reloc(self, kind: DynKind) -> u32 {
@@ -1629,7 +1651,7 @@ impl Arch {
                     DynKind::JumpSlot => x86::R_386_JUMP_SLOT,
                     DynKind::GlobDat => x86::R_386_GLOB_DAT,
                     DynKind::Copy => x86::R_386_COPY,
-                    DynKind::Abs64 => x86::R_386_32,
+                    DynKind::Abs64 => self.pointer_reloc(),
                     DynKind::DtpMod => x86::R_386_TLS_DTPMOD32,
                     DynKind::DtpOff => x86::R_386_TLS_DTPOFF32,
                     DynKind::TpOff => x86::R_386_TLS_TPOFF,
@@ -1644,7 +1666,7 @@ impl Arch {
                 DynKind::JumpSlot => m68k::R_68K_JMP_SLOT,
                 DynKind::GlobDat => m68k::R_68K_GLOB_DAT,
                 DynKind::Copy => m68k::R_68K_COPY,
-                DynKind::Abs64 => m68k::R_68K_32,
+                DynKind::Abs64 => self.pointer_reloc(),
                 DynKind::DtpMod => m68k::R_68K_TLS_DTPMOD32,
                 DynKind::DtpOff => m68k::R_68K_TLS_DTPREL32,
                 DynKind::TpOff => m68k::R_68K_TLS_TPREL32,
@@ -1655,7 +1677,7 @@ impl Arch {
                 DynKind::JumpSlot => arm::R_ARM_JUMP_SLOT,
                 DynKind::GlobDat => arm::R_ARM_GLOB_DAT,
                 DynKind::Copy => arm::R_ARM_COPY,
-                DynKind::Abs64 => arm::R_ARM_ABS32,
+                DynKind::Abs64 => self.pointer_reloc(),
                 DynKind::DtpMod => arm::R_ARM_TLS_DTPMOD32,
                 DynKind::DtpOff => arm::R_ARM_TLS_DTPOFF32,
                 DynKind::TpOff => arm::R_ARM_TLS_TPOFF32,
@@ -1667,9 +1689,7 @@ impl Arch {
                 DynKind::JumpSlot => x64::R_X86_64_JUMP_SLOT,
                 DynKind::GlobDat => x64::R_X86_64_GLOB_DAT,
                 DynKind::Copy => x64::R_X86_64_COPY,
-                // x32 pointers are 32 bits: `R_X86_64_32`, as GNU ld writes.
-                DynKind::Abs64 if self == Self::X32 => x64::R_X86_64_32,
-                DynKind::Abs64 => x64::R_X86_64_64,
+                DynKind::Abs64 => self.pointer_reloc(),
                 DynKind::DtpMod => x64::R_X86_64_DTPMOD64,
                 DynKind::DtpOff => x64::R_X86_64_DTPOFF64,
                 DynKind::TpOff => x64::R_X86_64_TPOFF64,
@@ -1681,7 +1701,7 @@ impl Arch {
                 DynKind::JumpSlot => a64::R_AARCH64_JUMP_SLOT,
                 DynKind::GlobDat => a64::R_AARCH64_GLOB_DAT,
                 DynKind::Copy => a64::R_AARCH64_COPY,
-                DynKind::Abs64 => a64::R_AARCH64_ABS64,
+                DynKind::Abs64 => self.pointer_reloc(),
                 DynKind::DtpMod => a64::R_AARCH64_TLS_DTPMOD64,
                 DynKind::DtpOff => a64::R_AARCH64_TLS_DTPREL64,
                 DynKind::TpOff => a64::R_AARCH64_TLS_TPREL64,
@@ -1691,7 +1711,7 @@ impl Arch {
                 DynKind::Relative => rv::R_RISCV_RELATIVE,
                 DynKind::Irelative => rv::R_RISCV_IRELATIVE,
                 DynKind::JumpSlot => rv::R_RISCV_JUMP_SLOT,
-                DynKind::GlobDat | DynKind::Abs64 => rv::R_RISCV_64,
+                DynKind::GlobDat | DynKind::Abs64 => self.pointer_reloc(),
                 DynKind::Copy => rv::R_RISCV_COPY,
                 DynKind::DtpMod => rv::R_RISCV_TLS_DTPMOD64,
                 DynKind::DtpOff => rv::R_RISCV_TLS_DTPREL64,
@@ -1703,7 +1723,7 @@ impl Arch {
                 DynKind::Relative => rv::R_RISCV_RELATIVE,
                 DynKind::Irelative => rv::R_RISCV_IRELATIVE,
                 DynKind::JumpSlot => rv::R_RISCV_JUMP_SLOT,
-                DynKind::GlobDat | DynKind::Abs64 => rv::R_RISCV_32,
+                DynKind::GlobDat | DynKind::Abs64 => self.pointer_reloc(),
                 DynKind::Copy => rv::R_RISCV_COPY,
                 DynKind::DtpMod => rv::R_RISCV_TLS_DTPMOD32,
                 DynKind::DtpOff => rv::R_RISCV_TLS_DTPREL32,
@@ -1716,7 +1736,7 @@ impl Arch {
                 DynKind::Relative => loongarch::R_LARCH_RELATIVE,
                 DynKind::Irelative => loongarch::R_LARCH_IRELATIVE,
                 DynKind::JumpSlot => loongarch::R_LARCH_JUMP_SLOT,
-                DynKind::GlobDat | DynKind::Abs64 => loongarch::R_LARCH_64,
+                DynKind::GlobDat | DynKind::Abs64 => self.pointer_reloc(),
                 DynKind::Copy => loongarch::R_LARCH_COPY,
                 DynKind::DtpMod => loongarch::R_LARCH_TLS_DTPMOD64,
                 DynKind::DtpOff => loongarch::R_LARCH_TLS_DTPREL64,
@@ -1733,7 +1753,7 @@ impl Arch {
                 DynKind::JumpSlot => p64::R_PPC64_JMP_SLOT,
                 DynKind::GlobDat => p64::R_PPC64_GLOB_DAT,
                 DynKind::Copy => p64::R_PPC64_COPY,
-                DynKind::Abs64 => p64::R_PPC64_ADDR64,
+                DynKind::Abs64 => self.pointer_reloc(),
                 DynKind::DtpMod => p64::R_PPC64_DTPMOD64,
                 DynKind::DtpOff => p64::R_PPC64_DTPREL64,
                 DynKind::TpOff => p64::R_PPC64_TPREL64,
@@ -1746,7 +1766,7 @@ impl Arch {
                 DynKind::JumpSlot => s390x::R_390_JMP_SLOT,
                 DynKind::GlobDat => s390x::R_390_GLOB_DAT,
                 DynKind::Copy => s390x::R_390_COPY,
-                DynKind::Abs64 => s390x::R_390_64,
+                DynKind::Abs64 => self.pointer_reloc(),
                 DynKind::DtpMod => s390x::R_390_TLS_DTPMOD,
                 DynKind::DtpOff => s390x::R_390_TLS_DTPOFF,
                 DynKind::TpOff => s390x::R_390_TLS_TPOFF,

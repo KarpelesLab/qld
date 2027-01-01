@@ -290,6 +290,46 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
     flags: SymbolFlags,
     section_flags: u64,
 ) -> Result<Decision, ClassifyError> {
+    // Pointer tables are visited by the scan, the section writer and
+    // the dynamic relocation writer. A pointer to a local definition
+    // never needs instruction decoding, a GOT or a PLT. In a PIC image
+    // the loader adds the load base, except for absolute symbols.
+    if F::WORD_SIZE == 8
+        && rel.r_type == context.arch.pointer_reloc()
+        && matches!(target.def, Def::Section { .. })
+        && !flags.contains(PREEMPTIBLE)
+        && !target.is_ifunc()
+    {
+        let relative = section_flags & SHF_ALLOC != 0
+            && context.mode.dynamic
+            && context.mode.pic
+            && !flags.contains(super::defined::ABSOLUTE);
+        return Ok(Decision {
+            class: Class::new(Kind::Abs, Width::W64),
+            dynamic: if relative {
+                Dynamic::Relative
+            } else {
+                Dynamic::None
+            },
+            text: relative && section_flags & SHF_WRITE == 0,
+            flags: SymbolFlags::EMPTY,
+            local: LocalNeed::None,
+            tls_ld: false,
+            problem: None,
+        });
+    }
+    decide_general::<F>(context, rel, data, target, flags, section_flags)
+}
+
+#[inline(always)]
+fn decide_general<F: crate::elf::read::ElfFormat>(
+    context: &Context,
+    rel: &Relocation,
+    data: &[u8],
+    target: &Target,
+    flags: SymbolFlags,
+    section_flags: u64,
+) -> Result<Decision, ClassifyError> {
     // The target's properties are what both the classification context and
     // the decision below are made of: read the symbol once.
     let p = props(target, flags);
@@ -511,5 +551,87 @@ fn direct_reference(decision: &mut Decision, context: &Context, p: Props) {
         }
     } else if !p.undefined_weak {
         decision.problem = Some(Problem::NeedsPic);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::{LinkOptions, OutputKind};
+    use crate::elf::read::{Elf64Be, Elf64Le, ElfFormat, RawSymbol};
+    use crate::ids::SymbolId;
+
+    #[test]
+    fn pointer_tables_match_full_relocation_decisions() {
+        for arch in [
+            Arch::X86_64,
+            Arch::AArch64,
+            Arch::Ppc64,
+            Arch::RiscV64,
+            Arch::LoongArch64,
+        ] {
+            check_pointers::<Elf64Le>(arch);
+        }
+        for arch in [Arch::Ppc64Be, Arch::S390x] {
+            check_pointers::<Elf64Be>(arch);
+        }
+    }
+
+    fn check_pointers<F: ElfFormat>(arch: Arch) {
+        let rel = Relocation {
+            r_type: arch.pointer_reloc(),
+            addend: -1,
+            ..Relocation::default()
+        };
+        for kind in [
+            OutputKind::Executable,
+            OutputKind::Shared,
+            OutputKind::Pie,
+            OutputKind::StaticExecutable,
+        ] {
+            let options = LinkOptions {
+                kind,
+                ..LinkOptions::default()
+            };
+            let mode = Mode::new(&options, true);
+            let context = Context {
+                mode,
+                relax: true,
+                copy_relocs: true,
+                split_addresses: [false; 2],
+                keep_tls: false,
+                arch,
+                weak_zero: Context::weak_zero(arch, mode),
+                got_pointer: None,
+                arm_targets: super::super::arch::arm::Targets::new(&options),
+            };
+            for section in [0, SHF_ALLOC, SHF_ALLOC | SHF_WRITE] {
+                for info in [STT_FUNC, STT_GNU_IFUNC, STT_TLS, 0] {
+                    for flags in [
+                        SymbolFlags::EMPTY,
+                        PREEMPTIBLE,
+                        super::super::defined::ABSOLUTE,
+                    ] {
+                        let target = Target {
+                            global: Some(SymbolId::new(1)),
+                            def: Def::Section {
+                                file: 1,
+                                section: 1,
+                                value: 16,
+                            },
+                            raw: Some(RawSymbol {
+                                st_info: info,
+                                ..RawSymbol::default()
+                            }),
+                        };
+                        assert_eq!(
+                            decide::<F>(&context, &rel, &[], &target, flags, section),
+                            decide_general::<F>(&context, &rel, &[], &target, flags, section),
+                            "{arch:?} {kind:?} flags={flags:?} section={section} info={info}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
