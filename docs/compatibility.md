@@ -1455,6 +1455,19 @@ headers, the hybrid metadata and the import tables.
   are not known.
 - **Endianness:** big-endian RISC-V (`elf64briscv`) is rejected.
 
+## s390x
+
+qld can replace a GOT load with `larl` in a fixed-address executable
+as well as in position-independent code. GNU ld 2.46 also relaxes the
+static case. GNU ld 2.42 can keep the indirect load. The symbol must
+bind locally and the instruction must address the start of its GOT slot.
+Odd or out-of-range targets keep the original load, as does `--no-relax`.
+The GOT slot remains available in either case.
+
+In a fixed-address executable qld initializes the GOT entry for `main`
+at link time. GNU ld 2.46 may also leave an `R_390_RELATIVE` relocation
+with the same value as its addend.
+
 ## x32
 
 - The interpreter is `/libx32/ld-linux-x32.so.2`; GNU ld's built-in default

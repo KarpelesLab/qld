@@ -1839,7 +1839,17 @@ impl Arch {
             Self::LoongArch64 => loongarch::classify(r_type, addend, data, offset, context),
             Self::Ppc64 => ppc64::classify::<Little>(r_type, data, offset, context),
             Self::Ppc64Be => ppc64_elfv1::classify(r_type, data, offset, context),
-            Self::S390x => s390x::classify(r_type, data, offset, context),
+            Self::S390x => {
+                let mut context = context;
+                // An extra displacement selects a different location in
+                // the GOT. Only the ordinary load addresses the symbol.
+                if (r_type == s390x::R_390_GOTENT && addend != 2)
+                    || (r_type == s390x::R_390_GOT20 && addend != 0)
+                {
+                    context.relax_got = false;
+                }
+                s390x::classify(r_type, data, offset, context)
+            }
         }
     }
 

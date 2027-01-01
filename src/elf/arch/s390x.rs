@@ -20,11 +20,11 @@
 //! own entry, which passes the offset of its `R_390_JMP_SLOT` relocation to
 //! the header. IFUNC stubs are PLT entries too.
 //!
-//! **Relaxations** (in executables only, as GNU ld does):
+//! **Relaxations**:
 //!
 //! - `lgrl %rx,sym@GOTENT` and `lg %rx,sym@GOT(%r12)` become
-//!   `larl %rx,sym` when the output is position-independent, `sym` is
-//!   defined in it and cannot be preempted, and its address is even
+//!   `larl %rx,sym` for a definition bound locally whose address is
+//!   even and in range, including in position-dependent executables
 //!   ([`Kind::GotRelax`]). The GOT entry stays, as in GNU ld.
 //! - TLS: the literal pool entry of a general-dynamic access
 //!   (`R_390_TLS_GD64`) becomes the offset of an initial-exec GOT entry,
@@ -308,10 +308,9 @@ fn bytes_at(data: &[u8], offset: u64, back: u64, len: usize) -> Option<&[u8]> {
 }
 
 /// Whether a GOT load may become `larl`, as far as the instruction and the
-/// link tell: GNU ld relaxes only in position-independent output, and
-/// [`relax_got`] still checks the symbol's address.
+/// link tell. [`relax_got`] still checks the symbol's address.
 fn got_load_relaxes(r_type: u32, data: &[u8], offset: u64, context: ClassifyContext) -> bool {
-    if !(context.relax_got && context.pic) {
+    if !(context.relax_got && context.code) {
         return false;
     }
     match r_type {
@@ -462,7 +461,7 @@ pub fn write_field(
 }
 
 /// Writes a GOT load classified [`Kind::GotRelax`]: `larl` of `symbol`
-/// when its address is even, as `larl` needs, else the GOT access through
+/// for a reachable even address, else the original GOT access through
 /// `values.got` (the GOT entry's address plus the addend): `G + A - P`
 /// for `R_390_GOTENT`, `G + A - GOT` for `R_390_GOT20`.
 ///
@@ -477,7 +476,10 @@ pub fn relax_got(
     values: RelaxValues,
 ) -> Result<(), ApplyError> {
     let entry = values.got;
-    if symbol & 1 != 0 {
+    // A direct reference can be out of range even when the GOT slot
+    // is nearby. Decide before overwriting the original instruction.
+    let displacement = symbol.wrapping_add(2).wrapping_sub(values.place);
+    if displacement & 1 != 0 || i32::try_from((displacement as i64) >> 1).is_err() {
         return if r_type == R_390_GOT20 {
             write_field(
                 out,
@@ -499,12 +501,7 @@ pub fn relax_got(
     let start = offset.checked_sub(2).ok_or(ApplyError::OutOfBounds)?;
     let opcode = slot::<2>(out, start)?;
     *opcode = insn::larl(opcode[1]);
-    write_field(
-        out,
-        offset,
-        Field::Pc32Dbl,
-        symbol.wrapping_add(2).wrapping_sub(values.place),
-    )
+    write_field(out, offset, Field::Pc32Dbl, displacement)
 }
 
 /// Relaxes a TLS access to local-exec or initial-exec: rewrites the
@@ -668,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn got_loads_relax_only_in_pic() {
+    fn got_loads_relax_in_both_output_modes_when_reachable() {
         // lgrl %r2,sym@GOTENT
         let data = [0xc4, 0x28, 0, 0, 0, 0];
         let pie = context(TlsMode::LocalExec, true);
@@ -679,8 +676,24 @@ mod tests {
         );
         assert_eq!(
             classify(R_390_GOTENT, &data, 2, exe).unwrap().kind,
-            Kind::Got
+            Kind::GotRelax
         );
+        for blocked in [
+            ClassifyContext {
+                relax_got: false,
+                ..exe
+            },
+            ClassifyContext { code: false, ..exe },
+        ] {
+            assert_eq!(
+                classify(R_390_GOTENT, &data, 2, blocked).unwrap().kind,
+                Kind::Got
+            );
+        }
+        let bad_addend = super::super::Arch::S390x
+            .classify(R_390_GOTENT, 4, &data, 2, exe)
+            .unwrap();
+        assert_eq!(bad_addend.kind, Kind::Got);
         // lgrl -> larl, and an odd symbol keeps the GOT load.
         let mut out = data;
         relax_got(&mut out, 2, R_390_GOTENT, 0x1000, values(0x842, 0x802, 0)).unwrap();
@@ -688,6 +701,11 @@ mod tests {
         let mut out = data;
         relax_got(&mut out, 2, R_390_GOTENT, 0x1001, values(0x842, 0x802, 0)).unwrap();
         assert_eq!(out, [0xc4, 0x28, 0, 0, 0, 0x20]);
+        for distant in [0x1_0000_0800, 0x800u64.wrapping_sub(0x1_0000_0002)] {
+            let mut out = data;
+            relax_got(&mut out, 2, R_390_GOTENT, distant, values(0x842, 0x802, 0)).unwrap();
+            assert_eq!(out, [0xc4, 0x28, 0, 0, 0, 0x20]);
+        }
         // lg %r1,sym@GOT(%r12) -> larl %r1,sym
         let lg = [0xe3, 0x10, 0xc0, 0x00, 0x00, 0x04];
         assert_eq!(

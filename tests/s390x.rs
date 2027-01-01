@@ -287,6 +287,10 @@ struct Image {
     symbols: Vec<(u64, u64, String, bool)>,
     /// Dynamic relocations by place: `TYPE(symbol)`.
     dynrel: BTreeMap<u64, String>,
+    /// Addends of RELATIVE relocations, keyed by their destination.
+    relative: BTreeMap<u64, u64>,
+    /// Static TLS addresses relative to the end of the TLS block.
+    tpoff: BTreeMap<u64, String>,
     got_base: u64,
 }
 
@@ -305,10 +309,24 @@ impl Image {
             let (Some(addr), Some(offset), Some(size)) = (hex(addr), hex(offset), hex(size)) else {
                 continue;
             };
-            if addr != 0 {
+            // A TLS NOBITS section consumes no virtual addresses in
+            // PT_LOAD. The next section may overlap its entire range.
+            if addr != 0 && *name != ".tbss" {
                 sections.push((addr, offset, size, (*name).to_string()));
             }
         }
+        let tls_size = run_ok(dir, readelf, &["-lW", file])
+            .lines()
+            .find_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                if fields.first() != Some(&"TLS") {
+                    return None;
+                }
+                let size = hex(fields.get(5)?)?;
+                let align = hex(fields.last()?)?.max(1);
+                Some(size.next_multiple_of(align))
+            });
+        let mut tpoff = BTreeMap::new();
         let mut symbols = Vec::new();
         let mut got_base = None;
         for line in run_ok(dir, readelf, &["-sW", file]).lines() {
@@ -323,6 +341,12 @@ impl Image {
                 continue;
             };
             let name = name.split('@').next().unwrap_or(name).to_string();
+            if *kind == "TLS"
+                && size != 0
+                && let Some(size) = tls_size
+            {
+                tpoff.insert(value.wrapping_sub(size), format!("TPOFF({name})"));
+            }
             if name == "_GLOBAL_OFFSET_TABLE_" {
                 got_base = Some(value);
             }
@@ -334,6 +358,7 @@ impl Image {
         symbols.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
         let got_base =
             got_base.unwrap_or_else(|| sections.iter().find(|s| s.3 == ".got").map_or(0, |s| s.0));
+        let mut relative = BTreeMap::new();
         let mut dynrel = BTreeMap::new();
         for line in run_ok(dir, readelf, &["-rW", file]).lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
@@ -344,6 +369,11 @@ impl Image {
                 continue;
             }
             let Some(place) = hex(place) else { continue };
+            if *kind == "R_390_RELATIVE"
+                && let [addend] = rest
+            {
+                relative.insert(place, hex(addend).unwrap());
+            }
             let symbol = rest.get(1).map_or("", |s| s.split('@').next().unwrap_or(s));
             let addend = rest.get(3).copied().unwrap_or("");
             let detail = if symbol.is_empty() && !addend.is_empty() {
@@ -358,6 +388,8 @@ impl Image {
             sections,
             symbols,
             dynrel,
+            relative,
+            tpoff,
             got_base,
         }
     }
@@ -389,6 +421,9 @@ impl Image {
 
     /// `address` as the nearest symbol at or below it, or a section offset.
     fn name(&self, address: u64) -> String {
+        if let Some(name) = self.tpoff.get(&address) {
+            return name.clone();
+        }
         let at = self.symbols.partition_point(|s| s.0 <= address);
         if let Some((value, size, name, _)) = at.checked_sub(1).and_then(|i| self.symbols.get(i))
             && (address - value < (*size).max(1) || *size == 0 && address - value < 0x100)
@@ -477,6 +512,7 @@ impl Image {
                     self.symbolize(self.got_base.wrapping_add(value))
                 )
             }
+            Some(value) if self.tpoff.contains_key(&value) => format!("lit({})", self.name(value)),
             Some(value) if self.section_of(value).is_some() => {
                 format!("lit(&{})", self.name(value))
             }
@@ -612,6 +648,21 @@ impl Image {
         all
     }
 
+    /// GNU ld 2.46 can leave a redundant RELATIVE on crt1's pointer to
+    /// main in a fixed-address executable. Identify the initialized word
+    /// by its exact symbol value, independently of GOT order.
+    fn main_slot(&self) -> Option<u64> {
+        // Big-endian ET_EXEC.
+        if self.data.get(16..18)? != [0, 2] {
+            return None;
+        }
+        let main = self.symbols.iter().find(|s| s.2 == "main" && s.3)?.0;
+        let got = self.sections.iter().find(|s| s.3 == ".got")?;
+        (got.0..got.0 + got.2)
+            .step_by(8)
+            .find(|&addr| self.word(addr) == Some(main))
+    }
+
     /// The same, without the `GLOB_DAT` relocations of symbols `defined`
     /// has: GNU ld binds a GOT entry of an exported symbol through the
     /// dynamic linker even when the output defines it (glibc's `crt1.o`
@@ -682,10 +733,39 @@ fn dynamic_tags(tools: &Tools, dir: &Path, file: &str) -> Vec<String> {
 fn compare_functions(tools: &Tools, dir: &Path, file: &str, names: &[&str]) -> Image {
     let gnu_file = format!("gnu/{file}");
     let qld_file = format!("qld/{file}");
-    let gnu = Image::load(&tools.readelf, dir, &gnu_file);
+    let mut gnu = Image::load(&tools.readelf, dir, &gnu_file);
     let ours = Image::load(&tools.readelf, dir, &qld_file);
+    let mut tags = dynamic_tags(tools, dir, &gnu_file);
+    if let Some(addr) = gnu.main_slot()
+        && let Some(addend) = gnu.relative.get(&addr)
+        && !ours
+            .main_slot()
+            .is_some_and(|slot| ours.relative.contains_key(&slot))
+    {
+        assert_eq!(gnu.word(addr), Some(*addend), "{file}: GNU main addend");
+        assert!(
+            ours.main_slot().is_some(),
+            "{file}: missing initialized GOT pointer to main"
+        );
+        gnu.dynrel.remove(&addr);
+        if gnu.relative.len() == 1 {
+            tags.retain(|tag| tag != "RELACOUNT");
+        }
+    }
     for name in names {
-        let theirs = gnu.function(tools, dir, &gnu_file, name);
+        let mut theirs = gnu.function(tools, dir, &gnu_file, name);
+        // Older GNU ld keeps the indirect load in this static executable.
+        // Compare the exact register and symbol in the two encodings.
+        if file == "static" && *name == "use_pick_qld" {
+            for instruction in &mut theirs {
+                if let Some(reg) = instruction
+                    .strip_prefix("lgrl ")
+                    .and_then(|s| s.strip_suffix(",GOT[&pointer_qld]"))
+                {
+                    *instruction = format!("larl {reg},pointer_qld");
+                }
+            }
+        }
         let mine = ours.function(tools, dir, &qld_file, name);
         assert_eq!(
             theirs.join("\n"),
@@ -699,7 +779,7 @@ fn compare_functions(tools: &Tools, dir: &Path, file: &str, names: &[&str]) -> I
         "{file}: dynamic relocations differ"
     );
     assert_eq!(
-        dynamic_tags(tools, dir, &gnu_file),
+        tags,
         dynamic_tags(tools, dir, &qld_file),
         "{file}: .dynamic tags differ"
     );
@@ -1165,6 +1245,43 @@ fn got_loads_relax_to_larl() {
 // SystemZ back end) and a reference linker (GNU ld, or lld, which has had
 // an s390x port since LLVM 18).
 // ---------------------------------------------------------------------------
+
+#[test]
+fn static_got_load_respects_no_relax() {
+    let Some(cross) = cross() else { return };
+    let dir = scratch("static-relax");
+    cross.compile(
+        &dir,
+        "load.s",
+        r#"
+    .text
+    .globl _start
+_start:
+    lgrl %r2,object@GOTENT
+    br %r14
+    .data
+    .balign 8
+object:
+    .quad 42
+"#,
+        &[],
+    );
+    for (mode, expected) in [("--relax", 0xc020), ("--no-relax", 0xc428)] {
+        cross.qld(&dir, &["-static", mode, "-o", "out", "load.o"]);
+        let image = Image::load(&cross.readelf, &dir, "out");
+        let address = |name| image.symbols.iter().find(|s| s.2 == name).unwrap().0;
+        let pc = address("_start");
+        assert_eq!(image.half(pc).unwrap() >> 16, expected, "{mode}");
+        let target = pc.wrapping_add_signed(i64::from(image.half(pc + 2).unwrap() as i32) * 2);
+        let object = address("object");
+        if mode == "--relax" {
+            assert_eq!(target, object);
+        } else {
+            assert_eq!(image.section_name(target), ".got");
+            assert_eq!(image.word(target), Some(object));
+        }
+    }
+}
 
 /// The tools of the object-level tests.
 struct Cross {
