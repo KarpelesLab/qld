@@ -35,8 +35,9 @@ after printing the table and writing any requested JSON.
 --determinism QLD links every spec with QLD at 1, 2, 8 and 64 threads
 (--det-threads) and checks that the outputs are byte-identical (no timing).
 With --hashes FILE, the output hashes are also compared with FILE, or
-written to it if it does not exist: that is how an optimization is checked
-to leave every output unchanged.
+written to it only after a successful check if it does not exist. Existing
+baselines must include every selected spec. Links run in private directories
+under --outdir, retaining the original output basename for ELF versioning.
 
 --laps runs only qld-like linkers (names starting with "qld"), with
 `--no-fork` and QLD_TIMING=1, interleaved like the timed runs, and reports
@@ -97,6 +98,15 @@ def load_specs(root, names):
     if not specs:
         raise SystemExit(f"no link specs under {root}")
     return specs
+
+
+def output_name(spec):
+    # A shared object without a soname takes its base version name
+    # from -o. Varying the suffix can create a false hash difference.
+    name = os.path.basename(spec["args"][spec["output_index"]])
+    if name in ("", ".", ".."):
+        raise SystemExit(f"{spec['name']}: invalid output basename")
+    return name
 
 
 def argv_for(spec, kind, linker, threads, out, extra=()):
@@ -206,16 +216,41 @@ def main():
     linkers = dict(DEFAULT_LINKERS)
     for kv in o.linker:
         k, _, v = kv.partition("=")
+        if not k or not v:
+            p.error("--linker requires NAME=PATH")
         linkers[k] = os.path.abspath(v) if os.sep in v else v
     specs = load_specs(o.specs, o.names)
     os.makedirs(o.outdir, exist_ok=True)
+    if len({spec["name"] for spec in specs}) != len(specs):
+        p.error("select each benchmark only once")
+    counts = (o.det_threads if o.determinism else o.threads).split(",")
+    if len(set(counts)) != len(counts) or any(
+        t != "default" and not re.fullmatch("[1-9][0-9]*", t) for t in counts
+    ):
+        p.error("thread counts must be unique positive integers or default")
+    if not o.determinism:
+        kinds = o.only.split(",")
+        if len(set(kinds)) != len(kinds) or any(k not in linkers for k in kinds):
+            p.error("--only requires unique configured linker names")
+        if o.laps and not any(k.startswith("qld") for k in kinds):
+            p.error("--laps requires at least one qld linker")
+        if kinds == ["gnu"] and "default" not in counts:
+            p.error("no configurations selected (GNU ld requires --threads default)")
 
+    with tempfile.TemporaryDirectory(dir=o.outdir, prefix="replay-") as work:
+        o.outdir = work
+        return replay(o, linkers, specs)
+
+
+def replay(o, linkers, specs):
     if o.determinism:
         failed = False
-        expected = {}
+        expected = None
         if o.hashes and os.path.exists(o.hashes):
             with open(o.hashes) as f:
                 expected = json.load(f)
+            if not isinstance(expected, dict):
+                raise SystemExit(f"{o.hashes}: expected a JSON object of output hashes")
         found = {}
         threads = " / ".join(o.det_threads.split(","))
         print(f"| benchmark | threads {threads} | sha256 | vs --hashes |\n| --- | --- | --- | --- |")
@@ -223,23 +258,29 @@ def main():
             env = dict(os.environ, **spec.get("env", {}))
             sums = []
             for t in o.det_threads.split(","):
-                out = os.path.join(o.outdir, f"{spec['name']}.det{t}")
+                out = os.path.join(o.outdir, output_name(spec))
                 remove(out)
                 r = run_one(argv_for(spec, "qld", o.determinism, t, out, shlex.split(o.qld_args)), spec["cwd"], env)
                 if not r["ok"]:
                     sys.stderr.write(r["stderr"][-2000:])
                     raise SystemExit(f"{spec['name']}: qld failed at {t} threads")
+                if not os.path.isfile(out):
+                    raise SystemExit(f"{spec['name']}: no output at {t} threads")
                 sums.append(digest(out))
                 remove(out)
             same = len(set(sums)) == 1
             found[spec["name"]] = sums[0]
-            want = expected.get(spec["name"])
-            versus = "-" if want is None else ("same" if want == sums[0] else "CHANGED")
-            failed |= not same or versus == "CHANGED"
+            versus = "-"
+            if expected is not None:
+                if spec["name"] not in expected:
+                    versus = "MISSING"
+                else:
+                    versus = "same" if expected[spec["name"]] == sums[0] else "CHANGED"
+            failed |= not same or versus in ("MISSING", "CHANGED")
             print(f"| {spec['name']} | {'identical' if same else 'DIFFER'} | {sums[0][:16]} | {versus} |",
                   flush=True)
-        if o.hashes and not expected:
-            with open(o.hashes, "w") as f:
+        if o.hashes and expected is None and not failed:
+            with open(o.hashes, "x") as f:
                 json.dump(found, f, indent=1)
         return 1 if failed else 0
 
@@ -258,12 +299,13 @@ def main():
                 if kind == "gnu" and t != "default":
                     continue
                 configs.append((kind, t))
-        if not configs:
-            p.error("no configurations selected (GNU ld requires --threads default)")
         cells = {c: {"runs": [], "rusage": [], "broken": None} for c in configs}
 
-        def out_of(c):
-            return os.path.join(o.outdir, f"{spec['name']}.{c[0]}.{c[1]}")
+        outputs = {}
+        for i, c in enumerate(configs):
+            directory = os.path.join(o.outdir, str(i))
+            os.makedirs(directory, exist_ok=True)
+            outputs[c] = os.path.join(directory, output_name(spec))
 
         extra = {c: (shlex.split(o.qld_args) if c[0].startswith("qld") else []) for c in configs}
         for i in range(o.runs):
@@ -271,7 +313,7 @@ def main():
                 cell = cells[c]
                 if cell["broken"]:
                     continue
-                out = out_of(c)
+                out = outputs[c]
                 remove(out)
                 if not o.no_sync:
                     os.sync()
@@ -287,7 +329,7 @@ def main():
             cell = cells[c]
             if cell["broken"]:
                 continue
-            out = out_of(c)
+            out = outputs[c]
             cell["size"] = os.path.getsize(out)
             if not smoke(spec, out, env):
                 cell["broken"] = "smoke check failed"
@@ -345,7 +387,7 @@ def laps(o, linkers, specs):
         env = dict(os.environ, **spec.get("env", {}), QLD_TIMING="1")
         configs = [(k, t) for k in wanted for t in threads]
         cells = {c: [] for c in configs}
-        out = os.path.join(o.outdir, f"{spec['name']}.laps")
+        out = os.path.join(o.outdir, output_name(spec))
         for _ in range(o.runs):
             for c in configs:
                 remove(out)

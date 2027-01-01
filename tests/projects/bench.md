@@ -111,6 +111,22 @@ for the first time late in a Python process can exhaust static TLS.
 printing the results. Determinism checks already fail on a mismatch.
 Run `python3 benches/test_capture.py` for offline checks of these tools.
 
+The replay keeps the captured output basename in a temporary subdirectory
+of `--outdir`. ELF shared objects without a soname can use that basename
+as their base version name. Changing the filename for each thread count
+would change the image even with a deterministic linker.
+
+To check a change against a known build, run the following twice with
+different linker paths and the same captures. The first successful run
+creates `baseline.json`. Later runs compare every selected spec against
+that file and fail if any name is missing or any output changes. Use
+a fresh filename for captures added to the corpus.
+
+```sh
+python3 benches/run.py specs clang librustc_driver --determinism target/release/qld \
+  --det-threads 1,2,8 --hashes baseline.json
+```
+
 A local run with qld at `630db83` produced 96.2 MiB for gold and
 137.3 MiB for Rust 1.98.1's driver. Each output was byte-identical
 across the five thread counts above. The same check passed for Clang
@@ -302,6 +318,27 @@ in nine interleaved trials. Shuffling the 150,000 rules with Python's
 The shuffled test used a fixed soname so the linker's default base
 version name was independent of the output path. The hashes agreed
 within each test across builds and worker counts.
+
+### Dynamic list scaling
+
+On Linux x86-64, a PIE with 30,000 global symbols and 15,000 exact
+dynamic list entries used to scan the entire list for each omitted
+symbol. At `b887972` a hash lookup handles each exact match. These are
+medians in milliseconds from seven interleaved runs per configuration
+after a warmup, with `--no-fork` and a time trace. The earlier release
+build included the version rule index and the previous string builder.
+The placement stage includes export selection. Output hashes agreed.
+
+| Workers | Placement before / after | Entire link before / after | Peak RSS before / after (MiB) |
+| ---: | ---: | ---: | ---: |
+| 1 | 1,405.23 / 6.44 | 1,435.63 / 32.42 | 22.65 / 22.04 |
+| 4 | 378.48 / 4.95 | 401.90 / 24.97 | 22.62 / 23.38 |
+| 8 | 239.94 / 6.51 | 259.77 / 31.23 | 22.75 / 23.57 |
+
+With `--pattern dynamic-list --repeat 5`, the new build took 1.54,
+8.51 and 41.80 ms in single-thread placement at 10,000, 50,000 and
+150,000 symbols. These inputs contain no wildcards. Wildcards still
+use the pattern matcher.
 
 ## Deep call chains and identical code folding
 

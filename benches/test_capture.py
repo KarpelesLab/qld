@@ -117,6 +117,40 @@ Path("replay").write_text(json.dumps([str(path), shlex.split(path.read_text())])
             self.assertEqual(got, args)
             self.assertFalse(Path(path).exists())
 
+    def test_determinism_preserves_the_output_name_and_checks_the_baseline(self):
+        self.capture("argv", "--cwd", ".", "--", "-o", "sub/lib example.so")
+        driver = self.root / "driver"
+        driver.write_text('#!/bin/sh\nbasename "$2" > "$2"\n')
+        driver.chmod(0o755)
+        baseline = self.root / "hashes.json"
+        outputs = self.root / "output"
+        outputs.mkdir()
+        original = outputs / "sample.det1"
+        original.write_bytes(b"previous result")
+        cmd = [sys.executable, HERE / "run.py", "specs", "--outdir", outputs,
+               "--determinism", "./driver", "--det-threads", "1,2", "--hashes", baseline]
+
+        def check(code, message):
+            result = subprocess.run(cmd, cwd=self.root, text=True, capture_output=True)
+            self.assertEqual(result.returncode, code, result.stderr + result.stdout)
+            self.assertIn(message, result.stdout)
+            self.assertEqual(original.read_bytes(), b"previous result")
+            self.assertEqual(list(outputs.iterdir()), [original])
+
+        check(0, "identical")
+        saved = baseline.read_bytes()
+        check(0, "same")
+        driver.write_text('#!/bin/sh\necho changed > "$2"\n')
+        check(1, "CHANGED")
+        self.assertEqual(baseline.read_bytes(), saved)
+        baseline.write_text("{}")
+        check(1, "MISSING")
+        self.assertEqual(baseline.read_text(), "{}")
+        baseline.unlink()
+        driver.write_text('#!/bin/sh\necho "$3" > "$2"\n')
+        check(1, "DIFFER")
+        self.assertFalse(baseline.exists())
+
     def test_relative_paths_and_strict_smoke_checks(self):
         self.capture("argv", "--cwd", ".", "--", "-o", "out")
         driver = self.root / "driver"
