@@ -1312,6 +1312,11 @@ impl GnuParser {
             Action::WhyExtract => o.why_extract = Some(path(m)?),
             Action::PrintArchiveStats => o.print_archive_stats = Some(path(m)?),
             Action::PrintSymbolCounts => o.print_symbol_counts = Some(path(m)?),
+            Action::RemapInputs => o
+                .remap_inputs
+                .push(crate::input::remap::rule(required(m)?, &m.spelling)?),
+            Action::RemapInputsFile => o.remap_inputs_files.push(path(m)?),
+            Action::Chroot => o.chroot = Some(path(m)?),
             Action::PrintDependencies => o.print_dependencies = true,
             Action::Trace => o.trace = true,
             Action::Verbose => o.verbose = true,

@@ -210,6 +210,8 @@ impl<P: Into<PathBuf>, D: Into<Arc<[u8]>>> FromIterator<(P, D)> for MemoryFiles 
 /// [`InputProvider`] first, then the file system.
 impl FileSystem for FileTable {
     fn is_file(&self, path: &Path) -> bool {
+        let physical = super::remap::resolve(self.paths.as_deref(), path);
+        let path = physical.as_ref();
         self.provider()
             .is_some_and(|provider| provider.contains(path))
             || RealFileSystem.is_file(path)

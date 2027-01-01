@@ -1885,3 +1885,28 @@ fn section_compression_and_placement() {
     let error = parse(&["--optimize-bb-jumps", "a.o"]).err().unwrap();
     assert!(error.to_string().contains("--optimize-bb-jumps"), "{error}");
 }
+
+#[test]
+fn gnu_input_remapping_options() {
+    let opts = link(&[
+        "--chroot=/sdk",
+        "--remap-inputs=*.a=empty.a",
+        "-remap-inputs",
+        "obj=alt",
+        "--remap-inputs-file",
+        "map",
+        "obj",
+    ]);
+    assert_eq!(opts.chroot.as_deref(), Some(Path::new("/sdk")));
+    assert_eq!(
+        opts.remap_inputs,
+        [
+            ("*.a".into(), "empty.a".into()),
+            ("obj".into(), "alt".into())
+        ]
+    );
+    assert_eq!(opts.remap_inputs_files, [Path::new("map")]);
+    for bad in ["=new", "old", "old=", "a=b=c"] {
+        assert!(error(&["--remap-inputs", bad, "obj"]).contains("FROM=TO"));
+    }
+}

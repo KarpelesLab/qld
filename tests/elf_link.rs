@@ -4054,3 +4054,100 @@ fn copy_relocations_share_addresses_only_within_one_library() {
         }
     }
 }
+
+#[test]
+fn remapped_inputs_follow_precedence_and_track_dependencies() {
+    require!("as");
+    let dir = scratch("remap");
+    assemble(&dir, "original", &EXIT_42.replace("$42", "$17"));
+    assemble(&dir, "first", &EXIT_42.replace("$42", "$23"));
+    assemble(&dir, "last", EXIT_42);
+    fs::write(
+        dir.join("paths.map"),
+        "\r\n # comment\r\noriginal.o=last.o\r\n",
+    )
+    .unwrap();
+    qld_ok(
+        &dir,
+        &[
+            "--remap-inputs=*.o=first.o",
+            "--remap-inputs=original.o=missing",
+            "--remap-inputs-file=paths.map",
+            "--dependency-file=out.d",
+            "original.o",
+            "-o",
+            "out",
+        ],
+    );
+    assert_eq!(exit_code(&dir, "out"), 42);
+    let deps = fs::read_to_string(dir.join("out.d")).unwrap();
+    assert!(
+        deps.contains("last.o") && deps.contains("paths.map") && !deps.contains("original.o"),
+        "{deps}"
+    );
+    qld_ok(
+        &dir,
+        &[
+            "--remap-inputs=*.o=first.o",
+            "--remap-inputs=orig*=original.o",
+            "original.o",
+            "-o",
+            "out",
+        ],
+    );
+    assert_eq!(exit_code(&dir, "out"), 23);
+    let bad = qld(
+        &dir,
+        &[
+            "--remap-inputs=original.o=missing",
+            "original.o",
+            "-o",
+            "bad",
+        ],
+    );
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("missing"));
+    fs::write(dir.join("paths.map"), "#first\nbroken\n").unwrap();
+    let bad = qld(&dir, &["--remap-inputs-file=paths.map", "original.o"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("paths.map:2"));
+}
+
+#[test]
+fn rooted_scripts_and_remapped_library_search() {
+    require!("as", "ar");
+    let dir = scratch("rooted-inputs");
+    assemble(&dir, "start", EXIT_42);
+    run_ok(&dir, "ar", &["rcs", "alternative.a", "start.o"]);
+    fs::create_dir_all(dir.join("root/scripts")).unwrap();
+    fs::write(
+        dir.join("root/scripts/start.ld"),
+        "INCLUDE /scripts/entry.ld\nEXTERN(_start)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("entry"),
+        "ENTRY(_start)\nSECTIONS { . = 0x400000; .text : { *(.text) } }\n",
+    )
+    .unwrap();
+    qld_ok(
+        &dir,
+        &[
+            "--chroot=root",
+            "--remap-inputs=root/scripts/entry.ld=entry",
+            "--remap-inputs=root/libs/libdemo.a=alternative.a",
+            "-T",
+            "/scripts/start.ld",
+            "-L/libs",
+            "-ldemo",
+            "-o",
+            "out",
+            "--dependency-file=out.d",
+        ],
+    );
+    assert_eq!(exit_code(&dir, "out"), 42);
+    let deps = fs::read_to_string(dir.join("out.d")).unwrap();
+    for path in ["alternative.a", "root/scripts/start.ld", "entry"] {
+        assert!(deps.contains(path), "{deps}");
+    }
+}

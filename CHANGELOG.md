@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- GNU-flavor links support `--remap-inputs`, `--remap-inputs-file` and
+  `--chroot` for input path substitution.
 - AArch64 links merge BTI, PAC and GCS declarations from build attributes
   and GNU property notes, including partial links and linker script discards.
 - `LinkOptions::link_with_report` and `link_to_memory_with_report` return
@@ -27,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Partial ELF links initialize discarded COMDAT symbol information per
+  object without waiting for parallel tasks inside a shared initializer.
+  Script placement caches compatible same-named sections. Final links
+  plan dynamic entries once and index copy relocation aliases by address.
 - AArch64 reserves the three PLT GOT words in static links with GOT entries
   and writes the dynamic section address in the first word of `.got`.
 - Dynamic executables honor local rules and named versions from version

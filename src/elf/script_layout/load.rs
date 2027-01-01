@@ -273,6 +273,7 @@ fn input_list(keyword: &str, list: &[InputFile], out: &mut Vec<u8>) -> Result<()
 /// file system.
 pub(crate) struct IncludeReader {
     provider: Provider,
+    paths: Option<Arc<crate::input::remap::Paths>>,
     files: FsReader,
 }
 
@@ -280,6 +281,7 @@ impl IncludeReader {
     pub(crate) fn new(options: &LinkOptions) -> Self {
         Self {
             provider: options.input_provider.clone(),
+            paths: options.input_paths.clone(),
             files: FsReader {
                 search_dirs: options.search_paths.clone(),
             },
@@ -289,16 +291,30 @@ impl IncludeReader {
 
 impl ScriptReader for IncludeReader {
     fn read_include(&mut self, name: &[u8], from: &Path) -> std::io::Result<(PathBuf, Vec<u8>)> {
-        if let Some(provider) = &self.provider {
-            let name = PathBuf::from(String::from_utf8_lossy(name).into_owned());
+        if self.provider.is_some() || self.paths.is_some() {
+            let name = crate::args::response::bytes_to_path(name);
             let mut candidates = vec![name.clone()];
             if name.is_relative() {
                 candidates.extend(self.files.search_dirs.iter().map(|dir| dir.join(&name)));
             }
-            for candidate in candidates {
-                if let Some(data) = provider.read(&candidate) {
-                    return Ok((candidate, data.to_vec()));
+            if let Some(provider) = &self.provider {
+                for candidate in &candidates {
+                    let physical = crate::input::remap::resolve(self.paths.as_deref(), candidate);
+                    if let Some(data) = provider.read(&physical) {
+                        return Ok((candidate.clone(), data.to_vec()));
+                    }
                 }
+            }
+            if self.paths.is_some() {
+                let mut error = std::io::ErrorKind::NotFound.into();
+                for candidate in candidates {
+                    let physical = crate::input::remap::resolve(self.paths.as_deref(), &candidate);
+                    match std::fs::read(physical) {
+                        Ok(data) => return Ok((candidate, data)),
+                        Err(e) => error = e,
+                    }
+                }
+                return Err(error);
             }
         }
         self.files.read_include(name, from)
@@ -505,7 +521,10 @@ pub(crate) fn prepare_with(
             }
             InputKind::File(path)
                 if !looks_like_binary_input(path)
-                    && matches!(sniff(&provider, path), Some(FileFormat::Text(_))) =>
+                    && matches!(
+                        sniff(&provider, &options.input_path(path)),
+                        Some(FileFormat::Text(_))
+                    ) =>
             {
                 // An implicit script. Scripts with only input lists are left
                 // to the input stage, which also reports syntax errors.

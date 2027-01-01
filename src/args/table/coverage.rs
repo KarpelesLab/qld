@@ -77,6 +77,7 @@ fn render(options: &LinkOptions) -> String {
 /// A valid value for options that validate theirs.
 fn sample(name: &str) -> &'static str {
     match name {
+        "remap-inputs" => "from=to",
         "sort-common" => "ascending",
         "time-trace-granularity" => "10",
         "m" => "elf_x86_64",

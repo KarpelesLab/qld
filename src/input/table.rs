@@ -174,6 +174,7 @@ pub struct FileTable {
     gcc_lto_probe: Option<GccLtoProbe>,
     /// Consulted before the file system for every path loaded.
     provider: Option<Arc<dyn InputProvider>>,
+    pub(crate) paths: Option<Arc<super::remap::Paths>>,
     /// Checked before each file is loaded.
     cancel: Option<CancelToken>,
 }
@@ -211,6 +212,7 @@ impl FileTable {
                 || options.why_extract.is_some())
             .then(Box::default),
             provider: options.input_provider.clone(),
+            paths: options.input_paths.clone(),
             cancel: options.cancel.clone(),
             ..Self::default()
         }
@@ -245,6 +247,10 @@ impl FileTable {
     /// The bytes of the file at `path`: from the provider if it has them,
     /// otherwise mapped or read from the file system.
     fn open(&self, path: &Path) -> Result<Backing> {
+        self.open_physical(&super::remap::resolve(self.paths.as_deref(), path))
+    }
+
+    fn open_physical(&self, path: &Path) -> Result<Backing> {
         self.check_cancelled()?;
         if let Some(data) = self.provider.as_ref().and_then(|p| p.read(path)) {
             return Ok(Backing::Shared(data));
@@ -335,7 +341,7 @@ impl FileTable {
     /// native object. Its temporary path is not a build dependency.
     #[cfg(feature = "plugin")]
     pub(crate) fn load_generated(&self, path: &Path) -> Result<FileId> {
-        let mut file = self.whole(path, self.open(path)?)?;
+        let mut file = self.whole(path, self.open_physical(path)?)?;
         file.disk_input = false;
         self.push(file)
     }

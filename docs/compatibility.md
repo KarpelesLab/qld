@@ -73,6 +73,16 @@ These rules follow GNU ld's parser:
   value separator, not a sysroot prefix. With no `--sysroot`, the prefix is
   simply removed. The parser records the prefix; resolution is a pure string
   step before any file is opened.
+- GNU-flavor links accept `--remap-inputs=FROM=TO` and
+  `--remap-inputs-file=FILE`. A file contains one mapping per line.
+  Blank lines and lines starting with `#` are ignored. Exact names win
+  over wildcard patterns. The last exact match or first matching pattern
+  wins, with inline mappings processed before files. Mappings apply once
+  to the whole path. Dependencies use the replacement paths. Script
+  matching, binary symbol names and diagnostics keep the logical path.
+- `--chroot=DIR` prefixes absolute input paths before remapping. This
+  option changes file lookup only. It provides no isolation. Argument
+  expansion, mapping files, plugin loading and output paths are unaffected.
 - `--` ends option parsing; everything after it is an input file.
 - **Single-dash long names win over short options with joined values**, as in
   lld: `-export-dynamic` is `--export-dynamic`, not `-e xport-dynamic` as GNU

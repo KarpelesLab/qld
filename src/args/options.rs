@@ -2076,6 +2076,14 @@ pub struct LinkOptions {
     /// order files and export lists. Files expanded during argument parsing
     /// (such as response files) use the parser's file reader.
     pub input_provider: Option<std::sync::Arc<dyn crate::input::source::InputProvider>>,
+    /// GNU `--remap-inputs=FROM=TO`. Exact names take priority over globs.
+    pub remap_inputs: Vec<(PathBuf, PathBuf)>,
+    /// GNU `--remap-inputs-file` paths, read in order after inline mappings.
+    pub remap_inputs_files: Vec<PathBuf>,
+    /// GNU `--chroot` prefix for absolute input paths. This is path
+    /// substitution only and provides no filesystem isolation.
+    pub chroot: Option<PathBuf>,
+    pub(crate) input_paths: Option<std::sync::Arc<crate::input::remap::Paths>>,
     /// Hand the output image to this buffer instead of writing the output
     /// file; see [`OutputBuffer`]. `None` by default.
     pub output_buffer: Option<OutputBuffer>,
@@ -2351,6 +2359,10 @@ impl LinkOptions {
             on_output_complete: Default::default(),
             report: None,
             input_provider: Default::default(),
+            remap_inputs: Default::default(),
+            remap_inputs_files: Default::default(),
+            chroot: Default::default(),
+            input_paths: Default::default(),
             output_buffer: Default::default(),
             cancel: Default::default(),
             map_output: Default::default(),
@@ -2416,6 +2428,8 @@ impl LinkOptions {
     /// Read a small auxiliary input through the same overlay as objects.
     pub(crate) fn read_input(&self, path: &Path) -> crate::Result<Vec<u8>> {
         self.check_cancelled()?;
+        let physical = self.input_path(path);
+        let path = physical.as_ref();
         if let Some(data) = self.input_provider.as_ref().and_then(|p| p.read(path)) {
             return Ok(data.to_vec());
         }

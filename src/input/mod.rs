@@ -41,6 +41,7 @@ pub mod identify;
 #[allow(unsafe_code)] // File mapping; see the module's SAFETY comments.
 mod map;
 mod read;
+pub(crate) mod remap;
 pub mod search;
 pub mod source;
 pub mod table;

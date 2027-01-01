@@ -84,7 +84,8 @@ const MAX_REFERENCES: usize = 3;
 pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     // `-plugin` needs no check here: compiler drivers always pass it, and
     // an IR input that no plugin claims is reported when it is loaded.
-    let mut prepared = super::script_layout::prepare(options)?;
+    let paths = options.prepare_paths()?;
+    let mut prepared = super::script_layout::prepare(&paths)?;
     for warning in &prepared.warnings {
         diagnostics.emit(Diagnostic::warning(warning.clone()));
     }

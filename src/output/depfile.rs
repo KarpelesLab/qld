@@ -28,13 +28,15 @@ use crate::input::{FileFormat, FileTable};
 
 /// Option files, then disk-backed inputs, in first-read order.
 fn read_files<'a>(named: impl Iterator<Item = &'a PathBuf>, table: &FileTable) -> Vec<PathBuf> {
+    let physical =
+        |path: &Path| crate::input::remap::resolve(table.paths.as_deref(), path).into_owned();
     let named = named
-        .filter(|path| !table.provider().is_some_and(|p| p.contains(path)) && path.exists())
-        .cloned();
+        .map(|p| physical(p))
+        .filter(|path| !table.provider().is_some_and(|p| p.contains(path)) && path.exists());
     let inputs = table
         .iter()
         .filter(|(_, file)| file.is_dependency())
-        .map(|(_, file)| file.path().to_path_buf());
+        .map(|(_, file)| physical(file.path()));
     let mut seen = HashSet::new();
     named
         .chain(inputs)
@@ -95,7 +97,15 @@ impl DependencyFile {
         if options.dependency_file.is_none() && options.report.is_none() {
             return None;
         }
-        let paths = read_files(named, table);
+        let mut paths = read_files(named, table);
+        for path in &options.remap_inputs_files {
+            if path.exists()
+                && !table.provider().is_some_and(|p| p.contains(path))
+                && !paths.contains(path)
+            {
+                paths.push(path.clone());
+            }
+        }
         let rendered = options
             .dependency_file
             .as_ref()

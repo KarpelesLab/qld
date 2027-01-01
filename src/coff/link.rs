@@ -99,6 +99,8 @@ pub fn link_with(
     pe: &PeOptions,
     diagnostics: &dyn DiagnosticSink,
 ) -> Result<()> {
+    let paths = options.prepare_paths()?;
+    let options = paths.as_ref();
     check_supported(options, pe)?;
     // `--enable-auto-image-base` picks a DLL's base from its output name.
     let based;
