@@ -1364,8 +1364,6 @@ pub(super) struct DynReloc {
     pub(super) offset: u64,
     pub(super) r_type: u32,
     pub(super) addend: i64,
-    /// A relative relocation that `.relr.dyn` can hold.
-    pub(super) packable: bool,
 }
 
 fn dyn_reloc(arch: Arch, offset: u64, symbol: u32, kind: DynKind, addend: i64) -> DynReloc {
@@ -1380,56 +1378,90 @@ fn dyn_reloc(arch: Arch, offset: u64, symbol: u32, kind: DynKind, addend: i64) -
         offset,
         r_type: arch.dyn_reloc(kind),
         addend,
-        packable: false,
     }
 }
 
-/// Every dynamic relocation of the output except `.rela.plt`'s, unsorted:
-/// GOT entries, copy relocations, and input sections (in parallel).
-pub(super) fn collect_dyn_relocs<F: crate::elf::read::ElfFormat>(
+/// Which records the caller needs. RELR layout may run several times.
+/// It needs offsets alone, before addends and symbol indices are final.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Unpacked,
+    PackedPlaces,
+}
+
+impl Selection {
+    fn includes(self, packable: bool, relr: bool) -> bool {
+        match self {
+            Self::Unpacked => !(relr && packable),
+            Self::PackedPlaces => packable,
+        }
+    }
+
+    fn sections(self, scan: &ScanResult, relr: bool) -> Vec<(usize, u32)> {
+        scan.files
+            .iter()
+            .enumerate()
+            .flat_map(|(file, scan)| {
+                scan.dyn_sections.iter().filter_map(move |d| {
+                    let wanted = match self {
+                        Self::Unpacked => !relr || d.symbolic != 0 || d.relative != d.packable,
+                        Self::PackedPlaces => d.packable != 0,
+                    };
+                    wanted.then_some((file, d.section))
+                })
+            })
+            .collect()
+    }
+}
+
+/// Visit GOT relocations, including the per-TOC copies on PowerPC64.
+fn visit_got_relocs<F: ElfFormat>(
     addresses: &Addresses<'_, '_, F>,
-    context: &Context,
     plan: &DynamicPlan,
-    scan: &ScanResult,
-) -> Vec<DynReloc> {
+    selection: Selection,
+    mut visit: impl FnMut(DynReloc, Owner),
+) {
     let synth = addresses.synth;
     let refs = &addresses.refs;
-    let Some(mode) = synth.mode else {
-        return Vec::new();
-    };
-    let arch = context.arch;
+    let Some(mode) = synth.mode else { return };
+    let arch = synth.arch;
     let tls = addresses.layout.tls.unwrap_or_default();
-    let mut relocs: Vec<DynReloc> = Vec::new();
     let mut entry = |owner: Owner, kind: GotKind, address: u64| {
-        let symbol = match owner {
-            Owner::Global(id) => plan.index_of(id),
-            Owner::Local { .. } => 0,
-        };
-        let value = owner_value(addresses, owner);
         for (word, reloc) in got_slot_relocs(refs, mode, owner, kind)
             .into_iter()
             .enumerate()
         {
+            if !selection.includes(reloc == SlotReloc::Relative, synth.relr) {
+                continue;
+            }
             let at = address.wrapping_add(if word == 0 { 0 } else { arch.got_entry_size() });
-            match reloc {
-                SlotReloc::None => {}
+            let record = match reloc {
+                SlotReloc::None => continue,
                 SlotReloc::Relative => {
-                    let mut reloc = dyn_reloc(arch, at, 0, DynKind::Relative, value as i64);
-                    reloc.packable = true;
-                    relocs.push(reloc);
+                    let value = if selection == Selection::PackedPlaces {
+                        0
+                    } else {
+                        owner_value(addresses, owner)
+                    };
+                    dyn_reloc(arch, at, 0, DynKind::Relative, value as i64)
                 }
                 SlotReloc::Symbolic(dyn_kind) => {
-                    relocs.push(dyn_reloc(arch, at, symbol, dyn_kind, 0));
+                    let symbol = match owner {
+                        Owner::Global(id) => plan.index_of(id),
+                        Owner::Local { .. } => 0,
+                    };
+                    dyn_reloc(arch, at, symbol, dyn_kind, 0)
                 }
                 SlotReloc::Module(dyn_kind) => {
                     let addend = if dyn_kind == DynKind::DtpMod {
                         0
                     } else {
-                        value.wrapping_sub(tls.start) as i64
+                        owner_value(addresses, owner).wrapping_sub(tls.start) as i64
                     };
-                    relocs.push(dyn_reloc(arch, at, 0, dyn_kind, addend));
+                    dyn_reloc(arch, at, 0, dyn_kind, addend)
                 }
-            }
+            };
+            visit(record, owner);
         }
     };
     let got = addresses
@@ -1447,6 +1479,22 @@ pub(super) fn collect_dyn_relocs<F: crate::elf::read::ElfFormat>(
             entry(owner, kind, start.wrapping_add(offset));
         }
     }
+}
+
+/// Dynamic relocations outside the PLT and RELR tables, unsorted.
+pub(super) fn collect_dyn_relocs<F: ElfFormat>(
+    addresses: &Addresses<'_, '_, F>,
+    context: &Context,
+    plan: &DynamicPlan,
+    scan: &ScanResult,
+) -> Vec<DynReloc> {
+    let synth = addresses.synth;
+    if synth.mode.is_none() {
+        return Vec::new();
+    }
+    let arch = context.arch;
+    let mut relocs = Vec::with_capacity(usize::try_from(synth.rela_dyn_count()).unwrap_or(0));
+    visit_got_relocs(addresses, plan, Selection::Unpacked, |r, _| relocs.push(r));
     if !arch.irelative_in_rela_plt() {
         let first = synth.plt.len();
         for (index, owner) in synth.iplt.iter().enumerate() {
@@ -1477,28 +1525,21 @@ pub(super) fn collect_dyn_relocs<F: crate::elf::read::ElfFormat>(
             0,
         ));
     }
-    let sections: Vec<(usize, u32)> = scan
-        .files
-        .iter()
-        .enumerate()
-        .flat_map(|(file, scan)| scan.dyn_sections.iter().map(move |d| (file, d.section)))
-        .collect();
-    let from_sections: Vec<Vec<DynReloc>> = sections
-        .par_iter()
-        .map(|&(file, section)| section_dyn_relocs(addresses, context, plan, file, section))
-        .collect();
-    for list in from_sections {
-        relocs.extend(list);
-    }
+    collect_sections(
+        addresses,
+        context,
+        plan,
+        scan,
+        Selection::Unpacked,
+        &mut relocs,
+        |r| r,
+    );
     relocs
 }
 
 fn write_rela_dyn<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]) -> Result<()> {
     let synth = input.addresses.synth;
     let mut relocs = collect_dyn_relocs(input.addresses, &input.context, input.dynamic, input.scan);
-    if synth.relr {
-        relocs.retain(|r| !r.packable);
-    }
     let expected = usize::try_from(synth.rela_dyn_count()).unwrap_or(usize::MAX);
     if relocs.len() != expected {
         return Err(Error::Internal(format!(
@@ -1528,11 +1569,22 @@ pub fn relr_addresses<F: crate::elf::read::ElfFormat>(
     plan: &DynamicPlan,
     scan: &ScanResult,
 ) -> Vec<u64> {
-    let mut places: Vec<u64> = collect_dyn_relocs(addresses, context, plan, scan)
-        .into_iter()
-        .filter(|r| r.packable)
-        .map(|r| r.offset)
-        .collect();
+    let synth = addresses.synth;
+    if synth.mode.is_none() {
+        return Vec::new();
+    }
+    let mut places = Vec::with_capacity(usize::try_from(synth.relr_count()).unwrap_or(0));
+    let selection = Selection::PackedPlaces;
+    visit_got_relocs(addresses, plan, selection, |r, _| places.push(r.offset));
+    collect_sections(
+        addresses,
+        context,
+        plan,
+        scan,
+        selection,
+        &mut places,
+        |r| r.offset,
+    );
     places.par_sort_unstable();
     places.dedup();
     places
@@ -1572,25 +1624,74 @@ pub fn encode_relr(places: &[u64], kind: ElfKind) -> Vec<u64> {
     words
 }
 
+/// Share one buffer across a batch of sections. Many contain just one
+/// relocated pointer. With only one section, or on one thread, append
+/// directly to the result to avoid a second large allocation and copy.
+fn collect_sections<F: ElfFormat, T: Send>(
+    addresses: &Addresses<'_, '_, F>,
+    context: &Context,
+    plan: &DynamicPlan,
+    scan: &ScanResult,
+    selection: Selection,
+    result: &mut Vec<T>,
+    project: impl Fn(DynReloc) -> T + Sync,
+) {
+    let sections = selection.sections(scan, addresses.synth.relr);
+    let append = |out: &mut Vec<T>, batch: &[(usize, u32)]| {
+        for &(file, section) in batch {
+            visit_section_relocs(
+                addresses,
+                context,
+                plan,
+                file,
+                section,
+                selection,
+                |r, _| out.push(project(r)),
+            );
+        }
+    };
+    let threads = rayon::current_num_threads();
+    if sections.len() <= 1 || threads == 1 {
+        append(result, &sections);
+        return;
+    }
+    let size = sections
+        .len()
+        .div_ceil(threads.saturating_mul(4).max(1))
+        .clamp(1, 64);
+    let batches: Vec<Vec<T>> = sections
+        .par_chunks(size)
+        .map(|batch| {
+            let mut out = Vec::new();
+            append(&mut out, batch);
+            out
+        })
+        .collect();
+    for batch in batches {
+        result.extend(batch);
+    }
+}
+
 /// The dynamic relocations of section `section` of `file`, by re-running
 /// the scan's decisions.
-fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
+fn visit_section_relocs<F: crate::elf::read::ElfFormat>(
     addresses: &Addresses<'_, '_, F>,
     context: &Context,
     plan: &DynamicPlan,
     file_index: usize,
     section_index: u32,
-) -> Vec<DynReloc> {
+    selection: Selection,
+    mut visit: impl FnMut(DynReloc, Owner),
+) {
     let refs = &addresses.refs;
-    let mut out = Vec::new();
     let Some(object) = refs.files.get(file_index).and_then(|f| f.object.as_ref()) else {
-        return out;
+        return;
     };
     let Some(section) = object.section(section_index) else {
-        return out;
+        return;
     };
     let Some(id) = refs.sections.id(file_index, section_index) else {
-        return out;
+        return;
     };
     // Merged pieces and code linker relaxation shrank (RISC-V) move
     // offsets; other sections keep them.
@@ -1605,12 +1706,12 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
         .section(section.relocs)
         .map(|r| object.elf.relocation_section(section.relocs, &r.header))
     else {
-        return out;
+        return;
     };
     let arch = context.arch;
     let base = addresses.section_address(id).unwrap_or(0);
     let Some(targets) = refs.for_file(file_index) else {
-        return out;
+        return;
     };
     let mut skip = false;
     let mut dead_descriptors = arch::ppc64_elfv1::DeadDescriptors::new(arch, section.name);
@@ -1637,6 +1738,15 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
         if decision.problem.is_some() {
             continue;
         }
+        if decision.dynamic == Dynamic::None {
+            continue;
+        }
+        let packable = decision.dynamic == Dynamic::Relative
+            && reloc::packable(section.alignment(), rel.offset);
+        if !selection.includes(packable, addresses.synth.relr) {
+            continue;
+        }
+        let owner = Addresses::<F>::owner(&target, file_index, rel.symbol);
         let place = if moved {
             addresses
                 .section_offset_address(file_index, section_index, rel.offset)
@@ -1647,29 +1757,30 @@ fn section_dyn_relocs<F: crate::elf::read::ElfFormat>(
         match decision.dynamic {
             Dynamic::None => {}
             Dynamic::Relative => {
-                let value = if decision.class.kind == Kind::GotBase
+                let value = if selection == Selection::PackedPlaces {
+                    0
+                } else if decision.class.kind == Kind::GotBase
                     || addresses.synth.toc.is_toc_symbol(&target)
                 {
                     let owner = toc_owner(addresses, file_index, section_index, &rel);
                     addresses.toc_base(owner).wrapping_add_signed(rel.addend)
                 } else {
-                    let owner = Addresses::<F>::owner(&target, file_index, rel.symbol);
                     let (s, a) = target_value(addresses, &target, owner, rel.addend);
                     let st_other = || entry_st_other(&target);
                     s.wrapping_add_signed(a)
                         .wrapping_add(context.arch.entry_offset(rel.r_type, st_other))
                 };
-                let mut reloc = dyn_reloc(context.arch, place, 0, DynKind::Relative, value as i64);
-                reloc.packable = reloc::packable(section.alignment(), rel.offset);
-                out.push(reloc);
+                visit(
+                    dyn_reloc(arch, place, 0, DynKind::Relative, value as i64),
+                    owner,
+                );
             }
             Dynamic::Symbolic(dyn_kind) => {
                 let symbol = target.global.map_or(0, |id| plan.index_of(id));
-                out.push(dyn_reloc(context.arch, place, symbol, dyn_kind, rel.addend));
+                visit(dyn_reloc(arch, place, symbol, dyn_kind, rel.addend), owner);
             }
         }
     });
-    out
 }
 
 /// The file whose TOC pointer relocation `rel` of section `section` of

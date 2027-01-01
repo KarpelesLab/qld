@@ -55,7 +55,7 @@ impl PlaceValues {
         let mut words: Vec<(u64, u64)> =
             collect_dyn_relocs(input.addresses, &input.context, input.dynamic, input.scan)
                 .into_iter()
-                .filter(|reloc| !(synth.relr && reloc.packable) && reloc.r_type != copy)
+                .filter(|reloc| reloc.r_type != copy)
                 .filter_map(|reloc| {
                     if !apply {
                         return (reloc.r_type == relative)
