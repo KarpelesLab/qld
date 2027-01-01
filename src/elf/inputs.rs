@@ -144,6 +144,7 @@ pub struct ElfInput<'a, F: ElfFormat = Elf64Le> {
     table: &'a FileTable,
     config: ParseConfig<'a>,
     relocatable: bool,
+    strip_gdb: bool,
     lto: LtoMode,
     /// A lazy IR member whose defined names the archive index does not
     /// list: the plugin must claim it before resolution to learn them.
@@ -295,6 +296,7 @@ impl<'a, F: ElfFormat> ElfInput<'a, F> {
             table: self.table,
             config: self.config,
             relocatable: self.relocatable,
+            strip_gdb: self.strip_gdb,
             lto: LtoMode::Generated,
             needs_claim: false,
             incompatible: None,
@@ -366,8 +368,13 @@ impl<'a, F: ElfFormat> ResolveFile<'a> for ElfInput<'a, F> {
                 return Err(source.malformed(0, "archive member (not an ELF relocatable object)"));
             }
         }
-        let object =
-            ObjectInput::parse_for_link(file.data(), source, &self.config, self.relocatable)?;
+        let object = ObjectInput::parse_for_link(
+            file.data(),
+            source,
+            &self.config,
+            self.relocatable,
+            self.strip_gdb,
+        )?;
         if object.gcc_lto == GccLto::Slim
             && !matches!(self.lto, LtoMode::Claim | LtoMode::Generated)
         {
@@ -710,6 +717,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         table,
         config,
         relocatable: options.kind == crate::args::OutputKind::Relocatable,
+        strip_gdb: options.strip == crate::args::StripMode::Gdb,
         lto: LtoMode::for_options(options),
         needs_claim: false,
         incompatible: None,
@@ -720,6 +728,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         search,
         config,
         relocatable: options.kind == crate::args::OutputKind::Relocatable,
+        strip_gdb: options.strip == crate::args::StripMode::Gdb,
         diagnostics,
         warn_search_mismatch: options.warn_search_mismatch,
         files,
@@ -925,6 +934,7 @@ struct Walker<'a, 's, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le
     search: SearchContext<'s>,
     config: ParseConfig<'a>,
     relocatable: bool,
+    strip_gdb: bool,
     /// Where `skipping incompatible …` goes.
     diagnostics: &'s dyn DiagnosticSink,
     /// `--warn-search-mismatch`: whether it goes there at all.
@@ -1041,6 +1051,7 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
             table: self.table,
             config: self.config,
             relocatable: self.relocatable,
+            strip_gdb: self.strip_gdb,
             lto: self.lto,
             needs_claim: false,
             incompatible: None,
@@ -1878,6 +1889,7 @@ fn later_walker<'a, 's, F: crate::elf::read::ElfFormat>(
         },
         config,
         relocatable: options.kind == crate::args::OutputKind::Relocatable,
+        strip_gdb: options.strip == crate::args::StripMode::Gdb,
         diagnostics,
         warn_search_mismatch: options.warn_search_mismatch,
         sonames: files

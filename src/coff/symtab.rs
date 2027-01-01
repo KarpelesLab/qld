@@ -78,7 +78,7 @@ pub fn long_section_names(options: &LinkOptions, pe: &PeOptions, layout: &Layout
     if let Some(choice) = pe.enable_long_section_names {
         return choice;
     }
-    options.strip == StripMode::None
+    options.strip < StripMode::Debug
         && layout
             .sections
             .iter()

@@ -50,6 +50,8 @@ pub enum StripMode {
     /// Keep everything (default).
     #[default]
     None,
+    /// Drop legacy DWARF lookup tables unused by GDB (`--strip-debug-gdb`).
+    Gdb,
     /// Drop debug sections (`-S`, `--strip-debug`).
     Debug,
     /// Drop debug sections and the symbol table (`-s`, `--strip-all`).

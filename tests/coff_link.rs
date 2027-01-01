@@ -1017,7 +1017,7 @@ fn import_hints(dir: &Path, file: &str, dll: &str) -> Option<Vec<(String, String
 fn stripping_drops_debugging_sections() {
     let dir = scratch("strip-debug");
     let source = "int start(void) { return 0; }";
-    let Some(object) = compile(&dir, "main", source, &["-gdwarf-4"]) else {
+    let Some(object) = compile(&dir, "main", source, &["-gdwarf-4", "-gpubnames"]) else {
         return;
     };
     let link = |flag: Option<&str>| {
@@ -1035,11 +1035,18 @@ fn stripping_drops_debugging_sections() {
         let debug = section_table(&output)
             .iter()
             .any(|section| section.0.starts_with(".debug") || section.0.starts_with('/'));
-        (debug, symbols > 0)
+        let has_name = |name: &[u8]| image.windows(name.len()).any(|s| s == name);
+        (
+            debug,
+            symbols > 0,
+            has_name(b".debug_pubnames\0"),
+            has_name(b".debug_info\0"),
+        )
     };
-    assert_eq!(link(None), (true, true));
-    assert_eq!(link(Some("-S")), (false, true));
-    assert_eq!(link(Some("-s")), (false, false));
+    assert_eq!(link(None), (true, true, true, true));
+    assert_eq!(link(Some("--strip-debug-gdb")), (true, true, false, true));
+    assert_eq!(link(Some("-S")), (false, true, false, false));
+    assert_eq!(link(Some("-s")), (false, false, false, false));
 }
 
 /// Two import libraries whose members have the same names: each DLL's import

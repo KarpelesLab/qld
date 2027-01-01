@@ -381,9 +381,9 @@ fn link_once<'a>(
                 && globs.matches(symbols.name(id).bytes())
         }));
     }
-    if options.strip >= StripMode::Debug {
+    if options.strip != StripMode::None {
         for file in files.iter_mut() {
-            file.drop_debug_sections();
+            file.strip_debug(options.strip);
         }
     }
     let files = &inputs.files;

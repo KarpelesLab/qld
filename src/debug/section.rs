@@ -46,6 +46,29 @@ pub const ZDEBUG_HEADER_SIZE: usize = 12;
 /// Prefix of legacy compressed debug section names.
 pub const ZDEBUG_PREFIX: &[u8] = b".zdebug";
 
+/// The redundant lookup tables removed by `--strip-debug-gdb`. Match
+/// compressed inputs before decompression. Preserve unfamiliar DWARF
+/// sections because newer producers may require them for source lookup.
+pub(crate) fn legacy_lookup_table(name: &[u8]) -> bool {
+    let suffix = name
+        .strip_prefix(b".debug_")
+        .or_else(|| name.strip_prefix(b".zdebug_"));
+    matches!(
+        suffix,
+        Some(
+            b"aranges"
+                | b"pubnames"
+                | b"pubtypes"
+                | b"gnu_pubnames"
+                | b"gnu_pubtypes"
+                | b"funcnames"
+                | b"typenames"
+                | b"varnames"
+                | b"weaknames"
+        )
+    )
+}
+
 /// A deflate stream can expand at most about 1032:1, and a Zstandard RLE
 /// block 32768:1. Larger claimed sizes are rejected before allocating.
 const MAX_ZLIB_RATIO: u64 = 1100;

@@ -285,6 +285,45 @@ fn link_args<'a>(objects: &[&'a str]) -> Vec<&'a str> {
 }
 
 #[test]
+fn strip_debug_gdb_keeps_source_locations_and_index_inputs() {
+    let Some((cc, cxx)) = compilers() else { return };
+    let dir = scratch("strip-gdb");
+    for version in ["-gdwarf-4", "-gdwarf-5"] {
+        compile(&dir, &cc, &cxx, &[version, "-O0", "-ggnu-pubnames"]);
+        let flag = "--strip-debug-gdb";
+        qld(&dir, &["-r", flag, "a.o", "b.o", "-o", "combined.o"]);
+        qld(&dir, &[flag, "a.o", "b.o", "-o", "out"]);
+        for file in ["combined.o", "out"] {
+            let path = dir.join(file);
+            for section in [".debug_info", ".debug_abbrev", ".debug_line"] {
+                assert!(has_section(&path, section.as_bytes()), "{file} {section}");
+            }
+            for section in [
+                ".debug_aranges",
+                ".debug_gnu_pubtypes",
+                ".debug_gnu_pubnames",
+            ] {
+                assert!(!has_section(&path, section.as_bytes()), "{file} {section}");
+            }
+        }
+        if let Some(addr2line) = find_program("addr2line") {
+            let (addr, _) = functions(&dir.join("out"))
+                .into_iter()
+                .find(|(_, name)| name == "add")
+                .unwrap();
+            let output = run_ok(&dir, &addr2line, &["-e", "out", &format!("0x{addr:x}")]);
+            let line = String::from_utf8_lossy(&output.stdout);
+            assert!(line.contains("a.c:") && !line.contains(":?"), "{line}");
+        }
+        qld(&dir, &[flag, "--gdb-index", "a.o", "b.o", "-o", "indexed"]);
+        let index = read_gdb_index(&dir.join("indexed")).unwrap();
+        assert!(index.names.contains_key("add"));
+        qld(&dir, &["-S", flag, "a.o", "b.o", "-o", "stripped"]);
+        assert!(!has_section(&dir.join("stripped"), b".debug_info"));
+    }
+}
+
+#[test]
 fn gdb_index_lists_units_ranges_and_names() {
     let Some((cc, cxx)) = compilers() else { return };
     let dir = scratch("pubnames");

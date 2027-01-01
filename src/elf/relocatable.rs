@@ -144,7 +144,7 @@ fn reloc_size<F: ElfFormat>(use_rel: bool) -> u64 {
 /// Whether relocatable output keeps a section that final links consume
 /// ([`SectionKind::Ignored`] sections other than the tables a relocatable
 /// link rebuilds).
-fn kept_when_ignored(section: &InputSection<'_>, strip_debug: bool) -> bool {
+fn kept_when_ignored(section: &InputSection<'_>, strip: StripMode) -> bool {
     !matches!(
         section.header.sh_type,
         SHT_NULL
@@ -156,7 +156,12 @@ fn kept_when_ignored(section: &InputSection<'_>, strip_debug: bool) -> bool {
             | SHT_SYMTAB_SHNDX
             | SHT_LLVM_ADDRSIG
     ) && section.name != b".note.gnu.property"
-        && !(strip_debug && !section.is_alloc() && is_debug_name(section.name))
+        && (section.is_alloc()
+            || match strip {
+                StripMode::None => true,
+                StripMode::Gdb => !crate::debug::section::legacy_lookup_table(section.name),
+                StripMode::Debug | StripMode::All => !is_debug_name(section.name),
+            })
 }
 
 /// Marks live the sections only relocatable output copies: `SHF_EXCLUDE`
@@ -167,14 +172,13 @@ pub fn revive_sections<F: crate::elf::read::ElfFormat>(
     sections: &mut Sections,
     options: &LinkOptions,
 ) {
-    let strip_debug = options.strip >= StripMode::Debug;
     for (file_index, file) in files.iter().enumerate() {
         let Some(object) = &file.object else {
             continue;
         };
         for (index, section) in object.sections.iter().enumerate() {
             if section.kind != SectionKind::Ignored
-                || !kept_when_ignored(section, strip_debug)
+                || !kept_when_ignored(section, options.strip)
                 || (object.aarch64_attributes.is_some() && section.name == b".ARM.attributes")
             {
                 continue;

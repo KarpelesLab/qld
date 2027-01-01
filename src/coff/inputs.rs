@@ -202,9 +202,19 @@ impl<'a> CoffInput<'a> {
 
     /// Leaves the debugging sections out of the image (`-S`, `-s`).
     pub fn drop_debug_sections(&mut self) {
+        self.strip_debug(crate::args::StripMode::Debug);
+    }
+
+    pub(super) fn strip_debug(&mut self, strip: crate::args::StripMode) {
         for section in self.parsed.iter_mut().flat_map(|p| &mut p.sections) {
             if section.kind == SectionKind::Regular
-                && super::layout::is_debug_section(&section.name)
+                && match strip {
+                    crate::args::StripMode::None => false,
+                    crate::args::StripMode::Gdb => {
+                        crate::debug::section::legacy_lookup_table(&section.name)
+                    }
+                    _ => super::layout::is_debug_section(&section.name),
+                }
             {
                 section.kind = SectionKind::Dropped;
             }

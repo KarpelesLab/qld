@@ -96,7 +96,13 @@ every output format:
   input `.debug_str` goes to the end of the output's.
 - Split DWARF: skeleton units are linked normally. The `.dwo` files are not
   touched; building a `.dwp` is `dwp`'s job.
-- Stripping: `-S`/`--strip-debug`, `-s`/`--strip-all`.
+- `-S`/`--strip-debug` drops debug information and `-s`/`--strip-all`
+  also strips the symbol table. For ELF and PE, `--strip-debug-gdb`
+  removes legacy DWARF lookup tables such as `.debug_aranges`,
+  `.debug_pubnames` and `.debug_gnu_pubtypes` while keeping line and
+  type information. This includes compressed inputs. The strongest strip
+  option wins regardless of order. Unlike gold 2.42, qld preserves
+  DWARF 5 tables such as `.debug_line_str` needed by `addr2line`.
 - Separate debug files: `--separate-debug-file` plus `.gnu_debuglink` (M5).
 - PE (MinGW): DWARF in named PE sections (M7). CodeView/PDB belongs to the
   future MSVC flavor.

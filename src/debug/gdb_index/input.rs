@@ -242,8 +242,8 @@ impl<'o, 'a, F: crate::elf::read::ElfFormat> DebugObject<'o, 'a, F> {
                 b".debug_addr" => &mut this.addr,
                 b".debug_ranges" => &mut this.ranges,
                 b".debug_rnglists" => &mut this.rnglists,
-                b".debug_gnu_pubnames" => &mut this.gnu_pubnames,
-                b".debug_gnu_pubtypes" => &mut this.gnu_pubtypes,
+                b".debug_gnu_pubnames" if live(index) => &mut this.gnu_pubnames,
+                b".debug_gnu_pubtypes" if live(index) => &mut this.gnu_pubtypes,
                 b".debug_names" if live(index) => &mut this.names,
                 _ => continue,
             };
