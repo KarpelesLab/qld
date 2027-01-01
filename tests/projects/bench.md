@@ -28,7 +28,9 @@ followed by the synthetic measurements below. `timings.json` contains
 the replay results and `hashes.json` records the determinism check at
 one, two and four threads. `sections.json` covers five section patterns,
 `pairs.json` covers mergeable records and `pointers.json` compares
-RELA with RELR. These files include the commit, tool versions and CPU
+RELA with RELR. `depth.json` measures identical code folding and
+`exports.json` compares dynamic hash tables. These files include the
+commit, tool versions and CPU
 count. CI checks the outputs and reports timings without a speed threshold.
 
 ## Capturing GNU gold and the Rust compiler
@@ -181,6 +183,55 @@ inserts orphans and materializes the full statements only once.
 These timings measure the synthetic `-r` workload on a shared host.
 At 66,000 sections the output uses extended ELF section indices.
 The two builds produced identical bytes for all three patterns.
+
+## Deep call chains and identical code folding
+
+```sh
+python3 benches/sections.py target/release/qld --pattern chains --repeat 5
+```
+
+Each of three chains has one function per section. Two end in `ret`
+and the third in `nop` followed by `ret`. Every other body calls the next
+function and returns. The benchmark uses `--icf=all`, checks every pair
+of identical functions with `nm` and requires exactly two distinct
+addresses per depth across the chains. It compares default-thread and
+one-thread output byte for byte.
+
+At `5673a29`, splits that still propagate after six hash rounds visit the
+incoming relocations of the smaller partitions. Previously every round
+visited every candidate. These are median ICF times in milliseconds for
+the same objects, before (`1f7b4c6`) and after (`fb3c2f6`, which also
+changes the partial linker).
+
+| Depth | 1 thread before | 1 thread after | 4 threads before | 4 threads after | 8 threads before | 8 threads after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 0.172 | 0.153 | 0.191 | 0.171 | 0.228 | 0.262 |
+| 256 | 3.233 | 0.459 | 4.828 | 0.425 | 12.911 | 0.617 |
+| 1,024 | 65.069 | 1.367 | 76.643 | 1.856 | 90.824 | 1.541 |
+| 4,096 | 814.350 | 14.760 | 1,023.725 | 5.316 | 1,065.036 | 8.702 |
+
+Both release binaries ran with `--no-fork --time-trace-granularity=0`
+and a time trace on a busy shared Linux host. Each depth and thread
+count had one warmup followed by five runs, alternating linker order.
+All 144 images matched the corresponding baseline. The short chains
+include a small slowdown at eight threads. These inputs deliberately
+propagate a distinction over many steps. Ordinary links that converge
+in the first few rounds use the existing algorithm.
+
+## Dynamic symbol lookup
+
+```sh
+for style in gnu sysv both; do
+  python3 benches/sections.py target/release/qld --pattern exports-$style
+done
+```
+
+Each global name marks a consecutive byte of code in an x86-64
+shared object. After linking, the host dynamic loader looks up the
+first and last symbols and samples across the full range. Their
+addresses must agree with their offsets in the input. The traced
+column measures the `dynamic` stage. Lookup and output comparisons
+are outside the timed intervals.
 
 ## Dynamic pointer relocations
 

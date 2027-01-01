@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Measure x86-64 partial links and dynamic pointer relocations."""
+"""Measure synthetic x86-64 section, relocation, folding and export workloads."""
 
 import argparse
+import ctypes
 import hashlib
 import json
 from pathlib import Path
@@ -23,9 +24,35 @@ def section(index, pattern):
 
 
 POINTERS = ("pointers", "relr")
+EXPORTS = ("exports-gnu", "exports-sysv", "exports-both")
+
+
+def chains(count):
+    # Two identical chains and one with a distinct leaf. Only relocation
+    # targets distinguish their callers, all the way back to the roots.
+    lines = [".text", ".globl _start", "_start: ret"]
+    for family, leaf in (("a", "ret"), ("b", "ret"), ("c", "nop; ret")):
+        for i in range(count):
+            name = f"{family}{i}"
+            code = leaf if i + 1 == count else f"call {family}{i + 1}; ret"
+            lines.extend([f'.section .text.{name},"ax",@progbits', f".globl {name}",
+                          f"{name}: {code}"])
+    lines.append('.section .note.GNU-stack,"",@progbits')
+    return "\n".join(lines) + "\n"
+
+
+def export_name(i):
+    return f"symbolPrefix_{i:06}_export"
+
 
 
 def assembly(count, pattern):
+    if pattern == "chains":
+        return chains(count)
+    if pattern in EXPORTS:
+        names = (export_name(i) for i in range(count))
+        return (".text\n" + "".join(f".globl {name}\n{name}: nop\n" for name in names)
+                + '.section .note.GNU-stack,"",@progbits\n')
     if pattern in POINTERS:
         # Keep one imported address after the local pointers so the
         # packed workload still has a symbolic .rela.dyn entry to emit.
@@ -85,12 +112,50 @@ def check_pointers(directory, count, packed):
             raise RuntimeError(f"expected {name.decode()} = {value}, got {tags.get(name)}")
 
 
+def check_chains(directory, count):
+    symbols = subprocess.check_output(["nm", "--defined-only", "out.o"], cwd=directory, text=True)
+    addresses = {}
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and re.fullmatch("[abc][0-9]+", fields[2]):
+            addresses[fields[2]] = int(fields[0], 16)
+    for i in range(count):
+        if addresses[f"a{i}"] != addresses[f"b{i}"]:
+            raise RuntimeError(f"identical chain nodes at depth {i} did not fold")
+    if len(addresses) != 3 * count or len(set(addresses.values())) != 2 * count:
+        raise RuntimeError("unexpected number of chain nodes or folded addresses")
+
+
+def check_exports(directory, count):
+    # Each symbol marks one nop. Exercise the host loader's hash lookup,
+    # including both ends and samples throughout the input. Give the DSO
+    # a private path to avoid loader reuse on the next measurement.
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        image = Path(tmp).resolve() / "exports.so"
+        (directory / "out.o").rename(image)
+        library = ctypes.CDLL(str(image))
+
+        def address(i):
+            return ctypes.cast(library[export_name(i)], ctypes.c_void_p).value
+
+        base = address(0)
+        for i in sorted({(count - 1) * n // 32 for n in range(33)}):
+            if address(i) != base + i:
+                raise RuntimeError(f"incorrect lookup for {export_name(i)}")
+
+
 def measure(linker, directory, count, repeat, pattern):
     subprocess.run(["as", "--64", "-o", "many.o"], cwd=directory, check=True,
                    input=assembly(count, pattern), text=True)
-    flags = ["-shared"] if pattern in POINTERS else ["-r"]
-    if pattern == "relr":
-        flags.extend(["-z", "pack-relative-relocs"])
+    flags, stage = ["-r"], "script placement"
+    if pattern in POINTERS:
+        flags, stage = ["-shared"], "layout"
+        if pattern == "relr":
+            flags.extend(["-z", "pack-relative-relocs"])
+    elif pattern == "chains":
+        flags, stage = ["--icf=all"], "icf"
+    elif pattern in EXPORTS:
+        flags, stage = ["-shared", "--hash-style=" + pattern.removeprefix("exports-")], "dynamic"
     normal = [linker, *flags, "-o", "out.o", "many.o"]
     traced = [linker, *flags, "-o", "traced.o", "many.o", "--no-fork", "--threads=1",
               "--time-trace=times.json", "--time-trace-granularity=0"]
@@ -108,10 +173,13 @@ def measure(linker, directory, count, repeat, pattern):
             expected = actual
             if pattern in POINTERS:
                 check_pointers(directory, count, pattern == "relr")
+            elif pattern == "chains":
+                check_chains(directory, count)
+            elif pattern in EXPORTS:
+                check_exports(directory, count)
         if actual != expected or digest(directory / "traced.o") != expected:
             raise RuntimeError(f"output changed for {pattern} at size {count}")
         trace = json.loads((directory / "times.json").read_text())
-        stage = "layout" if pattern in POINTERS else "script placement"
         duration = next(event["dur"] for event in trace["traceEvents"] if event["name"] == stage)
         times.append(((mid - start) / 1e6, (end - mid) / 1e6, duration / 1e3))
     return [median(samples) for samples in zip(*times)]
@@ -121,16 +189,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qld", type=Path)
     parser.add_argument("--pattern", default="code",
-                        choices=["code", "mixed", "notes", "groups", "large-group", "merge", *POINTERS],
+                        choices=["code", "mixed", "notes", "groups", "large-group", "merge",
+                                 "chains", *POINTERS, *EXPORTS],
                         help="code, mixed data, notes, many groups, one large group, "
-                             "mergeable records, or shared library pointers with optional RELR")
+                             "mergeable records, call chains, shared library pointers or exports")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--sizes", type=int, nargs="+",
-                        help="input section counts, merge record pairs or local pointer counts")
+                        help="section, record pair, pointer or export counts, or chain depths")
     args = parser.parse_args()
     if args.sizes is None:
         if args.pattern in POINTERS:
             args.sizes = [65536, 262144, 1048576]
+        elif args.pattern == "chains":
+            args.sizes = [32, 256, 1024, 4096]
+        elif args.pattern in EXPORTS:
+            args.sizes = [10000, 50000, 150000]
         elif args.pattern == "merge":
             args.sizes = [65536, 1048576, 4194304]
         else:
@@ -141,6 +214,10 @@ def main():
     stage = "placement"
     if args.pattern in POINTERS:
         unit, stage = "pointers", "layout"
+    elif args.pattern == "chains":
+        unit, stage = "depth", "icf"
+    elif args.pattern in EXPORTS:
+        unit, stage = "exports", "dynamic"
     print(f"{unit:>8}    default ms    traced 1t ms    {stage:>9} ms")
     with tempfile.TemporaryDirectory() as directory:
         for count in args.sizes:

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from sections import POINTERS, measure
+from sections import EXPORTS, POINTERS, measure
 
 
 def run(*args):
@@ -79,6 +79,8 @@ def main():
             ("Relocatable ELF links", "sections", "placement",
              ("code", "mixed", "notes", "groups", "large-group"), (4000, 16000, 32000)),
             ("Mergeable records", "pairs", "placement", ("merge",), (65536, 1048576)),
+            ("Identical code folding", "depth", "icf", ("chains",), (256, 4096)),
+            ("Dynamic symbol lookup", "exports", "dynamic", EXPORTS, (10000, 50000)),
             ("Dynamic pointer relocations", "pointers", "layout", POINTERS, (65536, 262144)),
         ]:
             rows = []
