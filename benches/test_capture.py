@@ -151,6 +151,34 @@ Path("replay").write_text(json.dumps([str(path), shlex.split(path.read_text())])
         check(1, "DIFFER")
         self.assertFalse(baseline.exists())
 
+    def test_resource_reports_and_disabled_measurements(self):
+        self.capture("argv", "--cwd", ".", "--", "-o", "output.so")
+        driver = self.root / "driver"
+        driver.write_text('#!/bin/sh\necho image > "$2"\n')
+        driver.chmod(0o755)
+        report = self.root / "report.json"
+        for runs in (0, 1):
+            subprocess.run([
+                sys.executable, HERE / "run.py", "specs", "--outdir", "output",
+                "--linker", "qld=./driver", "--only", "qld", "--threads", "1",
+                "--runs", "1", "--no-sync", "--strict", "--json", report,
+                "--rusage-runs", str(runs),
+            ], cwd=self.root, check=True, capture_output=True)
+            row, = json.loads(report.read_text())
+            for key in ("cpu", "sys", "rss_kib", "minflt", "majflt"):
+                if runs:
+                    self.assertGreaterEqual(row[key], 0)
+                else:
+                    self.assertIsNone(row[key])
+            rendered = subprocess.check_output([
+                sys.executable, HERE / "report.py", "--resources", report,
+            ], text=True)
+            self.assertIn("major faults", rendered)
+            self.assertNotIn("nan", rendered.lower())
+            for line in rendered.splitlines():
+                if line.startswith("|"):
+                    self.assertEqual(line.count("|"), 12, line)
+
     def test_relative_paths_and_strict_smoke_checks(self):
         self.capture("argv", "--cwd", ".", "--", "-o", "out")
         driver = self.root / "driver"

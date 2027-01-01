@@ -25,7 +25,11 @@ def main():
     p.add_argument("--label", action="append", default=[])
     p.add_argument("--compact", action="store_true",
                    help="one table: a row per benchmark and thread count, a column per linker (min wall)")
+    p.add_argument("--resources", action="store_true",
+                   help="add kernel CPU and minor and major page faults to the full tables")
     o = p.parse_args()
+    if o.compact and o.resources:
+        p.error("--resources requires the full tables")
     labels = dict(kv.split("=", 1) for kv in o.label)
     rows = {}
     order = []
@@ -56,8 +60,9 @@ def main():
         return
     for bench in order:
         print(f"\n### {bench}\n")
-        print("| linker | threads | wall min | wall median | CPU | peak RSS | output | load |")
-        print("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        extra = " kernel CPU | minor faults | major faults |" if o.resources else ""
+        print("| linker | threads | wall min | wall median | CPU | peak RSS | output | load |" + extra)
+        print("|" + " --- |" * (11 if o.resources else 8))
         for linker in o.linkers.split(","):
             for threads in o.threads.split(","):
                 row = rows[bench].get((linker, threads))
@@ -66,12 +71,21 @@ def main():
                 name = labels.get(linker, linker)
                 if "broken" in row:
                     reason = row["broken"].replace("|", "/")[:70]
-                    print(f"| {name} | {threads} | fails: {reason} | | | | | |")
+                    print(f"| {name} | {threads} | fails: {reason} |" + " |" * (8 if o.resources else 5))
                     continue
+                cpu = f"{row['cpu']:.2f} s" if row.get("cpu") is not None else "-"
+                rss = f"{row['rss_kib'] / 1024:.0f} MiB" if row.get("rss_kib") is not None else "-"
+                values = ""
+                if o.resources:
+                    kernel = fmt_ms(row["sys"]) if row.get("sys") is not None else "-"
+                    minor = row.get("minflt")
+                    major = row.get("majflt")
+                    values = f" {kernel} | {minor if minor is not None else '-'} | {major if major is not None else '-'} |"
                 print(
                     f"| {name} | {threads} | {fmt_ms(row['wall_min'])} | {fmt_ms(row['wall_median'])} "
-                    f"| {row['cpu']:.2f} s | {row['rss_kib'] / 1024:.0f} MiB "
+                    f"| {cpu} | {rss} "
                     f"| {row['size'] / (1 << 20):.1f} MiB | {row['load_min']:.0f}–{row['load_max']:.0f} |"
+                    + values
                 )
 
 

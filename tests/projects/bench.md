@@ -33,6 +33,13 @@ RELA with RELR. `depth.json` measures identical code folding and
 commit, tool versions and CPU
 count. CI checks the outputs and reports timings without a speed threshold.
 
+Use `python3 benches/report.py --resources /tmp/qld-results/timings.json`
+to show the median time in the kernel and the median minor and major
+page fault counts alongside wall time, CPU time and peak RSS. For qld,
+mold and wild the resource samples come from separate `--no-fork` runs.
+`--rusage-runs 0` skips those runs and records missing values as JSON
+`null`. The full tables show a dash for missing measurements.
+
 ## Capturing Chromium and other Ninja links
 
 Use an existing Linux Chromium output directory with native Clang objects.

@@ -25,6 +25,9 @@ RSS are not visible to wait4(), so for those linkers CPU and RSS come from
 a separate `--no-fork` run (--rusage-runs, default 1) while wall time is
 taken in their default mode. A linker name that starts with one of theirs
 (`qld-base`, given with --linker and --only) counts as forking too.
+The JSON report includes median kernel CPU time and minor and major
+page fault counts. With --rusage-runs 0, missing resource measurements
+for forking linkers are null.
 
 After the timed runs, the output of every configuration is checked with
 the spec's smoke command (`{out}` is replaced by the output path); a
@@ -151,7 +154,9 @@ def timed_link(argv, cwd, env):
         "cpu": usage.ru_utime + usage.ru_stime,
         "sys": usage.ru_stime,
         "minflt": usage.ru_minflt,
-        "rss_kib": usage.ru_maxrss,
+        "majflt": usage.ru_majflt,
+        # macOS reports bytes, Linux reports KiB.
+        "rss_kib": usage.ru_maxrss // 1024 if sys.platform == "darwin" else usage.ru_maxrss,
         "load": load,
     }
 
@@ -173,7 +178,11 @@ def digest(path):
 
 def smoke(spec, out, env):
     cmd = spec["smoke"].replace("{out}", shlex.quote(out))
-    r = subprocess.run(cmd, shell=True, cwd=spec["cwd"], env=env, capture_output=True, timeout=300)
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=spec["cwd"], env=env, capture_output=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        sys.stderr.write(f"{spec['name']}: smoke check timed out after 300 seconds\n")
+        return False
     if r.returncode:
         sys.stderr.write(f"{spec['name']}: smoke check failed\n")
         sys.stderr.buffer.write(r.stderr[-2000:])
@@ -333,13 +342,13 @@ def replay(o, linkers, specs):
             cell["size"] = os.path.getsize(out)
             if not smoke(spec, out, env):
                 cell["broken"] = "smoke check failed"
-            if c[0].startswith(FORKING):
+            elif c[0].startswith(FORKING):
                 for _ in range(o.rusage_runs):
                     remove(out)
                     if not o.no_sync:
                         os.sync()
                     r = run_one(argv_for(spec, c[0], linkers[c[0]], c[1], out, [*extra[c], "--no-fork"]), spec["cwd"], env)
-                    if r["ok"]:
+                    if r["ok"] and os.path.isfile(out):
                         cell["rusage"].append(r)
                     else:
                         cell["broken"] = "resource measurement failed"
@@ -358,20 +367,23 @@ def replay(o, linkers, specs):
             else:
                 walls = [r["wall"] for r in cell["runs"]]
                 usage = cell["rusage"] if c[0].startswith(FORKING) else cell["runs"]
-                cpu = statistics.median(r["cpu"] for r in usage) if usage else float("nan")
-                rss = max(r["rss_kib"] for r in usage) if usage else 0
+                for metric in ("cpu", "sys", "minflt", "majflt"):
+                    row[metric] = statistics.median(r[metric] for r in usage) if usage else None
+                rss = max((r["rss_kib"] for r in usage), default=None)
+                cpu_text = f"{row['cpu']:.2f}s" if usage else "-"
+                rss_text = f"{rss / 1024:.0f} MiB" if usage else "-"
                 loads = [r["load"] for r in cell["runs"]]
-                row.update(wall_min=min(walls), wall_median=statistics.median(walls), cpu=cpu,
+                row.update(wall_min=min(walls), wall_median=statistics.median(walls),
                            rss_kib=rss, size=cell["size"], load_min=min(loads), load_max=max(loads),
                            walls=walls)
                 print(f"| {c[0]} | {c[1]} | {fmt_ms(min(walls))} | {fmt_ms(statistics.median(walls))} | "
-                      f"{cpu:.2f}s | {rss / 1024:.0f} MiB | {cell['size'] / (1 << 20):.1f} MiB | "
+                      f"{cpu_text} | {rss_text} | {cell['size'] / (1 << 20):.1f} MiB | "
                       f"{min(loads):.0f}–{max(loads):.0f} |", flush=True)
             results.append(row)
     print(f"\nload average after: {os.getloadavg()}")
     if o.json:
         with open(o.json, "w") as f:
-            json.dump(results, f, indent=1)
+            json.dump(results, f, indent=1, allow_nan=False)
     return int(o.strict and any("broken" in row for row in results))
 
 
