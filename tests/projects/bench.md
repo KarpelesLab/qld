@@ -12,6 +12,25 @@ then W28's (symbol resolution) from
 then W26's from [Standing after W26](#standing-after-w26-stated-plainly);
 W24's (the first round, with GNU ld) follow from [Standing after W24](#standing-after-w24-stated-plainly).
 
+## Linux CI measurements
+
+The Linux job uploads `linux-link-benchmarks` on each completed run.
+To generate the same report on x86-64 Linux, install GNU binutils and
+the Rust toolchain, then run these commands from the crate root.
+
+```sh
+cargo build --release --locked
+python3 benches/ci.py target/release/qld /tmp/qld-results --runs 3
+```
+
+`summary.md` includes a debug qld link replayed with qld and GNU ld,
+followed by the synthetic measurements below. `timings.json` contains
+the replay results and `hashes.json` records the determinism check at
+one, two and four threads. `sections.json` covers five section patterns,
+`pairs.json` covers mergeable records and `pointers.json` compares
+RELA with RELR. These files include the commit, tool versions and CPU
+count. CI checks the outputs and reports timings without a speed threshold.
+
 ## Capturing GNU gold and the Rust compiler
 
 Keep the build trees and the captured specs on disk until the last replay.
@@ -169,8 +188,11 @@ On x86-64 Linux with GNU as and readelf, the `pointers` and `relr`
 patterns link a shared object. Each size counts aligned pointers to a
 hidden function plus a four-byte addend. One additional pointer references
 an imported symbol so that even the packed link needs a symbolic RELA
-entry. The driver checks the dynamic tags and output hashes outside the
-timed interval. The last column reports the layout stage in the trace.
+entry. Outside the timed interval the driver checks output hashes,
+the RELA entry size and table length, and either the relative relocation
+count or the RELR table size. For this contiguous array, RELR uses one
+address and one bitmap per group of up to 63 subsequent pointers.
+The last column reports the layout stage in the trace.
 
 ```sh
 python3 benches/sections.py target/release/qld --pattern pointers

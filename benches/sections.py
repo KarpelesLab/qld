@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 from statistics import median
 import subprocess
 import tempfile
@@ -67,6 +68,23 @@ def digest(path):
     return h.digest()
 
 
+def check_pointers(directory, count, packed):
+    output = subprocess.check_output(["readelf", "-Wd", "out.o"], cwd=directory)
+    tags = dict(re.findall(rb"\((REL[A-Z]+)\)\s+(0x[0-9a-fA-F]+|[0-9]+)", output))
+    # One RELA for the imported address. The local pointers use either
+    # individual RELAs or one RELR address followed by 63-bit bitmaps.
+    expected = {b"RELAENT": 24, b"RELASZ": 24 if packed else 24 * (count + 1)}
+    if packed:
+        expected.update({b"RELRENT": 8, b"RELRSZ": 8 * (1 + (count - 1 + 62) // 63)})
+    else:
+        expected[b"RELACOUNT"] = count
+    if b"RELA" not in tags or (b"RELR" in tags) != packed:
+        raise RuntimeError(f"unexpected dynamic relocation tags: {tags}")
+    for name, value in expected.items():
+        if int(tags.get(name, b"-1"), 0) != value:
+            raise RuntimeError(f"expected {name.decode()} = {value}, got {tags.get(name)}")
+
+
 def measure(linker, directory, count, repeat, pattern):
     subprocess.run(["as", "--64", "-o", "many.o"], cwd=directory, check=True,
                    input=assembly(count, pattern), text=True)
@@ -89,9 +107,7 @@ def measure(linker, directory, count, repeat, pattern):
         if expected is None:
             expected = actual
             if pattern in POINTERS:
-                tags = subprocess.check_output(["readelf", "-Wd", "out.o"], cwd=directory)
-                if b"(RELA)" not in tags or (b"(RELR)" in tags) != (pattern == "relr"):
-                    raise RuntimeError(f"unexpected dynamic relocation tags for {pattern}")
+                check_pointers(directory, count, pattern == "relr")
         if actual != expected or digest(directory / "traced.o") != expected:
             raise RuntimeError(f"output changed for {pattern} at size {count}")
         trace = json.loads((directory / "times.json").read_text())

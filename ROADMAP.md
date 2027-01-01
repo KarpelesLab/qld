@@ -16,7 +16,7 @@ flavor), and the finished parts of M5 and M9.
 
 - Extend the [benchmark suite](tests/projects/bench.md) to Chromium and
   publish the full corpus per commit. Linux CI covers a debug qld link and
-  synthetic section placement.
+  synthetic section placement, mergeable records and dynamic relocations.
 - Thread scaling: qld stops scaling at 12–16 threads. Not met against mold
   at 8 threads or on one thread; wild leads on every large link. What is
   left, in order: page faults, the write at its backing's floor, the

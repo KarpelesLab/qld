@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from sections import measure
+from sections import POINTERS, measure
 
 
 def run(*args):
@@ -56,7 +56,7 @@ def main():
         # and debug library from cargo test and always invokes the new shim.
         subprocess.run([
             sys.executable, "benches/capture.py", specs, "rust-qld-debug",
-            "--smoke", '"{out}" --version', "cmd", "--", "sh", "-c",
+            "--smoke", "{out} --version", "cmd", "--", "sh", "-c",
             'cargo rustc --locked --all-features --bin qld -- '
             '"-Clink-arg=-B$QLD_BENCH_SHIM" -Clinker-features=-lld',
         ], check=True)
@@ -75,22 +75,31 @@ def main():
             "--hashes", hashes,
         ))
         (results / "hashes.json").write_bytes(hashes.read_bytes())
-        rows = []
-        table = [
-            "| Pattern | Sections | Median (ms) | One thread with tracing (ms) | Placement (ms) |",
-            "| --- | ---: | ---: | ---: | ---: |",
-        ]
-        for pattern in ("code", "mixed", "groups", "large-group"):
-            for count in (4000, 16000, 32000):
-                wall, traced, placement = measure(qld, work, count, args.runs, pattern)
-                rows.append({
-                    "pattern": pattern, "sections": count, "median_ms": wall,
-                    "traced_ms": traced, "placement_ms": placement,
-                })
-                table.append(f"| {pattern} | {count} | {wall:.2f} | {traced:.2f} | {placement:.2f} |")
-        summary.extend(["### Relocatable ELF links", "\n".join(table)])
-        data = {"environment": metadata, "measurements": rows}
-        (results / "sections.json").write_text(json.dumps(data, indent=2) + "\n")
+        for title, unit, stage, patterns, sizes in [
+            ("Relocatable ELF links", "sections", "placement",
+             ("code", "mixed", "notes", "groups", "large-group"), (4000, 16000, 32000)),
+            ("Mergeable records", "pairs", "placement", ("merge",), (65536, 1048576)),
+            ("Dynamic pointer relocations", "pointers", "layout", POINTERS, (65536, 262144)),
+        ]:
+            rows = []
+            table = [
+                f"| Pattern | {unit.title()} | Median (ms) | One thread with tracing (ms) "
+                f"| {stage.title()} (ms) |",
+                "| --- | ---: | ---: | ---: | ---: |",
+            ]
+            for pattern in patterns:
+                for count in sizes:
+                    wall, traced, duration = measure(qld, work, count, args.runs, pattern)
+                    rows.append({
+                        "pattern": pattern, unit: count, "median_ms": wall,
+                        "traced_ms": traced, f"{stage}_ms": duration,
+                    })
+                    table.append(
+                        f"| {pattern} | {count} | {wall:.2f} | {traced:.2f} | {duration:.2f} |"
+                    )
+            summary.extend([f"### {title}", "\n".join(table)])
+            data = {"environment": metadata, "measurements": rows}
+            (results / f"{unit}.json").write_text(json.dumps(data, indent=2) + "\n")
     report = "\n\n".join(summary) + "\n"
     (results / "summary.md").write_text(report)
     print(report, end="")

@@ -31,7 +31,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features --no-fail-fast
       - run: cargo build --release
-      - name: Benchmark the debug binary link and section placement
+      - name: Benchmark the debug binary link, section placement and dynamic relocations
         if: runner.os == 'Linux'
         run: |
           python3 benches/test_capture.py
