@@ -80,7 +80,7 @@ def main():
             "| Pattern | Sections | Median (ms) | One thread with tracing (ms) | Placement (ms) |",
             "| --- | ---: | ---: | ---: | ---: |",
         ]
-        for pattern in ("code", "mixed"):
+        for pattern in ("code", "mixed", "groups", "large-group"):
             for count in (4000, 16000, 32000):
                 wall, traced, placement = measure(qld, work, count, args.runs, pattern)
                 rows.append({

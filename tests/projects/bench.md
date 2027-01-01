@@ -63,6 +63,42 @@ A local run with qld at `630db83` produced 96.2 MiB for gold and
 across the five thread counts above. The same check passed for Clang
 22.1.8, libclang-cpp, LLVM count, Linux 7.2 and a qld debug build.
 
+## ELF partial links and compiler driver replay
+
+On a shared x86-64 Linux host, nine interleaved release trials compared
+`88a7518` and `cd62218`. Each configuration ran once to warm up. The
+binary order alternated and the thread counts were shuffled per round.
+All links used `--no-fork --time-trace=timing.json --time-trace-granularity=0`
+and an explicit thread count. Times include process exit. RSS is the
+median of peak resident sizes reported by `wait4`. The two builds had
+matching output hashes at every thread count checked.
+
+| Workload | Threads | Before ms | After ms | Before MiB | After MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LLVM archives | 1 | 1736.75 | 994.84 | 743.22 | 695.34 |
+| LLVM archives | 4 | 1287.74 | 782.71 | 765.97 | 726.87 |
+| LLVM archives | 8 | 1333.09 | 972.50 | 778.77 | 738.09 |
+| Rust compiler driver | 1 | 1341.31 | 1460.68 | 604.40 | 603.83 |
+| Rust compiler driver | 4 | 625.85 | 606.58 | 612.97 | 615.76 |
+| Rust compiler driver | 8 | 556.34 | 517.32 | 629.84 | 630.92 |
+
+The archive link improved at all three thread counts. The single-thread
+Rust sample got slower. Scheduling and output writeback varied on this
+host, so these numbers describe these runs only. In a separate single-thread
+Callgrind comparison without tracing, from `88a7518` to `f83ab93`, the
+archive link went from 6.40 to 3.13 billion instructions, and the driver
+from 5.57 to 5.21 billion. Both comparisons produced identical bytes.
+
+To construct the archive workload, use the x86-64 Ubuntu 24.04
+`llvm-18-dev` package (LLVM 18.1.3). The measured response file contained
+213 archives and the output was 244,299,752 bytes. Use the Rust capture
+above for the other workload.
+
+```sh
+LC_ALL=C find /usr/lib/llvm-18/lib -maxdepth 1 -name 'libLLVM*.a' | LC_ALL=C sort > llvm.rsp
+target/release/qld --no-fork --threads=4 -r --whole-archive @llvm.rsp -o llvm.o
+```
+
 ## Relocatable section scaling
 
 On x86-64 Linux with GNU as, run
@@ -76,7 +112,23 @@ samples or `--sizes 1000 10000 66000` to change the range. Use
 or `--pattern notes` for two loaded notes followed by functions.
 `--pattern groups` creates same-named sections in separate COMDAT groups
 followed by an ungrouped section of the same name. This exercises the
-search for a compatible output when names repeat.
+search for a compatible output when names repeat. `--pattern large-group`
+instead places all sections into one COMDAT group with distinct member
+names. `--pattern merge` measures two mergeable sections. Its size is the
+number of pairs of four-byte strings and constants, so 4,194,304 pairs
+occupy 32 MiB. Every pattern checks the default and single-thread output
+hashes outside the timed interval on every run.
+
+```sh
+python3 benches/sections.py target/release/qld --pattern large-group --sizes 32768
+python3 benches/sections.py target/release/qld --pattern merge --sizes 4194304
+```
+
+In a separate comparison of `52d3473` and `04c9e73` with the same inputs,
+four threads, tracing enabled and nine interleaved samples per binary,
+the large group took 63.97 then 32.25 ms. The merge workload took 62.07
+then 28.48 ms, with median peak RSS falling from 152.23 to 73.25 MiB.
+The output bytes matched in both cases.
 
 In a local x86-64 Linux release build, alternating sections took the
 following median times over five runs. Both builds already cache the
