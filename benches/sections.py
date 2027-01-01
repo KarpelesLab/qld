@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure x86-64 partial links of section, COMDAT and mergeable data workloads."""
+"""Measure x86-64 partial links and dynamic pointer relocations."""
 
 import argparse
 import hashlib
@@ -21,7 +21,25 @@ def section(index, pattern):
     return f'.section .text.f{index},"ax",@progbits\n.global f{index}\nf{index}: ret\n'
 
 
+POINTERS = ("pointers", "relr")
+
+
 def assembly(count, pattern):
+    if pattern in POINTERS:
+        # Keep one imported address after the local pointers so the
+        # packed workload still has a symbolic .rela.dyn entry to emit.
+        return f""".text
+.globl api
+.hidden api
+api: ret
+.data
+.p2align 3
+.rept {count}
+.quad api + 4
+.endr
+.quad external
+.section .note.GNU-stack,"",@progbits
+"""
     if pattern == "merge":
         # Assemble large inputs without constructing millions of source lines.
         return f""".section .rodata.str1.1,"aMS",@progbits,1
@@ -52,8 +70,11 @@ def digest(path):
 def measure(linker, directory, count, repeat, pattern):
     subprocess.run(["as", "--64", "-o", "many.o"], cwd=directory, check=True,
                    input=assembly(count, pattern), text=True)
-    normal = [linker, "-r", "-o", "out.o", "many.o"]
-    traced = [linker, "-r", "-o", "traced.o", "many.o", "--no-fork", "--threads=1",
+    flags = ["-shared"] if pattern in POINTERS else ["-r"]
+    if pattern == "relr":
+        flags.extend(["-z", "pack-relative-relocs"])
+    normal = [linker, *flags, "-o", "out.o", "many.o"]
+    traced = [linker, *flags, "-o", "traced.o", "many.o", "--no-fork", "--threads=1",
               "--time-trace=times.json", "--time-trace-granularity=0"]
     expected = None
     times = []
@@ -64,14 +85,19 @@ def measure(linker, directory, count, repeat, pattern):
         subprocess.run(traced, cwd=directory, check=True)
         end = perf_counter_ns()
         # Keep output comparison outside the timed interval.
+        actual = digest(directory / "out.o")
         if expected is None:
-            expected = digest(directory / "out.o")
-        if any(digest(directory / name) != expected for name in ("out.o", "traced.o")):
+            expected = actual
+            if pattern in POINTERS:
+                tags = subprocess.check_output(["readelf", "-Wd", "out.o"], cwd=directory)
+                if b"(RELA)" not in tags or (b"(RELR)" in tags) != (pattern == "relr"):
+                    raise RuntimeError(f"unexpected dynamic relocation tags for {pattern}")
+        if actual != expected or digest(directory / "traced.o") != expected:
             raise RuntimeError(f"output changed for {pattern} at size {count}")
         trace = json.loads((directory / "times.json").read_text())
-        placement = next(event["dur"] for event in trace["traceEvents"]
-                         if event["name"] == "script placement")
-        times.append(((mid - start) / 1e6, (end - mid) / 1e6, placement / 1e3))
+        stage = "layout" if pattern in POINTERS else "script placement"
+        duration = next(event["dur"] for event in trace["traceEvents"] if event["name"] == stage)
+        times.append(((mid - start) / 1e6, (end - mid) / 1e6, duration / 1e3))
     return [median(samples) for samples in zip(*times)]
 
 
@@ -79,26 +105,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qld", type=Path)
     parser.add_argument("--pattern", default="code",
-                        choices=["code", "mixed", "notes", "groups", "large-group", "merge"],
+                        choices=["code", "mixed", "notes", "groups", "large-group", "merge", *POINTERS],
                         help="code, mixed data, notes, many groups, one large group, "
-                             "or pairs of four-byte mergeable strings and constants")
+                             "mergeable records, or shared library pointers with optional RELR")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--sizes", type=int, nargs="+",
-                        help="input section counts, or pairs of records for merge")
+                        help="input section counts, merge record pairs or local pointer counts")
     args = parser.parse_args()
     if args.sizes is None:
-        args.sizes = ([65536, 1048576, 4194304] if args.pattern == "merge"
-                      else [4000, 8000, 16000, 32000])
+        if args.pattern in POINTERS:
+            args.sizes = [65536, 262144, 1048576]
+        elif args.pattern == "merge":
+            args.sizes = [65536, 1048576, 4194304]
+        else:
+            args.sizes = [4000, 8000, 16000, 32000]
     if min(args.repeat, *args.sizes) < 1:
         parser.error("sizes and repeat must be positive")
     unit = "pairs" if args.pattern == "merge" else "sections"
-    print(f"{unit:>8}    default ms    traced 1t ms    placement ms")
+    stage = "placement"
+    if args.pattern in POINTERS:
+        unit, stage = "pointers", "layout"
+    print(f"{unit:>8}    default ms    traced 1t ms    {stage:>9} ms")
     with tempfile.TemporaryDirectory() as directory:
         for count in args.sizes:
-            normal, traced, placement = measure(
+            normal, traced, duration = measure(
                 args.qld.resolve(), Path(directory), count, args.repeat, args.pattern
             )
-            print(f"{count:8}  {normal:12.2f}  {traced:14.2f}  {placement:14.2f}")
+            print(f"{count:8}  {normal:12.2f}  {traced:14.2f}  {duration:14.2f}")
 
 
 if __name__ == "__main__":

@@ -89,6 +89,23 @@ Callgrind comparison without tracing, from `88a7518` to `f83ab93`, the
 archive link went from 6.40 to 3.13 billion instructions, and the driver
 from 5.57 to 5.21 billion. Both comparisons produced identical bytes.
 
+Repeating the same nine-round comparison from `88a7518` through the
+changes in `82e22a5` includes the partial relocation symbol cache and
+the faster dynamic pointer path. Warm-up and final output hashes matched
+at each thread count. Callgrind counted 2.96 billion instructions for
+the archive link and 5.13 billion for the compiler driver. The latter
+still took about 6% longer on one thread. The timings varied between
+rounds on this host, especially for parallel archive links.
+
+| Workload | Threads | Before ms | After ms | Before MiB | After MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LLVM archives | 1 | 1600.40 | 765.17 | 741.75 | 695.46 |
+| LLVM archives | 4 | 1680.07 | 577.27 | 764.02 | 735.87 |
+| LLVM archives | 8 | 1175.63 | 789.62 | 781.81 | 735.88 |
+| Rust compiler driver | 1 | 1041.74 | 1102.48 | 604.31 | 600.95 |
+| Rust compiler driver | 4 | 481.32 | 449.86 | 615.54 | 611.22 |
+| Rust compiler driver | 8 | 389.90 | 392.08 | 631.15 | 629.40 |
+
 To construct the archive workload, use the x86-64 Ubuntu 24.04
 `llvm-18-dev` package (LLVM 18.1.3). The measured response file contained
 213 archives and the output was 244,299,752 bytes. Use the Rust capture
@@ -145,6 +162,33 @@ inserts orphans and materializes the full statements only once.
 These timings measure the synthetic `-r` workload on a shared host.
 At 66,000 sections the output uses extended ELF section indices.
 The two builds produced identical bytes for all three patterns.
+
+## Dynamic pointer relocations
+
+On x86-64 Linux with GNU as and readelf, the `pointers` and `relr`
+patterns link a shared object. Each size counts aligned pointers to a
+hidden function plus a four-byte addend. One additional pointer references
+an imported symbol so that even the packed link needs a symbolic RELA
+entry. The driver checks the dynamic tags and output hashes outside the
+timed interval. The last column reports the layout stage in the trace.
+
+```sh
+python3 benches/sections.py target/release/qld --pattern pointers
+python3 benches/sections.py target/release/qld --pattern relr --sizes 1048576
+```
+
+For 1,048,576 local pointers with `-shared -z pack-relative-relocs`,
+nine interleaved trials compared `d463af2` with the changes through
+`82e22a5` using the same tracing and RSS method as the archive comparison.
+The single-thread layout median fell from 131.4 to 35.6 ms. Callgrind
+counted 3.27 billion instructions before, 2.34 billion with the local
+pointer shortcut, and 1.80 billion after collecting only offsets for
+RELR and skipping packed records in the RELA writer. Output bytes matched.
+
+| Threads | Before ms | After ms | Before MiB | After MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 272.91 | 99.71 | 98.75 | 58.82 |
+| 4 | 250.73 | 108.20 | 106.68 | 59.23 |
 
 ## Debug information and retained relocations
 
