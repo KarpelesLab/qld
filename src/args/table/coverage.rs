@@ -363,6 +363,7 @@ const Z_SETS_DEFAULT: &[&str] = &[
     "notext",
     "textoff",
     "nounique",
+    "nounique-symbol",
     "nokeep-text-section-prefix",
     "nomark-plt",
     "sectionheader",
