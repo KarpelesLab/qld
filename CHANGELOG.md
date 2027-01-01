@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--no-gnu-unique` converts GNU unique symbols to ordinary globals in
+  final ELF images.
 - The ELF reader recognizes Android RELR sections. The linker accepts
   `--use-android-relr-tags` for loaders using the pre-standard tags.
 - ELF dynamic links support `--audit`, `--depaudit`, `-P` and

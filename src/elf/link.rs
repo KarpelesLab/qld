@@ -1074,6 +1074,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     let mut synth = Synth {
         arch: context.arch,
         bind_now: options.bind_now,
+        no_gnu_unique: options.no_gnu_unique,
         got_type: options.got_type,
         m68k_plt: arch.plt_form(files),
         long_plt: options.arm.long_plt,

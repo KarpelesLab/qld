@@ -4531,3 +4531,44 @@ fn android_relr_tags_change_the_container_only() {
     let shared = SharedObject::<Elf64Le>::parse(&bytes, Source::new(Path::new("plain"))).unwrap();
     assert!(shared.elf().section_by_name(b".relr.dyn").is_none());
 }
+
+#[test]
+fn gnu_unique_conversion_applies_only_to_final_symbol_tables() {
+    require!("as", "readelf");
+    let dir = scratch("unique-binding");
+    assemble(
+        &dir,
+        "one",
+        r#"
+        .data
+        .globl unique_object, ordinary_object
+        .type unique_object,@gnu_unique_object
+        .type ordinary_object,@object
+        unique_object: .long 1
+        ordinary_object: .long 2
+    "#,
+    );
+    let check = |file: &str, binding: &str, count: usize| {
+        let symbols = readelf(&dir, &["-s", file]);
+        for (name, expected) in [("unique_object", binding), ("ordinary_object", "GLOBAL")] {
+            let bindings = symbols
+                .lines()
+                .filter(|line| line.ends_with(name))
+                .map(|line| line.split_whitespace().nth(4).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(bindings, vec![expected; count], "{symbols}");
+        }
+    };
+    qld_ok(&dir, &["--no-gnu-unique", "-r", "one.o", "-o", "partial.o"]);
+    check("partial.o", "UNIQUE", 1);
+    for (args, binding) in [
+        (&[][..], "UNIQUE"),
+        (&["--no-gnu-unique"], "GLOBAL"),
+        (&["--no-gnu-unique", "--gnu-unique"], "UNIQUE"),
+    ] {
+        let mut link = vec!["-shared", "partial.o", "-o", "lib.so"];
+        link.extend_from_slice(args);
+        qld_ok(&dir, &link);
+        check("lib.so", binding, 2);
+    }
+}

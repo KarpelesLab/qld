@@ -1315,6 +1315,7 @@ impl GnuParser {
                 };
             }
             Action::AndroidRelrTags(on) => o.android_relr_tags = on,
+            Action::GnuUnique(on) => o.no_gnu_unique = !on,
             Action::PackDynRelocs => {
                 o.pack_relative_relocs = match text(m)?.as_str() {
                     "none" => false,

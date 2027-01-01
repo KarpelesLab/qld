@@ -1527,6 +1527,7 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
         (!options.audit.is_empty(), "--audit"),
         (!options.depaudit.is_empty(), "--depaudit"),
         (options.android_relr_tags, "--use-android-relr-tags"),
+        (options.no_gnu_unique, "--no-gnu-unique"),
         (options.s390_pgste, "--s390-pgste"),
     ] {
         if given {

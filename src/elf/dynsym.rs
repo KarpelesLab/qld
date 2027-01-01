@@ -1966,7 +1966,7 @@ pub fn write_dynsym<F: ElfFormat>(
             put_sym::<F>(
                 slot,
                 name,
-                (binding << 4) | kind,
+                (addresses.synth.output_binding(binding) << 4) | kind,
                 visibility | arch_other | marks,
                 shndx,
                 value,

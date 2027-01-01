@@ -1942,6 +1942,9 @@ pub struct LinkOptions {
     /// `--no-warn-symbol-ordering`: do not warn about symbols of the
     /// ordering file that cannot be ordered.
     pub no_warn_symbol_ordering: bool,
+    /// Write GNU unique bindings as ordinary globals on final ELF links
+    /// (`--no-gnu-unique`). Partial links retain the input binding.
+    pub no_gnu_unique: bool,
     /// `--call-graph-profile-sort=`: how to order sections by call graph
     /// profile. `None` when not given: qld then orders only with
     /// `--call-graph-ordering-file` (lld also sorts by default when an
@@ -2334,6 +2337,7 @@ impl LinkOptions {
             package_metadata: Default::default(),
             symbol_ordering_file: Default::default(),
             no_warn_symbol_ordering: Default::default(),
+            no_gnu_unique: false,
             call_graph_profile_sort: Default::default(),
             call_graph_ordering_file: Default::default(),
             print_symbol_order: Default::default(),

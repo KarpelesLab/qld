@@ -420,6 +420,10 @@ succeed. The error message names the missing search path.
   placed as lld does it. lld does this by default; qld, like GNU ld, only
   when asked, and otherwise copies the section to the output. The names in
   LLVM bitcode are read from the objects LTO makes of it.
+- **`--no-gnu-unique`** changes `STB_GNU_UNIQUE` to `STB_GLOBAL` in
+  the final ELF symbol table and dynamic symbol table. `--gnu-unique`
+  restores the default. As in lld, a partial link keeps the original
+  binding so the final link can choose.
 - **`--use-android-relr-tags`** with `--pack-dyn-relocs=relr` or
   `-z pack-relative-relocs` writes `SHT_ANDROID_RELR` and the
   `DT_ANDROID_RELR`, `DT_ANDROID_RELRSZ` and `DT_ANDROID_RELRENT` tags.

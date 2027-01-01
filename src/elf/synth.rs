@@ -197,6 +197,8 @@ pub struct Synth {
     pub relr: bool,
     /// Use the pre-standard Android RELR section type and dynamic tags.
     pub android_relr_tags: bool,
+    /// Output binding policy for STB_GNU_UNIQUE.
+    pub no_gnu_unique: bool,
     /// The planned size of `.relr.dyn`, fixed by the layout loop.
     pub relr_size: u64,
     /// Size of the build-id, if one is written.
@@ -257,6 +259,17 @@ fn u64_len(len: usize) -> u64 {
 }
 
 impl Synth {
+    /// Apply the binding policy only when emitting the final image. It
+    /// must not affect which definition wins or override localization.
+    pub(crate) fn output_binding(&self, binding: u8) -> u8 {
+        use crate::elf::read::consts::{STB_GLOBAL, STB_GNU_UNIQUE};
+        if self.no_gnu_unique && binding == STB_GNU_UNIQUE {
+            STB_GLOBAL
+        } else {
+            binding
+        }
+    }
+
     /// Whether the output is dynamic.
     #[must_use]
     pub fn dynamic(&self) -> bool {

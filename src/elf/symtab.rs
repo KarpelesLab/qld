@@ -953,7 +953,7 @@ fn write_symtab_as<F: ElfFormat>(
         put_sym::<F>(
             entry,
             name_offset,
-            (binding << 4) | (kind & 0xf),
+            (addresses.synth.output_binding(binding) << 4) | (kind & 0xf),
             other,
             shndx,
             value,
