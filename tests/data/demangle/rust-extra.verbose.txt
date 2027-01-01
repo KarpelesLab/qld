@@ -27,3 +27,6 @@ _RMC0QL_u	<&mut ()>
 _RMC0Ah5_u
 _RNvC0uNtC0Fh3foo
 _RNvCs1234_7mycrateu8gdel_5qa	mycrate[3c1c0]::gödel
+# Wide constants retain every digit, including the leading nibble of i128::MIN.
+_RINvC1a1bKnn80000000000000000000000000000000_Kn7fffffffffffffffffffffffffffffff_E	a[0]::b::<-0x80000000000000000000000000000000: i128, 0x7fffffffffffffffffffffffffffffff: i128>
+_RINvC1a1bKoffffffffffffffff_Ko10000000000000000_E	a[0]::b::<18446744073709551615: u128, 0x10000000000000000: u128>

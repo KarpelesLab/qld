@@ -1005,15 +1005,18 @@ differences:
 Diagnostics, map files and `--print-*` output demangle names unless
 `--no-demangle` is given.
 
-- Itanium C++ output is byte-identical to `c++filt` from binutils 2.46 on
-  every name it accepts (checked on 880k names from this machine's
-  libraries). qld also demangles forms `c++filt` rejects: Mach-O `__Z`/`__R`
+- In a sweep of 6,071 files, Itanium C++ output matched GNU `c++filt`
+  2.46.1 on all 924,204 names it accepted. qld also demangled 76,918
+  additional names. Examples include Mach-O `__Z`/`__R`
   prefixes, clone suffixes on data symbols (`_ZL3foo.llvm.123`),
   `_GLOBAL__sub_I_<file>` (shown as "global constructors keyed to"), and
   Clang's template-parameter declarations in template arguments.
-- Rust names: the legacy `17h<hash>E` suffix is hidden by default, as
-  `rustfilt` does. Rust v0 constants wider than 64 bits print as correct hex,
-  where `c++filt` garbles them.
+- Rust names hide the legacy `17h<hash>E` suffix by default, as
+  `rustfilt` does. Verbose output matched all 52,449 legacy names and
+  2,092,662 of the 2,092,740 Rust v0 names GNU accepted in the same sweep.
+  In all 78 differences qld preserved the full hexadecimal constant wider
+  than 64 bits. GNU dropped the first digit and included the trailing
+  underscore from the mangled name.
 - Not yet demangled (left as-is): C++20 `requires` clauses and a few other
   recent Itanium extensions that `llvm-cxxfilt` handles.
 
