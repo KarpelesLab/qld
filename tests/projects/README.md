@@ -66,9 +66,8 @@ The `ld` wrapper also:
 - with `QLD_LINK_COMPARE=DIR`, links each output again with GNU ld from the
   same inputs (`ldcompare.py`) and records both times, both sizes and the
   `elfdiff.py` differences in `DIR`;
-- works around qld's `--help` not printing a `supported targets:` line,
-  without which libtool silently builds static libraries only (see
-  [curl.md](curl.md)).
+- passes `--help` through to qld so libtool can check its supported
+  targets directly (see [curl.md](curl.md)).
 
 ## Comparison tools
 

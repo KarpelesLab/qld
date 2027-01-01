@@ -34,8 +34,10 @@ jobs=${JOBS:-$(nproc)}
 
 if [ -n "${RELINK:-}" ] && [ -f build.ninja ]; then
   # Delete every linked output so that ninja relinks them (and only them)
-  # with the current qld; ninja does not track the linker binary.
-  find . -type f \( -perm -u+x -o -name '*.so' -o -name '*.so.*' \) -not -path './CMakeFiles/*' |
+  # with the current qld. Skip lit's Output directories, which contain
+  # temporary binaries and deliberately unreadable test inputs.
+  find . -type f \( -perm -u+x -o -name '*.so' -o -name '*.so.*' \) \
+    ! -path '*/CMakeFiles/*' ! -path '*/Output/*' |
     while read -r f; do
       if head -c 4 "$f" | grep -q ELF && readelf -h "$f" 2>/dev/null | grep -Eq 'Type: +(EXEC|DYN)'; then
         rm -f "$f"
@@ -59,7 +61,7 @@ cmake -G Ninja "$srcdir/llvm" \
 t1=$(now)
 ninja -j"$jobs" > make.log 2>&1
 t2=$(now)
-check_linked_by_qld bin lib || true
+check_linked_by_qld bin lib
 set +e
 if [ $# -eq 0 ]; then set -- check-llvm check-clang check-lld; fi
 status=0

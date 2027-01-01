@@ -22,16 +22,12 @@ the unit test programs have identical `.dynsym` and `DT_*` entries.
 
 ## Bugs found
 
-1. **libtool builds static libraries only** (shared module, not fixed here).
-   libtool's `_LT_LINKER_SHLIBS` decides that a GNU linker cannot build
-   shared libraries unless `$LD --help` prints `supported targets: ... elf`.
-   qld's `--help` has no such line, so the first build silently had
-   `Shared=no` and tested a static libcurl. GNU ld, gold, lld
-   (`ld.lld: supported targets: elf`) and mold all print one. The build
-   scripts work around it in the `ld` wrapper; the fix belongs in
-   `src/args/parse.rs` (see the W16 report). Every libtool-based build is
-   affected: an autotools build of expat or jansson with qld as `ld`
-   produces static libraries only, without an error.
+1. **libtool built only static libraries.** The first build silently
+   selected `Shared=no` because libtool's `_LT_LINKER_SHLIBS` looks for
+   `supported targets: ... elf` in the linker's help. qld now lists its
+   targets and emulations directly. The project wrapper forwards the
+   probe unchanged. The regression test is
+   `tests/args.rs::help_names_supported_targets_for_libtool`.
 2. **libgcc helpers bound to `libgcc_s.so.1`** (fixed, commit
    `elf: archive members before a shared library win, as in GNU ld`).
    gcc passes `-lgcc --push-state --as-needed -lgcc_s --pop-state`; qld let

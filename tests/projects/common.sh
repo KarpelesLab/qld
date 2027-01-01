@@ -37,10 +37,6 @@ put_script() {
   mv -f "$1.tmp.$$" "$1"
 }
 
-# libtool decides that a GNU linker cannot build shared libraries unless
-# `ld --help` prints a "supported targets: ... elf" line, which GNU ld, gold,
-# lld and mold all print. Until qld's own --help does, the wrapper appends
-# one (set QLD_NO_HELP_WORKAROUND=1 to see what libtool does without it).
 put_script "$QLD_BIN/ld" <<EOF
 #!/bin/sh
 if [ -n "\${QLD_LINK_LOG:-}" ]; then
@@ -64,7 +60,9 @@ if [ -n "\${QLD_LINK_LOG:-}" ]; then
   printf '%s\n' "\$line" > "\$tmp" && cat "\$tmp" >> "\$QLD_LINK_LOG"
   rm -f "\$tmp"
 fi
-case " \$* " in *" --help "*) help=1 ;; *) help= ;; esac
+# libtool probes the linker's own target list. Do not compare a help
+# request as if it were a link.
+case " \$* " in *" --help "*) exec "$QLD" "\$@" ;; esac
 if [ -n "\${RUST_DRIVER_SPECS:-}" ]; then
   prev=
   for arg in "\$@"; do
@@ -78,14 +76,6 @@ if [ -n "\${RUST_DRIVER_SPECS:-}" ]; then
     esac
     prev=\$arg
   done
-fi
-if [ -n "\$help" ] && [ -z "\${QLD_NO_HELP_WORKAROUND:-}" ]; then
-  "$QLD" "\$@" || exit
-  if ! "$QLD" "\$@" | grep -q 'supported targets:'; then
-    echo "qld: supported targets: elf64-x86-64 elf32-i386 elf32-x86-64 elf64-little elf64-big elf32-little elf32-big"
-    echo "qld: supported emulations: elf_x86_64 elf_i386 elf32_x86_64"
-  fi
-  exit 0
 fi
 if [ -n "\${QLD_LINK_COMPARE:-}" ]; then
   exec python3 "$QLD_PROJECTS/ldcompare.py" "$QLD" "\$@"
@@ -126,22 +116,29 @@ fetch() {
 }
 
 # Lists the executables and shared objects under the given directories that
-# were not linked by qld (no "Linker: qld" in .comment); returns non-zero
-# when there are any.
-check_linked_by_qld() {
+# were not linked by qld (no "Linker: qld" in .comment). Require at
+# least one ELF file to verify.
+check_linked_by_qld() (
   bad=0
   total=0
-  for f in $(find "$@" -type f \( -perm -u+x -o -name '*.so' -o -name '*.so.*' \) 2>/dev/null); do
-    head -c 4 "$f" 2>/dev/null | grep -q 'ELF' || continue
-    readelf -h "$f" 2>/dev/null | grep -Eq 'Type: +(EXEC|DYN)' || continue
+  # Keep paths containing spaces and shell metacharacters intact. The
+  # loop must run in this shell so that its counters survive.
+  list=$(mktemp "$SCRATCH/.linked.XXXXXXXX") || return 1
+  if ! find "$@" -type f \( -perm -u+x -o -name '*.so' -o -name '*.so.*' \) > "$list"; then
+    rm -f "$list"
+    return 1
+  fi
+  while IFS= read -r f; do
+    LC_ALL=C readelf -h "$f" 2>/dev/null | grep -Eq 'Type: +(EXEC|DYN)' || continue
     total=$((total + 1))
     if ! readelf -p .comment "$f" 2>/dev/null | grep -q 'Linker: qld'; then
       echo "not linked by qld: $f"
       bad=$((bad + 1))
     fi
-  done
+  done < "$list"
+  rm -f "$list"
   echo "linked-by-qld check: $total ELF outputs, $bad not linked by qld"
-  [ "$bad" -eq 0 ]
-}
+  [ "$total" -gt 0 ] && [ "$bad" -eq 0 ]
+)
 
 now() { date +%s; }
