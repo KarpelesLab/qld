@@ -1,6 +1,8 @@
 #!/bin/sh
 # Link one SQLite amalgamation with both linkers, directly into a PIE and
 # as a shared library used by a PIE. The optional runner may include arguments.
+# Set SQLITE_RELR=1 to also test a qld link with packed relative
+# relocations. This requires a runtime loader that handles DT_RELR.
 # Usage: CC=powerpc64le-linux-gnu-gcc tests/projects/sqlite-cross.sh \
 #   /path/to/qld SCRATCH /path/to/sqlite3.c qemu-ppc64le -L /usr/powerpc64le-linux-gnu
 set -eu
@@ -65,13 +67,23 @@ EOF
 
 "$cc" -O1 -fPIC -c "$source_file" -o sqlite.o
 "$cc" -O1 -fPIE -I"$(dirname "$source_file")" -c check.c -o check.o
-for linker in bfd qld; do
-    flag=-fuse-ld=bfd
-    if [ "$linker" = qld ]; then flag="-B$PWD/driver/"; fi
-    "$cc" "$flag" -Wl,--fatal-warnings -shared -Wl,-soname,libsqlite-test.so \
+linkers="bfd qld"
+if [ "${SQLITE_RELR:-0}" = 1 ]; then
+    linkers="$linkers relr"
+    mkdir -p relr
+fi
+for linker in $linkers; do
+    expected=qld
+    flag="-B$PWD/driver/"
+    pack=
+    case "$linker" in
+        bfd) expected=bfd; flag=-fuse-ld=bfd ;;
+        relr) pack=-Wl,-z,pack-relative-relocs ;;
+    esac
+    "$cc" "$flag" ${pack:+"$pack"} -Wl,--fatal-warnings -shared -Wl,-soname,libsqlite-test.so \
         -o "$linker/libsqlite-test.so" sqlite.o -lm -ldl -pthread
-    "$cc" "$flag" -Wl,--fatal-warnings -pie -o "$linker/direct" check.o sqlite.o -lm -ldl -pthread
-    "$cc" "$flag" -Wl,--fatal-warnings -pie -o "$linker/shared" check.o \
+    "$cc" "$flag" ${pack:+"$pack"} -Wl,--fatal-warnings -pie -o "$linker/direct" check.o sqlite.o -lm -ldl -pthread
+    "$cc" "$flag" ${pack:+"$pack"} -Wl,--fatal-warnings -pie -o "$linker/shared" check.o \
         -L"$linker" -lsqlite-test -Wl,-rpath,'$ORIGIN'
     for output in libsqlite-test.so direct shared; do
         if readelf -p .comment "$linker/$output" | grep -q 'Linker: qld'; then
@@ -79,7 +91,11 @@ for linker in bfd qld; do
         else
             actual=bfd
         fi
-        if [ "$linker" != "$actual" ]; then
+        if [ "$linker" = relr ] && ! readelf -Wd "$linker/$output" | grep -q '(RELR)'; then
+            echo "$linker/$output: expected packed relative relocations" >&2
+            exit 1
+        fi
+        if [ "$expected" != "$actual" ]; then
             echo "$linker/$output: unexpected linker marker" >&2
             exit 1
         fi
@@ -89,4 +105,4 @@ for linker in bfd qld; do
         cmp bfd/direct.log "$linker/$program.log"
     done
 done
-echo "PASS: $("$cc" -dumpmachine) SQLite $(cat qld/shared.log), direct and shared"
+echo "PASS: $("$cc" -dumpmachine) SQLite $(cat qld/shared.log), direct and shared ($linkers)"
