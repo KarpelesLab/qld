@@ -362,7 +362,7 @@ impl VersionScript {
 /// The result of export planning.
 #[derive(Debug, Default)]
 pub struct Exports {
-    /// The version script of a shared object output.
+    /// The version script for the dynamic output.
     pub script: Option<VersionScript>,
     /// Version index of every symbol (with [`VERSYM_HIDDEN`] for
     /// non-default versions); 0 when none was assigned. Empty when no
@@ -581,7 +581,10 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
             .iter()
             .filter_map(|f| f.object.as_ref())
             .any(|o| o.names.iter().any(|n| n.version().is_some()) || o.has_default_versions);
-    let assign_versions = mode.shared && (script.is_some() || any_explicit_version);
+    // Executables can export definitions too, via -E, a reference from
+    // a DSO, a dynamic list or a target's GOT. Apply local patterns and
+    // assign version indices to those definitions as for a shared object.
+    let assign_versions = mode.dynamic && (script.is_some() || any_explicit_version);
 
     let ids: Vec<SymbolId> = symbols.ids().collect();
     let results: Vec<Result<u16>> = ids

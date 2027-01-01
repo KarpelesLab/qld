@@ -822,6 +822,17 @@ pub fn choose<F: crate::elf::read::ElfFormat>(
         return Vec::new();
     }
     let needs = dynamic_needs();
+    // GNU ld records public address GOT entries in the dynamic symbol
+    // table of executables on these targets, even when they bind locally.
+    // Decide this after GC and the relocation scan. The GOT reference
+    // should neither root a discarded section nor make it preemptible.
+    let export_got = matches!(
+        input.synth.arch,
+        Arch::RiscV32 | Arch::RiscV64 | Arch::S390x
+    ) && matches!(
+        mode.kind,
+        crate::args::OutputKind::Executable | crate::args::OutputKind::Pie
+    );
     // (id, defined)
     let chosen: Vec<(SymbolId, bool)> = (0..symbols.len())
         .into_par_iter()
@@ -851,7 +862,11 @@ pub fn choose<F: crate::elf::read::ElfFormat>(
                     imports_undefined(flags, mode, options).then_some((id, false))
                 }
                 DefinitionKind::Regular | DefinitionKind::Weak | DefinitionKind::Common => {
-                    (flags.contains(SymbolFlags::EXPORTED) && present(refs, id))
+                    let got = export_got
+                        && flags.contains(SymbolFlags::NEEDS_GOT)
+                        && matches!(merged_visibility(flags), STV_DEFAULT | STV_PROTECTED)
+                        && symbols.definition(id).file != LINKER_FILE;
+                    ((flags.contains(SymbolFlags::EXPORTED) || got) && present(refs, id))
                         .then_some((id, true))
                 }
             }

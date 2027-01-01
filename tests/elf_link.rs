@@ -2758,6 +2758,45 @@ _fini: ret
     }
 }
 
+#[test]
+fn version_scripts_govern_executable_exports() {
+    require!("as", "readelf");
+    let dir = scratch("executable-versions");
+    assemble(
+        &dir,
+        "app",
+        ".globl _start, exported, private\n_start: ret\nexported: ret\nprivate: ret\n",
+    );
+    for (script, name) in [
+        ("APP_1 { global: exported; local: *; };", "exported@@APP_1"),
+        ("{ global: exported; local: *; };", "exported"),
+    ] {
+        fs::write(dir.join("app.map"), script).unwrap();
+        qld_ok(
+            &dir,
+            &[
+                "-pie",
+                "-E",
+                "--version-script=app.map",
+                "app.o",
+                "-o",
+                "app",
+            ],
+        );
+        let dynsyms = readelf(&dir, &["--dyn-syms", "app"]);
+        assert!(
+            dynsyms
+                .lines()
+                .any(|l| l.split_whitespace().last() == Some(name)),
+            "{dynsyms}"
+        );
+        assert!(
+            !dynsyms.contains("private") && !dynsyms.contains("_start"),
+            "{dynsyms}"
+        );
+    }
+}
+
 /// Each version a version script defines gets an absolute `STT_OBJECT`
 /// symbol in `.symtab` as well as in `.dynsym`, as with GNU ld.
 #[test]

@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Dynamic executables honor local rules and named versions from version
+  scripts. RISC-V and s390x export public symbols referenced through
+  address GOT entries in executables, as GNU ld does.
 - In-memory ELF links keep the main image separate from its debug file.
   ELF waits for side outputs and fatal warning checks before publishing
   the executable. Library time traces respect the caller's output sink.

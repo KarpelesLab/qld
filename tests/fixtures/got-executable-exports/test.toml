@@ -1,0 +1,12 @@
+# GNU ld keeps the names of global GOT entries in executables on both
+# targets. Hidden definitions and names local to a version script stay out.
+description = "Executable GOT exports on RISC-V and s390x"
+targets = ["riscv64-linux-gnu", "s390x-linux-gnu"]
+compile = ["cc -O2 -fPIC -c main.c defs.c"]
+driver = "cc"
+link = "-pie -o out main.o defs.o -Wl,--version-script,local.map"
+run = "./out"
+expect.stdout = "42\n"
+expect.readelf_args = "--dyn-syms"
+expect.readelf = ["qld_public_data", "qld_public_fn", "!qld_hidden_data", "!qld_local_data", "!qld_unused_data"]
+determinism = true
