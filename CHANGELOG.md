@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ELF version scripts support `--version-exports-section`,
+  `--default-imported-symver` and PowerPC64 `--[no-]dotsyms`. Explicit
+  version rules can coexist with a default soname version.
+- `--strip-debug-gdb` removes legacy lookup tables from ELF and PE.
+  On final ELF links, `--strip-debug-non-line` keeps source line lookup
+  with smaller DWARF compilation units.
+- AArch64 links preserve pointer authentication ABI declarations and
+  support `-z pauth-report`. x86 links honor `-z indirect-extern-access`
+  and its inverse. ELF also supports `-z wxneeded` and `--warn-ifunc-textrel`.
+- `-Ur` preserves ELF constructor entries and builds MinGW constructor
+  and destructor lists for consumers of prebuilt tables.
+- GNU-style links accept `--repro` for automatic archive names and
+  `--[no-]mmap-output-file` to select the output backing. ELF scripts
+  support `LINKER_VERSION` and the linker version switches.
+- Capture Clang links from GN or CMake Ninja trees, replay long argument
+  lists through response files and report page faults and kernel time.
+  Linux CI checks dynamic lists, version rules, COMDAT groups, hash
+  styles and deep call chains.
 - Mach-O final links can fold identical functions with `-deduplicate`,
   `--icf=all` or the more conservative `--icf=safe`.
 - ELF links can import symbol addresses with `--just-symbols` or `-R`,
@@ -55,6 +73,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- RISC-V relaxation and final `__global_pointer$` values use the same
+  GNU data window. s390x relaxes reachable static GOT loads and retains
+  indirect loads when the target is out of range.
+- ELF symbol imports share a dynamic entry when plain and explicitly
+  versioned references bind to the same definition. Version indices
+  for definitions and imports are checked together.
+- ELF dynamic lists treat quoted wildcard characters literally, including
+  the brackets in C++ `operator[]`. Partial links respect explicit fills
+  around aligned code. `-R` handles common and absolute symbols correctly.
 - ELF partial links retain distinct members with the same name within a
   COMDAT group and preserve addresses assigned by linker scripts.
 - Thread-local common symbols get aligned TLS storage. An archive search
@@ -89,6 +116,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Propagate late ICF splits through incoming relocations, index extra
+  garbage collection edges and use local mark bits for single-thread links.
+- Index exact dynamic list and version rules, reuse interned symbols
+  in strict version checks and plan exports in bounded batches.
+  Dynamic string tables reuse hash ordering and cache name suffixes.
+- Merge GNU properties and attach relocation headers during ELF section
+  classification, streamline x86-64 GOTPCREL decisions and stream partial
+  link output in file order.
 - Partial ELF links stream ordered relocations, cache symbol indices,
   construct group lists in linear time and validate mergeable records
   without hashing each one.

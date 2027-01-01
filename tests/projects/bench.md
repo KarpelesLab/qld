@@ -139,6 +139,29 @@ A local run with qld at `630db83` produced 96.2 MiB for gold and
 across the five thread counts above. The same check passed for Clang
 22.1.8, libclang-cpp, LLVM count, Linux 7.2 and a qld debug build.
 
+## Clang and Rust compiler driver comparison
+
+These are five-run median elapsed times and peak RSS on a shared
+64-logical-CPU x86-64 Linux host. The one-minute load average ranged
+from 87 to 109 during the runs. The linkers were qld at `b887972`,
+lld 22.1.8 and mold 2.30.0. Each replay used `--no-sync --strict`,
+checking that Clang 22.1.8 could compile a translation unit and that
+Rust 1.98.1's driver could be loaded with immediate binding. For qld
+and mold, RSS comes from two additional runs with forking disabled.
+
+| Input | Workers | qld ms | lld ms | mold ms | qld MiB | lld MiB | mold MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Clang | 1 | 2,968 | 1,006 | 1,429 | 479 | 724 | 556 |
+| Clang | 8 | 749 | 756 | 420 | 503 | 718 | 557 |
+| Rust driver | 1 | 1,344 | 1,286 | 1,380 | 609 | 750 | 648 |
+| Rust driver | 8 | 732 | 959 | 532 | 631 | 761 | 649 |
+
+qld used less peak memory on each link here. It trailed mold on both
+eight-worker runs and trailed lld on both single-worker runs. These
+samples include substantial scheduling delays. For example, single-worker
+Clang with qld took 1.01 seconds of CPU time in the resource samples.
+Use an otherwise idle host for a speed comparison.
+
 ## ELF partial links and compiler driver replay
 
 On a shared x86-64 Linux host, nine interleaved release trials compared
