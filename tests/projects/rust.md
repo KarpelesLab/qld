@@ -72,9 +72,9 @@ standard library run with the default stack passed 2,470 tests with
 29 ignored. The original crash has no confirmed cause.
 
 To exercise the linker again on an existing tree, force compiletest
-to rebuild the UI cases. With qld at `d463af2`, the following run
-passed 21,288 tests with 264 ignored. The wrapper recorded 6,056
-linker invocations.
+to rebuild the UI cases. With qld at `d463af2` and again with the
+changes through `82e22a5`, the following command passed 21,288 tests
+with 264 ignored. The wrapper recorded 6,056 linker invocations per run.
 
 ```sh
 python3 x.py test --stage 1 --no-fail-fast --force-rerun tests/ui

@@ -60,14 +60,14 @@ survive GC.
 | Architecture | Emulation(s) | Milestone | Notable work |
 | --- | --- | --- | --- |
 | x86-64 | `elf_x86_64` | M1–M2 | GOTPCRELX relaxation, TLS relaxation, CET/IBT PLT |
-| AArch64 | `aarch64linux`, `aarch64elf` | M4 (linking works) | range thunks, TLSDESC, BTI; 64 KiB default max page size, TLS variant I; ADRP relaxations and erratum workarounds outstanding |
+| AArch64 | `aarch64linux`, `aarch64elf` | M4 | range thunks, TLSDESC, BTI, ADRP relaxations, Cortex-A53 erratum workarounds, Android memory tagging notes, 64 KiB default max page size, TLS variant I |
 | RISC-V 64/32 | `elf64lriscv`, `elf32lriscv` | M4 | size-changing relaxation, GP relaxation, attributes |
 | i386 | `elf_i386` | M4 | GOT-relative relocations |
-| ARM | `armelf_linux_eabi` | M4 | interworking, veneers, `.ARM.exidx` |
+| Arm | `armelf_linux_eabi`, `armelfb_linux_eabi`, `armelf`, `armelfb` | M4 | interworking, veneers, `.ARM.exidx`, BE32 |
 | x32 | `elf32_x86_64` | M4 | ILP32 on x86-64 |
-| PowerPC64 | `elf64lppc`, `elf64ppc` | M4 | TOC, ELFv1 OPD, long-branch stubs |
+| PowerPC64 LE | `elf64lppc` | M4 | ELFv2 local entry points, multiple TOCs, long-branch stubs |
+| PowerPC64 BE | `elf64ppc` | M4 | ELFv1 `.opd`, dynamic function descriptors, lazy binding, multiple TOCs |
 | LoongArch64 | `elf64loongarch` | M4 | relaxation with section shrinking, `R_LARCH_B26` range thunks |
-| PowerPC64 BE | `elf64ppc` | M4 | big-endian ELFv1: `.opd`, a PLT of descriptors, `.glink` |
 | s390x | `elf64_s390` | M4 | big-endian 64-bit |
 | m68k | `m68kelf` | M4 | big-endian 32-bit; static, `-shared`, PIE and dynamic executables with the PLT of the 68020, CPU32 or ColdFire ISA B/C; `--got=single`, `negative` and `multigot`; TLS through the GOT (no relaxation, as GNU ld); no range thunks and no IFUNC, which the ABI lacks; also the input of AmigaOS Hunk output |
 

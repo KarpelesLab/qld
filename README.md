@@ -21,7 +21,7 @@ can link programs in-process.
 > and raw `binary`/`ihex`/`srec`.
 >
 > **ELF architectures:** x86-64, i386, x32, AArch64, 32-bit Arm, RISC-V 64
-> and 32, PowerPC64 little-endian and big-endian (the latter static only),
+> and 32, PowerPC64 little-endian (ELFv2) and big-endian (ELFv1),
 > LoongArch64, s390x and m68k. Both word sizes and both byte orders.
 >
 > **Features:** static and dynamic executables, PIE and static PIE, shared
@@ -64,8 +64,10 @@ can link programs in-process.
   collection, string merging, relocation and output writing. The linker
   can map input files and write output with positional writes, a memory
   mapping or an in-memory buffer.
-- **Deterministic output.** The output is byte-for-byte identical no matter how
-  many threads are used or how they are scheduled.
+- **Deterministic output.** With the same inputs and seeds, thread count
+  and scheduling leave the output byte-for-byte identical. When testing
+  section order, pass a fixed seed such as `--shuffle-sections='.text.*=42'`
+  or capture the chosen seed with `--reproduce=case.tar`.
 - **Many output formats.**
   - ELF: executables, PIE, shared objects and relocatable (`-r`) output, on
     multiple architectures
@@ -83,9 +85,9 @@ can link programs in-process.
   on input order. When a symbol is undefined, qld suggests the library that
   defines it (`did you forget -lm?`), matches symbol versions, and names the
   closest mangled or unmangled candidates.
-- **Usable as a crate.** A stable, embeddable API with no global state and no
-  `process::exit`. Inputs and outputs can live in memory, and diagnostics are
-  structured.
+- **Usable as a crate.** The [library API](docs/library-api.md) supports
+  in-memory inputs and outputs, structured diagnostics and per-link reports.
+  It can change between minor versions until 1.0.
 - **Pure Rust.** Building qld needs no C toolchain. The only foreign code is
   what the user's compiler supplies: LTO plugins, loaded at run time and only
   when requested.

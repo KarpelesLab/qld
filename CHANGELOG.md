@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Mach-O final links can fold identical functions with `-deduplicate`,
+  `--icf=all` or the more conservative `--icf=safe`.
+- ELF links can import symbol addresses with `--just-symbols` or `-R`,
+  reserve slots with `--spare-program-headers`, and request a read-only
+  dynamic table with `-z rodynamic`.
+- ELF symbol controls include gold's `--weak-unresolved-symbols`,
+  `-z unique-symbol` and `-z common`. Partial links support
+  `--force-group-allocation` and the script command `FORCE_GROUP_ALLOCATION`.
+- `--warn-section-align` reports alignment padding after layout settles.
+  `-z report-relative-reloc` reports dynamic relative relocations,
+  including GOT slots and packed RELR entries.
+- x86 links support `-z call-nop=MODE` and `-z force-ibt`. x86-64 links
+  also support linear address masking properties and diagnostics.
+- AArch64 Android links can request heap and stack memory tagging
+  and select synchronous or asynchronous mode.
 - `--no-gnu-unique` converts GNU unique symbols to ordinary globals in
   final ELF images.
 - The ELF reader recognizes Android RELR sections. The linker accepts
@@ -17,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `-z globalaudit`.
 - `--shuffle-sections` and `--reverse-sections` vary ELF input section
   order. Reproducers retain the seed for an unseeded shuffle.
+  `--randomize-section-padding` varies offsets with a repeatable seed.
 - `--reproduce=FILE` records an ELF or MinGW link in a tar archive
   with a response file for replay, including on link errors.
 - GNU-flavor links support `--remap-inputs`, `--remap-inputs-file` and
@@ -39,17 +55,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ELF partial links retain distinct members with the same name within a
+  COMDAT group and preserve addresses assigned by linker scripts.
+- Thread-local common symbols get aligned TLS storage. An archive search
+  root from `-u` alone no longer creates a shared library import.
+- On x86, `--emit-relocs` describes the instructions after call relaxation.
 - The default Arm and LoongArch static IFUNC layouts use `.iplt` and
   startup relocations in `.rel.dyn` or `.rela.dyn`. Static Arm links
   also reserve the three ABI header words at the start of the GOT.
 - ELF links preserve a standalone `.eh_frame` terminator from startup
   files even when there are no unwind records to index.
-- Partial ELF links write ordered relocations directly into the output
-  and defer common symbol lookups until writing.
 - Partial ELF links initialize discarded COMDAT symbol information per
   object without waiting for parallel tasks inside a shared initializer.
-  Script placement caches compatible same-named sections. Final links
-  plan dynamic entries once and index copy relocation aliases by address.
 - AArch64 reserves the three PLT GOT words in static links with GOT entries
   and writes the dynamic section address in the first word of `.got`.
 - Dynamic executables honor local rules and named versions from version
@@ -72,6 +89,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Partial ELF links stream ordered relocations, cache symbol indices,
+  construct group lists in linear time and validate mergeable records
+  without hashing each one.
+- Final ELF links plan dynamic entries once, index copy relocation aliases
+  by address and handle local ELF64 pointers directly. RELR planning
+  stores offsets and avoids rebuilding packed records in the RELA writer.
 - Cache ELF orphan positions and avoid repeated scans of output sections.
   Reduce work in debug relocations, symbol names and garbage collection.
 - Index PE imports, ARM64X pairs and unwind entries, and stream COFF
