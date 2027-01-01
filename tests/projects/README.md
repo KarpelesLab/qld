@@ -25,6 +25,7 @@ tests/projects/coreutils.sh ~/.cache/qld-projects/qld ~/.cache/qld-projects
 | `llvm.sh` | LLVM, clang, lld; static and `BUILD_SHARED_LIBS` | [llvm.md](llvm.md) |
 | `rust.sh` | rustc stage 1 bootstrap, `tests/ui`, `library/std` | [rust.md](rust.md) |
 | `musl.sh` | musl `ld.so` loading qld's shared objects | [musl.md](musl.md) |
+| `sqlite.sh` | SQLite upstream Tcl tests on Linux | [SQLite test runner](#sqlite-test-runner) |
 | `sqlite-cross.sh` | SQLite amalgamation, linked directly and through a DSO | [Native and emulated SQLite checks](#native-and-emulated-sqlite-checks) |
 | `lto.sh` | M6: zlib, lua, curl, OpenSSL, coreutils or Python with `gcc -flto`, `clang -flto` or `-flto=thin` | [lto.md](lto.md) |
 | `rust-lto.sh` | M6: `-C linker-plugin-lto` (Rust and C, and qld's unit tests) through LLVMgold | [lto.md](lto.md) |
@@ -129,6 +130,33 @@ successful full rerun. The [bare-metal checks](baremetal.md) also passed.
 See [LLVM 22.1.8](llvm.md#llvm-2218-rerun), [Rust](rust.md#additional-rust-1981-bootstrap)
 and [LTO](lto.md#additional-gcc-and-clang-runs) for the larger builds and
 their reruns.
+
+### SQLite test runner
+
+Run upstream SQLite tests with GCC, GNU Make, `readelf`, Tcl and its
+development headers. The default build uses the 3.53.3 source zip
+from sqlite.org and needs `curl` and `unzip`. To use a local source tree,
+pass its directory as a third argument. It must contain
+`test/testrunner.tcl`. The standalone amalgamation works with the
+[cross-target checks](#native-and-emulated-sqlite-checks) below.
+
+```sh
+JOBS=6 tests/projects/sqlite.sh target/release/qld /tmp/qld-sqlite
+SQLITE_RELR=1 tests/projects/sqlite.sh target/release/qld /tmp/qld-sqlite
+```
+
+Each invocation creates a fresh build directory, builds `testprogs`
+with the qld compiler wrappers and checks every ELF output for the qld
+marker. The second command also requires `DT_RELR` in both `sqlite3`
+and `testfixture` and needs a compatible runtime loader. The default
+`veryquick` suite runs with eight workers unless `JOBS` is set.
+`SQLITE_SUITE=full` selects SQLite's full Tcl suite. See `test.log`,
+`testrunner.log` and `testrunner.db` in the printed build directory
+for results.
+
+On x86-64 Linux, qld at `0d49132` linked 14 ELF outputs per build of
+SQLite 3.53.3. The default and packed builds each passed 330,346
+checks across 1,236 Tcl scripts in the `veryquick` suite.
 
 ### Native and emulated SQLite checks
 
