@@ -1662,6 +1662,9 @@ impl GnuParser {
             }
             ZAction::KeepTextSectionPrefix(on) => o.keep_text_section_prefix = on,
             ZAction::Ibt => o.x86.ibt = true,
+            ZAction::ForceIbt => o.x86.force_ibt = true,
+            ZAction::LamU48 => o.x86.lam_u48 = true,
+            ZAction::LamU57 => o.x86.lam_u57 = true,
             ZAction::Shstk => o.x86.shstk = true,
             ZAction::IbtPlt => o.x86.ibtplt = true,
             ZAction::ForceBti => o.aarch64.force_bti = true,

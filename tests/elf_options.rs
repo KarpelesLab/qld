@@ -902,6 +902,62 @@ fn executable_stacks_and_segments() {
     );
 }
 
+#[test]
+fn forced_x86_features_mark_output_and_report_missing_inputs() {
+    use qld::elf::read::{Elf64Le, ElfFile, Source};
+    require!("as");
+    let dir = scratch("forced-x86-features");
+    assemble(&dir, "plain", ".globl api\napi: call external@PLT\nret");
+    let features = || {
+        let data = fs::read(dir.join("out")).unwrap();
+        ElfFile::<Elf64Le>::parse(&data, Source::new(Path::new("out")))
+            .unwrap()
+            .gnu_properties()
+            .unwrap()
+            .x86_feature_1_and
+            .unwrap_or(0)
+    };
+    for kind in ["-r", "-shared"] {
+        let args = |option| [kind, "-oout", "plain.o", "-z", option];
+        for (option, bits) in [("lam-u48", 12), ("lam-u57", 8)] {
+            run_ok(&dir, QLD, &args(option));
+            assert_eq!(features() & 12, bits);
+        }
+        let (ok, warnings) = messages(&dir, QLD, &args("force-ibt"));
+        assert!(
+            ok && warnings.iter().any(|w| w.contains("plain.o: -z force-ibt")),
+            "{warnings:?}"
+        );
+        assert_eq!(features() & 1, 1);
+        if kind == "-shared" {
+            let image = Image::read(&dir, "out");
+            let &(_, _, offset, _) = image.section(".plt.sec").unwrap();
+            assert_eq!(
+                &image.bytes[offset as usize..][..4],
+                &[0xf3, 0x0f, 0x1e, 0xfa]
+            );
+        }
+        let report = |force, level| {
+            let opts = args(force);
+            messages(&dir, QLD, &[&opts[..], &["-z", level]].concat())
+        };
+        let (ok, lines) = report("force-ibt", "cet-report=error");
+        assert!(
+            !ok && lines.iter().any(|l| l.contains("missing IBT")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("force-ibt")));
+        let (ok, lines) = report("lam-u48", "lam-report=error");
+        assert!(ok && !lines.iter().any(|l| l.contains("LAM_")), "{lines:?}");
+        let (ok, lines) = report("lam-u57", "lam-report=error");
+        assert!(
+            !ok && lines.iter().any(|l| l.contains("LAM_U48")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("LAM_U57")));
+    }
+}
+
 /// x86 properties, in GNU ld's words.
 #[test]
 fn x86_property_reports() {

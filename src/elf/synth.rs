@@ -32,7 +32,8 @@ use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::elf::read::consts::{
     GNU_PROPERTY_1_NEEDED, GNU_PROPERTY_AARCH64_FEATURE_1_AND, GNU_PROPERTY_AARCH64_FEATURE_1_BTI,
     GNU_PROPERTY_AARCH64_FEATURE_1_GCS, GNU_PROPERTY_MEMORY_SEAL, GNU_PROPERTY_X86_FEATURE_1_AND,
-    GNU_PROPERTY_X86_FEATURE_1_IBT, GNU_PROPERTY_X86_FEATURE_1_SHSTK,
+    GNU_PROPERTY_X86_FEATURE_1_IBT, GNU_PROPERTY_X86_FEATURE_1_LAM_U48,
+    GNU_PROPERTY_X86_FEATURE_1_LAM_U57, GNU_PROPERTY_X86_FEATURE_1_SHSTK,
     GNU_PROPERTY_X86_FEATURE_2_NEEDED, GNU_PROPERTY_X86_FEATURE_2_USED,
     GNU_PROPERTY_X86_ISA_1_NEEDED, GNU_PROPERTY_X86_ISA_1_USED, NT_GNU_BUILD_ID,
     NT_GNU_PROPERTY_TYPE_0,
@@ -1156,7 +1157,9 @@ pub fn report_cet<F: crate::elf::read::ElfFormat>(
 ) -> usize {
     use crate::args::ReportLevel;
     let level = options.x86.cet_report;
-    if level == ReportLevel::None || !matches!(arch, Arch::I386 | Arch::X32 | Arch::X86_64) {
+    if (level == ReportLevel::None && !options.x86.force_ibt)
+        || !matches!(arch, Arch::I386 | Arch::X32 | Arch::X86_64)
+    {
         return 0;
     }
     let mut errors = 0usize;
@@ -1172,6 +1175,17 @@ pub fn report_cet<F: crate::elf::read::ElfFormat>(
             .and_then(|p| p.x86_feature_1_and)
             .unwrap_or(0);
         let ibt = !options.x86.ibt && features & GNU_PROPERTY_X86_FEATURE_1_IBT == 0;
+        // lld's force-ibt warns by default. An explicit CET report
+        // already diagnoses missing properties at its chosen severity.
+        if level == ReportLevel::None {
+            if ibt {
+                diagnostics.emit(Diagnostic::warning(format!(
+                    "{}: -z force-ibt: file does not have GNU_PROPERTY_X86_FEATURE_1_IBT property",
+                    file.display()
+                )));
+            }
+            continue;
+        }
         let shstk = !options.x86.shstk && features & GNU_PROPERTY_X86_FEATURE_1_SHSTK == 0;
         let missing = match (ibt, shstk) {
             (true, true) => "IBT and SHSTK properties",
@@ -1267,16 +1281,21 @@ pub fn plan_ibt<F: crate::elf::read::ElfFormat>(
     files: &[ElfInput<'_, F>],
     options: &LinkOptions,
 ) -> bool {
-    if Arch::of_files(files) == Some(Arch::AArch64) {
+    let arch = Arch::of_files(files);
+    if arch == Some(Arch::AArch64) {
         return options.aarch64.force_bti
             || input_features(files) & GNU_PROPERTY_AARCH64_FEATURE_1_BTI != 0;
     }
-    if matches!(Arch::of_files(files), Some(Arch::RiscV64 | Arch::RiscV32)) {
+    if matches!(arch, Some(Arch::RiscV64 | Arch::RiscV32)) {
         return riscv_features(files, options)
             & crate::elf::read::consts::GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_UNLABELED
             != 0;
     }
+    if !matches!(arch, Some(Arch::I386 | Arch::X32 | Arch::X86_64)) {
+        return false;
+    }
     options.x86.ibtplt
+        || options.x86.force_ibt
         || options.x86.ibt
         || input_features(files) & GNU_PROPERTY_X86_FEATURE_1_IBT != 0
 }
@@ -1419,7 +1438,8 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
     files: &[ElfInput<'_, F>],
     options: &LinkOptions,
 ) -> Option<Vec<u8>> {
-    let aarch64 = Arch::of_files(files) == Some(Arch::AArch64);
+    let arch = Arch::of_files(files);
+    let aarch64 = arch == Some(Arch::AArch64);
     let mut needed_1 = 0u32;
     let mut isa_needed = 0u32;
     let mut feature_2_needed = 0u32;
@@ -1464,7 +1484,7 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
         .collect();
         return encode_property_note::<F::Endian>(&properties, options.memory_seal, F::WORD_SIZE);
     }
-    if matches!(Arch::of_files(files), Some(Arch::RiscV64 | Arch::RiscV32)) {
+    if matches!(arch, Some(Arch::RiscV64 | Arch::RiscV32)) {
         // Nor do they to RISC-V.
         let properties: Vec<(u32, u32)> = [
             (GNU_PROPERTY_1_NEEDED, needed_1),
@@ -1478,8 +1498,24 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
         .collect();
         return encode_property_note::<F::Endian>(&properties, options.memory_seal, F::WORD_SIZE);
     }
+    if !matches!(arch, Some(Arch::I386 | Arch::X32 | Arch::X86_64)) {
+        let needed = [(GNU_PROPERTY_1_NEEDED, needed_1)];
+        return encode_property_note::<F::Endian>(
+            if needed_1 == 0 { &[] } else { &needed },
+            options.memory_seal,
+            F::WORD_SIZE,
+        );
+    }
     let mut features = features;
-    if options.x86.ibt {
+    if arch == Some(Arch::X86_64) {
+        if options.x86.lam_u48 {
+            features |= GNU_PROPERTY_X86_FEATURE_1_LAM_U48;
+        }
+        if options.x86.lam_u48 || options.x86.lam_u57 {
+            features |= GNU_PROPERTY_X86_FEATURE_1_LAM_U57;
+        }
+    }
+    if options.x86.ibt || options.x86.force_ibt {
         features |= GNU_PROPERTY_X86_FEATURE_1_IBT;
     }
     if options.x86.shstk {

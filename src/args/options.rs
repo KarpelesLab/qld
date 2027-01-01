@@ -259,6 +259,12 @@ pub struct DynamicFlags {
 pub struct X86Features {
     /// `-z ibt`: mark the output as IBT-compatible.
     pub ibt: bool,
+    /// `-z force-ibt`: also diagnose live inputs missing the IBT property.
+    pub force_ibt: bool,
+    /// `-z lam-u48`: mark x86-64 output compatible with both LAM widths.
+    pub lam_u48: bool,
+    /// `-z lam-u57`: mark x86-64 output compatible with LAM_U57.
+    pub lam_u57: bool,
     /// `-z shstk`: mark the output as shadow-stack-compatible.
     pub shstk: bool,
     /// `-z ibtplt`: generate IBT-enabled PLT entries.

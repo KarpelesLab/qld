@@ -48,6 +48,16 @@ pub fn inputs<F: ElfFormat>(
 ) -> usize {
     let mut errors = super::synth::report_cet(files, resolution, options, arch, diagnostics)
         .saturating_add(exec_stack(files, resolution, options, diagnostics));
+    if arch != Arch::X86_64 {
+        for (given, name) in [
+            (options.x86.lam_u48, "lam-u48"),
+            (options.x86.lam_u57, "lam-u57"),
+        ] {
+            if given {
+                diagnostics.emit(Diagnostic::warning(format!("-z {name} ignored")));
+            }
+        }
+    }
     if options.property_reports.is_empty() && options.isa_level_report == [false; 2] {
         return errors;
     }
@@ -59,6 +69,13 @@ pub fn inputs<F: ElfFormat>(
             continue;
         }
         for &(property, level) in &options.property_reports {
+            if match property {
+                PropertyReport::LamU48 => options.x86.lam_u48,
+                PropertyReport::LamU57 => options.x86.lam_u48 || options.x86.lam_u57,
+                _ => false,
+            } {
+                continue;
+            }
             if let Some(missing) = missing(property, arch, object) {
                 errors = errors.saturating_add(emit(
                     diagnostics,

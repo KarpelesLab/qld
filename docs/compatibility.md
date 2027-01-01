@@ -794,6 +794,13 @@ differences:
   mangled prefixes `_Znw*`, `_Zna*`, `_Zdl*`, `_Zda*`, `_ZTI*` and `_ZTS*`.
   GNU ld matches the demangled names through `extern "C++"`; under Itanium
   mangling the two sets are the same.
+- **`-z force-ibt`** marks x86 output for IBT and enables IBT PLT
+  entries, as `-z ibt` does. It also warns for each live input object
+  missing IBT, as in lld. With `-z cet-report=warning` or
+  `-z cet-report=error`, that report supplies the diagnostic instead.
+- **`-z lam-u48`** marks x86-64 output for LAM_U48 and LAM_U57.
+  **`-z lam-u57`** sets just the latter bit. A forced bit suppresses
+  the corresponding missing-property report, as in GNU ld.
 - **`-z rewrite-endbr`** is mold's: in x86-64 output, the `endbr64` at the
   start of a function whose address nothing takes becomes a `nop`. A
   function counts as taken when anything but a direct branch refers to it,
