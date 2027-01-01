@@ -401,16 +401,23 @@ impl Synth {
             || self.tlsld
             || scan.uses_got_base();
         // A static executable has no dynamic linker to use the reserved
-        // `.got.plt` words; GNU ld's i386, s390x and m68k backends still
-        // reserve them, and `_GLOBAL_OFFSET_TABLE_` points at them.
-        let reserve =
-            (dynamic || matches!(self.arch, Arch::I386 | Arch::S390x | Arch::M68k)) && has_got_plt;
+        // `.got.plt` words; GNU ld's i386, AArch64, s390x and m68k backends still
+        // reserve them. AArch64 has a separate header at the start of .got.
+        let reserve = (dynamic
+            || matches!(
+                self.arch,
+                Arch::I386 | Arch::AArch64 | Arch::S390x | Arch::M68k
+            ))
+            && has_got_plt;
         self.got_plt_reserved = if reserve {
             self.arch.got_plt_reserved()
         } else {
             0
         };
         self.got_header = self.arch.got_header_words();
+        if self.arch == Arch::AArch64 && has_got_plt {
+            self.got_header = 1;
+        }
         // s390x keeps the GOT pointer at the very start of the GOT area,
         // so the reserved words belong to whichever of `.got` and
         // `.got.plt` comes first (GNU ld's `s390_gotplt_after_got_p`).

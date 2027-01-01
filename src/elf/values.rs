@@ -519,8 +519,8 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
                 .synthetic(Synthetic::Got)
                 .map_or(0, |(addr, ..)| addr.wrapping_add(bias));
         }
-        // s390x when `.got` comes first: the GOT pointer is its start,
-        // where the dynamic linker's reserved words are.
+        // AArch64 and s390x with the header in .got use the address of
+        // its first word, where the linker places _DYNAMIC.
         if self.synth.got_header > 0 {
             return self
                 .layout

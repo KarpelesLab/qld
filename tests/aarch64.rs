@@ -947,6 +947,71 @@ int (*take_qld(void))(void) { return ifunc_qld; }
     }
 }
 
+#[test]
+fn got_header_and_static_plt_reservations() {
+    let tools = require!();
+    let dir = scratch("got-header");
+    compile(
+        &tools,
+        &dir,
+        "got",
+        r#"
+.text
+.globl _start
+_start:
+  adrp x0, :got:target_qld
+  ldr x0, [x0, :got_lo12:target_qld]
+  ret
+.data
+.globl target_qld
+target_qld:
+  .quad _GLOBAL_OFFSET_TABLE_
+"#,
+        &[],
+    );
+    for mode in ["-static", "-shared"] {
+        let (gnu, ours) = link_both(&tools, &dir, &["got.o", mode]);
+        let bytes = fs::read(dir.join(&ours)).unwrap();
+        let sections = run_ok(&dir, &tools.readelf, &["-SW", &ours]);
+        let first = |name: &str| {
+            assert_eq!(
+                section_size(&tools, &dir, &ours, name),
+                section_size(&tools, &dir, &gnu, name),
+                "{mode}: {name}"
+            );
+            let row = sections
+                .lines()
+                .find_map(|line| {
+                    let mut parts = line.split_whitespace().skip_while(|&s| s != name);
+                    parts.next()?;
+                    parts.next()?;
+                    let address = u64::from_str_radix(parts.next()?, 16).ok()?;
+                    let offset = usize::from_str_radix(parts.next()?, 16).ok()?;
+                    Some((address, offset))
+                })
+                .unwrap();
+            (
+                row.0,
+                u64::from_le_bytes(bytes[row.1..][..8].try_into().unwrap()),
+            )
+        };
+        let (got, header) = first(".got");
+        assert_eq!(
+            symbol_address(&tools, &dir, &ours, "_GLOBAL_OFFSET_TABLE_"),
+            got
+        );
+        assert_eq!(
+            header,
+            if mode == "-shared" {
+                symbol_address(&tools, &dir, &ours, "_DYNAMIC")
+            } else {
+                0
+            }
+        );
+        assert_eq!(first(".got.plt").1, 0);
+    }
+}
+
 /// `--gc-sections` keeps what is reachable from the entry point.
 #[test]
 fn gc_sections_drops_unreachable_code() {

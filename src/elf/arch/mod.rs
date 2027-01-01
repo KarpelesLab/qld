@@ -1187,7 +1187,7 @@ impl Arch {
     /// Whether `.got.plt[0]` holds the address of `_DYNAMIC`.
     #[must_use]
     pub fn got_plt_holds_dynamic(self) -> bool {
-        self.got_plt_reserved() == 3
+        self != Self::AArch64 && self.got_plt_reserved() == 3
     }
 
     /// Rejects options whose effect is not implemented, rather than

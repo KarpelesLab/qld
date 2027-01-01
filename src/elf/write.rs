@@ -1069,7 +1069,7 @@ fn write_got<F: ElfFormat>(input: &WriteInput<'_, '_, '_, F>, out: &mut [u8]) {
     // reserved word; s390x's three hold `_DYNAMIC` and the dynamic
     // linker's own words, which it fills in itself.
     if synth.got_header > 0 {
-        let first = if synth.arch == Arch::S390x {
+        let first = if matches!(synth.arch, Arch::S390x | Arch::AArch64) {
             addresses
                 .layout
                 .synthetic(Synthetic::Dynamic)

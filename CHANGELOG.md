@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- AArch64 reserves the three PLT GOT words in static links with GOT entries
+  and writes the dynamic section address in the first word of `.got`.
 - Dynamic executables honor local rules and named versions from version
   scripts. RISC-V and s390x export public symbols referenced through
   address GOT entries in executables, as GNU ld does.
