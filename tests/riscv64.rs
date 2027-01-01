@@ -446,7 +446,7 @@ fn listing(tools: &Tools, dir: &Path, file: &str) -> String {
             && hex(address).is_some()
             && let Some(name) = rest.strip_suffix(">:")
         {
-            // `__global_pointer$` lands wherever `.sdata` (or the image) starts.
+            // The default global pointer can be anywhere in the data window.
             if name.starts_with(".L") || name == "__global_pointer$" {
                 continue;
             }
@@ -612,10 +612,18 @@ fn metadata(tools: &Tools, dir: &Path, file: &str) -> String {
     tags.sort();
     out.extend(tags);
     // `_DYNAMIC` and the symbols GNU ld's default script always defines in
-    // an executable (`_edata`, `__bss_start`, `_end`) are in qld's symbol
-    // table whether or not anything refers to them; lld defines them only
-    // when something does. Everything else must match.
-    let always_defined = ["_DYNAMIC", "_edata", "__bss_start", "_end"];
+    // an executable can be absent from lld's symbol table. The RISC-V
+    // data window and exports are tested against GNU ld's formula.
+    let always_defined = [
+        "_DYNAMIC",
+        "_edata",
+        "__bss_start",
+        "_end",
+        "__DATA_BEGIN__",
+        "__SDATA_BEGIN__",
+        "__BSS_END__",
+        "__global_pointer$",
+    ];
     let mut sizes: Vec<String> = image
         .symbols
         .iter()
@@ -1333,6 +1341,61 @@ void _start(void) {
   for (;;) __asm__ volatile("" :: "r"(r));
 }
 "#;
+
+#[test]
+fn default_data_window_and_exports() {
+    let tools = require!();
+    let dir = scratch("data-window");
+    // A short block fits from .data, a medium one reaches back from the
+    // end of .bss, and a long one needs the full range from .sdata.
+    for (name, bss) in [("short", 32), ("middle", 3072), ("long", 8192)] {
+        let source = format!(
+            r#".text
+.globl _start
+_start: ret
+.data
+.zero 2048
+.section .sdata,"aw",@progbits
+.quad 42
+.bss
+.zero {bss}
+"#
+        );
+        compile(tools, &dir, "data.s", &source, "data.o", &[]);
+        run_ok(
+            &dir,
+            Path::new(env!("CARGO_BIN_EXE_qld")),
+            &["-pie", "-E", "data.o", "-o", name],
+        );
+        let image = Image::load(tools, &dir, name);
+        let start = |n: &str| image.sections.iter().find(|s| s.name == n).unwrap().addr;
+        let end = start(".bss") + bss;
+        let gp = match name {
+            "short" => start(".data") + 2048,
+            "middle" => end - 2048,
+            _ => start(".sdata") + 2048,
+        };
+        let table = run_ok(&dir, &tools.readelf, &["-sW", name]);
+        for (symbol, expected) in [
+            ("__DATA_BEGIN__", start(".data")),
+            ("__SDATA_BEGIN__", start(".sdata")),
+            ("__BSS_END__", end),
+            ("__global_pointer$", gp),
+        ] {
+            let mut seen = 0;
+            for line in table
+                .lines()
+                .filter(|l| l.split_whitespace().last() == Some(symbol))
+            {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                assert_eq!(hex(fields[1]), Some(expected), "{name}: {line}");
+                assert_eq!(fields[6] == "ABS", symbol == "__global_pointer$", "{line}");
+                seen += 1;
+            }
+            assert_eq!(seen, 2, "{symbol} in .dynsym and .symtab: {table}");
+        }
+    }
+}
 
 #[test]
 fn global_pointer_relaxation_matches_lld() {

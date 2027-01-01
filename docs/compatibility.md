@@ -1408,12 +1408,16 @@ headers, the hybrid metadata and the import tables.
   old ones; and the native members of the import library come before the
   ARM64EC ones.
 
-## RISC-V 64
+## RISC-V 32 and 64
 
 - **Relaxation follows lld**, not GNU ld. gp-relative relaxation is off
   unless `--relax-gp` is given; GNU ld does it by default.
-- **`__global_pointer$`** is lld's: `.sdata` + 0x800, or the image base +
-  0x800.
+- The default executable layout defines `__DATA_BEGIN__`, `__SDATA_BEGIN__`
+  and `__BSS_END__` and exports them with `-E`. The absolute symbol
+  `__global_pointer$` is the smaller of `__SDATA_BEGIN__ + 0x800` and
+  `MAX(__DATA_BEGIN__ + 0x800, __BSS_END__ - 0x800)`, as in GNU ld.
+  Relaxation and final symbol values use the same calculation. With a
+  custom linker script, the script controls these definitions.
 - **Small data:** `.sdata` and `.sbss` are adjacent, between `.data1` and
   `.bss`, as in GNU ld and lld. `.srodata` stays a read-only section of
   its own, as in lld; GNU ld's script folds it into `.sdata`.

@@ -27,7 +27,6 @@ use crate::arch::riscv::{self as insn, C_J, C_JAL, JAL, TP, fits_signed, hi20};
 use crate::elf::layout::{Layout, LayoutInput};
 use crate::elf::read::consts::riscv::*;
 use crate::elf::refs::Def;
-use crate::elf::sections::NONE;
 use crate::error::Result;
 use crate::symbols::SymbolName;
 
@@ -47,6 +46,28 @@ pub const GPREL: u32 = 0x101;
 
 /// The name of the global pointer symbol.
 pub const GLOBAL_POINTER: &[u8] = b"__global_pointer$";
+
+/// GNU ld's default executable script. Keep as much preceding data in
+/// reach as possible without moving the start past small data. Compute
+/// this from the current layout in both relaxation and final emission.
+pub(crate) fn data_window(layout: &Layout<'_>) -> (u64, u64, u64) {
+    let start = |name: &[u8]| {
+        layout
+            .sections
+            .iter()
+            .find(|s| s.name == name && s.is_alloc())
+            .map(|s| s.addr)
+    };
+    let small = start(b".sdata").unwrap_or(layout.edata);
+    let data = start(b".data")
+        .or_else(|| start(b".data1"))
+        .unwrap_or(small);
+    let gp = small.saturating_add(0x800).min(
+        data.saturating_add(0x800)
+            .max(layout.end.saturating_sub(0x800)),
+    );
+    (data, small, gp)
+}
 
 /// The value of `__global_pointer$` in `layout`, when something defines it
 /// (lld relaxes against it only then).
@@ -74,24 +95,14 @@ pub fn global_pointer<F: crate::elf::read::ElfFormat>(
             })
         }
         Def::Absolute(value) => Some(value),
-        // Linker-defined: by a script, or by qld (0x800 past `.sdata`).
+        // Linker-defined by a script or the default data window.
         Def::Linker(_) => match layout
             .script_symbols
             .iter()
             .find(|s| s.name.as_slice() == GLOBAL_POINTER && s.defined)
         {
             Some(symbol) => Some(symbol.value),
-            None => Some(
-                input
-                    .placement
-                    .outputs
-                    .iter()
-                    .position(|o| o.name == b".sdata")
-                    .and_then(|i| layout.output_places.get(i))
-                    .filter(|place| place.2 != NONE)
-                    .map_or(layout.base, |place| place.0)
-                    .wrapping_add(0x800),
-            ),
+            None => Some(data_window(layout).2),
         },
         _ => None,
     }

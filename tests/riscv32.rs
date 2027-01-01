@@ -397,8 +397,7 @@ impl Image {
             .symbols
             .iter()
             .filter(|(value, size, name)| {
-                // `__global_pointer$` lands 0x800 past `.sdata`, wherever
-                // each linker puts it: never a name for an address.
+                // The global pointer can coincide with an unrelated symbol.
                 name != "__global_pointer$"
                     && *value <= address
                     && (address < value + size || (*size == 0 && address == *value))
@@ -492,7 +491,7 @@ fn listing(tools: &Tools, dir: &Path, file: &str) -> String {
             && hex(address).is_some()
             && let Some(name) = rest.strip_suffix(">:")
         {
-            // `__global_pointer$` lands wherever `.sdata` (or the image) starts.
+            // The default global pointer can be anywhere in the data window.
             if name.starts_with(".L") || name == "__global_pointer$" {
                 continue;
             }
@@ -590,8 +589,7 @@ fn listing(tools: &Tools, dir: &Path, file: &str) -> String {
             text
         } else if (op == "addi" || op == "addiw") && ops.len() == 3 {
             let offset = imm(&ops[2]).unwrap_or(0);
-            // `lla gp, __global_pointer$`, which lands 0x800 past `.sdata`
-            // wherever each linker puts it.
+            // The linker chooses the address loaded by `lla gp, __global_pointer$`.
             let text = if ops[0] == "gp" {
                 format!("{op} gp __global_pointer$")
             } else if let Some(value) = regs.get(&ops[1]) {
@@ -669,10 +667,18 @@ fn metadata(tools: &Tools, dir: &Path, file: &str) -> String {
     tags.sort();
     out.extend(tags);
     // `_DYNAMIC` and the symbols GNU ld's default script always defines in
-    // an executable (`_edata`, `__bss_start`, `_end`) are in qld's symbol
-    // table whether or not anything refers to them; lld defines them only
-    // when something does. Everything else must match.
-    let always_defined = ["_DYNAMIC", "_edata", "__bss_start", "_end"];
+    // an executable can be absent from lld's symbol table. The RISC-V
+    // data window and exports are tested against GNU ld's formula.
+    let always_defined = [
+        "_DYNAMIC",
+        "_edata",
+        "__bss_start",
+        "_end",
+        "__DATA_BEGIN__",
+        "__SDATA_BEGIN__",
+        "__BSS_END__",
+        "__global_pointer$",
+    ];
     let mut sizes: Vec<String> = image
         .symbols
         .iter()

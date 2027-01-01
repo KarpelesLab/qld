@@ -1953,8 +1953,7 @@ pub fn write_dynsym<F: ElfFormat>(
                     )
                 }
                 Def::Linker(_) => {
-                    let absolute = flags.contains(super::defined::ABSOLUTE)
-                        && symbols.definition(id).file != LINKER_FILE;
+                    let absolute = flags.contains(super::defined::ABSOLUTE);
                     (
                         STB_GLOBAL,
                         STT_NOTYPE,

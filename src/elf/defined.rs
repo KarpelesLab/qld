@@ -74,8 +74,11 @@ pub enum Value {
     /// `_TLS_MODULE_BASE_`: the start of the output's TLS block, which
     /// local-dynamic TLS descriptor code takes offsets from.
     TlsModuleBase,
-    /// RISC-V `__global_pointer$`: 0x800 past the start of `.sdata`, or of
-    /// the image when there is none (lld's definition).
+    /// RISC-V default executable script data boundaries.
+    DataBegin,
+    /// RISC-V start of the initialized small data.
+    SmallDataBegin,
+    /// RISC-V `__global_pointer$`, centered on a 4 KiB data window.
     GlobalPointer,
     /// A symbol of AmigaOS small data (`_LinkerDB`).
     SmallData(crate::hunk::small_data::Symbol),
@@ -166,6 +169,25 @@ const AARCH64_EXTRA: &[(&str, Value)] = &[
     ("__end__", Value::End),
 ];
 
+const RISCV_EXTRA: &[(&str, Value)] = &[
+    ("__DATA_BEGIN__", Value::DataBegin),
+    ("__SDATA_BEGIN__", Value::SmallDataBegin),
+    ("__BSS_END__", Value::End),
+    ("__global_pointer$", Value::GlobalPointer),
+];
+
+fn extra_boundaries<F: crate::elf::read::ElfFormat>(
+    files: &[ElfInput<'_, F>],
+    executable: bool,
+) -> &'static [(&'static str, Value)] {
+    use super::arch::Arch;
+    match Arch::of_files(files) {
+        Some(Arch::AArch64 | Arch::Arm | Arch::ArmBe) => AARCH64_EXTRA,
+        Some(arch) if executable && arch.is_riscv() => RISCV_EXTRA,
+        _ => &[],
+    }
+}
+
 /// The linker symbols a link defines even when nothing refers to them, as
 /// GNU ld does: its default scripts for executables assign `_edata`,
 /// `__bss_start` and `_end` outside `PROVIDE` (on AArch64 also the
@@ -181,12 +203,7 @@ pub fn always_defined<F: crate::elf::read::ElfFormat>(
     let mut names = Vec::new();
     if mode.executable() && !script {
         names.extend_from_slice(ALWAYS_DEFINED);
-        if matches!(
-            super::arch::Arch::of_files(files),
-            Some(super::arch::Arch::AArch64 | super::arch::Arch::Arm | super::arch::Arch::ArmBe)
-        ) {
-            names.extend(AARCH64_EXTRA.iter().map(|&(name, _)| name));
-        }
+        names.extend(extra_boundaries(files, true).iter().map(|&(name, _)| name));
     }
     if mode.dynamic {
         names.push("_DYNAMIC");
@@ -303,12 +320,11 @@ pub fn register<F: crate::elf::read::ElfFormat>(
         result.entries.push((id, value));
     };
     let script = placement.script.as_deref();
-    let boundaries = script.is_none()
-        && matches!(
-            super::arch::Arch::of_files(files),
-            Some(super::arch::Arch::AArch64 | super::arch::Arch::Arm | super::arch::Arch::ArmBe)
-        );
-    let extra: &[(&str, Value)] = if boundaries { AARCH64_EXTRA } else { &[] };
+    let extra = if script.is_none() {
+        extra_boundaries(files, options.kind != crate::args::OutputKind::Shared)
+    } else {
+        &[]
+    };
     for &(name, value) in FIXED.iter().chain(extra) {
         if dynamic && matches!(value, Value::RelaIpltStart | Value::RelaIpltEnd) {
             continue;
@@ -336,16 +352,6 @@ pub fn register<F: crate::elf::read::ElfFormat>(
         if assigned || wanted(symbols, id) {
             define(id, value, &mut result);
         }
-    }
-
-    // RISC-V executables: `__global_pointer$`, which the C runtime loads
-    // into `gp`.
-    if options.kind != crate::args::OutputKind::Shared
-        && super::arch::Arch::of_files(files).is_some_and(super::arch::Arch::is_riscv)
-        && let Some(id) = symbols.lookup(&SymbolName::new(b"__global_pointer$"))
-        && wanted(symbols, id)
-    {
-        define(id, Value::GlobalPointer, &mut result);
     }
 
     // AmigaOS Hunk output: what startup code finds the small data by.

@@ -96,6 +96,10 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
                     defsyms.push((id, index));
                     continue;
                 }
+                Value::GlobalPointer => {
+                    refs.symbols.set_flags(id, super::defined::ABSOLUTE);
+                    this.linker_value(value, placement)
+                }
                 Value::Script { slot, .. } => {
                     // Absolute script symbols are SHN_ABS in the symbol
                     // table and are not relocated in PIC output.
@@ -209,14 +213,9 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
                 .synthetic(Synthetic::Dynamic)
                 .map_or(0, |(addr, ..)| addr),
             Value::TlsModuleBase => layout.tls.map_or(0, |tls| tls.start),
-            Value::GlobalPointer => placement
-                .outputs
-                .iter()
-                .position(|o| o.name == b".sdata")
-                .and_then(|i| layout.output_places.get(i))
-                .filter(|place| place.2 != super::sections::NONE)
-                .map_or(layout.base, |place| place.0)
-                .wrapping_add(0x800),
+            Value::DataBegin => super::arch::riscv::relax::data_window(layout).0,
+            Value::SmallDataBegin => super::arch::riscv::relax::data_window(layout).1,
+            Value::GlobalPointer => super::arch::riscv::relax::data_window(layout).2,
             Value::SmallData(symbol) => symbol.value(self.small_data),
             Value::Defsym(_) => 0,
             Value::Script { slot, .. } => layout
