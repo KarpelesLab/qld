@@ -42,7 +42,6 @@ These are not scheduled. Each needs a concrete use case before it moves up.
 - WebAssembly (`wasm-ld` flavor)
 - Incremental relinking (reusing layout from a previous link)
 - Profile-guided function layout from perf/`propeller` data
-- Mach-O chained-fixup-aware ICF
 - More `-m` emulations in `target.rs` (FreeBSD, MIPS, PowerPC32, …)
 
 ## Non-goals

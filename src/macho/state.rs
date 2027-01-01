@@ -119,6 +119,8 @@ pub struct Link<'a> {
     pub pending_undefined: Vec<SymbolId>,
     /// Objective-C metadata the writer rewrites ([`super::objc`]).
     pub objc: super::objc::Plan,
+    /// Identical function classes, indexed by global atom number.
+    pub icf: Option<crate::passes::IcfResult>,
 }
 
 impl std::fmt::Debug for Link<'_> {
@@ -208,6 +210,7 @@ impl<'a> Link<'a> {
             live: Vec::new(),
             pending_undefined: Vec::new(),
             objc: super::objc::Plan::default(),
+            icf: None,
         };
         link.classify(options, diagnostics)?;
         Ok(link)
@@ -230,6 +233,13 @@ impl<'a> Link<'a> {
         usize::try_from(base)
             .unwrap_or(usize::MAX)
             .saturating_add(atom)
+    }
+
+    /// An identical function whose representative owns the output bytes.
+    pub(super) fn is_folded(&self, atom: usize) -> bool {
+        self.icf
+            .as_ref()
+            .is_some_and(|icf| icf.is_folded(SectionId::new(atom)))
     }
 
     /// Whether `atom` of `file` is live.

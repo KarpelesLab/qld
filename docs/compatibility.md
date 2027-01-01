@@ -2018,7 +2018,21 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   candidate and `0x40` for the logical output path. A universal link
   combines the dependencies of all slices, sorted and deduplicated by path
   within each category. In-memory inputs and generated objects are omitted.
-- Single-dash long options only (`-dylib`, `-framework Foo`, `-arch arm64`).
+- Apple options use one dash (`-dylib`, `-framework Foo`, `-arch arm64`).
+- Identical code folding is off by default (`-no_deduplicate` or
+  `--icf=none`). On final links, `--icf=safe` considers local functions
+  whose addresses are never taken. It preserves all external symbols,
+  including private externs. `-deduplicate` and `--icf=all` also allow
+  address-taken and global functions to share an address, which can
+  change the result of function pointer comparisons. The last mode wins.
+  `-verbose_deduplicate` or `--print-icf-sections` lists folded functions
+  and the total bytes removed before padding.
+  - qld needs `.subsections_via_symbols` and matching unwind information.
+    It leaves weak definitions, alternate entries, functions with retained
+    DWARF frames, personalities or exception tables, and objects with
+    data-in-code records alone. It also leaves functions with subtractor
+    pairs, authenticated pointer fields or local non-branch relocations
+    separate. `-r` preserves function boundaries.
 - `-arch` may be given several times. qld then links each architecture
   (in parallel) and writes a universal binary. This is an extension:
   ld-prime requires `lipo` for this.

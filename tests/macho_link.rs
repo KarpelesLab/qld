@@ -45,6 +45,8 @@ use qld::output::hash::Sha256;
 mod arm64_32;
 #[path = "macho_link/arm64e.rs"]
 mod arm64e;
+#[path = "macho_link/icf.rs"]
+mod icf;
 #[path = "macho_link/lazy_binding.rs"]
 mod lazy_binding;
 #[path = "macho_link/library.rs"]

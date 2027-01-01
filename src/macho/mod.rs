@@ -18,6 +18,7 @@
 //! | [`resolve`] | Symbol precedence and duplicate reports |
 //! | [`state`] | Resolved symbols, atom numbering, coalescing, dead stripping |
 //! | [`scan`] | Stubs, lazy pointers, `__got`, `__thread_ptrs`, imports, dylib ordinals |
+//! | `icf` | Folding identical functions before layout |
 //! | [`layout`] | Output sections, segments, addresses |
 //! | [`reloc`] | Relocation decoding and application (arm64, x86_64) |
 //! | [`relocatable`] | `-r`: relocatable `MH_OBJECT` output |
@@ -44,6 +45,7 @@ mod dependency;
 pub mod eh_frame;
 pub mod fat;
 pub mod fixups;
+mod icf;
 pub mod inputs;
 pub mod layout;
 pub mod link;

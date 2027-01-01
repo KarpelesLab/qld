@@ -22,7 +22,9 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use crate::args::options::{DiscardMode, Flavor, InputAttrs, InputKind, LinkOptions, StripMode};
+use crate::args::options::{
+    DiscardMode, Flavor, IcfMode, InputAttrs, InputKind, LinkOptions, StripMode,
+};
 use crate::args::parse::{ParseOutcome, Parsed};
 use crate::args::response::{self, FileReader, Quoting};
 use crate::args::table::Status;
@@ -423,6 +425,8 @@ enum Act {
     OsoPrefix,
     FunctionStarts(bool),
     DataInCode(bool),
+    Icf(Option<IcfMode>),
+    PrintIcf,
     NoWarnings,
     FatalWarnings,
     BundleLoader,
@@ -1060,9 +1064,31 @@ pub(crate) const DARWIN_OPTIONS: &[DarwinOption] = &[
     ),
     ignored("final_output", V1),
     ignored("reproducible", Flag),
-    // Behavior qld has anyway.
-    ignored("no_deduplicate", Flag),
-    ignored("deduplicate", Flag),
+    opt(
+        "no_deduplicate",
+        Flag,
+        Act::Icf(Some(IcfMode::None)),
+        "Disable identical code folding (default)",
+    ),
+    opt(
+        "deduplicate",
+        Flag,
+        Act::Icf(Some(IcfMode::All)),
+        "Fold identical functions",
+    ),
+    opt(
+        "-icf=",
+        Joined,
+        Act::Icf(None),
+        "Fold identical functions (none, safe or all)",
+    ),
+    opt(
+        "verbose_deduplicate",
+        Flag,
+        Act::PrintIcf,
+        "Report folded functions and bytes saved",
+    ),
+    opt("-print-icf-sections", Flag, Act::PrintIcf, ""),
     opt(
         "bind_at_load",
         Flag,
@@ -1654,6 +1680,20 @@ impl Parser<'_> {
             Act::OsoPrefix => darwin.oso_prefix = Some(PathBuf::from(first)),
             Act::FunctionStarts(on) => darwin.function_starts = on,
             Act::DataInCode(on) => darwin.data_in_code = on,
+            Act::Icf(mode) => {
+                self.options.icf = match (mode, first) {
+                    (Some(mode), _) => mode,
+                    (None, "all") => IcfMode::All,
+                    (None, "safe") => IcfMode::Safe,
+                    (None, "none") => IcfMode::None,
+                    _ => {
+                        return Err(Error::Option(format!(
+                            "invalid --icf value: {first} (expected none, safe or all)"
+                        )));
+                    }
+                };
+            }
+            Act::PrintIcf => self.options.print_icf_sections = true,
             Act::NoWarnings => self.options.no_warnings = true,
             Act::FatalWarnings => self.options.fatal_warnings = true,
             Act::BundleLoader => darwin.bundle_loader = Some(PathBuf::from(first)),
@@ -1838,6 +1878,7 @@ mod tests {
             }
             let value = match option.action {
                 Act::Arch => "arm64",
+                Act::Icf(None) => "all",
                 Act::PlatformVersion => "macos",
                 Act::Undefined => "error",
                 Act::VersionMin(_)
@@ -1964,6 +2005,27 @@ mod tests {
         assert_eq!(options.inputs[1].position, 1);
         assert!(darwin.lto_library.is_some());
         assert_eq!(darwin.lto.mllvm, ["-enable-linkonceodr-outlining"]);
+    }
+
+    #[test]
+    fn identical_code_folding() {
+        assert_eq!(parse_ok(&["a.o"]).icf, IcfMode::None);
+        let opt = parse_ok(&["-deduplicate", "-verbose_deduplicate", "a.o"]);
+        assert_eq!(opt.icf, IcfMode::All);
+        assert!(opt.print_icf_sections);
+        assert_eq!(
+            parse_ok(&["--icf=all", "-no_deduplicate", "a.o"]).icf,
+            IcfMode::None
+        );
+        assert_eq!(
+            parse_ok(&["-no_deduplicate", "--icf=safe", "a.o"]).icf,
+            IcfMode::Safe
+        );
+        assert_eq!(
+            parse_ok(&["-deduplicate", "--icf=none", "a.o"]).icf,
+            IcfMode::None
+        );
+        assert!(parse_err(&["--icf=unknown", "a.o"]).contains("unknown"));
     }
 
     #[test]

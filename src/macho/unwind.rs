@@ -352,6 +352,12 @@ fn finalize(
     let arm64 = addresses.link.config.is_arm64();
     let mut out = Vec::with_capacity(plan.entries.entries.len());
     for entry in &plan.entries.entries {
+        // ICF keeps one compact record for each shared function body.
+        if let Place::Atom { atom, .. } = entry.function
+            && addresses.link.is_folded(atom)
+        {
+            continue;
+        }
         let address = match addresses.value(entry.function, 0)? {
             Value::Address(address) => address,
             _ => continue,

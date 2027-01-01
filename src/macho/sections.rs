@@ -148,7 +148,7 @@ fn write_input(
         };
         for atom in range {
             let id = link.atom_id(file, atom);
-            if layout.atom_section.get(id) != Some(&index32) {
+            if layout.atom_section.get(id) != Some(&index32) || link.is_folded(id) {
                 continue;
             }
             let Some(info) = object.atoms.atoms().get(atom) else {
@@ -175,7 +175,10 @@ fn write_input(
         };
         for relocation in relocations {
             let id = link.atom_id(file, relocation.atom);
-            if layout.atom_section.get(id) != Some(&index32) || link.objc.rewrite(id).is_some() {
+            if layout.atom_section.get(id) != Some(&index32)
+                || link.is_folded(id)
+                || link.objc.rewrite(id).is_some()
+            {
                 continue;
             }
             let decoded = reloc::decode(link, file, object, input, data, &relocation.relocation)?;

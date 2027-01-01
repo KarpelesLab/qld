@@ -607,6 +607,22 @@ pub fn plan(
         let Some(out_section) = builder.sections.get_mut(out) else {
             continue;
         };
+        if let Some(icf) = &link.icf
+            && out_section.segname == b"__TEXT"
+            && out_section.sectname == b"__text"
+        {
+            // The order file can put an alias first. Place the representative
+            // at the earliest position occupied by any member of its class.
+            let mut seen = crate::passes::BitSet::new(link.atom_count);
+            list.retain_mut(|(_, file, local)| {
+                let id = link.atom_id(*file, *local);
+                let rep = icf.representative(crate::ids::SectionId::new(id)).index();
+                if rep != id {
+                    (*file, *local) = atom_location(link, rep);
+                }
+                seen.insert(rep)
+            });
+        }
         let literals = if is_literal_section(out_section.flags) {
             dedup_literals(link, list)?
         } else {
@@ -994,6 +1010,25 @@ impl Layout {
         let config = link.config;
         let page = config.page_size;
         self.header_size = header_size;
+        // Repeat after each arm64 thunk island insertion. The alias has
+        // no storage of its own, but every address lookup must still work.
+        if let Some(icf) = &link.icf {
+            for (id, rep) in icf.fold_into().iter().enumerate() {
+                if rep.index() == id {
+                    continue;
+                }
+                if let Some(&section) = self.atom_section.get(rep.index())
+                    && let Some(slot) = self.atom_section.get_mut(id)
+                {
+                    *slot = section;
+                }
+                if let Some(&offset) = self.atom_offset.get(rep.index())
+                    && let Some(slot) = self.atom_offset.get_mut(id)
+                {
+                    *slot = offset;
+                }
+            }
+        }
         let overflow = || Error::Limit("the image does not fit the address space".into());
         let mut addr = 0u64;
         let mut file = 0u64;

@@ -203,6 +203,7 @@ path carries no run-time checks.
 | Dynamic info | `LC_DYLD_CHAINED_FIXUPS` + `LC_DYLD_EXPORTS_TRIE` (default for new deployment targets), legacy `LC_DYLD_INFO_ONLY` |
 | Linking | two-level namespace, re-exports, `-undefined dynamic_lookup`, weak imports, `-exported_symbols_list` |
 | Dead stripping | `-dead_strip` using `.subsections_via_symbols` atoms |
+| Identical code folding | `--icf=safe` and `--icf=all` for functions in `__TEXT,__text` |
 | Unwinding | `__unwind_info` synthesized from `__compact_unwind`, `__eh_frame` fallback |
 | Signing | ad-hoc `LC_CODE_SIGNATURE` (required for arm64 executables to run) |
 | Platform | `LC_BUILD_VERSION` from `-platform_version` |
@@ -226,6 +227,12 @@ path carries no run-time checks.
   `adrp`/`add`/`br x16` thunk in the island nearest its caller, one thunk
   per far target per island. Layout repeats until the thunk sets stop
   growing.
+- **Identical code folding** runs after dead stripping and unwind analysis.
+  It compares instruction bytes, alignment, compact unwind encoding and length,
+  and relocation targets. Direct branches can match through other folded
+  functions. When an order file names an alias, the earliest position wins.
+  The symbol table, exports, chained fixups and legacy rebases all use the
+  representative's final address, including after arm64 thunk placement.
 - **Literals:** `S_CSTRING_LITERALS` and 4/8/16-byte literal sections are
   deduplicated; the first occurrence in input order is kept.
 - **Local GOT slots:** `__got` entries are also created for local symbols

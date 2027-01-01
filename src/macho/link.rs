@@ -543,6 +543,13 @@ fn link_arch_once(
 
     let mut unwind_entries = super::unwind::collect(&link)?;
     let eh_frame_plan = super::eh_frame::plan(&link, &mut unwind_entries)?;
+    link.icf = super::icf::fold(
+        &link,
+        options,
+        &synthetic,
+        &unwind_entries,
+        &mut reports.trace,
+    )?;
     let unwind_plan = super::unwind::plan(&link, unwind_entries);
     let sizes = SyntheticSizes {
         stubs: to_u64(synthetic.stubs.len()),
