@@ -41,15 +41,36 @@ def chains(count):
     return "\n".join(lines) + "\n"
 
 
+def live_groups(count):
+    return count - count // 4
+
+
+def gc_groups(count):
+    # Tree traversal reaches three quarters of the groups. Their data
+    # has no references, so only the group edge can keep it alive.
+    lines = []
+    for i in range(count):
+        lines.extend([f'.section .text.fn{i},"axG",@progbits,fn{i},comdat',
+                      f'.globl fn{i}', f'fn{i}:'])
+        for child in (2 * i + 1, 2 * i + 2):
+            if child < live_groups(count):
+                lines.append(f'call fn{child}')
+        lines.extend(['ret', f'.section .rodata.fn{i},"aG",@progbits,fn{i},comdat',
+                      f'.globl data{i}', f'data{i}: .quad {i}'])
+    lines.append('.section .note.GNU-stack,"",@progbits')
+    return "\n".join(lines) + "\n"
+
+
 def export_name(i):
     return f"symbolPrefix_{i:06}_export"
 
 
-
 def assembly(count, pattern):
+    if pattern == "gc":
+        return gc_groups(count)
     if pattern == "chains":
         return chains(count)
-    if pattern in EXPORTS:
+    if pattern in EXPORTS or pattern == "versions":
         names = (export_name(i) for i in range(count))
         return (".text\n" + "".join(f".globl {name}\n{name}: nop\n" for name in names)
                 + '.section .note.GNU-stack,"",@progbits\n')
@@ -112,6 +133,22 @@ def check_pointers(directory, count, packed):
             raise RuntimeError(f"expected {name.decode()} = {value}, got {tags.get(name)}")
 
 
+def check_gc(directory, count):
+    symbols = subprocess.check_output(["nm", "--defined-only", "out.o"], cwd=directory, text=True)
+    actual = set(re.findall(r" (fn[0-9]+|data[0-9]+)$", symbols, re.MULTILINE))
+    expected = {f"{prefix}{i}" for i in range(live_groups(count)) for prefix in ("fn", "data")}
+    if actual != expected:
+        raise RuntimeError(f"wrong GC result for {len(actual ^ expected)} symbols")
+
+
+def check_versions(directory, count):
+    table = subprocess.check_output(["readelf", "-W", "--dyn-syms", "out.o"],
+                                    cwd=directory, text=True)
+    names = set(re.findall(r" (symbolPrefix_[0-9]+_export@@API)$", table, re.MULTILINE))
+    if names != {export_name(i) + "@@API" for i in range(count)}:
+        raise RuntimeError("incorrect versioned export set")
+
+
 def check_chains(directory, count):
     symbols = subprocess.check_output(["nm", "--defined-only", "out.o"], cwd=directory, text=True)
     addresses = {}
@@ -152,6 +189,14 @@ def measure(linker, directory, count, repeat, pattern):
         flags, stage = ["-shared"], "layout"
         if pattern == "relr":
             flags.extend(["-z", "pack-relative-relocs"])
+    elif pattern == "gc":
+        flags, stage = ["-static", "--gc-sections", "-e", "fn0"], "gc"
+    elif pattern == "versions":
+        names = "".join(f" {export_name(i)};\n" for i in range(count))
+        (directory / "exports.map").write_text("API { global:\n" + names + "local: *; };\n")
+        flags = ["-shared", "--version-script=exports.map", "--no-undefined-version",
+                 "-soname", "exports.so"]
+        stage = "placement"
     elif pattern == "chains":
         flags, stage = ["--icf=all"], "icf"
     elif pattern in EXPORTS:
@@ -173,6 +218,10 @@ def measure(linker, directory, count, repeat, pattern):
             expected = actual
             if pattern in POINTERS:
                 check_pointers(directory, count, pattern == "relr")
+            elif pattern == "gc":
+                check_gc(directory, count)
+            elif pattern == "versions":
+                check_versions(directory, count)
             elif pattern == "chains":
                 check_chains(directory, count)
             elif pattern in EXPORTS:
@@ -190,9 +239,9 @@ def main():
     parser.add_argument("qld", type=Path)
     parser.add_argument("--pattern", default="code",
                         choices=["code", "mixed", "notes", "groups", "large-group", "merge",
-                                 "chains", *POINTERS, *EXPORTS],
+                                 "gc", "versions", "chains", *POINTERS, *EXPORTS],
                         help="code, mixed data, notes, many groups, one large group, "
-                             "mergeable records, call chains, shared library pointers or exports")
+                             "mergeable records, GC groups, versions, call chains, pointers or exports")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--sizes", type=int, nargs="+",
                         help="section, record pair, pointer or export counts, or chain depths")
@@ -202,7 +251,7 @@ def main():
             args.sizes = [65536, 262144, 1048576]
         elif args.pattern == "chains":
             args.sizes = [32, 256, 1024, 4096]
-        elif args.pattern in EXPORTS:
+        elif args.pattern in EXPORTS or args.pattern == "versions":
             args.sizes = [10000, 50000, 150000]
         elif args.pattern == "merge":
             args.sizes = [65536, 1048576, 4194304]
@@ -214,6 +263,10 @@ def main():
     stage = "placement"
     if args.pattern in POINTERS:
         unit, stage = "pointers", "layout"
+    elif args.pattern == "gc":
+        unit, stage = "groups", "gc"
+    elif args.pattern == "versions":
+        unit = "versions"
     elif args.pattern == "chains":
         unit, stage = "depth", "icf"
     elif args.pattern in EXPORTS:

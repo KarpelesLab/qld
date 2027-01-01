@@ -496,8 +496,9 @@ python3 benches/ci.py target/release/qld /tmp/qld-measurements
 The script asks Cargo to relink the debug qld binary with a temporary
 capture shim. It replays the link with qld and GNU ld, runs the resulting
 binaries and verifies qld's output hashes at 1, 2 and 4 threads. It also
-measures `-r` on 4,000 to 32,000 distinct code and data sections. The
-Linux job summary includes the tables. Its `linux-link-benchmarks`
+measures `-r` on 4,000 to 32,000 distinct code and data sections, tests
+which COMDAT groups survive GC and checks exact export versions with
+`--no-undefined-version`. The Linux job summary includes the tables. Its `linux-link-benchmarks`
 artifact contains Markdown, timings, hashes and section measurements.
 A link, execution or determinism failure fails the step. No wall-time
 threshold applies on shared runners.

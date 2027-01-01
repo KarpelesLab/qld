@@ -184,6 +184,28 @@ These timings measure the synthetic `-r` workload on a shared host.
 At 66,000 sections the output uses extended ELF section indices.
 The two builds produced identical bytes for all three patterns.
 
+## Garbage collection and version scripts
+
+```sh
+python3 benches/sections.py target/release/qld --pattern gc --sizes 4000 32000 98000
+python3 benches/sections.py target/release/qld --pattern versions --sizes 10000 50000 150000
+```
+
+The GC input forms a binary call tree over three quarters of the
+functions, rounded up. Every function shares a COMDAT group with one
+unreferenced data symbol. The check compares the exact set of surviving
+functions and data symbols with the reachable groups.
+
+The version workload gives each symbol an exact rule in one named version
+and passes `--no-undefined-version`. The check looks for every expected
+default version in the dynamic symbol table. A fixed soname keeps the base
+version identical across output paths. The traced placement time includes
+script parsing, export planning and strict definition checks.
+
+For both workloads, the driver compares the default and traced single-thread
+outputs after every link. CI saves the timings in `groups.json` and
+`symbols.json`.
+
 ## Deep call chains and identical code folding
 
 ```sh
