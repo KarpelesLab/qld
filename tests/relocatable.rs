@@ -2192,8 +2192,29 @@ fn verbose_prints_the_relocatable_script() {
         };
         // Older GNU ld orders `.interp` and the notes differently.
         let gnu = gnu.filter(|ld| common::fixture::binutils_version(ld) >= Some((2, 46)));
-        if let Some(theirs) = gnu.and_then(|ld| script(ld, emulation)) {
-            assert_eq!(ours, names(&theirs), "{emulation}");
+        if let Some(ld) = gnu
+            && let Some(theirs) = script(ld, emulation)
+        {
+            let theirs = names(&theirs);
+            let mut expected = ours;
+            // The 2.46 Linux Arm script still uses the generic attribute
+            // statement and leaves these two sections to orphan placement.
+            // qld follows the 2.47 Arm script. Check both spellings and
+            // the exact positions of all other statements.
+            if emulation.starts_with("armelf")
+                && common::fixture::binutils_version(ld) == Some((2, 46))
+                && theirs.iter().any(|s| s == ".gnu.attributes")
+            {
+                assert!(expected.iter().any(|s| s == ".gnu.sgstubs"));
+                assert!(expected.iter().any(|s| s == ".note.GNU-stack"));
+                let attrs = expected
+                    .iter_mut()
+                    .find(|s| *s == ".ARM.attributes")
+                    .unwrap();
+                *attrs = ".gnu.attributes".into();
+                expected.retain(|s| s != ".gnu.sgstubs" && s != ".note.GNU-stack");
+            }
+            assert_eq!(expected, theirs, "{emulation}");
             compared += 1;
         }
     }
