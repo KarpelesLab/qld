@@ -118,6 +118,27 @@ for the first time late in a Python process can exhaust static TLS.
 printing the results. Determinism checks already fail on a mismatch.
 Run `python3 benches/test_capture.py` for offline checks of these tools.
 
+To measure each stage and keep the individual samples, run
+
+```sh
+python3 benches/run.py specs clang librustc_driver --laps --strict \
+  --only qld --threads 1,8 --runs 5 --no-sync --json stages.json
+python3 benches/report.py --resources stages.json
+```
+
+The stage table shows the minimum and median. The JSON rows retain
+the usual whole-link metrics and add a `laps` array with one entry per
+run. Times in this array are milliseconds. Page faults are in thousands,
+optional instruction counts from `--perf` are in millions, and the
+resolution round count is a count. The LTO plugin clock starts inside
+resolution. Its timings overlap that stage and the claim duration
+overlaps the first plugin resolution. Adding them would double count.
+
+Stage timing uses `--no-fork` and `QLD_TIMING=1`. With `--strict`, the
+runner validates the final output of each configuration after timing.
+With `--determinism --strict`, it validates every output before accepting
+a new baseline.
+
 The replay keeps the captured output basename in a temporary subdirectory
 of `--outdir`. ELF shared objects without a soname can use that basename
 as their base version name. Changing the filename for each thread count

@@ -179,6 +179,55 @@ Path("replay").write_text(json.dumps([str(path), shlex.split(path.read_text())])
                 if line.startswith("|"):
                     self.assertEqual(line.count("|"), 12, line)
 
+    def test_nested_lto_timings_do_not_move_the_link_clock(self):
+        values = run.lap_values("""qld: inputs: 40.0 ms
+qld: lto claims (5 files, plugin loading included): 3.0 ms
+qld-lap: resolve round 0 hash: 0.25 ms
+qld: lto first resolution: 12.0 ms
+qld: lto code generation: 55.0 ms
+qld-lap: resolve round 0 hash: 0.75 ms
+qld: lto second resolution: 60.0 ms
+qld: resolution: 105.0 ms
+qld: placement: 120.0 ms
+""")
+        self.assertEqual(values["lto claims (5 files, plugin loading included)"], 3)
+        self.assertEqual(values["lto first resolution"], 12)
+        self.assertEqual(values["lto code generation"], 43)
+        self.assertEqual(values["lto second resolution"], 5)
+        self.assertEqual(values["· resolve round 0 hash"], 1)
+        self.assertEqual(values["resolution"], 65)
+        self.assertEqual(values["placement"], 15)
+
+    def test_laps_json_and_per_configuration_validation(self):
+        self.capture("argv", "--cwd", ".", "--", "-o", "shared image.so")
+        driver = self.root / "driver"
+        driver.touch(mode=0o755)
+        report = self.root / "laps.json"
+        cmd = [sys.executable, HERE / "run.py", "specs", "--outdir", "output",
+               "--laps", "--linker", "qld=./driver", "--only", "qld", "--threads", "1,2",
+               "--runs", "2", "--no-sync", "--strict", "--json", report]
+        driver.write_text("""#!/bin/sh
+test "$QLD_TIMING" = 1 && test "$4" = --no-fork || exit 2
+echo "qld: inputs: 4.5 ms" >&2
+echo "qld: write: 9.5 ms" >&2
+if test "$3" = --threads=1; then : > "$2"; else echo ok > "$2"; fi
+""")
+        result = subprocess.run(cmd, cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("failed at 1 threads", result.stderr)
+        broken, valid = json.loads(report.read_text())
+        self.assertEqual(broken["broken"], "smoke check failed")
+        self.assertNotIn("broken", valid)
+        self.assertEqual(valid["threads"], "2")
+        self.assertEqual([lap["write"] for lap in valid["laps"]], [5, 5])
+        self.assertEqual([lap["wall"] for lap in valid["laps"]],
+                         [wall * 1000 for wall in valid["walls"]])
+        driver.write_text('#!/bin/sh\necho ok > "$2"\n')
+        result = subprocess.run(cmd, cwd=self.root, text=True, capture_output=True)
+        self.assertIn("no stage timings", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list((self.root / "output").iterdir()), [])
+
     def test_relative_paths_and_strict_smoke_checks(self):
         self.capture("argv", "--cwd", ".", "--", "-o", "out")
         driver = self.root / "driver"
@@ -197,6 +246,12 @@ Path("replay").write_text(json.dumps([str(path), shlex.split(path.read_text())])
                                 cwd=self.root, text=True, capture_output=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("BROKEN: smoke check failed", result.stdout)
+        baseline = self.root / "failed.json"
+        result = subprocess.run([*cmd, "--determinism", "./driver", "--strict", "--hashes", baseline],
+                                cwd=self.root, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("smoke check failed", result.stderr)
+        self.assertFalse(baseline.exists())
 
 
 if __name__ == "__main__":

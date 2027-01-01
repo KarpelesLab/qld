@@ -6,9 +6,9 @@ Usage:
          [--runs N] [--outdir DIR] [--json FILE] [--rusage-runs N]
          [--only LINKER,...] [--qld-args ARGS] [--strict] [--no-sync]
   run.py SPECS [NAME...] --determinism QLD [--det-threads 1,2,8,64]
-         [--hashes FILE]
+         [--hashes FILE] [--strict]
   run.py SPECS [NAME...] --laps [--linker NAME=PATH ...] [--only qld,...]
-         [--threads 16] [--runs N] [--perf PERF]
+         [--threads 16] [--runs N] [--perf PERF] [--json FILE] [--strict]
 
 For every spec and every (linker, thread count) configuration, each link
 is run N times (default 5). The configurations are interleaved run by run
@@ -41,6 +41,7 @@ With --hashes FILE, the output hashes are also compared with FILE, or
 written to it only after a successful check if it does not exist. Existing
 baselines must include every selected spec. Links run in private directories
 under --outdir, retaining the original output basename for ELF versioning.
+With --strict the output at every thread count must pass its smoke test.
 
 --laps runs only qld-like linkers (names starting with "qld"), with
 `--no-fork` and QLD_TIMING=1, interleaved like the timed runs, and reports
@@ -48,7 +49,10 @@ per configuration the minimum and median of each stage lap (the stage's
 own time, from the cumulative `qld: STAGE: N ms` lines), of any
 `qld-lap: NAME: N ms` line (a duration printed by instrumentation), of
 wall and CPU time, and, with --perf PATH, the user-space instruction
-count from `perf stat`. Stage laps and instruction counts vary much less
+count from `perf stat`. With --json, each timing row also contains
+a `laps` array of per-run metrics in the units used in the stage table.
+--strict runs the smoke command on each configuration's final output.
+Stage laps and instruction counts vary much less
 than wall time on a loaded machine.
 
 Linker defaults: gnu=ld.bfd, lld, mold and wild from ~/.cache/qld-bench/tools
@@ -110,6 +114,15 @@ def output_name(spec):
     if name in ("", ".", ".."):
         raise SystemExit(f"{spec['name']}: invalid output basename")
     return name
+
+
+def output_paths(root, configs, spec):
+    outputs = {}
+    for i, config in enumerate(configs):
+        directory = os.path.join(root, str(i))
+        os.makedirs(directory, exist_ok=True)
+        outputs[config] = os.path.join(directory, output_name(spec))
+    return outputs
 
 
 def argv_for(spec, kind, linker, threads, out, extra=()):
@@ -194,6 +207,22 @@ def fmt_ms(s):
     return f"{s * 1000:.0f}" if s < 10 else f"{s:.1f}s"
 
 
+def summarize(row, runs, usage, size):
+    walls = [r["wall"] for r in runs]
+    loads = [r["load"] for r in runs]
+    for metric in ("cpu", "sys", "minflt", "majflt"):
+        row[metric] = statistics.median(r[metric] for r in usage) if usage else None
+    row.update(wall_min=min(walls), wall_median=statistics.median(walls),
+               rss_kib=max((r["rss_kib"] for r in usage), default=None),
+               size=size, load_min=min(loads), load_max=max(loads), walls=walls)
+
+
+def write_results(path, results):
+    if path:
+        with open(path, "w") as f:
+            json.dump(results, f, indent=1, allow_nan=False)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("specs")
@@ -216,6 +245,12 @@ def main():
     p.add_argument("--strict", action="store_true",
                    help="exit unsuccessfully if a link or smoke check fails")
     o = p.parse_args()
+    if o.determinism and (o.laps or o.json):
+        p.error("--determinism uses --hashes and cannot be combined with --laps or --json")
+    if o.hashes and not o.determinism:
+        p.error("--hashes requires --determinism")
+    if o.perf and not o.laps:
+        p.error("--perf requires --laps")
     if o.runs < 1 or o.rusage_runs < 0:
         p.error("--runs must be positive and --rusage-runs nonnegative")
     o.outdir = os.path.abspath(o.outdir)
@@ -276,6 +311,8 @@ def replay(o, linkers, specs):
                 if not os.path.isfile(out):
                     raise SystemExit(f"{spec['name']}: no output at {t} threads")
                 sums.append(digest(out))
+                if o.strict and not smoke(spec, out, env):
+                    raise SystemExit(f"{spec['name']}: smoke check failed at {t} threads")
                 remove(out)
             same = len(set(sums)) == 1
             found[spec["name"]] = sums[0]
@@ -310,11 +347,7 @@ def replay(o, linkers, specs):
                 configs.append((kind, t))
         cells = {c: {"runs": [], "rusage": [], "broken": None} for c in configs}
 
-        outputs = {}
-        for i, c in enumerate(configs):
-            directory = os.path.join(o.outdir, str(i))
-            os.makedirs(directory, exist_ok=True)
-            outputs[c] = os.path.join(directory, output_name(spec))
+        outputs = output_paths(o.outdir, configs, spec)
 
         extra = {c: (shlex.split(o.qld_args) if c[0].startswith("qld") else []) for c in configs}
         for i in range(o.runs):
@@ -365,43 +398,58 @@ def replay(o, linkers, specs):
                 row["broken"] = cell["broken"]
                 print(f"| {c[0]} | {c[1]} | BROKEN: {cell['broken'][:80]} | | | | | |")
             else:
-                walls = [r["wall"] for r in cell["runs"]]
                 usage = cell["rusage"] if c[0].startswith(FORKING) else cell["runs"]
-                for metric in ("cpu", "sys", "minflt", "majflt"):
-                    row[metric] = statistics.median(r[metric] for r in usage) if usage else None
-                rss = max((r["rss_kib"] for r in usage), default=None)
+                summarize(row, cell["runs"], usage, cell["size"])
                 cpu_text = f"{row['cpu']:.2f}s" if usage else "-"
-                rss_text = f"{rss / 1024:.0f} MiB" if usage else "-"
-                loads = [r["load"] for r in cell["runs"]]
-                row.update(wall_min=min(walls), wall_median=statistics.median(walls),
-                           rss_kib=rss, size=cell["size"], load_min=min(loads), load_max=max(loads),
-                           walls=walls)
-                print(f"| {c[0]} | {c[1]} | {fmt_ms(min(walls))} | {fmt_ms(statistics.median(walls))} | "
+                rss_text = f"{row['rss_kib'] / 1024:.0f} MiB" if usage else "-"
+                print(f"| {c[0]} | {c[1]} | {fmt_ms(row['wall_min'])} | {fmt_ms(row['wall_median'])} | "
                       f"{cpu_text} | {rss_text} | {cell['size'] / (1 << 20):.1f} MiB | "
-                      f"{min(loads):.0f}–{max(loads):.0f} |", flush=True)
+                      f"{row['load_min']:.0f}–{row['load_max']:.0f} |", flush=True)
             results.append(row)
     print(f"\nload average after: {os.getloadavg()}")
-    if o.json:
-        with open(o.json, "w") as f:
-            json.dump(results, f, indent=1, allow_nan=False)
+    write_results(o.json, results)
     return int(o.strict and any("broken" in row for row in results))
 
 
-LAP = re.compile(r"^qld: (.+): ([0-9.]+) ms$")
-DURATION = re.compile(r"^qld-lap: (.+): ([0-9.]+) ms$")
+LAP = re.compile(r"^qld: (.+): ([0-9]+(?:\.[0-9]+)?) ms$")
+DURATION = re.compile(r"^qld-lap: (.+): ([0-9]+(?:\.[0-9]+)?) ms$")
+
+
+def lap_values(stderr):
+    """Convert cumulative clocks to durations and sum repeated substeps."""
+    values = {}
+    previous = {"link": 0.0, "lto": 0.0}
+    for line in stderr.splitlines():
+        if m := LAP.match(line):
+            name, at = m.group(1), float(m.group(2))
+            # The plugin has its own clock within resolution. Claims are
+            # measured directly, independently of both cumulative clocks.
+            if name.startswith("lto claims ("):
+                values[name] = at
+                continue
+            clock = "lto" if name.startswith("lto ") else "link"
+            values[name] = values.get(name, 0.0) + (at - previous[clock])
+            previous[clock] = at
+        elif m := DURATION.match(line):
+            name = "· " + m.group(1)
+            values[name] = values.get(name, 0.0) + float(m.group(2))
+    return values
 
 
 def laps(o, linkers, specs):
     """The --laps mode; see the module documentation."""
+    results = []
     wanted = [k for k in o.only.split(",") if k.startswith("qld")]
     threads = o.threads.split(",")
     for spec in specs:
         env = dict(os.environ, **spec.get("env", {}), QLD_TIMING="1")
         configs = [(k, t) for k in wanted for t in threads]
         cells = {c: [] for c in configs}
-        out = os.path.join(o.outdir, output_name(spec))
+        runs = {c: [] for c in configs}
+        outputs = output_paths(o.outdir, configs, spec)
         for _ in range(o.runs):
             for c in configs:
+                out = outputs[c]
                 remove(out)
                 if not o.no_sync:
                     os.sync()
@@ -414,15 +462,13 @@ def laps(o, linkers, specs):
                 if not r["ok"]:
                     sys.stderr.write(r["stderr"][-2000:])
                     raise SystemExit(f"{spec['name']}: {c[0]} failed at {c[1]} threads")
-                values = {}
-                previous = 0.0
-                for line in r["stderr"].splitlines():
-                    if m := LAP.match(line):
-                        at = float(m.group(2))
-                        values[m.group(1)] = at - previous
-                        previous = at
-                    elif m := DURATION.match(line):
-                        values["· " + m.group(1)] = values.get("· " + m.group(1), 0.0) + float(m.group(2))
+                if not os.path.isfile(out):
+                    raise SystemExit(f"{spec['name']}: {c[0]} produced no output at {c[1]} threads")
+                values = lap_values(r["stderr"])
+                if not values:
+                    raise SystemExit(f"{spec['name']}: {c[0]} reported no stage timings")
+                del r["stderr"]
+                runs[c].append(r)
                 values["wall"] = r["wall"] * 1000
                 values["CPU"] = r["cpu"] * 1000
                 values["CPU in the kernel"] = r["sys"] * 1000
@@ -431,10 +477,20 @@ def laps(o, linkers, specs):
                     with open(stat) as f:
                         for line in f:
                             fields = line.split(",")
-                            if len(fields) > 2 and fields[2].startswith("instructions"):
+                            if (len(fields) > 2 and fields[2].startswith("instructions")
+                                    and fields[0].strip().isdigit()):
                                 values["instructions (M)"] = float(fields[0]) / 1e6
+                    if "instructions (M)" not in values:
+                        raise SystemExit(f"{spec['name']}: perf reported no instruction count")
                 cells[c].append(values)
-        remove(out)
+        for c, out in outputs.items():
+            row = {"bench": spec["name"], "linker": c[0], "threads": c[1], "laps": cells[c]}
+            summarize(row, runs[c], runs[c], os.path.getsize(out))
+            if o.strict and not smoke(spec, out, env):
+                row["broken"] = "smoke check failed"
+                print(f"{spec['name']}: {c[0]} failed at {c[1]} threads", file=sys.stderr)
+            results.append(row)
+            remove(out)
         print(f"\n### {spec['name']} (stage laps in ms, min / median of {o.runs}, `--no-fork`)\n")
         names = []
         for c in configs:
@@ -450,7 +506,8 @@ def laps(o, linkers, specs):
                 xs = [v[name] for v in cells[c] if name in v]
                 row.append(f"{min(xs):.1f} / {statistics.median(xs):.1f}" if xs else "-")
             print(f"| {name} | " + " | ".join(row) + " |", flush=True)
-    return 0
+    write_results(o.json, results)
+    return int(any("broken" in row for row in results))
 
 
 if __name__ == "__main__":
