@@ -513,6 +513,10 @@ pub const DT_VERDEFNUM: i64 = 0x6fff_fffd;
 pub const DT_VERNEED: i64 = 0x6fff_fffe;
 /// Number of version requirements.
 pub const DT_VERNEEDNUM: i64 = 0x6fff_ffff;
+/// Audit libraries requested by dependencies.
+pub const DT_DEPAUDIT: i64 = 0x6fff_fefb;
+/// Audit libraries requested by this object.
+pub const DT_AUDIT: i64 = 0x6fff_fefc;
 /// Auxiliary filter library name.
 pub const DT_AUXILIARY: i64 = 0x7fff_fffd;
 /// Standard filter library name.

@@ -29,16 +29,17 @@ use rayon::prelude::*;
 use crate::args::{HashStyle, LinkOptions};
 use crate::elf::read::VersionKind;
 use crate::elf::read::consts::{
-    DF_1_GLOBAL, DF_1_GROUP, DF_1_INITFIRST, DF_1_INTERPOSE, DF_1_LOADFLTR, DF_1_NODEFLIB,
-    DF_1_NODELETE, DF_1_NODUMP, DF_1_NOOPEN, DF_1_NOW, DF_1_ORIGIN, DF_1_PIE, DF_1_SINGLETON,
-    DF_BIND_NOW, DF_ORIGIN, DF_STATIC_TLS, DF_SYMBOLIC, DF_TEXTREL, DT_AUXILIARY, DT_DEBUG,
-    DT_FILTER, DT_FINI, DT_FINI_ARRAY, DT_FINI_ARRAYSZ, DT_FLAGS, DT_FLAGS_1, DT_GNU_HASH, DT_HASH,
-    DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_JMPREL, DT_NEEDED, DT_NULL, DT_PLTGOT, DT_PLTREL,
-    DT_PLTRELSZ, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, DT_RELA, DT_RELACOUNT, DT_RELAENT,
-    DT_RELASZ, DT_RELR, DT_RELRENT, DT_RELRSZ, DT_RPATH, DT_RUNPATH, DT_SONAME, DT_STRSZ,
-    DT_STRTAB, DT_SYMBOLIC, DT_SYMENT, DT_SYMTAB, DT_TEXTREL, DT_VERDEF, DT_VERDEFNUM, DT_VERNEED,
-    DT_VERNEEDNUM, DT_VERSYM, SHN_ABS, SHN_UNDEF, STB_GLOBAL, STB_WEAK, STT_FUNC, STT_GNU_IFUNC,
-    STT_NOTYPE, STT_OBJECT, STT_TLS, STV_DEFAULT, STV_PROTECTED, VER_FLG_BASE, VER_NDX_GLOBAL,
+    DF_1_GLOBAL, DF_1_GLOBAUDIT, DF_1_GROUP, DF_1_INITFIRST, DF_1_INTERPOSE, DF_1_LOADFLTR,
+    DF_1_NODEFLIB, DF_1_NODELETE, DF_1_NODUMP, DF_1_NOOPEN, DF_1_NOW, DF_1_ORIGIN, DF_1_PIE,
+    DF_1_SINGLETON, DF_BIND_NOW, DF_ORIGIN, DF_STATIC_TLS, DF_SYMBOLIC, DF_TEXTREL, DT_AUDIT,
+    DT_AUXILIARY, DT_DEBUG, DT_DEPAUDIT, DT_FILTER, DT_FINI, DT_FINI_ARRAY, DT_FINI_ARRAYSZ,
+    DT_FLAGS, DT_FLAGS_1, DT_GNU_HASH, DT_HASH, DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_JMPREL,
+    DT_NEEDED, DT_NULL, DT_PLTGOT, DT_PLTREL, DT_PLTRELSZ, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ,
+    DT_RELA, DT_RELACOUNT, DT_RELAENT, DT_RELASZ, DT_RELR, DT_RELRENT, DT_RELRSZ, DT_RPATH,
+    DT_RUNPATH, DT_SONAME, DT_STRSZ, DT_STRTAB, DT_SYMBOLIC, DT_SYMENT, DT_SYMTAB, DT_TEXTREL,
+    DT_VERDEF, DT_VERDEFNUM, DT_VERNEED, DT_VERNEEDNUM, DT_VERSYM, SHN_ABS, SHN_UNDEF, STB_GLOBAL,
+    STB_WEAK, STT_FUNC, STT_GNU_IFUNC, STT_NOTYPE, STT_OBJECT, STT_TLS, STV_DEFAULT, STV_PROTECTED,
+    VER_FLG_BASE, VER_NDX_GLOBAL,
 };
 use crate::elf::read::format::with_format;
 use crate::elf::read::{DynEntry, ElfFormat, ElfKind, RawRecord, RawSymbol};
@@ -1017,12 +1018,19 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     // String table: needed, soname, run path, symbol names, versions.
     let mut dynstr = StrTab::new();
     let mut needed_names = Vec::new();
+    let mut depaudit: Vec<&[u8]> = options.depaudit.iter().map(String::as_bytes).collect();
     for (index, file) in refs.files.iter().enumerate() {
-        if !input.needed.is_needed(index) {
-            continue;
-        }
-        if let Some(shared) = &file.shared {
+        let Some(shared) = &file.shared else { continue };
+        let needed = input.needed.is_needed(index);
+        if needed {
             needed_names.push(dynstr.add(&shared.needed_name)?);
+        }
+        // GNU ld collects a named DSO's DT_AUDIT even if --as-needed
+        // removes its DT_NEEDED. DT_DEPAUDIT itself is not transitive.
+        if needed || shared.needed_by.is_empty() {
+            for entry in shared.elf.dynamic_entries().filter(|e| e.tag == DT_AUDIT) {
+                depaudit.push(shared.elf.dynamic_string(entry.value)?);
+            }
         }
     }
     let soname = match (&options.soname, mode.shared) {
@@ -1040,6 +1048,8 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     } else {
         Some(dynstr.add(&run_path_text)?)
     };
+    let audit = audit_names(&mut dynstr, options.audit.iter().map(String::as_bytes))?;
+    let depaudit = audit_names(&mut dynstr, depaudit.into_iter())?;
     let auxiliary: Vec<u32> = options
         .auxiliary
         .iter()
@@ -1122,6 +1132,8 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     let filters = moved(filters);
     let soname = soname.map(|o| merged.offset(o));
     let run_path = run_path.map(|o| merged.offset(o));
+    let audit = audit.map(|o| merged.offset(o));
+    let depaudit = depaudit.map(|o| merged.offset(o));
 
     // `.gnu.version`.
     if versioned {
@@ -1266,6 +1278,8 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
             run_path,
             auxiliary,
             filters,
+            audit,
+            depaudit,
         },
     );
     Ok(plan)
@@ -1278,6 +1292,39 @@ struct DynamicStrings {
     run_path: Option<u32>,
     auxiliary: Vec<u32>,
     filters: Vec<u32>,
+    audit: Option<u32>,
+    depaudit: Option<u32>,
+}
+
+/// GNU ld joins audit options in order. Each value can itself contain
+/// colons. Skip a value already present at component boundaries without
+/// removing duplicates inside a value supplied by the caller.
+fn audit_names<'a>(
+    strings: &mut StrTab,
+    mut names: impl Iterator<Item = &'a [u8]>,
+) -> Result<Option<u32>> {
+    let Some(first) = names.next() else {
+        return Ok(None);
+    };
+    let mut list = first.to_vec();
+    for name in names {
+        let mut suffix = list.as_slice();
+        loop {
+            if suffix
+                .strip_prefix(name)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(b":"))
+            {
+                break;
+            }
+            let Some(at) = suffix.iter().position(|&b| b == b':') else {
+                list.push(b':');
+                list.extend_from_slice(name);
+                break;
+            };
+            suffix = suffix.get(at.saturating_add(1)..).unwrap_or_default();
+        }
+    }
+    strings.add(&list).map(Some)
 }
 
 fn build_gnu_hash(
@@ -1471,6 +1518,12 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
     for &aux in &strings.auxiliary {
         entries.push((DT_AUXILIARY, Value(u64::from(aux))));
     }
+    if let Some(audit) = strings.audit {
+        entries.push((DT_AUDIT, Value(u64::from(audit))));
+    }
+    if let Some(depaudit) = strings.depaudit {
+        entries.push((DT_DEPAUDIT, Value(u64::from(depaudit))));
+    }
     let init = options.init.as_deref().unwrap_or("_init");
     if let Some(id) = defined_symbol(refs, init.as_bytes()) {
         entries.push((DT_INIT, DynValue::Symbol(id)));
@@ -1656,6 +1709,7 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
         (z.initfirst, DF_1_INITFIRST),
         (z.interpose, DF_1_INTERPOSE),
         (z.global, DF_1_GLOBAL),
+        (z.global_audit, DF_1_GLOBAUDIT),
         (z.nodefaultlib, DF_1_NODEFLIB),
         (z.loadfltr, DF_1_LOADFLTR),
         (z.origin, DF_1_ORIGIN),

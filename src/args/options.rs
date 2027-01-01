@@ -238,6 +238,8 @@ pub struct DynamicFlags {
     pub interpose: bool,
     /// `-z global` (`DF_1_GLOBAL`).
     pub global: bool,
+    /// `-z globalaudit` (`DF_1_GLOBAUDIT`).
+    pub global_audit: bool,
     /// `-z nodefaultlib` (`DF_1_NODEFLIB`).
     pub nodefaultlib: bool,
     /// `-z loadfltr` (`DF_1_LOADFLTR`).
@@ -1626,6 +1628,10 @@ pub struct LinkOptions {
     pub fini: Option<String>,
     /// `-f` / `--auxiliary` names (`DT_AUXILIARY`).
     pub auxiliary: Vec<String>,
+    /// `--audit` libraries named in `DT_AUDIT`.
+    pub audit: Vec<String>,
+    /// `--depaudit` / `-P` libraries named in `DT_DEPAUDIT`.
+    pub depaudit: Vec<String>,
     /// `-F` / `--filter` names (`DT_FILTER`).
     pub filter: Vec<String>,
     /// Remove unreferenced sections (`--gc-sections`).
@@ -2203,6 +2209,8 @@ impl LinkOptions {
             init: Default::default(),
             fini: Default::default(),
             auxiliary: Default::default(),
+            audit: Vec::new(),
+            depaudit: Vec::new(),
             filter: Default::default(),
             gc_sections: Default::default(),
             print_gc_sections: Default::default(),

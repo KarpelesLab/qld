@@ -1021,6 +1021,8 @@ impl GnuParser {
             Action::Init => o.init = Some(text(m)?),
             Action::Fini => o.fini = Some(text(m)?),
             Action::Auxiliary => o.auxiliary.push(text(m)?),
+            Action::Audit => o.audit.push(text(m)?),
+            Action::Depaudit => o.depaudit.push(text(m)?),
             Action::Filter => o.filter.push(text(m)?),
             Action::SpareDynamicTags => o.spare_dynamic_tags = Some(integer(m)?),
 
@@ -1628,6 +1630,7 @@ impl GnuParser {
                     DynFlag::Initfirst => flags.initfirst = true,
                     DynFlag::Interpose => flags.interpose = true,
                     DynFlag::Global => flags.global = true,
+                    DynFlag::GlobalAudit => flags.global_audit = true,
                     DynFlag::Nodefaultlib => flags.nodefaultlib = true,
                     DynFlag::Loadfltr => flags.loadfltr = true,
                     DynFlag::Origin => flags.origin = true,

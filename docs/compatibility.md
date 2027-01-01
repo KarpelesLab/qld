@@ -420,6 +420,13 @@ succeed. The error message names the missing search path.
   placed as lld does it. lld does this by default; qld, like GNU ld, only
   when asked, and otherwise copies the section to the output. The names in
   LLVM bitcode are read from the objects LTO makes of it.
+- **`--audit=LIB` and `--depaudit=LIB`** build colon-separated
+  `DT_AUDIT` and `DT_DEPAUDIT` strings. `-P LIB` is another spelling of
+  `--depaudit`. As in GNU ld, a named shared object's `DT_AUDIT` also
+  contributes to the link's `DT_DEPAUDIT` even if `--as-needed` omits
+  that object's `DT_NEEDED`. An input's `DT_DEPAUDIT` stays local to it.
+  `-z globalaudit` sets `DF_1_GLOBAUDIT`. These options affect dynamic
+  metadata only. The runtime loader handles the libraries.
 - **`--copy-dt-needed-entries`** makes the dependencies of the libraries
   after it, and their dependencies in turn, inputs that come after every
   other one, found as GNU ld finds them (`-rpath-link`, `-rpath`, the

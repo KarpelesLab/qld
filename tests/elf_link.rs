@@ -4380,3 +4380,77 @@ fn unseeded_shuffle_records_the_chosen_seed_for_replay() {
         fs::read(replay.join("app")).unwrap()
     );
 }
+
+#[test]
+fn audit_libraries_propagate_from_named_dsos() {
+    require!("as", "readelf");
+    let dir = scratch("audit-tags");
+    assemble(&dir, "start", EXIT_42);
+    assemble(&dir, "dep", ".globl unused\nunused: ret\n");
+    qld_ok(
+        &dir,
+        &[
+            "-shared",
+            "--audit=libhook.so",
+            "--audit",
+            "hook.so",
+            "--audit=libhook.so",
+            "-Pprivate.so",
+            "-z",
+            "globalaudit",
+            "-soname",
+            "dep.so",
+            "-o",
+            "dep.so",
+            "dep.o",
+        ],
+    );
+    let dep = readelf(&dir, &["-d", "dep.so"]);
+    for text in [
+        "(AUDIT)",
+        "[libhook.so:hook.so]",
+        "(DEPAUDIT)",
+        "[private.so]",
+        "GLOBAUDIT",
+    ] {
+        assert!(dep.contains(text), "{text}: {dep}");
+    }
+    for mode in ["--no-as-needed", "--as-needed"] {
+        qld_ok(
+            &dir,
+            &[
+                "-pie",
+                "start.o",
+                mode,
+                "dep.so",
+                "--audit=own.so",
+                "-P",
+                "first.so",
+                "--depaudit=second.so",
+                "--depaudit=first.so",
+                "-o",
+                "app",
+            ],
+        );
+        let tags = readelf(&dir, &["-d", "app"]);
+        assert_eq!(
+            tags.contains("(NEEDED)"),
+            mode == "--no-as-needed",
+            "{tags}"
+        );
+        assert!(tags.contains("[own.so]"), "{tags}");
+        assert!(
+            tags.contains("[first.so:second.so:libhook.so:hook.so]"),
+            "{tags}"
+        );
+        assert!(
+            !tags.contains("private.so") && !tags.contains("GLOBAUDIT"),
+            "{tags}"
+        );
+    }
+    qld_ok(
+        &dir,
+        &["-static", "--audit=unused.so", "start.o", "-o", "static"],
+    );
+    assert!(!readelf(&dir, &["-S", "static"]).contains(".dynamic"));
+}
