@@ -693,6 +693,47 @@ cg:	.long 1
 helper: ret
 "#;
 
+#[test]
+fn same_named_group_members_keep_their_relocations() {
+    let Some(suite) = gnu_suite() else {
+        return;
+    };
+    let dir = scratch("group-identical-names");
+    let source = r#"
+        .globl g
+        .section .data.g,"awG",@progbits,g,comdat,unique,1
+        g: .quad missing
+        .section .data.more,"awG",@progbits,g,comdat
+        .byte 123
+        .section .data.g,"awG",@progbits,g,comdat,unique,2
+        .quad another
+    "#;
+    if !assemble(&dir, &suite.cc, "group", source, &[]) {
+        skip("the assembler cannot create distinct group members of the same name");
+        return;
+    }
+    run_ok(&dir, &suite.ld, &["-r", "-o", "g.o", "group.o"]);
+    qld(&dir, &["-r", "-o", "q.o", "group.o"]);
+    qld(&dir, &["-r", "-o", "again.o", "q.o"]);
+    let groups = readelf(&dir, &suite, &["-g"], "g.o");
+    let names = |s: &str| {
+        s.lines()
+            .filter_map(|line| {
+                let (_, name) = line.trim_start().strip_prefix('[')?.split_once(']')?;
+                Some(name.trim().to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(groups.matches(".rela.data.g").count(), 2, "{groups}");
+    for object in ["q.o", "again.o"] {
+        let got = readelf(&dir, &suite, &["-g"], object);
+        assert_eq!(names(&got), names(&groups));
+        let relocs = readelf(&dir, &suite, &["-r"], object);
+        assert_eq!(relocs.matches(".rela.data.g").count(), 2, "{relocs}");
+        assert!(relocs.contains("missing") && relocs.contains("another"));
+    }
+}
+
 /// Section groups that are not COMDAT stay groups in `-r` output: every
 /// input's copy is kept, its members are not combined with another
 /// group's sections of the same name, and the group section lists the new

@@ -2,7 +2,8 @@
 //!
 //! A relocatable link combines objects into one object. Section headers
 //! retain script addresses, while symbols and relocation offsets stay
-//! section-relative. Relocations are rewritten for the next link. The pipeline shares input collection, resolution, COMDAT
+//! section-relative. Relocations are rewritten for the next link. The
+//! pipeline shares input collection, resolution, COMDAT
 //! deduplication and (only when asked) `--gc-sections` with final links; this
 //! module then plans and writes the output.
 //!
@@ -73,7 +74,6 @@
 mod map;
 
 use hashbrown::HashMap;
-use hashbrown::hash_map::Entry;
 use rayon::prelude::*;
 
 use crate::args::{DiscardMode, LinkOptions, StripMode};
@@ -239,7 +239,7 @@ enum OutKind {
     Content,
     /// A section group of `file`: its signature symbol index and its flag
     /// word (`GRP_COMDAT` or 0). The input members are in
-    /// [`OutSection::group_inputs`].
+    /// [`OutSection::group_members`].
     Group { file: u32, symbol: u32, flags: u32 },
     /// The merged `.note.gnu.property`.
     Property,
@@ -257,12 +257,6 @@ enum Key<'a> {
         sh_type: u32,
         flags: u64,
     },
-    /// A member of the group with this output section list index.
-    Group {
-        group: u32,
-        name: &'a [u8],
-        sh_type: u32,
-    },
     /// `SHF_LINK_ORDER` sections outside groups, merged when the sections
     /// they link to share an output section (numbered by [`content_key`]).
     LinkOrder {
@@ -277,29 +271,20 @@ enum Key<'a> {
 }
 
 /// The output section key of a copied section that is not
-/// `SHF_LINK_ORDER`: its group's copy for group members (`group` is the
-/// group's output section list index), else its name, type class and
+/// `SHF_LINK_ORDER` or in a group: its name, type class and
 /// allocation. `bss_apart` keeps uninitialized sections out of the others
 /// of their name, as in a Hunk object, whose hunks have a type.
-fn content_key<'a>(section: &InputSection<'a>, group: u32, bss_apart: bool) -> Key<'a> {
+fn content_key<'a>(section: &InputSection<'a>, bss_apart: bool) -> Key<'a> {
     let header = &section.header;
     let type_class = if header.sh_type == SHT_NOBITS && !bss_apart {
         SHT_PROGBITS
     } else {
         header.sh_type
     };
-    if group != NONE {
-        Key::Group {
-            group,
-            name: section.name,
-            sh_type: type_class,
-        }
-    } else {
-        Key::Named {
-            name: section.name,
-            sh_type: type_class,
-            flags: header.sh_flags & (SHF_ALLOC | SHF_TLS),
-        }
+    Key::Named {
+        name: section.name,
+        sh_type: type_class,
+        flags: header.sh_flags & (SHF_ALLOC | SHF_TLS),
     }
 }
 
@@ -344,10 +329,9 @@ struct OutSection<'a> {
     rela_offset: u64,
     name_offset: u32,
     rela_name_offset: u32,
-    /// For group sections, the header indices of the members.
+    /// For groups, input member indices until the output headers are
+    /// numbered, then output header indices including relocation sections.
     group_members: Vec<u32>,
-    /// For group sections, the input section indices of the members.
-    group_inputs: Vec<u32>,
     /// What goes before `name` in the section name: `.z` for a section
     /// compressed in the `zlib-gnu` form (`name` then lacks its dot).
     name_prefix: &'static [u8],
@@ -385,7 +369,6 @@ impl<'a> OutSection<'a> {
             name_offset: 0,
             rela_name_offset: 0,
             group_members: Vec::new(),
-            group_inputs: Vec::new(),
             name_prefix: b"",
             compressed: None,
             script: None,
@@ -1128,7 +1111,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                     }
                 }
             }
-            section.group_inputs = members;
+            section.group_members = members;
             outs.push(section);
             if let Some(plan) = file_plans.get_mut(file_index) {
                 plan.groups.push((header.index, out));
@@ -1144,6 +1127,8 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             *slot = plain_of_file;
         }
     }
+
+    let group_count = outs.len();
 
     // `--build-id`: GNU ld creates the note in the first input object, so
     // under a script it follows that object's orphans; its default `-r`
@@ -1296,25 +1281,24 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                 continue;
             }
             let group = group_of(file_index, index as usize, section);
-            let key = if group == NONE && unique.orphan(section) {
+            let key = if group != NONE || unique.orphan(section) {
                 Key::Unique(id.as_u32())
             } else if header.sh_flags & SHF_LINK_ORDER != 0 {
                 // Intern only keys that are actually referenced. A target
                 // may follow its link-order metadata, so use the script's
                 // original assignment, independent of traversal order.
-                if group == NONE
-                    && let Some(target) = object.section(link)
+                if let Some(target) = object.section(link)
                     && target.header.sh_flags & SHF_LINK_ORDER == 0
                     && let Some(target_id) = sections.id(file_index, link)
                 {
                     let key = match script_output(target_id) {
                         Some(out) => Key::Script(out),
-                        None if unique.orphan(target) => Key::Unique(target_id.as_u32()),
-                        None => content_key(
-                            target,
-                            group_of(file_index, link as usize, target),
-                            bss_apart,
-                        ),
+                        None if group_of(file_index, link as usize, target) != NONE
+                            || unique.orphan(target) =>
+                        {
+                            Key::Unique(target_id.as_u32())
+                        }
+                        None => content_key(target, bss_apart),
                     };
                     let next = index_u32(base_keys.len())?;
                     let key = Key::LinkOrder {
@@ -1335,23 +1319,24 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                     Key::Unique(id.as_u32())
                 }
             } else {
-                content_key(section, group, bss_apart)
+                content_key(section, bss_apart)
             };
-            let out_index = match keys.entry(key) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    let out = index_u32(outs.len())?;
-                    let mut new = OutSection::new(section.name, OutKind::Content, header.sh_type);
-                    new.merge = (header.sh_flags & (SHF_MERGE | SHF_STRINGS), entsize, false);
-                    new.group = group;
-                    if header.sh_flags & SHF_LINK_ORDER != 0 {
-                        new.link_source = Some((file_u32, link));
-                    }
-                    outs.push(new);
-                    entry.insert(out);
-                    out
+            // A retained group gives even same-named members distinct
+            // headers. Unique outputs never need an orphan lookup entry.
+            let next = index_u32(outs.len())?;
+            let out_index = match key {
+                Key::Unique(_) => next,
+                _ => *keys.entry(key).or_insert(next),
+            };
+            if out_index == next {
+                let mut new = OutSection::new(section.name, OutKind::Content, header.sh_type);
+                new.merge = (header.sh_flags & (SHF_MERGE | SHF_STRINGS), entsize, false);
+                new.group = group;
+                if header.sh_flags & SHF_LINK_ORDER != 0 {
+                    new.link_source = Some((file_u32, link));
                 }
-            };
+                outs.push(new);
+            }
             let Some(out) = outs.get_mut(out_index as usize) else {
                 continue;
             };
@@ -1721,33 +1706,43 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     let shstrtab_index = index_u32(add(next, 2)? as usize)?;
     let section_count = index_u32(add(next, 3)? as usize)?;
 
-    // Group member lists.
-    let header_of: Vec<(u32, u32)> = outs
-        .iter()
-        .map(|o| (o.index, if o.relocs > 0 { o.rela_index } else { 0 }))
-        .collect();
-    for out in &mut outs {
-        let OutKind::Group { file, .. } = out.kind else {
-            continue;
-        };
-        let members = std::mem::take(&mut out.group_inputs);
-        for &member in &members {
-            let Some(id) = sections.id(file as usize, member) else {
-                continue;
+    // Groups precede their content, so read the numbered headers directly.
+    // A plain group can list the same index twice. Stamp each target with
+    // the current group's (nonzero) index to emit it once, in input order,
+    // without searching a growing member list or clearing a set per group.
+    if group_count != 0 {
+        let (groups, contents) = outs.split_at_mut(group_count);
+        let mut seen = vec![0u32; contents.len()];
+        for out in groups {
+            let OutKind::Group { file, .. } = out.kind else {
+                return Err(Error::Internal("misplaced group section".into()));
             };
-            let target = slot(&assign, id.index());
-            if target == NONE {
-                continue;
-            }
-            let (index, rela) = slot(&header_of, target as usize);
-            if !out.group_members.contains(&index) {
-                out.group_members.push(index);
-                if rela != 0 {
-                    out.group_members.push(rela);
+            let members = std::mem::take(&mut out.group_members);
+            out.group_members.reserve_exact(members.len());
+            for member in members {
+                let Some(id) = sections.id(file as usize, member) else {
+                    continue;
+                };
+                let target = slot(&assign, id.index());
+                if target == NONE {
+                    continue;
+                }
+                let pos = (target as usize)
+                    .checked_sub(group_count)
+                    .ok_or_else(|| Error::Internal("group contains a group".into()))?;
+                let (Some(header), Some(stamp)) = (contents.get(pos), seen.get_mut(pos)) else {
+                    return Err(Error::Internal("missing group member".into()));
+                };
+                if *stamp != out.index {
+                    *stamp = out.index;
+                    out.group_members.push(header.index);
+                    if header.rela_index != 0 {
+                        out.group_members.push(header.rela_index);
+                    }
                 }
             }
+            out.size = mul(add(out.group_members.len() as u64, 1)?, 4)?;
         }
-        out.size = mul(add(out.group_members.len() as u64, 1)?, 4)?;
     }
 
     // Section names.

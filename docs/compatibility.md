@@ -526,7 +526,8 @@ succeed. The error message names the missing search path.
 - **`-r` and section groups:** groups that are not COMDAT are kept, one
   per input, as in GNU ld and lld, and `--gc-sections` keeps or drops a
   group as a whole (in final links too). By default each retained group
-  member stays separate and can only match `/DISCARD/`.
+  member stays separate, even when two members have the same name and
+  type, and can only match `/DISCARD/`.
   `--force-group-allocation` or `FORCE_GROUP_ALLOCATION` in a script places
   the surviving members like ordinary sections, including wildcard matches,
   and drops `SHT_GROUP` and `SHF_GROUP`. COMDAT selection still applies.
