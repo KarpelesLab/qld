@@ -1164,6 +1164,17 @@ What the readers do where GNU ld, lld and MSVC differ:
 
 ## AArch64 ELF
 
+- **Android memory tagging** follows lld 22. `--android-memtag-mode=sync`
+  or `async` emits the allocated `.note.android.memtag` note and, for a
+  dynamic output, the three `DT_AARCH64_MEMTAG_*` mode, heap and stack
+  tags. `--android-memtag-heap` and `--android-memtag-stack` set those
+  requests. Their `--no-` forms clear them. Without a mode qld warns and
+  ignores the requests. Mode `none` explicitly disables them.
+  Partial links and other architectures emit no request. These options
+  communicate with the Android loader. They do not instrument code.
+  Enabling a request with memory-tagged globals is unsupported. Use a
+  loader that supports the requested features, especially stack tagging.
+
 - **Build attributes** in `.ARM.attributes` and `.note.gnu.property`
   both contribute to the BTI, PAC and GCS feature intersection. Missing
   bits count as zero. If both encodings occur in one input and disagree,

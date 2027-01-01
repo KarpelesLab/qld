@@ -209,6 +209,7 @@ pub fn synthetic_names(kind: Synthetic, dynamic: bool) -> &'static [&'static [u8
         Synthetic::GotPlt if !dynamic => &[b".igot.plt"],
         Synthetic::None | Synthetic::EhFrameEnd | Synthetic::Comment => &[],
         Synthetic::BuildId => &[b".note.gnu.build-id"],
+        Synthetic::AndroidMemtag => &[b".note.android.memtag"],
         Synthetic::Interp => &[b".interp"],
         Synthetic::Hash => &[b".hash"],
         Synthetic::GnuHash => &[b".gnu.hash"],
@@ -239,6 +240,7 @@ pub fn synthetic_names(kind: Synthetic, dynamic: bool) -> &'static [&'static [u8
 /// Every linker-generated kind placed by name.
 pub const SYNTHETIC_KINDS: &[Synthetic] = &[
     Synthetic::BuildId,
+    Synthetic::AndroidMemtag,
     Synthetic::Interp,
     Synthetic::Hash,
     Synthetic::GnuHash,
@@ -1458,8 +1460,16 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     let mut keep_tls_common = false;
     let dynamic =
         crate::elf::export::Mode::new(options, files.iter().any(|f| f.shared.is_some())).dynamic;
-    let aarch64 = crate::elf::arch::Arch::of_files(files) == Some(crate::elf::arch::Arch::AArch64);
+    let arch = crate::elf::arch::Arch::of_files(files);
+    let aarch64 = arch == Some(crate::elf::arch::Arch::AArch64);
     for &kind in SYNTHETIC_KINDS {
+        if kind == Synthetic::AndroidMemtag
+            && arch
+                .and_then(|a| crate::elf::arch::aarch64::Memtag::request(a, options))
+                .is_none()
+        {
+            continue;
+        }
         if kind == Synthetic::Aarch64Attributes && !aarch64 {
             continue;
         }
@@ -1552,6 +1562,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     // sizes are planned.
     let synthetic_exists = |kind: Synthetic| match kind {
         Synthetic::BuildId => options.build_id != crate::args::BuildId::None,
+        Synthetic::AndroidMemtag => true,
         Synthetic::Interp => mode.interp,
         Synthetic::Aarch64Attributes => {
             options.aarch64.force_bti
@@ -1796,7 +1807,7 @@ fn push_synthetic_orphans<'a>(
             continue;
         };
         let align = match kind {
-            Synthetic::BuildId => 4,
+            Synthetic::BuildId | Synthetic::AndroidMemtag => 4,
             Synthetic::Interp | Synthetic::DynStr | Synthetic::Aarch64Attributes => 1,
             Synthetic::VerSym => 2,
             _ => 8,

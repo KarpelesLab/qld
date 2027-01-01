@@ -823,6 +823,17 @@ impl GnuParser {
                 "--no-define-common may not be used without -shared".into(),
             ));
         }
+        let aarch64 = self.options.aarch64;
+        if aarch64.memtag_mode.is_none() && (aarch64.memtag_stack || aarch64.memtag_heap) {
+            let option = if aarch64.memtag_stack {
+                "stack"
+            } else {
+                "heap"
+            };
+            self.warnings.push(format!(
+                "--android-memtag-mode is unspecified, leaving --android-memtag-{option} a no-op"
+            ));
+        }
         if let Some(symbol) = &self.options.arm.thumb_entry
             && let Some(entry) = self.options.entry.replace(symbol.clone())
         {
@@ -1326,6 +1337,17 @@ impl GnuParser {
                 };
             }
             Action::AndroidRelrTags(on) => o.android_relr_tags = on,
+            Action::AndroidMemtagHeap(on) => o.aarch64.memtag_heap = on,
+            Action::AndroidMemtagStack(on) => o.aarch64.memtag_stack = on,
+            Action::AndroidMemtagMode => {
+                use super::AndroidMemtagMode;
+                o.aarch64.memtag_mode = Some(match text(m)?.as_str() {
+                    "none" => AndroidMemtagMode::Disabled,
+                    "sync" => AndroidMemtagMode::Sync,
+                    "async" => AndroidMemtagMode::Async,
+                    other => return Err(bad_value(m, other)),
+                });
+            }
             Action::GnuUnique(on) => o.no_gnu_unique = !on,
             Action::PackDynRelocs => {
                 o.pack_relative_relocs = match text(m)?.as_str() {

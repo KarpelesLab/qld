@@ -104,6 +104,8 @@ pub enum Synthetic {
     None,
     /// `.note.gnu.build-id`.
     BuildId,
+    /// Android heap and stack tagging note.
+    AndroidMemtag,
     /// `.interp`: the program interpreter path.
     Interp,
     /// `.hash`: the System V symbol hash table.
@@ -268,6 +270,10 @@ macro_rules! default_rules {
                     Synthetic::BuildId,
                 ),
                 OrphanClass::Note,
+            ),
+            synth(
+                rule(".note.android.memtag", &[plain(&[".note.android.memtag"])]),
+                Synthetic::AndroidMemtag,
             ),
             synthetic_only(".interp", Synthetic::Interp),
             synthetic_only(".hash", Synthetic::Hash),

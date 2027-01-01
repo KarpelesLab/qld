@@ -1675,6 +1675,13 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
                 .map(|tag| (tag, Value(0))),
         );
     }
+    if let Some(request) = synth.memtag {
+        entries.extend(
+            request
+                .dynamic_tags()
+                .map(|(tag, value)| (tag, Value(value))),
+        );
+    }
     if crate::elf::arch::riscv::plt_has_variant_cc(synth, refs) {
         entries.push((crate::elf::arch::riscv::DT_RISCV_VARIANT_CC, Value(0)));
     }

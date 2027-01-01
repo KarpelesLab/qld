@@ -787,6 +787,11 @@ fn write_synthetic_as<F: ElfFormat>(
         | Synthetic::TlsCommon
         | Synthetic::DynBss => {}
         Synthetic::DynRelro => out.fill(0),
+        Synthetic::AndroidMemtag => {
+            if let Some(request) = synth.memtag {
+                request.write_note::<F::Endian>(out);
+            }
+        }
         Synthetic::BuildId => {
             write_build_id_header::<F::Endian>(out, synth.build_id.unwrap_or(0));
         }

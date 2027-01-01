@@ -215,6 +215,8 @@ pub struct Synth {
     pub relr_size: u64,
     /// Size of the build-id, if one is written.
     pub build_id: Option<u64>,
+    /// The Android heap and stack tagging request, if enabled.
+    pub memtag: Option<super::arch::aarch64::Memtag>,
     /// The `.note.gnu.property` contents, if any.
     pub property_note: Option<Vec<u8>>,
     /// Non-allocated AArch64 .ARM.attributes, including feature AND bits.
@@ -821,6 +823,11 @@ impl Synth {
         let word = self.arch.kind();
         match kind {
             Synthetic::None => (0, 1),
+            Synthetic::AndroidMemtag => (
+                self.memtag
+                    .map_or(0, |_| super::arch::aarch64::Memtag::NOTE_SIZE),
+                4,
+            ),
             Synthetic::BuildId => match self.build_id {
                 Some(size) => (16u64.saturating_add(align4(size)), 4),
                 None => (0, 1),

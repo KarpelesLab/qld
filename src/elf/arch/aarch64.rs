@@ -807,6 +807,72 @@ pub fn plt_got_flags(flags: PltFlags) -> PltFlags {
     }
 }
 
+/// Android's legacy note and the newer dynamic tags describe the same
+/// loader request. The two formats assign different numbers to the modes.
+#[derive(Clone, Copy, Debug)]
+pub struct Memtag {
+    asynchronous: bool,
+    heap: bool,
+    stack: bool,
+}
+
+impl Memtag {
+    /// The loader request for this ELF output, if enabled.
+    #[must_use]
+    pub fn request(arch: super::Arch, options: &crate::args::LinkOptions) -> Option<Self> {
+        use crate::args::AndroidMemtagMode;
+        if arch != super::Arch::AArch64
+            || options
+                .output_format
+                .as_ref()
+                .is_some_and(crate::args::OutputFormat::is_raw)
+        {
+            return None;
+        }
+        let flags = options.aarch64;
+        let asynchronous = match flags.memtag_mode? {
+            AndroidMemtagMode::Disabled => return None,
+            AndroidMemtagMode::Sync => false,
+            AndroidMemtagMode::Async => true,
+        };
+        Some(Self {
+            asynchronous,
+            heap: flags.memtag_heap,
+            stack: flags.memtag_stack,
+        })
+    }
+
+    pub(crate) fn dynamic_tags(self) -> [(i64, u64); 3] {
+        const DT_AARCH64_MEMTAG_MODE: i64 = 0x7000_0009;
+        const DT_AARCH64_MEMTAG_HEAP: i64 = 0x7000_000b;
+        const DT_AARCH64_MEMTAG_STACK: i64 = 0x7000_000c;
+        [
+            (DT_AARCH64_MEMTAG_MODE, u64::from(self.asynchronous)),
+            (DT_AARCH64_MEMTAG_HEAP, u64::from(self.heap)),
+            (DT_AARCH64_MEMTAG_STACK, u64::from(self.stack)),
+        ]
+    }
+
+    pub(crate) const NOTE_SIZE: u64 = 24;
+
+    pub(crate) fn write_note<E: crate::elf::read::Endian>(self, out: &mut [u8]) {
+        const NT_ANDROID_TYPE_MEMTAG: u32 = 4;
+        let level = if self.asynchronous { 1 } else { 2 };
+        let descriptor = level | (u32::from(self.heap) << 2) | (u32::from(self.stack) << 3);
+        let words = [
+            E::put_u32(8),
+            E::put_u32(4),
+            E::put_u32(NT_ANDROID_TYPE_MEMTAG),
+            *b"Andr",
+            *b"oid\0",
+            E::put_u32(descriptor),
+        ];
+        for (part, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            part.copy_from_slice(&word);
+        }
+    }
+}
+
 /// `DT_AARCH64_BTI_PLT`: the PLT has BTI landing pads.
 pub const DT_AARCH64_BTI_PLT: i64 = 0x7000_0001;
 /// `DT_AARCH64_PAC_PLT`: PLT entries authenticate what they load.

@@ -276,10 +276,28 @@ pub struct X86Features {
     pub isa_level: u8,
 }
 
-/// AArch64 branch protection and erratum options.
+/// Android's initial memory tagging mode for AArch64.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AndroidMemtagMode {
+    /// Explicitly disable the memory tagging request.
+    Disabled,
+    /// Report tag check faults synchronously.
+    Sync,
+    /// Report tag check faults asynchronously.
+    Async,
+}
+
+/// AArch64 branch protection, memory tagging and erratum options.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Aarch64Features {
+    /// `--android-memtag-mode=`, absent when unspecified.
+    pub memtag_mode: Option<AndroidMemtagMode>,
+    /// Ask Android to tag heap allocations.
+    pub memtag_heap: bool,
+    /// Ask Android to prepare for stack instrumentation.
+    pub memtag_stack: bool,
     /// `-z force-bti`: BTI landing pads in the PLT, and the output marked
     /// BTI-compatible, even when an input is not.
     pub force_bti: bool,

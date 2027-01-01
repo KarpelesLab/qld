@@ -1155,6 +1155,23 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         diagnostics.emit(warning);
     }
     synth.build_id = synth::plan_build_id(options);
+    synth.memtag = super::arch::aarch64::Memtag::request(synth.arch, options);
+    if synth.memtag.is_some() {
+        for (index, file) in files.iter().enumerate() {
+            if resolution.is_live(crate::ids::FileId::new(index))
+                && let Some(object) = &file.object
+                && object.sections.iter().any(|s| {
+                    s.header.sh_type == super::read::consts::SHT_AARCH64_MEMTAG_GLOBALS_STATIC
+                        && s.header.sh_size != 0
+                })
+            {
+                return Err(Error::Unimplemented(format!(
+                    "{}: AArch64 memory-tagged globals",
+                    file.display()
+                )));
+            }
+        }
+    }
     synth.property_note = synth::plan_property_note(files, options);
     synth.aarch64_attributes = super::arch::aarch64_attributes::plan(files, options)?;
     synth.interp = synth::plan_interp(options, mode, context.arch);

@@ -1536,6 +1536,12 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
         (!options.audit.is_empty(), "--audit"),
         (!options.depaudit.is_empty(), "--depaudit"),
         (options.android_relr_tags, "--use-android-relr-tags"),
+        (
+            options.aarch64.memtag_mode.is_some(),
+            "--android-memtag-mode",
+        ),
+        (options.aarch64.memtag_heap, "--android-memtag-heap"),
+        (options.aarch64.memtag_stack, "--android-memtag-stack"),
         (options.no_gnu_unique, "--no-gnu-unique"),
         (options.read_only_dynamic, "-z rodynamic"),
         (options.unique_symbol, "-z unique-symbol"),

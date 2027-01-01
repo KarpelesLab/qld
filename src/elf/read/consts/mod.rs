@@ -273,6 +273,8 @@ pub const SHT_ARM_EXIDX: u32 = 0x7000_0001;
 pub const SHT_ARM_ATTRIBUTES: u32 = 0x7000_0003;
 /// AArch64 build attributes.
 pub const SHT_AARCH64_ATTRIBUTES: u32 = 0x7000_0003;
+/// AArch64 memory-tagged global descriptors in input objects.
+pub const SHT_AARCH64_MEMTAG_GLOBALS_STATIC: u32 = 0x7000_0007;
 /// RISC-V attributes.
 pub const SHT_RISCV_ATTRIBUTES: u32 = 0x7000_0003;
 /// End of the processor-specific range.

@@ -1751,3 +1751,132 @@ caller_qld:
         );
     }
 }
+
+#[test]
+fn android_memory_tagging_note_and_dynamic_tags() {
+    use qld::elf::read::consts::{PT_NOTE, SHF_ALLOC, SHT_NOTE};
+    use qld::elf::read::{Elf64Le, ElfFile, Source};
+    let tools = require!();
+    let dir = scratch("android-memtag");
+    compile(
+        &tools,
+        &dir,
+        "start",
+        ".text\n.globl _start\n_start: ret\n",
+        &[],
+    );
+    fs::write(dir.join("extra.ld"), "extra = 1;").unwrap();
+    let check = |args: &[&str], expected: Option<u8>, dynamic: bool| {
+        qld_ok(&dir, &[args, &["start.o", "-o", "out"]].concat());
+        let bytes = fs::read(dir.join("out")).unwrap();
+        let file = ElfFile::<Elf64Le>::parse(&bytes, Source::new(Path::new("out"))).unwrap();
+        let note = file.section_by_name(b".note.android.memtag");
+        assert_eq!(note.is_some(), expected.is_some(), "{args:?}");
+        if let Some((_, note)) = note {
+            assert_eq!(
+                (note.sh_type, note.sh_flags, note.sh_addralign),
+                (SHT_NOTE, SHF_ALLOC, 4)
+            );
+            let mut data = b"\x08\0\0\0\x04\0\0\0\x04\0\0\0Android\0".to_vec();
+            data.extend_from_slice(&[expected.unwrap(), 0, 0, 0]);
+            assert_eq!(file.section_data(&note).unwrap(), data);
+            assert!(
+                file.segments().iter().any(|s| s.p_type == PT_NOTE
+                    && s.file_offset_of(note.sh_addr) == Some(note.sh_offset)),
+                "{args:?}"
+            );
+        }
+        let section = file.section_by_name(b".dynamic");
+        assert_eq!(section.is_some(), dynamic, "{args:?}");
+        if let Some((_, section)) = section {
+            let data = file.section_data(&section).unwrap();
+            for (tag, bit) in [(0x7000_0009u64, 1), (0x7000_000b, 4), (0x7000_000c, 8)] {
+                let values: Vec<_> = data
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .filter(|d| d[..8] == tag.to_le_bytes())
+                    .map(|d| u64::from_le_bytes(d[8..].try_into().unwrap()))
+                    .collect();
+                let wanted: Vec<_> = expected
+                    .map(|v| u64::from(v & bit != 0))
+                    .into_iter()
+                    .collect();
+                assert_eq!(values, wanted, "{args:?} tag {tag:x}");
+            }
+        }
+    };
+    check(&["-shared", "--android-memtag-mode=sync"], Some(2), true);
+    check(
+        &[
+            "-pie",
+            "--android-memtag-mode=async",
+            "--android-memtag-stack",
+            "--android-memtag-heap",
+        ],
+        Some(13),
+        true,
+    );
+    check(
+        &[
+            "-shared",
+            "extra.ld",
+            "--android-memtag-heap",
+            "--android-memtag-mode=sync",
+            "--android-memtag-stack",
+            "--no-android-memtag-heap",
+        ],
+        Some(10),
+        true,
+    );
+    check(
+        &[
+            "-static",
+            "--android-memtag-mode=sync",
+            "--android-memtag-heap",
+        ],
+        Some(6),
+        false,
+    );
+    check(
+        &[
+            "-shared",
+            "--android-memtag-mode=async",
+            "--android-memtag-mode=none",
+            "--android-memtag-stack",
+        ],
+        None,
+        true,
+    );
+    check(&["-r", "--android-memtag-mode=sync"], None, false);
+    let output = qld(
+        &dir,
+        &["-shared", "--android-memtag-stack", "start.o", "-o", "out"],
+    );
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--android-memtag-mode"));
+    assert!(
+        !qld(&dir, &["--android-memtag-mode=wrong", "start.o"])
+            .status
+            .success()
+    );
+    compile(
+        &tools,
+        &dir,
+        "globals",
+        ".section .memtag.globals.static,\"e\",%0x70000007\n.long 1\n",
+        &[],
+    );
+    let unsupported = qld(
+        &dir,
+        &[
+            "-shared",
+            "--android-memtag-mode=sync",
+            "globals.o",
+            "-o",
+            "out",
+        ],
+    );
+    assert!(!unsupported.status.success());
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("memory-tagged globals"));
+}
