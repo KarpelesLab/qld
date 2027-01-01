@@ -43,21 +43,49 @@ pub enum OutputKind {
     Relocatable,
 }
 
-/// How much of the symbol table survives into the output.
+/// How much debug and symbol information to strip from the output.
+///
+/// Modes compare by stripping strength: `None < Gdb < Lines < Debug < All`.
+/// The numeric discriminants preserve the published API independently of
+/// that ordering.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StripMode {
     /// Keep everything (default).
     #[default]
-    None,
-    /// Drop legacy DWARF lookup tables unused by GDB (`--strip-debug-gdb`).
-    Gdb,
-    /// Retain source lines and their compilation units in final ELF output.
-    Lines,
+    None = 0,
     /// Drop debug sections (`-S`, `--strip-debug`).
-    Debug,
+    Debug = 1,
     /// Drop debug sections and the symbol table (`-s`, `--strip-all`).
-    All,
+    All = 2,
+    /// Drop legacy DWARF lookup tables unused by GDB (`--strip-debug-gdb`).
+    Gdb = 3,
+    /// Retain source lines and their compilation units in final ELF output.
+    Lines = 4,
+}
+
+impl StripMode {
+    fn strength(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Gdb => 1,
+            Self::Lines => 2,
+            Self::Debug => 3,
+            Self::All => 4,
+        }
+    }
+}
+
+impl Ord for StripMode {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.strength().cmp(&other.strength())
+    }
+}
+
+impl PartialOrd for StripMode {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Which local symbols are dropped from the output symbol table.

@@ -149,8 +149,10 @@ options. Use `-rpath` to request that meaning unconditionally.
   at the **end** of the command line, as in mold. rustc's
   `-Bstatic … -Bdynamic` sequence therefore still produces a dynamic PIE, and
   gcc's `-static -pie --no-dynamic-linker` produces a static PIE.
-- With several of `-s` and `-S`, the strongest wins (strip all). GNU ld uses
-  the last one given.
+- When combining strip flags, qld uses the strongest mode regardless of
+  argument order. From weakest to strongest these are `--strip-debug-gdb`,
+  `--strip-debug-non-line`, `-S` and `-s`. GNU ld uses the last of
+  `-S` and `-s` given.
 
 ### Option handling policy
 

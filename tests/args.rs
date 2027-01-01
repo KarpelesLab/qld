@@ -532,6 +532,43 @@ fn enum_valued_options_keep_their_spellings_and_errors() {
 }
 
 #[test]
+fn strip_mode_preserves_public_values_and_orders_by_strength() {
+    assert_eq!(StripMode::None as isize, 0);
+    assert_eq!(StripMode::Debug as isize, 1);
+    assert_eq!(StripMode::All as isize, 2);
+
+    let modes = [
+        StripMode::None,
+        StripMode::Gdb,
+        StripMode::Lines,
+        StripMode::Debug,
+        StripMode::All,
+    ];
+    for (i, a) in modes.iter().enumerate() {
+        for (j, b) in modes.iter().enumerate() {
+            assert_eq!(a.cmp(b), i.cmp(&j));
+            assert_eq!(a.partial_cmp(b), Some(i.cmp(&j)));
+        }
+    }
+}
+
+#[test]
+fn strongest_strip_flag_wins_in_either_order() {
+    let flags = [
+        ("--strip-debug-gdb", StripMode::Gdb),
+        ("--strip-debug-non-line", StripMode::Lines),
+        ("-S", StripMode::Debug),
+        ("-s", StripMode::All),
+    ];
+    for (i, &(stronger, expected)) in flags.iter().enumerate() {
+        for &(weaker, _) in &flags[..=i] {
+            assert_eq!(link(&[weaker, stronger, "a.o"]).strip, expected);
+            assert_eq!(link(&[stronger, weaker, "a.o"]).strip, expected);
+        }
+    }
+}
+
+#[test]
 fn strip_and_discard_modes() {
     assert_eq!(link(&["-s", "-S", "a.o"]).strip, StripMode::All);
     assert_eq!(link(&["-S", "a.o"]).strip, StripMode::Debug);
