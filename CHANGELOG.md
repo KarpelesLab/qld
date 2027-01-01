@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also reserve the three ABI header words at the start of the GOT.
 - ELF links preserve a standalone `.eh_frame` terminator from startup
   files even when there are no unwind records to index.
+- Partial ELF links write ordered relocations directly into the output
+  and defer common symbol lookups until writing.
 - Partial ELF links initialize discarded COMDAT symbol information per
   object without waiting for parallel tasks inside a shared initializer.
   Script placement caches compatible same-named sections. Final links

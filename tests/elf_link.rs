@@ -2045,6 +2045,55 @@ fn corrupted_shared_objects_never_panic() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn partial_link_stably_orders_relocations_in_each_member() {
+    require!("as", "readelf");
+    let dir = scratch("relocation-order");
+    assemble(&dir, "prefix", ".data\n.quad prefix_symbol\n");
+    assemble(&dir, "words", ".data\n.quad first,second,third,fourth\n");
+    // Assemblers may sort .reloc directives. Set r_offset directly to
+    // exercise both the streaming and sorting paths, including ties.
+    let mut input = fs::read(dir.join("words.o")).unwrap();
+    let elf = qld::elf::read::ElfFile::<qld::elf::read::Elf64Le>::parse(
+        &input,
+        qld::elf::read::Source::new(Path::new("words.o")),
+    )
+    .unwrap();
+    let (_, rela) = elf.section_by_name(b".rela.data").unwrap();
+    assert_eq!(rela.sh_entsize, 24);
+    for (offsets, expected) in [
+        ([0u64, 8, 8, 16], ["first", "second", "third", "fourth"]),
+        ([16, 8, 8, 0], ["fourth", "second", "third", "first"]),
+    ] {
+        for (i, offset) in offsets.into_iter().enumerate() {
+            let at = rela.sh_offset as usize + 24 * i;
+            input[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+        }
+        fs::write(dir.join("edit.o"), &input).unwrap();
+        qld_ok(&dir, &["-r", "prefix.o", "edit.o", "-o", "combined.o"]);
+        let relocs = readelf(&dir, &["-r", "combined.o"]);
+        let pairs: Vec<_> = relocs
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let offset = u64::from_str_radix(fields.next()?, 16).ok()?;
+                Some((offset, fields.nth(3)?))
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (0, "prefix_symbol"),
+                (8, expected[0]),
+                (16, expected[1]),
+                (16, expected[2]),
+                (24, expected[3])
+            ],
+            "{relocs}"
+        );
+    }
+}
+
+#[test]
 fn relocatable_output_combines_objects() {
     require!("cc", "readelf");
     let dir = scratch("relocatable");

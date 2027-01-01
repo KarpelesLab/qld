@@ -2148,6 +2148,9 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
         return Ok((referenced, counts));
     };
     for (index, section) in object.sections.iter().enumerate() {
+        if section.relocs == 0 {
+            continue;
+        }
         let index = index_u32(index)?;
         if context.placed(file_index, index).is_none() {
             continue;
@@ -2159,10 +2162,27 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
             context.eh_edits,
             context.refs.sections.id(file_index, index),
         );
+        let symbols = object.elf.symbols();
         let mut count = 0u64;
         for rel in (0..relas.len()).filter_map(|i| relas.get(i)) {
             // The relocations of a removed `.eh_frame` record go with it.
             if edit.is_some_and(|e| e.map(rel.offset).is_none()) {
+                continue;
+            }
+            // Null and global references always keep one record and
+            // cannot keep a local symbol. An allocated section also keeps
+            // references to discarded sections (as R_NONE). Section
+            // symbols are synthesized, never kept as referenced locals.
+            // Defer resolving these targets to the writer.
+            let index = rel.symbol as usize;
+            if index == 0
+                || (index >= object.first_global && index < symbols.len())
+                || (section.is_alloc()
+                    && symbols
+                        .get_raw(index)
+                        .is_some_and(|raw| raw.kind() == STT_SECTION))
+            {
+                count = count.saturating_add(1);
                 continue;
             }
             match rewrite(context, file_index, object, &rel, section)? {
@@ -3367,8 +3387,26 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
     // order of equal offsets (`elf_link_adjust_relocs`); members do not
     // overlap, so sorting each member's relocations is enough.
     let edit = eh_edit(context.eh_edits, refs.sections.id(file, member.section));
-    let mut sorted: Vec<Relocation> = Vec::with_capacity(relas.len());
-    for rel in (0..relas.len()).filter_map(|i| relas.get(i)) {
+    // Most input sections already have relocations in ascending order.
+    // Check just the offsets, then write straight into the assigned chunk
+    // in that case. Edits that remove unwind records and synthetic
+    // alignment relocations use the general path.
+    let input_relocs = || (0..relas.len()).filter_map(|i| relas.get(i));
+    let ordered = synthesized.is_none()
+        && edit.is_none()
+        && (relas.len() <= 1
+            || input_relocs()
+                .map(|r| r.offset.wrapping_add(member.offset))
+                .is_sorted());
+    let size = usize::try_from(reloc_size::<F>(use_rel)).unwrap_or(usize::MAX);
+    let mut entries = out.chunks_exact_mut(size.max(1));
+    let count_error =
+        || Error::Internal("relocatable output: relocation count changed after planning".into());
+    if entries.len() as u64 != member.relocs {
+        return Err(count_error());
+    }
+    let mut sorted = (!ordered).then(|| Vec::with_capacity(relas.len()));
+    for rel in input_relocs() {
         let offset = match edit {
             Some(edit) => match edit.map(rel.offset) {
                 Some(offset) => offset,
@@ -3394,26 +3432,31 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
             Some(index) => (index, r_type, addend),
             None => (0, R_NONE, 0),
         };
-        sorted.push(Relocation {
+        let rewritten = Relocation {
             offset: offset.wrapping_add(member.offset),
             symbol: index,
             r_type,
             // `SHT_REL` keeps the addend in the field the relocation
             // patches; `adjust_member` put it there.
             addend: if use_rel { 0 } else { addend },
-        });
+        };
+        if let Some(sorted) = &mut sorted {
+            sorted.push(rewritten);
+        } else {
+            write_one_reloc::<F>(entries.next().ok_or_else(count_error)?, use_rel, &rewritten);
+        }
     }
-    sorted.extend(synthesized);
-    sorted.sort_by_key(|rel| rel.offset);
-    let size = usize::try_from(reloc_size::<F>(use_rel)).unwrap_or(usize::MAX);
-    let entries = out.chunks_mut(size.max(1));
-    if sorted.len() as u64 != member.relocs || entries.len() < sorted.len() {
-        return Err(Error::Internal(
-            "relocatable output: relocation count changed after planning".into(),
-        ));
-    }
-    for (entry, rel) in entries.zip(sorted) {
-        write_one_reloc::<F>(entry, use_rel, &rel);
+    if let Some(mut sorted) = sorted {
+        sorted.extend(synthesized);
+        sorted.sort_by_key(|rel| rel.offset);
+        if sorted.len() != entries.len() {
+            return Err(count_error());
+        }
+        for (entry, rel) in entries.zip(sorted) {
+            write_one_reloc::<F>(entry, use_rel, &rel);
+        }
+    } else if entries.len() != 0 {
+        return Err(count_error());
     }
     Ok(())
 }
