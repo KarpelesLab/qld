@@ -26,7 +26,9 @@ use crate::elf::read::{
 };
 use crate::error::{Error, Result};
 use crate::input::FileTable;
-use crate::passes::merge::{MergeKind, SplitSection, split_section};
+use crate::passes::merge::{
+    MalformedMerge, MergeKind, SplitSection, split_section, validate_section,
+};
 use crate::symbols::{DefinitionKind, SymbolName, SymbolUse};
 
 use super::resolve::AUX_COMDAT;
@@ -403,6 +405,15 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
     /// Returns [`Error::Malformed`] for malformed files, and
     /// [`Error::Unimplemented`] for objects qld cannot link yet.
     pub fn parse(data: &'a [u8], source: Source<'a>, config: &ParseConfig<'a>) -> Result<Self> {
+        Self::parse_for_link(data, source, config, false)
+    }
+
+    pub(super) fn parse_for_link(
+        data: &'a [u8],
+        source: Source<'a>,
+        config: &ParseConfig<'a>,
+        relocatable: bool,
+    ) -> Result<Self> {
         let elf = ObjectFile::<F>::parse(data, source)?;
         let machine = elf.elf().header().e_machine;
         // `EM_NONE`: a machine-neutral `-b binary` input (`binary_input`).
@@ -655,13 +666,21 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                 section.kind = SectionKind::Regular;
                 continue;
             }
-            let split = split_section(data, kind, alignment).map_err(|malformed| {
+            let malformed = |malformed: MalformedMerge| {
                 let mut error = malformed.into_error(source.path, section.header.sh_offset);
                 if let Error::Malformed { member, .. } = &mut error {
                     *member = source.member.map(str::to_owned);
                 }
                 error
-            })?;
+            };
+            // Partial links concatenate the original records. Validate them
+            // as usual but skip the per-piece starts and hashes.
+            if relocatable {
+                validate_section(data, kind, alignment).map_err(malformed)?;
+                section.kind = SectionKind::Regular;
+                continue;
+            }
+            let split = split_section(data, kind, alignment).map_err(malformed)?;
             section.split = u32::try_from(splits.len())
                 .map_err(|_| Error::Limit("too many merge sections in one object".into()))?;
             splits.push(split);

@@ -97,7 +97,9 @@ the resolution phase never hashes a string twice.
 Mergeable sections (`SHF_MERGE`) are split into pieces here too, with each
 piece's hash computed on the same pass. The relocation scan (stage 6) needs
 pieces to exist so it can express a reference into a merge section as
-(piece, addend within piece); deduplication waits until after GC.
+(piece, addend within piece); deduplication waits until after GC. ELF partial links copy the records
+unchanged, so they validate the section size and trailing terminator without
+building the piece index or hashing individual records.
 
 Archives start as a symbol index (the armap, or a scan of members when there
 is none). A member is parsed only when resolution extracts it. `--whole-archive`

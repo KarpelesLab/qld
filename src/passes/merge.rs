@@ -71,6 +71,7 @@ use rayon::prelude::*;
 use super::bitset::BitSet;
 use super::csr::{CsrBuilder, InputError};
 use split::MIN_PIECES_PER_TASK;
+pub(crate) use split::validate_section;
 pub use split::{MalformedMerge, MergeProblem, PieceRef, SplitSection, split_section};
 
 /// Number of dedup table shards. Does not affect results.

@@ -1051,6 +1051,60 @@ fn other_property_reports() {
 // -O0, --sort-common, --stats, --time-trace, --print-map-*
 // ---------------------------------------------------------------------------
 
+/// A partial link validates the original records before copying them.
+/// The final link still sees the merge flags and the duplicate pieces.
+#[test]
+fn partial_merge_records() {
+    require!("as");
+    let dir = scratch("partial-merge");
+    for (flags, width) in [("aMS", 1), ("aMS", 2), ("aMS", 4), ("aM", 4)] {
+        let section = format!(".section .records,\"{flags}\",@progbits,{width}");
+        let record = format!(".byte 1\n.zero {}", width * 2 - 1);
+        assemble(&dir, "records", &format!("{section}\n{record}\n{record}"));
+        run_ok(&dir, QLD, &["-r", "records.o", "-o", "partial.o"]);
+        let partial = Image::read(&dir, "partial.o");
+        let &(_, _, pos, len) = partial.section(".records").unwrap();
+        assert_eq!(len, 4 * width);
+        let contents = &partial.bytes[pos as usize..(pos + len) as usize];
+        let mut expected = vec![0; len as usize];
+        expected[0] = 1;
+        expected[2 * width as usize] = 1;
+        assert_eq!(contents, expected);
+        run_ok(&dir, QLD, &["-shared", "partial.o", "-o", "final"]);
+        let image = Image::read(&dir, "final");
+        assert_eq!(image.section(".records").unwrap().3, 2 * width);
+
+        // Change the final character, or make the last fixed record
+        // incomplete. An assembler can otherwise pad them to full width.
+        let mut original = Image::read(&dir, "records.o");
+        let &(_, _, offset, _) = original.section(".records").unwrap();
+        let (problem, at) = if flags == "aMS" {
+            original.bytes[(offset + len - width) as usize] = 1;
+            ("string is not null terminated", offset + 2 * width)
+        } else {
+            let shoff = u64::from_le_bytes(original.bytes[40..48].try_into().unwrap());
+            let index = original
+                .sections
+                .iter()
+                .position(|s| s.0 == ".records")
+                .unwrap();
+            let size = shoff as usize + index * 64 + 32;
+            original.bytes[size..size + 8].copy_from_slice(&(len - 1).to_le_bytes());
+            ("size is not a multiple", offset + len - width)
+        };
+        fs::write(dir.join("bad.o"), original.bytes).unwrap();
+        for mode in [&["-r"][..], &["-r", "-O0"], &["-shared"]] {
+            let failed = run(&dir, QLD, &[mode, &["bad.o", "-o", "bad"]].concat());
+            let err = String::from_utf8_lossy(&failed.stderr);
+            assert!(
+                !failed.status.success() && err.contains(problem),
+                "{mode:?}: {err}"
+            );
+            assert!(err.contains(&format!("offset {at:#x}")), "{err}");
+        }
+    }
+}
+
 /// `-O0` copies mergeable sections as they are, as in lld and GNU ld 2.47;
 /// references still find their strings.
 #[test]

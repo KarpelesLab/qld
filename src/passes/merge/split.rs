@@ -324,34 +324,12 @@ pub fn split_section(
     kind: MergeKind,
     alignment: u64,
 ) -> Result<SplitSection<'_>, MalformedMerge> {
-    let fail = |offset, problem| Err(MalformedMerge { offset, problem });
-    if !alignment.is_power_of_two() {
-        return fail(0, MergeProblem::InvalidAlignment { alignment });
-    }
-    match kind {
-        MergeKind::Strings { char_size } if !matches!(char_size, 1 | 2 | 4) => {
-            return fail(
-                0,
-                MergeProblem::InvalidEntrySize {
-                    size: u64::from(char_size),
-                },
-            );
-        }
-        MergeKind::Fixed { entry_size: 0 } => {
-            return fail(0, MergeProblem::InvalidEntrySize { size: 0 });
-        }
-        _ => {}
-    }
-    if u32::try_from(data.len()).is_err() {
-        return fail(
-            0,
-            MergeProblem::TooLarge {
-                size: data.len() as u64,
-            },
-        );
-    }
-    let count =
-        count_pieces(kind, data).map_err(|(offset, problem)| MalformedMerge { offset, problem })?;
+    let unit = validate_section(data, kind, alignment)?;
+    let count = match kind {
+        MergeKind::Strings { char_size: 1 } => count_nuls(data),
+        MergeKind::Strings { .. } => data.chunks_exact(unit).filter(|c| is_nul(c)).count(),
+        MergeKind::Fixed { .. } => data.len() / unit,
+    };
 
     let mut hashes = vec![0u64; count].into_boxed_slice();
     let starts = match kind {
@@ -360,9 +338,7 @@ pub fn split_section(
             split_strings(data, usize::from(char_size), &mut starts, &mut hashes);
             starts
         }
-        MergeKind::Fixed { entry_size } => {
-            // Validated by `count_pieces`: fits usize and divides the length.
-            let unit = entry_size as usize;
+        MergeKind::Fixed { .. } => {
             if count <= MIN_PIECES_PER_TASK {
                 for (slot, bytes) in hashes.iter_mut().zip(data.chunks_exact(unit)) {
                     *slot = hash_piece(bytes);
@@ -409,56 +385,64 @@ fn count_nuls(data: &[u8]) -> usize {
     total
 }
 
-/// Counts the pieces of one section, validating its size and terminator.
-/// The kind is already validated.
-fn count_pieces(kind: MergeKind, data: &[u8]) -> Result<usize, (u64, MergeProblem)> {
-    let len = data.len();
+/// Checks the same constraints for a full split and for a partial link,
+/// which copies the whole section. Returns the entry or character width.
+/// Valid strings need only a check of the last aligned character.
+pub(crate) fn validate_section(
+    data: &[u8],
+    kind: MergeKind,
+    alignment: u64,
+) -> Result<usize, MalformedMerge> {
+    let fail = |offset, problem| Err(MalformedMerge { offset, problem });
+    if !alignment.is_power_of_two() {
+        return fail(0, MergeProblem::InvalidAlignment { alignment });
+    }
     match kind {
-        MergeKind::Strings { char_size } => {
-            let unit = usize::from(char_size).max(1);
-            let remainder = len % unit;
-            if remainder != 0 {
-                return Err((
-                    (len - remainder) as u64,
-                    MergeProblem::SizeNotMultiple { unit: unit as u64 },
-                ));
-            }
-            if unit == 1 {
-                if data.last().is_some_and(|&last| last != 0) {
-                    let start = data.iter().rposition(|&b| b == 0).map_or(0, |p| p + 1);
-                    return Err((start as u64, MergeProblem::UnterminatedString));
-                }
-                return Ok(count_nuls(data));
-            }
-            let is_nul = |c: &[u8]| c.iter().all(|&b| b == 0);
-            if data
-                .chunks_exact(unit)
-                .next_back()
-                .is_some_and(|c| !is_nul(c))
-            {
-                let start = data
-                    .chunks_exact(unit)
-                    .rposition(is_nul)
-                    .map_or(0, |p| (p + 1) * unit);
-                return Err((start as u64, MergeProblem::UnterminatedString));
-            }
-            Ok(data.chunks_exact(unit).filter(|c| is_nul(c)).count())
+        MergeKind::Strings { char_size } if !matches!(char_size, 1 | 2 | 4) => {
+            return fail(
+                0,
+                MergeProblem::InvalidEntrySize {
+                    size: u64::from(char_size),
+                },
+            );
         }
-        MergeKind::Fixed { entry_size } => {
-            let size_error = (0, MergeProblem::SizeNotMultiple { unit: entry_size });
-            let unit = usize::try_from(entry_size)
-                .ok()
-                .filter(|&unit| unit != 0)
-                .ok_or(size_error)?;
-            if !len.is_multiple_of(unit) {
-                return Err((
-                    (len - len % unit) as u64,
-                    MergeProblem::SizeNotMultiple { unit: entry_size },
-                ));
-            }
-            Ok(len / unit)
+        MergeKind::Fixed { entry_size: 0 } => {
+            return fail(0, MergeProblem::InvalidEntrySize { size: 0 });
+        }
+        _ => {}
+    }
+    if u32::try_from(data.len()).is_err() {
+        return fail(
+            0,
+            MergeProblem::TooLarge {
+                size: data.len() as u64,
+            },
+        );
+    }
+    let width = match kind {
+        MergeKind::Strings { char_size } => u64::from(char_size),
+        MergeKind::Fixed { entry_size } => entry_size,
+    };
+    let size_error = MergeProblem::SizeNotMultiple { unit: width };
+    let Ok(unit) = usize::try_from(width) else {
+        return fail(0, size_error);
+    };
+    let remainder = data.len() % unit;
+    if remainder != 0 {
+        return fail((data.len() - remainder) as u64, size_error);
+    }
+    if matches!(kind, MergeKind::Strings { .. }) {
+        let mut chars = data.chunks_exact(unit);
+        if chars.next_back().is_some_and(|c| !is_nul(c)) {
+            let start = chars.rposition(is_nul).map_or(0, |p| (p + 1) * unit);
+            return fail(start as u64, MergeProblem::UnterminatedString);
         }
     }
+    Ok(unit)
+}
+
+fn is_nul(c: &[u8]) -> bool {
+    c.iter().all(|&b| b == 0)
 }
 
 /// Records the start and hash of every string of a validated section.
@@ -498,7 +482,7 @@ fn split_strings(data: &[u8], unit: usize, starts: &mut [u32], hashes: &mut [u64
         for (index, _) in data
             .chunks_exact(unit)
             .enumerate()
-            .filter(|(_, c)| c.iter().all(|&b| b == 0))
+            .filter(|(_, c)| is_nul(c))
         {
             record((index + 1) * unit);
         }
