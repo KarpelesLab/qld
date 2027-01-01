@@ -10,10 +10,18 @@
 # compiler's LLVMgold.so, archives made by llvm-ar, in a directory of its own.
 # LLVM_BUILD_NAME overrides the subdirectory of SCRATCH/build. For shared
 # builds use a name without "-shared" when testing clang's driver output.
+usage() {
+  echo "usage: $0 QLD SCRATCH [static|shared] [targets...]" >&2
+  exit 2
+}
+[ "$#" -ge 2 ] || usage
 QLD=$1
 SCRATCH=$2
-KIND=${3:-static}
-shift 3 2>/dev/null || shift $#
+shift 2
+KIND=static
+case "${1:-}" in
+  static|shared) KIND=$1; shift ;;
+esac
 VERSION=${LLVM_VERSION:-23.1.1}
 . "$(dirname "$0")/common.sh"
 
@@ -38,7 +46,7 @@ if [ -n "${RELINK:-}" ] && [ -f build.ninja ]; then
   # temporary binaries and deliberately unreadable test inputs.
   find . -type f \( -perm -u+x -o -name '*.so' -o -name '*.so.*' \) \
     ! -path '*/CMakeFiles/*' ! -path '*/Output/*' |
-    while read -r f; do
+    while IFS= read -r f; do
       if head -c 4 "$f" | grep -q ELF && readelf -h "$f" 2>/dev/null | grep -Eq 'Type: +(EXEC|DYN)'; then
         rm -f "$f"
       fi

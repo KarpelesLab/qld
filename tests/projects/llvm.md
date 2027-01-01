@@ -17,6 +17,11 @@ Set `LLVM_BUILD_NAME` to override the build subdirectory. For example,
 `-shared` out of the driver output in a shared build. `JOBS` limits both
 the Ninja build and the lit workers.
 
+The build mode defaults to `static`. Targets can follow the scratch
+directory directly. For example, `tests/projects/llvm.sh "$QLD" "$SCRATCH"
+check-lld` runs just the lld suite after the build. Omitting the targets
+runs all three suites.
+
 ## LLVM 22.1.8 rerun
 
 With `JOBS=8` and system Clang 22, both X86 builds completed without
