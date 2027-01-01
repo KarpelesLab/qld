@@ -67,8 +67,12 @@ with other proxy tests running. All four passed in isolation, then the
 full suite passed on an isolated rerun.
 
 With rustc 1.95.0 and Clang 22.1.8, `rust-lto.sh` passed the Rust/C
-ThinLTO example and all 678 qld unit tests present in that checkout.
-All six ELF outputs carried qld's marker.
+ThinLTO example and all 703 qld library tests at `0d49132`. All five
+ELF outputs from the example and nine from the library test build
+carried qld's marker. The script uses private Cargo target directories
+under the scratch path, even when the caller sets `CARGO_TARGET_DIR`.
+It checks both release trees and fails if `nm` cannot inspect the example
+or if the unused C function survives.
 
 ### Resolutions against GNU ld
 

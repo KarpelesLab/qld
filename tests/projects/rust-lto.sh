@@ -96,25 +96,30 @@ EOF
 
 t0=$(now)
 set +e
-(cd "$crate" && cargo build --release && ./target/release/xlto && cargo test --release) > "$crate/build.log" 2>&1
+(cd "$crate" &&
+  export CARGO_TARGET_DIR="$crate/target" &&
+  cargo build --release && ./target/release/xlto && cargo test --release) > "$crate/build.log" 2>&1
 crate_status=$?
 grep -E '^fold=|^test result:' "$crate/build.log"
-if nm "$crate/target/release/xlto" | grep -q c_unused_qld; then
+if ! nm "$crate/target/release/xlto" > "$crate/symbols.txt"; then
+  echo "could not inspect the linked Rust/C example"
+  crate_status=1
+elif grep -q c_unused_qld "$crate/symbols.txt"; then
   echo "c_unused_qld survived LTO"
   crate_status=1
 fi
-check_linked_by_qld "$crate/target/release" || true
+check_linked_by_qld "$crate/target/release" || crate_status=1
 echo "cross-language crate: exit $crate_status"
 t1=$(now)
 
 # qld's own unit tests, with the plugin LTO build.
 target="$SCRATCH/build/rust-qld-lto-target"
 export QLD_LINK_LOG="$SCRATCH/build/rust-qld-lto.links.log"
-(cd "$REPO" && CARGO_TARGET_DIR="$target" cargo test --release --lib -j"$jobs") \
+(cd "$REPO" && CARGO_TARGET_DIR="$target" cargo test --release --locked --lib -j"$jobs") \
   > "$SCRATCH/build/rust-qld-lto.log" 2>&1
 qld_status=$?
 grep -E '^test result:' "$SCRATCH/build/rust-qld-lto.log"
-check_linked_by_qld "$target/release/deps" || true
+check_linked_by_qld "$target/release" || qld_status=1
 t2=$(now)
 echo "crate $((t1 - t0))s (exit $crate_status), qld unit tests $((t2 - t1))s (exit $qld_status)"
 [ $crate_status -eq 0 ] && [ $qld_status -eq 0 ]
