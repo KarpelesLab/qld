@@ -84,7 +84,7 @@ use crate::elf::read::consts::{
     SHF_LINK_ORDER, SHF_MERGE, SHF_STRINGS, SHF_TLS, SHF_WRITE, SHN_ABS, SHN_COMMON, SHN_LORESERVE,
     SHN_UNDEF, SHN_XINDEX, SHT_GROUP, SHT_LLVM_ADDRSIG, SHT_NOBITS, SHT_NOTE, SHT_NULL,
     SHT_PROGBITS, SHT_REL, SHT_RELA, SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_GLOBAL,
-    STB_LOCAL, STB_WEAK, STT_NOTYPE, STT_OBJECT, STT_SECTION, STV_DEFAULT, STV_HIDDEN,
+    STB_LOCAL, STB_WEAK, STT_COMMON, STT_NOTYPE, STT_OBJECT, STT_SECTION, STV_DEFAULT, STV_HIDDEN,
     STV_INTERNAL, STV_PROTECTED,
 };
 use crate::elf::read::{
@@ -2427,7 +2427,11 @@ fn plan_globals<F: crate::elf::read::ElfFormat>(
                                 .and_then(|map| map.get(&id))
                                 .copied()
                                 .unwrap_or(raw.st_value),
-                            raw.st_info,
+                            match (input.options.common_type, raw.kind()) {
+                                (Some(true), STT_OBJECT) => (raw.st_info & 0xf0) | STT_COMMON,
+                                (Some(false), STT_COMMON) => (raw.st_info & 0xf0) | STT_OBJECT,
+                                _ => raw.st_info,
+                            },
                         ),
                     };
                     Some(Global {

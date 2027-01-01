@@ -408,6 +408,10 @@ succeed. The error message names the missing search path.
 
 ### Common symbols, `--unique` and `--execute-only`
 
+- **`-z common`** and **`-z nocommon`** select `STT_COMMON` or
+  `STT_OBJECT` for ordinary common symbols in `-r` output. By default the
+  input type is preserved. Thread-local commons retain `STT_TLS`, and
+  allocating ordinary commons with `-d` or a final link yields `STT_OBJECT`.
 - **`--fortran-common`** is the default, as in GNU ld: a common symbol
   extracts a later archive member that holds a global data definition of it
   (not a weak one, a function, or another common). lld defaults to

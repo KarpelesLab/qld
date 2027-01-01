@@ -2311,3 +2311,37 @@ fn number_kept_local_names_in_input_order() {
         fs::read(dir.join("8")).unwrap()
     );
 }
+
+#[test]
+fn choose_common_symbol_type_for_partial_links() {
+    require!("as", "readelf");
+    let dir = scratch("common-type");
+    assemble(&dir, "in", ".comm var,8,32\n.tls_common per_thread,4,4");
+    for linker in linkers("ld.bfd") {
+        if linker != QLD && !run_ok(&dir, linker, &["--help"]).contains("-z nocommon") {
+            continue;
+        }
+        for (file, args, kind) in [
+            ("common.o", &["-z", "common", "in.o"][..], "COMMON"),
+            ("same.o", &["common.o"], "COMMON"),
+            (
+                "object.o",
+                &["-z", "common", "-z", "nocommon", "common.o"],
+                "OBJECT",
+            ),
+        ] {
+            run_ok(&dir, linker, &[&["-r", "-o", file][..], args].concat());
+            let table = run_ok(&dir, "readelf", &["-Ws", file]);
+            for (name, ty) in [("var", kind), ("per_thread", "TLS")] {
+                let row: Vec<_> = table
+                    .lines()
+                    .find(|line| line.ends_with(name))
+                    .unwrap()
+                    .split_whitespace()
+                    .collect();
+                assert_eq!(row[3], ty, "{linker} {table}");
+                assert_eq!(row[6], "COM");
+            }
+        }
+    }
+}

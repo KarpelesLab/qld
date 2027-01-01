@@ -421,6 +421,7 @@ pub(crate) enum ZAction {
     Now(bool),
     ReadOnlyDynamic,
     UniqueSymbol(bool),
+    CommonType(bool),
     Relro(bool),
     Defs(bool),
     Muldefs,
@@ -3509,7 +3510,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
         Z::MemorySeal(false),
         "Do not request memory sealing (default)",
     ),
-    zign("nocommon", ZF),
+    zimp(
+        "nocommon",
+        ZF,
+        Z::CommonType(false),
+        "Use STT_OBJECT for unallocated common symbols",
+    ),
     zign("noindirect-extern-access", ZF),
     zimp(
         "nounique-symbol",
@@ -3638,7 +3644,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
     zuns("retpolineplt", ZF, NOT_PLANNED),
     zuns("ifunc-noplt", ZF, NOT_PLANNED),
     zuns("bndplt", ZF, NOT_PLANNED),
-    zuns("common", ZF, NOT_PLANNED),
+    zimp(
+        "common",
+        ZF,
+        Z::CommonType(true),
+        "Use STT_COMMON for unallocated common symbols",
+    ),
     zuns("indirect-extern-access", ZF, NOT_PLANNED),
     zimp(
         "unique-symbol",

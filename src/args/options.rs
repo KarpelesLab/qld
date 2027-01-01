@@ -1754,6 +1754,9 @@ pub struct LinkOptions {
     pub read_only_dynamic: bool,
     /// `-z unique-symbol` numbers retained ELF local symbol names.
     pub unique_symbol: bool,
+    /// Override unallocated common symbols' type in ELF partial links.
+    /// `-z common` selects STT_COMMON and `-z nocommon` selects STT_OBJECT.
+    pub common_type: Option<bool>,
     /// `-z relro` (default) / `-z norelro`.
     pub relro: bool,
     /// `-z separate-code` and friends. `None` means the target default.
@@ -2290,6 +2293,7 @@ impl LinkOptions {
             bind_now: Default::default(),
             read_only_dynamic: false,
             unique_symbol: false,
+            common_type: None,
             relro: Default::default(),
             separate_code: Default::default(),
             rosegment: Default::default(),

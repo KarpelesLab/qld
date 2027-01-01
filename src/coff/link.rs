@@ -1539,6 +1539,7 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
         (options.no_gnu_unique, "--no-gnu-unique"),
         (options.read_only_dynamic, "-z rodynamic"),
         (options.unique_symbol, "-z unique-symbol"),
+        (options.common_type == Some(true), "-z common"),
         (options.s390_pgste, "--s390-pgste"),
     ] {
         if given {
