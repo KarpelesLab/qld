@@ -601,6 +601,37 @@ struct Matched {
     separate: bool,
 }
 
+/// Preserve the original spelling and separate values. Replay supplies
+/// its own output path and input substitutions. Do not rewrite reports
+/// at their original locations or recursively create the same archive.
+fn replay_option(out: &mut Vec<Vec<u8>>, arg: &[u8], m: &Matched) {
+    match m.def.action {
+        Action::Reproduce
+        | Action::Output
+        | Action::RemapInputs
+        | Action::RemapInputsFile
+        | Action::Chroot
+        | Action::RspQuoting
+        | Action::MapFile
+        | Action::DependencyFile
+        | Action::PrintSymbolOrder
+        | Action::TimeTrace
+        | Action::WhyExtract
+        | Action::PrintArchiveStats
+        | Action::PrintSymbolCounts
+        | Action::Pe(PeAction::OutImplib | PeAction::OutputDef | PeAction::BaseFile) => {}
+        Action::SeparateDebugFile(true) => out.push(b"--separate-debug-file".to_vec()),
+        _ => {
+            out.push(arg.to_vec());
+            if m.separate
+                && let Some(value) = &m.value
+            {
+                out.push(value.clone());
+            }
+        }
+    }
+}
+
 /// The value of a `-z *-report=` keyword.
 fn report_level(value: &str) -> Option<ReportLevel> {
     Some(match value {
@@ -669,22 +700,31 @@ impl GnuParser {
     fn run(mut self, args: Vec<Vec<u8>>) -> Result<ParseOutcome> {
         // GNU ld finds the sysroot before it parses anything.
         self.sysroot = print::sysroot_text(&args);
+        // Retain the expanded argv only for a requested reproducer. Use
+        // the normal option matcher to distinguish option values (including
+        // positional-looking values) from filenames and flags.
+        let mut replay = args
+            .iter()
+            .any(|arg| arg.starts_with(b"--reproduce") || arg.starts_with(b"-reproduce"))
+            .then(Vec::new);
         let mut args = args.into_iter();
         let mut only_inputs = false;
         while let Some(arg) = args.next() {
-            if only_inputs {
-                self.push_file(arg)?;
-                continue;
-            }
-            if arg == b"--" {
-                only_inputs = true;
-                continue;
-            }
-            if arg.len() < 2 || !arg.starts_with(b"-") {
-                self.push_file(arg)?;
+            if only_inputs || arg == b"--" || arg.len() < 2 || !arg.starts_with(b"-") {
+                if let Some(words) = &mut replay {
+                    words.push(arg.clone());
+                }
+                if !only_inputs && arg == b"--" {
+                    only_inputs = true;
+                } else {
+                    self.push_file(arg)?;
+                }
                 continue;
             }
             let matched = match_option(&arg, &mut args)?;
+            if let Some(words) = &mut replay {
+                replay_option(words, &arg, &matched);
+            }
             match matched.def.status {
                 Status::Implemented => {
                     if let Some(outcome) = self.apply(&matched)? {
@@ -705,6 +745,9 @@ impl GnuParser {
                     )));
                 }
             }
+        }
+        if self.options.reproduce.is_some() {
+            self.options.reproduce_args = replay.map(Into::into);
         }
         self.finish()
     }
@@ -1312,6 +1355,7 @@ impl GnuParser {
             Action::WhyExtract => o.why_extract = Some(path(m)?),
             Action::PrintArchiveStats => o.print_archive_stats = Some(path(m)?),
             Action::PrintSymbolCounts => o.print_symbol_counts = Some(path(m)?),
+            Action::Reproduce => o.reproduce = Some(path(m)?),
             Action::RemapInputs => o
                 .remap_inputs
                 .push(crate::input::remap::rule(required(m)?, &m.spelling)?),

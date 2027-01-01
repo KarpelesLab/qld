@@ -266,6 +266,7 @@ pub(crate) enum Action {
     PrintArchiveStats,
     PrintSymbolCounts,
     PrintDependencies,
+    Reproduce,
     RemapInputs,
     RemapInputsFile,
     Chroot,
@@ -2418,7 +2419,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "US",
         "Leave stages shorter than US microseconds out of --time-trace",
     ),
-    uns("reproduce", V, REPORT),
+    imp(
+        "reproduce",
+        V,
+        A::Reproduce,
+        "FILE",
+        "Archive inputs and a replay command in a tar file",
+    ),
     uns("repro", F, REPORT),
     imp(
         "why-extract",

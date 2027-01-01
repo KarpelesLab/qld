@@ -301,16 +301,22 @@ impl ScriptReader for IncludeReader {
                 for candidate in &candidates {
                     let physical = crate::input::remap::resolve(self.paths.as_deref(), candidate);
                     if let Some(data) = provider.read(&physical) {
+                        if let Some(paths) = &self.paths {
+                            paths.record(candidate, &data);
+                        }
                         return Ok((candidate.clone(), data.to_vec()));
                     }
                 }
             }
-            if self.paths.is_some() {
+            if let Some(paths) = &self.paths {
                 let mut error = std::io::ErrorKind::NotFound.into();
                 for candidate in candidates {
                     let physical = crate::input::remap::resolve(self.paths.as_deref(), &candidate);
                     match std::fs::read(physical) {
-                        Ok(data) => return Ok((candidate, data)),
+                        Ok(data) => {
+                            paths.record(&candidate, &data);
+                            return Ok((candidate, data));
+                        }
                         Err(e) => error = e,
                     }
                 }

@@ -47,6 +47,7 @@ pub(crate) mod map;
 mod mmap;
 mod positional;
 mod random;
+pub(crate) mod reproduce;
 mod stats;
 pub(crate) mod timing;
 mod written;

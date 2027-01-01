@@ -2076,6 +2076,11 @@ pub struct LinkOptions {
     /// order files and export lists. Files expanded during argument parsing
     /// (such as response files) use the parser's file reader.
     pub input_provider: Option<std::sync::Arc<dyn crate::input::source::InputProvider>>,
+    /// `--reproduce=FILE` archives the expanded GNU command and files
+    /// opened by the linker. Set by the GNU argument parser, which saves
+    /// the command line for replay. The archive can include private data.
+    pub reproduce: Option<PathBuf>,
+    pub(crate) reproduce_args: Option<std::sync::Arc<[Vec<u8>]>>,
     /// GNU `--remap-inputs=FROM=TO`. Exact names take priority over globs.
     pub remap_inputs: Vec<(PathBuf, PathBuf)>,
     /// GNU `--remap-inputs-file` paths, read in order after inline mappings.
@@ -2359,6 +2364,8 @@ impl LinkOptions {
             on_output_complete: Default::default(),
             report: None,
             input_provider: Default::default(),
+            reproduce: Default::default(),
+            reproduce_args: Default::default(),
             remap_inputs: Default::default(),
             remap_inputs_files: Default::default(),
             chroot: Default::default(),
@@ -2429,11 +2436,14 @@ impl LinkOptions {
     pub(crate) fn read_input(&self, path: &Path) -> crate::Result<Vec<u8>> {
         self.check_cancelled()?;
         let physical = self.input_path(path);
-        let path = physical.as_ref();
-        if let Some(data) = self.input_provider.as_ref().and_then(|p| p.read(path)) {
-            return Ok(data.to_vec());
+        let data = match self.input_provider.as_ref().and_then(|p| p.read(&physical)) {
+            Some(bytes) => bytes.to_vec(),
+            None => std::fs::read(&physical).map_err(|e| crate::Error::io(physical.as_ref(), e))?,
+        };
+        if let Some(paths) = &self.input_paths {
+            paths.record(path, &data);
         }
-        std::fs::read(path).map_err(|e| crate::Error::io(path, e))
+        Ok(data)
     }
 
     /// Writes `text` to [`map_output`](Self::map_output), if there is one.

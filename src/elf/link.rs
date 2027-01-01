@@ -84,8 +84,11 @@ const MAX_REFERENCES: usize = 3;
 pub(crate) fn link(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
     // `-plugin` needs no check here: compiler drivers always pass it, and
     // an IR input that no plugin claims is reported when it is loaded.
-    let paths = options.prepare_paths()?;
-    let mut prepared = super::script_layout::prepare(&paths)?;
+    options.with_inputs(|options| link_command(options, diagnostics))
+}
+
+fn link_command(options: &LinkOptions, diagnostics: &dyn DiagnosticSink) -> Result<()> {
+    let mut prepared = super::script_layout::prepare(options)?;
     for warning in &prepared.warnings {
         diagnostics.emit(Diagnostic::warning(warning.clone()));
     }
@@ -539,6 +542,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         }
         crate::output::archive::write(options, table)?;
         report_times()?;
+        crate::output::reproduce::write(options)?;
         if let Some(debug) = debug {
             debug.finish()?;
         }

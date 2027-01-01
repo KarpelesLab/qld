@@ -14,7 +14,8 @@ can link programs in-process.
 > **Alpha.** This checkout is version 0.2.1. See
 > [crates.io](https://crates.io/crates/qld) for the latest published
 > version and the [changelog](CHANGELOG.md) for changes since release.
-> Please report unexpected results with a reproducer and the target.
+> Please report unexpected results with the target and a
+> [reproducer](docs/testing.md#reproducing-a-link).
 >
 > **Formats:** ELF, PE/COFF (MinGW), Mach-O (`ld64` flavor), AmigaOS Hunk,
 > and raw `binary`/`ihex`/`srec`.

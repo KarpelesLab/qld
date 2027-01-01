@@ -99,8 +99,14 @@ pub fn link_with(
     pe: &PeOptions,
     diagnostics: &dyn DiagnosticSink,
 ) -> Result<()> {
-    let paths = options.prepare_paths()?;
-    let options = paths.as_ref();
+    options.with_inputs(|options| link_command(options, pe, diagnostics))
+}
+
+fn link_command(
+    options: &LinkOptions,
+    pe: &PeOptions,
+    diagnostics: &dyn DiagnosticSink,
+) -> Result<()> {
     check_supported(options, pe)?;
     // `--enable-auto-image-base` picks a DLL's base from its output name.
     let based;
@@ -318,6 +324,7 @@ fn link_once<'a>(
     let complete = |output: crate::output::OutputFile| -> Result<()> {
         timer.stage("write");
         timer.write()?;
+        crate::output::reproduce::write(options)?;
         let finished = output.finish()?;
         options.report_output(finished.stats().bytes);
         Ok(())

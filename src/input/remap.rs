@@ -17,6 +17,7 @@ use crate::script::Pattern;
 
 #[derive(Debug, Default)]
 pub(crate) struct Paths {
+    pub(crate) capture: Option<crate::output::reproduce::Capture>,
     root: Option<PathBuf>,
     exact: std::collections::HashMap<PathBuf, PathBuf>,
     patterns: Vec<(Pattern, PathBuf)>,
@@ -43,7 +44,14 @@ impl Paths {
     }
 
     fn load(options: &LinkOptions) -> Result<Self> {
+        if let Some(path) = &options.reproduce {
+            crate::output::reproduce::check_outputs(options, path)?;
+        }
         let mut paths = Self {
+            capture: options
+                .reproduce
+                .as_ref()
+                .map(|_| crate::output::reproduce::Capture::new()),
             root: options.chroot.clone(),
             ..Self::default()
         };
@@ -63,6 +71,12 @@ impl Paths {
             }
         }
         Ok(paths)
+    }
+
+    pub(crate) fn record(&self, path: &Path, data: &[u8]) {
+        if let Some(capture) = &self.capture {
+            capture.record(path, data);
+        }
     }
 
     fn lookup(&self, path: &Path) -> Option<&PathBuf> {
@@ -109,13 +123,23 @@ impl LinkOptions {
         if self.input_paths.is_some()
             || (self.remap_inputs.is_empty()
                 && self.remap_inputs_files.is_empty()
-                && self.chroot.is_none())
+                && self.chroot.is_none()
+                && self.reproduce.is_none())
         {
             return Ok(Cow::Borrowed(self));
         }
         let mut prepared = self.clone();
         prepared.input_paths = Some(Arc::new(Paths::load(self)?));
         Ok(Cow::Owned(prepared))
+    }
+
+    /// Emit an archive on failures too. Successful links normally finish
+    /// the reproducer before publishing the output. Keep the first error
+    /// if both the link and the subsequent capture fail.
+    pub(crate) fn with_inputs(&self, run: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
+        let options = self.prepare_paths()?;
+        let result = run(&options);
+        result.and(crate::output::reproduce::write(&options))
     }
 
     pub(crate) fn input_path<'a>(&'a self, path: &'a Path) -> Cow<'a, Path> {

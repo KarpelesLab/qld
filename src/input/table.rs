@@ -247,7 +247,11 @@ impl FileTable {
     /// The bytes of the file at `path`: from the provider if it has them,
     /// otherwise mapped or read from the file system.
     fn open(&self, path: &Path) -> Result<Backing> {
-        self.open_physical(&super::remap::resolve(self.paths.as_deref(), path))
+        let bytes = self.open_physical(&super::remap::resolve(self.paths.as_deref(), path))?;
+        if let Some(paths) = &self.paths {
+            paths.record(path, bytes.bytes());
+        }
+        Ok(bytes)
     }
 
     fn open_physical(&self, path: &Path) -> Result<Backing> {

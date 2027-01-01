@@ -4151,3 +4151,122 @@ fn rooted_scripts_and_remapped_library_search() {
         assert!(deps.contains(path), "{deps}");
     }
 }
+
+#[test]
+fn reproduce_replays_nested_responses_scripts_and_thin_members() {
+    require!("as", "ar", "tar");
+    let dir = scratch("reproduce");
+    let src = dir.join("inputs here");
+    fs::create_dir_all(&src).unwrap();
+    let object = "client's [42]";
+    assemble(&src, object, ".globl _start\n_start: jmp finish\n");
+    assemble(&src, "exit", &EXIT_42.replace("_start", "finish"));
+    run_ok(&src, "ar", &["rcsT", "libexit.a", "exit.o"]);
+    fs::write(
+        src.join("layout"),
+        "INCLUDE entry.ld\nSECTIONS { . = 0x400000; .text : { *(.text) } }\n",
+    )
+    .unwrap();
+    fs::write(src.join("entry.ld"), "ENTRY(_start)\n").unwrap();
+    fs::write(
+        src.join("objects.rsp"),
+        format!("\"inputs here/{object}.o\" -lexit\n"),
+    )
+    .unwrap();
+    fs::write(
+        src.join("link.rsp"),
+        "'-Linputs here' -T layout @'inputs here/objects.rsp'\n",
+    )
+    .unwrap();
+    let args = [
+        "--reproduce=one.tar",
+        "@inputs here/link.rsp",
+        "--dependency-file=orig.d",
+        "-o",
+        "app",
+    ];
+    qld_ok(&dir, &args);
+    let mut again = args;
+    again[0] = "--reproduce=two.tar";
+    qld_ok(&dir, &again);
+    assert_eq!(
+        fs::read(dir.join("one.tar")).unwrap(),
+        fs::read(dir.join("two.tar")).unwrap()
+    );
+    fs::rename(&src, dir.join("old")).unwrap();
+    let listing = run_ok(&dir, "tar", &["tf", "one.tar"]);
+    assert!(
+        listing
+            .lines()
+            .all(|line| line.starts_with("repro/") && !line.contains("..")),
+        "{listing}"
+    );
+    for name in [
+        "version.txt",
+        "response.txt",
+        "layout",
+        "entry.ld",
+        "libexit.a",
+        "exit.o",
+    ] {
+        assert!(listing.contains(name), "missing {name}: {listing}");
+    }
+    run_ok(&dir, "tar", &["xf", "one.tar"]);
+    let replay = dir.join("repro");
+    qld_ok(&replay, &["@response.txt"]);
+    assert_eq!(exit_code(&replay, "app"), 42);
+    assert_eq!(
+        fs::read(dir.join("app")).unwrap(),
+        fs::read(replay.join("app")).unwrap()
+    );
+    assert!(!replay.join("one.tar").exists());
+    assert!(!replay.join("orig.d").exists());
+}
+
+#[test]
+fn reproduce_records_failed_links_and_rejects_path_conflicts() {
+    require!("as", "tar");
+    let dir = scratch("reproduce-errors");
+    assemble(
+        &dir,
+        "broken",
+        ".globl _start\n_start: jmp missing_symbol\n",
+    );
+    let input = dir.join("broken.o");
+    let path = input.to_str().unwrap();
+    let result = qld(&dir, &["--reproduce", "missing.tar", path, "-o", "out"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("missing_symbol"));
+    run_ok(&dir, "tar", &["xf", "missing.tar"]);
+    fs::remove_file(input).unwrap();
+    let retry = qld(&dir.join("repro"), &["@response.txt"]);
+    assert!(!retry.status.success());
+    let error = String::from_utf8_lossy(&retry.stderr);
+    assert!(error.contains("missing_symbol"), "{error}");
+    assemble(&dir, "valid", EXIT_42);
+    let before = fs::read(dir.join("valid.o")).unwrap();
+    for conflict in ["./out", "stats", "out.dbg"] {
+        let result = qld(
+            &dir,
+            &[
+                "--reproduce",
+                conflict,
+                "--print-symbol-counts=stats",
+                "--separate-debug-file",
+                "valid.o",
+                "-o",
+                "out",
+            ],
+        );
+        assert!(!result.status.success(), "{conflict}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("conflicts"));
+        assert!(!dir.join(conflict).exists());
+    }
+    fs::write(dir.join("out"), b"existing").unwrap();
+    for conflict in ["valid.o", "out", "missing-dir/missing.tar"] {
+        let result = qld(&dir, &["--reproduce", conflict, "valid.o", "-o", "out"]);
+        assert!(!result.status.success(), "{conflict}");
+        assert_eq!(fs::read(dir.join("valid.o")).unwrap(), before);
+        assert_eq!(fs::read(dir.join("out")).unwrap(), b"existing");
+    }
+}

@@ -1,5 +1,39 @@
 # Testing and benchmarking
 
+## Reproducing a link
+
+When reporting an ELF or MinGW link problem, please include the target,
+qld version, diagnostics and a small example. If the original build is
+hard to reconstruct, the GNU driver can capture the inputs in one tar file.
+Use `--reproduce=case.tar` on the qld command line or pass it through the
+compiler when qld is the selected linker.
+
+```sh
+gcc -Wl,--reproduce=case.tar main.o -o app
+mkdir replay
+tar -xf case.tar -C replay
+(cd replay/repro && qld @response.txt)
+```
+
+**Review the contents before sharing.** The tar can contain private
+libraries, debug information, absolute paths and command-line arguments.
+Inspect other people's examples before running them. A response file can
+load plugins, read local files and write outputs.
+
+The archive holds `version.txt`, the expanded command in `response.txt`
+and copies of inputs qld opened, including scripts and thin archive
+members. Replay uses `--remap-inputs` to preserve logical names, puts the
+main output in the replay directory and omits paths for auxiliary reports.
+A link error can still produce an archive of the inputs read so far.
+Errors during argument parsing or setup can prevent capture altogether.
+
+Capture costs roughly one extra in-memory copy of the inputs. Use a
+matching host and toolchain for replay. Response quoting is host-specific,
+input names containing `=` cannot be mapped, and environment variables,
+external plugins and their own inputs are outside the archive. Changes to
+library search results, timestamps, generated names or random build IDs
+can affect replay.
+
 ## Test tiers
 
 | Tier | What | Where | Runs |

@@ -243,7 +243,10 @@ fn unsupported_options_name_themselves() {
         message,
         "unsupported option: --incremental (incremental linking is not supported)"
     );
-    assert!(error(&["-reproduce", "x.tar", "a.o"]).starts_with("unsupported option: -reproduce"));
+    assert_eq!(
+        link(&["-reproduce", "x.tar", "a.o"]).reproduce.as_deref(),
+        Some(Path::new("x.tar"))
+    );
     assert!(
         error(&["-z", "retpolineplt", "a.o"]).starts_with("unsupported option: -z retpolineplt")
     );
@@ -890,7 +893,7 @@ fn powerpc64_options() {
 #[test]
 fn messages_name_no_milestone() {
     for args in [
-        &["--reproduce=x", "a.o"][..],
+        &["--repro", "a.o"][..],
         &["--incremental", "a.o"],
         &["-z", "retpolineplt", "a.o"],
     ] {
