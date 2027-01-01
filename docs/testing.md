@@ -38,9 +38,10 @@ complete key list, environment variables (`QLD_FIXTURE`,
 `QLD_FIXTURE_LINKER`, `QLD_TEST_*`) and skip rules are in
 [`tests/README.md`](../tests/README.md).
 
-When running cross-compiled C++ fixtures under QEMU, the harness asks
-the target compiler for `libstdc++.so.6` and `libgcc_s.so.1`. It passes
-runtime directories outside the target sysroot to the guest via `-E`.
+When running cross-compiled C and C++ fixtures under QEMU, the harness
+asks the target compiler for `libc.so.6` and, for C++, `libstdc++.so.6`
+and `libgcc_s.so.1`. It passes their directories to the guest via
+`-E LD_LIBRARY_PATH=...`, including directories inside the sysroot.
 A fixture's explicit `LD_LIBRARY_PATH` or a user-supplied `QEMU_SET_ENV`
 takes precedence.
 
@@ -89,10 +90,13 @@ differences. They remain visible for investigation.
 | RISC-V 64 | 9 | linker-defined dynamic symbols and padding relocations |
 | s390x | 4 | GNU ld exports `main` in additional cases |
 
-Repeated i386 TLS runs intermittently received signal 11 under both QEMU
-versions with both linkers. Running the same four executables directly
-with the target's 32-bit glibc loader on the x86-64 host succeeded in
-all 128 iterations per executable per round. The cause is unresolved.
+Repeated i386 TLS runs used to receive signal 11 intermittently under
+both QEMU versions with both linkers. QEMU's syscall trace showed the
+guest loader opening the host's `/etc/ld.so.cache` and selecting the
+host's 32-bit libc. With the compiler's libc directory passed to the
+guest, both TLS dialects passed 128 runs per linker per QEMU version
+(1,024 executions). The same binaries also passed with the target's
+32-bit loader directly on the x86-64 host.
 
 ### Corruption testing instead of `cargo fuzz`
 

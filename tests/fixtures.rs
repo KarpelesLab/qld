@@ -142,6 +142,39 @@ fn word_splitting() {
     assert_eq!(process::shell_quote("/usr/bin/cc"), "/usr/bin/cc");
 }
 
+/// A sysroot with no ld.so.cache must still win over the host's cache.
+#[cfg(unix)]
+#[test]
+fn guest_uses_the_compilers_libc_inside_the_sysroot() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("QEMU_SET_ENV").is_some() {
+        return;
+    }
+    let dir = common::scratch::scratch_dir("fixtures", "guest-runtime");
+    let root = dir.canonicalize().unwrap();
+    let lib = root.join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    std::fs::write(lib.join("libc.so.6"), []).unwrap();
+    let driver = root.join("cc");
+    std::fs::write(
+        &driver,
+        "#!/bin/sh\ntest \"$1\" = -print-file-name=libc.so.6 && echo \"${0%/*}/lib/libc.so.6\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = fixture::TargetEnv {
+        triple: common::tools::Triple::parse("i686-linux-gnu").unwrap(),
+        cross: true,
+        cc: Some(driver),
+        cxx: None,
+        ar: None,
+        qemu: None,
+        qemu_sysroot: Some(root),
+    };
+    let f = Fixture::load(&fixture::fixtures_root().join("i386-tls-models")).unwrap();
+    assert_eq!(env.guest_runtime(&f).as_deref(), lib.to_str());
+}
+
 /// Under qemu, every program of a `run` chain gets the emulator, after its
 /// own environment assignments.
 #[test]

@@ -739,18 +739,24 @@ impl TargetEnv {
         }
     }
 
-    /// Some cross compilers install the C++ runtime alongside GCC,
-    /// outside QEMU_LD_PREFIX. Query the same driver that linked the
-    /// fixture. Only the emulated process should search these directories.
-    fn guest_runtime(&self, fixture: &Fixture) -> Option<String> {
-        if !matches!(fixture.driver.as_deref(), Some("c++" | "g++"))
-            || std::env::var_os("QEMU_SET_ENV").is_some()
-        {
+    /// QEMU uses the host's ld.so.cache when the sysroot has none. On
+    /// x86-64 that cache can supply a host i386 libc to the target's
+    /// 32-bit loader. Search the cross compiler's directories first, even
+    /// inside QEMU_LD_PREFIX. Some C++ runtimes live alongside GCC.
+    pub fn guest_runtime(&self, fixture: &Fixture) -> Option<String> {
+        if std::env::var_os("QEMU_SET_ENV").is_some() {
             return None;
         }
-        let driver = self.cxx.as_ref()?;
+        let (driver, libraries): (_, &[&str]) = match fixture.driver.as_deref()? {
+            "cc" | "gcc" => (self.cc.as_ref()?, &["libc.so.6"]),
+            "c++" | "g++" => (
+                self.cxx.as_ref()?,
+                &["libc.so.6", "libstdc++.so.6", "libgcc_s.so.1"],
+            ),
+            _ => return None,
+        };
         let mut paths = Vec::new();
-        for library in ["libstdc++.so.6", "libgcc_s.so.1"] {
+        for library in libraries {
             let mut command = Command::new(driver);
             command.arg(format!("-print-file-name={library}"));
             let Ok(output) = process::run(&mut command, fixture.timeout) else {
@@ -761,10 +767,6 @@ impl TargetEnv {
                 && path.is_absolute()
                 && path.is_file()
                 && let Some(dir) = path.parent().and_then(|dir| dir.canonicalize().ok())
-                && !self
-                    .qemu_sysroot
-                    .as_ref()
-                    .is_some_and(|root| dir.starts_with(root))
                 && !paths.contains(&dir)
             {
                 paths.push(dir);
