@@ -718,7 +718,7 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         options,
         files,
         symbols: &mut symbols,
-        resolution: &resolution,
+        resolution: &mut resolution,
         rules: &rules,
         dot_symbols: &dot_symbols,
         gateways: &gateways,
@@ -753,7 +753,7 @@ struct Placed<'p, 'a, F: crate::elf::read::ElfFormat> {
     options: &'p LinkOptions,
     files: &'p [inputs::ElfInput<'a, F>],
     symbols: &'p mut SymbolTable<'a>,
-    resolution: &'p Resolution<'a>,
+    resolution: &'p mut Resolution<'a>,
     rules: &'p ElfRules,
     /// PowerPC64 ELFv1 dot symbols ([`super::arch::ppc64_dot`]).
     dot_symbols: &'p [super::arch::ppc64_dot::Pair],
@@ -784,7 +784,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         options,
         files,
         ref mut symbols,
-        resolution,
+        ref mut resolution,
         rules,
         dot_symbols,
         gateways,
@@ -814,6 +814,10 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             || place::place(&rule_set, files, &sections, options, refit),
         )
     });
+    if mode.dynamic {
+        dso::merge_imports(files, symbols, resolution, &needed);
+    }
+    let resolution: &Resolution<'_> = resolution;
     // Layout reports to the sinks of this round.
     let mut rule_set: RuleSet<'_> = rule_set;
     rule_set.diagnostics = Some(diagnostics);

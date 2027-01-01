@@ -838,6 +838,77 @@ fn versions_from_input_export_sections() {
 }
 
 #[test]
+fn mixed_default_imports_share_the_same_plt_slot() {
+    require!("as", "readelf");
+    let dir = scratch("mixed-version-imports");
+    assemble(&dir, "lib", ".globl api\n.type api,@function\napi: ret");
+    fs::write(dir.join("api.map"), "LIB { api; };").unwrap();
+    qld_ok(
+        &dir,
+        &[
+            "-shared",
+            "lib.o",
+            "--version-script=api.map",
+            "-o",
+            "real.so",
+        ],
+    );
+    qld_ok(
+        &dir,
+        &["-shared", "lib.o", "-soname", "LIB", "-o", "implicit.so"],
+    );
+    assemble(
+        &dir,
+        "explicit",
+        ".symver ref,api@LIB\n.globl caller\ncaller: call ref@PLT; ret",
+    );
+    assemble(
+        &dir,
+        "plain",
+        ".globl _start\n_start: call api@PLT; call caller; ret",
+    );
+    for (provider, flags) in [
+        ("real.so", &[][..]),
+        ("implicit.so", &["--default-imported-symver"][..]),
+    ] {
+        for objects in [["plain.o", "explicit.o"], ["explicit.o", "plain.o"]] {
+            let args = [
+                &["--gc-sections", "--as-needed"][..],
+                flags,
+                &objects,
+                &[provider],
+            ]
+            .concat();
+            with_gnu_ld(&dir, &args, &|file| {
+                let table = readelf(&dir, &["-s", file]);
+                assert_eq!(table.matches(" api@LIB").count(), 2, "{file}: {table}");
+                let relocs = readelf(&dir, &["-r", file]);
+                assert_eq!(relocs.matches("JUMP_SLOT").count(), 1, "{file}: {relocs}");
+                assert!(relocs.contains(" api@LIB "), "{file}: {relocs}");
+            });
+        }
+    }
+    // A matching name in another library is a different symbol.
+    qld_ok(
+        &dir,
+        &[
+            "plain.o",
+            "explicit.o",
+            "implicit.so",
+            "real.so",
+            "-o",
+            "two",
+        ],
+    );
+    let relocs = readelf(&dir, &["-r", "two"]);
+    assert_eq!(relocs.matches("JUMP_SLOT").count(), 2, "{relocs}");
+    assert!(
+        relocs.contains(" api@LIB ") && relocs.contains(" api "),
+        "{relocs}"
+    );
+}
+
+#[test]
 fn default_imported_symver_uses_only_unversioned_libraries() {
     require!("as", "readelf");
     let dir = scratch("imported-symver");

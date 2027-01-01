@@ -903,6 +903,10 @@ differences:
   localization by version scripts until the plugin has produced its
   objects. This can preserve an export that GNU ld 2.46 and GCC LTO
   remove when another script contains `local: *;`.
+- When `name` and `name@VERSION` reference the same default definition
+  in a needed library, qld emits a single import and shares its PLT and
+  GOT entries. If the two names resolve to different libraries, qld keeps
+  the two imports distinct. GNU ld 2.46 can collapse them in this case.
 - **`--default-imported-symver`** gives imports from a library without
   a symbol version table the library's `DT_NEEDED` name as their version.
   For example, if the library has soname `libapi.so.1`, either `api` or

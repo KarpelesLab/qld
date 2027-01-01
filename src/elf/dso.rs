@@ -428,6 +428,68 @@ pub fn plan_needed_with<F: crate::elf::read::ElfFormat>(
     Needed { needed }
 }
 
+/// A DSO's default version is offered twice during resolution: as
+/// `name` and as `name@VER`. If both were referenced and still refer
+/// to the same dynamic symbol after as-needed rebinding, give them one
+/// PLT/GOT slot and one import. The DSO's own indices stay intact.
+pub(super) fn merge_imports<F: ElfFormat>(
+    files: &[ElfInput<'_, F>],
+    symbols: &SymbolTable<'_>,
+    resolution: &mut Resolution<'_>,
+    needed: &Needed,
+) {
+    let mut redirects = hashbrown::HashMap::new();
+    for (index, file) in files.iter().enumerate() {
+        let Some(shared) = &file.shared else { continue };
+        if !needed.is_needed(index) || (!shared.elf.has_versym() && file.import_version.is_none()) {
+            continue;
+        }
+        let owner = FileId::new(index);
+        let ids = resolution.symbol_ids(owner);
+        // load_symbols_with_default emits the two names consecutively
+        // with the same .dynsym index. A non-default version stands alone.
+        for (pair, ids) in shared.symbols.windows(2).zip(ids.windows(2)) {
+            let ([a, b], &[plain, explicit]) = (pair, ids) else {
+                continue;
+            };
+            if a != b
+                || !symbols.flags(explicit).contains(REF_REGULAR)
+                || !symbols.flags(plain).contains(REF_REGULAR)
+            {
+                continue;
+            }
+            let same_symbol = |id| {
+                let def = symbols.definition(id);
+                def.kind == DefinitionKind::Shared
+                    && def.file == owner
+                    && shared.symbols.get(def.index as usize) == Some(a)
+            };
+            if !same_symbol(plain) || !same_symbol(explicit) {
+                continue;
+            }
+            let flags = REF_REGULAR
+                | REF_REGULAR_STRONG
+                | SymbolFlags::REFERENCED
+                | SymbolFlags::WEAK_REFERENCED;
+            symbols.set_flags(plain, symbols.flags(explicit) & flags);
+            symbols.clear_flags(explicit, flags);
+            redirects.insert(explicit, plain);
+        }
+    }
+    if !redirects.is_empty() {
+        for (index, file) in files.iter().enumerate() {
+            if file.object.is_none() {
+                continue;
+            }
+            for id in resolution.symbol_ids_mut(FileId::new(index)) {
+                if let Some(&canonical) = redirects.get(id) {
+                    *id = canonical;
+                }
+            }
+        }
+    }
+}
+
 /// Decides which of the `indirect` libraries (`--copy-dt-needed-entries`)
 /// are needed: those of a needed library, or of another dependency of one,
 /// that define what a regular object refers to and nothing else does. What

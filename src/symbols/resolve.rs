@@ -364,6 +364,13 @@ impl<'a> Resolution<'a> {
         &self.symbol_ids[file.index()]
     }
 
+    /// Redirect references after the backend has resolved aliases.
+    pub(crate) fn symbol_ids_mut(&mut self, file: FileId) -> &mut [SymbolId] {
+        self.symbol_ids
+            .get_mut(file.index())
+            .map_or(&mut [], Vec::as_mut_slice)
+    }
+
     /// Returns the archive members extracted in each round, each round
     /// sorted by input position. Its length is the number of rounds that
     /// extracted something.
