@@ -96,6 +96,15 @@ fn attrs_of<'a>(options: &'a LinkOptions, kind: &InputKind) -> &'a InputAttrs {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn ifunc_textrel_warnings_are_opt_in_and_reversible() {
+    let on = "--warn-ifunc-textrel";
+    let off = "--no-warn-ifunc-textrel";
+    assert!(!link(&["a.o"]).warn_ifunc_textrel);
+    assert!(link(&[off, on, "a.o"]).warn_ifunc_textrel);
+    assert!(!link(&[on, off, "a.o"]).warn_ifunc_textrel);
+}
+
+#[test]
 fn long_options_take_one_or_two_dashes() {
     for args in [
         ["-soname", "libx.so"],

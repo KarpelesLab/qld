@@ -201,6 +201,7 @@ const SETS_DEFAULT: &[&str] = &[
     "Bno-symbolic",
     "no-export-dynamic",
     "no-warn-common",
+    "no-warn-ifunc-textrel",
     "no-warn-backrefs",
     "no-fatal-warnings",
     "demangle",
