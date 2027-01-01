@@ -1020,7 +1020,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             .all(|p| matches!(p.member, Member::Synthetic(_)))
         {
             // Purely synthetic: take flags from the kind.
-            (flags, sh_type) = synthetic_flags(output.synthetic);
+            (flags, sh_type) = synthetic_flags(output.synthetic, input.options.read_only_dynamic);
             // The Arm and LoongArch default scripts put static IFUNC
             // stubs and their startup relocations in separate sections.
             // The relocations have no dynamic symbols or sh_info target.
@@ -1044,7 +1044,8 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
                 .iter()
                 .any(|p| matches!(p.member, Member::Synthetic(_)))
         {
-            let (extra, synth_type) = synthetic_flags(output.synthetic);
+            let (extra, synth_type) =
+                synthetic_flags(output.synthetic, input.options.read_only_dynamic);
             flags |= extra;
             if synth_type != SHT_NOBITS && sh_type == SHT_NOBITS {
                 sh_type = synth_type;
@@ -1643,7 +1644,11 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         segments.extend(synthetic_segment(
             Synthetic::Dynamic,
             PT_DYNAMIC,
-            PF_R | PF_W,
+            if input.options.read_only_dynamic {
+                PF_R
+            } else {
+                PF_R | PF_W
+            },
             8,
         ));
     }
@@ -2516,7 +2521,7 @@ pub(crate) fn trailer(
     }
 }
 
-pub(crate) fn synthetic_flags(kind: Synthetic) -> (u64, u32) {
+pub(crate) fn synthetic_flags(kind: Synthetic, read_only_dynamic: bool) -> (u64, u32) {
     use crate::elf::read::consts::{
         SHF_INFO_LINK, SHT_DYNAMIC, SHT_DYNSYM, SHT_GNU_HASH, SHT_GNU_VERDEF, SHT_GNU_VERNEED,
         SHT_GNU_VERSYM, SHT_HASH, SHT_RELA, SHT_RELR,
@@ -2543,6 +2548,7 @@ pub(crate) fn synthetic_flags(kind: Synthetic) -> (u64, u32) {
         Synthetic::Got | Synthetic::GotPlt | Synthetic::DynRelro => {
             (SHF_ALLOC | SHF_WRITE, SHT_PROGBITS)
         }
+        Synthetic::Dynamic if read_only_dynamic => (SHF_ALLOC, SHT_DYNAMIC),
         Synthetic::Dynamic => (SHF_ALLOC | SHF_WRITE, SHT_DYNAMIC),
         Synthetic::Common | Synthetic::DynBss => (SHF_ALLOC | SHF_WRITE, SHT_NOBITS),
         Synthetic::Comment => (

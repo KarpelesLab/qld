@@ -44,11 +44,16 @@ pub enum OrderStep {
 
 /// The kind of an allocated output section; `None` for one that is not
 /// allocated, or has nothing in it.
-fn group_of(output: &OutputSection<'_>, synthetic: &[SyntheticPlace], index: u32) -> Option<Kind> {
+fn group_of(
+    output: &OutputSection<'_>,
+    synthetic: &[SyntheticPlace],
+    index: u32,
+    read_only_dynamic: bool,
+) -> Option<Kind> {
     let mut flags = output.flags;
     let mut contents = flags != 0 && output.sh_type != SHT_NOBITS;
     for place in synthetic.iter().filter(|p| p.output == index) {
-        let (extra, sh_type) = synthetic_flags(place.kind);
+        let (extra, sh_type) = synthetic_flags(place.kind, read_only_dynamic);
         flags |= extra | SHF_ALLOC;
         contents |= sh_type != SHT_NOBITS;
     }
@@ -173,6 +178,16 @@ pub fn arrange(
     synthetic: &[SyntheticPlace],
     statements: Vec<Statement>,
 ) -> Arranged {
+    arrange_with(script, outputs, synthetic, statements, false)
+}
+
+fn arrange_with(
+    script: &LayoutScript,
+    outputs: &[OutputSection<'_>],
+    synthetic: &[SyntheticPlace],
+    statements: Vec<Statement>,
+    read_only_dynamic: bool,
+) -> Arranged {
     let order = &script.order;
     let list: Vec<(u32, &OutputSection<'_>)> = statements
         .iter()
@@ -195,7 +210,7 @@ pub fn arrange(
     let mut rest: Vec<u32> = Vec::new();
     let mut missing: Vec<u32> = Vec::new();
     for &(index, output) in &list {
-        let kind = group_of(output, synthetic, index);
+        let kind = group_of(output, synthetic, index, read_only_dynamic);
         let named = order
             .iter()
             .position(|e| matches!(e, SectionOrder::Section(n) if n.as_bytes() == output.name));
@@ -314,11 +329,25 @@ pub fn arrange(
 
 /// [`arrange`]s `placement`, whose output flags are known.
 pub fn apply(script: &LayoutScript, placement: &mut Placement<'_>) {
+    apply_with(script, placement, false);
+}
+
+pub(super) fn apply_with(
+    script: &LayoutScript,
+    placement: &mut Placement<'_>,
+    read_only_dynamic: bool,
+) {
     let Some(placed) = placement.script.as_deref_mut() else {
         return;
     };
     let statements = std::mem::take(&mut placed.statements);
-    let arranged = arrange(script, &placement.outputs, &placed.synthetic, statements);
+    let arranged = arrange_with(
+        script,
+        &placement.outputs,
+        &placed.synthetic,
+        statements,
+        read_only_dynamic,
+    );
     placed.statements = arranged.statements;
     placed.order_steps = arranged.steps;
     placed.unordered = arranged.missing;

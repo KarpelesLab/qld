@@ -794,6 +794,12 @@ differences:
   mangled prefixes `_Znw*`, `_Zna*`, `_Zdl*`, `_Zda*`, `_ZTI*` and `_ZTS*`.
   GNU ld matches the demangled names through `extern "C++"`; under Itanium
   mangling the two sets are the same.
+- **`-z rodynamic`** makes the synthetic `.dynamic` table read-only and
+  omits the executable's loader-written `DT_DEBUG` slot, as in lld.
+  The default layout places the table with read-only lookup data.
+  Explicit linker scripts still control placement and segment flags.
+  Use this with a loader that supports read-only dynamic tables. Debuggers
+  that rely on `DT_DEBUG` may lose track of loaded libraries.
 - **`-z force-ibt`** marks x86 output for IBT and enables IBT PLT
   entries, as `-z ibt` does. It also warns for each live input object
   missing IBT, as in lld. With `-z cet-report=warning` or

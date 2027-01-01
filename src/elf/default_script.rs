@@ -159,6 +159,9 @@ impl<'o> Writer<'o> {
         if self.options.relro {
             variant.push_str(" -z relro");
         }
+        if self.options.read_only_dynamic {
+            variant.push_str(" -z rodynamic");
+        }
         if self.options.bind_now {
             variant.push_str(" -z now");
         }
@@ -237,6 +240,9 @@ impl<'o> Writer<'o> {
         let regions = self.regions();
         let mut previous = Region::Headers;
         for (index, rule) in self.rules.iter().enumerate() {
+            if self.options.read_only_dynamic && rule.synthetic == Synthetic::Dynamic {
+                continue;
+            }
             let region = regions.get(index).copied().unwrap_or(Region::NonAlloc);
             if region != previous {
                 self.leave(previous, region, word);
@@ -266,6 +272,15 @@ impl<'o> Writer<'o> {
                 address = " 0".to_owned();
             }
             self.section(rule, &address);
+            if self.options.read_only_dynamic
+                && rule.synthetic == Synthetic::DynStr
+                && let Some(dynamic) = self
+                    .rules
+                    .iter()
+                    .find(|r| r.synthetic == Synthetic::Dynamic)
+            {
+                self.section(dynamic, "");
+            }
         }
         if previous != Region::NonAlloc {
             self.leave(previous, Region::NonAlloc, word);

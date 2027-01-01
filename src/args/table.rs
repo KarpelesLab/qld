@@ -419,6 +419,7 @@ pub(crate) enum PeFlag {
 pub(crate) enum ZAction {
     None,
     Now(bool),
+    ReadOnlyDynamic,
     Relro(bool),
     Defs(bool),
     Muldefs,
@@ -3577,7 +3578,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
     ),
     zign("call-nop", ZV),
     zuns("rel", ZF, NOT_PLANNED),
-    zuns("rodynamic", ZF, NOT_PLANNED),
+    zimp(
+        "rodynamic",
+        ZF,
+        Z::ReadOnlyDynamic,
+        "Make the ELF dynamic table read-only and omit DT_DEBUG",
+    ),
     zuns("wxneeded", ZF, NOT_PLANNED),
     zuns("lrodata-after-bss", ZF, NOT_PLANNED),
     zimp(

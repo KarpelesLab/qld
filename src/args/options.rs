@@ -1749,6 +1749,9 @@ pub struct LinkOptions {
     pub error_textrel: bool,
     /// Resolve all dynamic symbols at load time (`-z now`).
     pub bind_now: bool,
+    /// `-z rodynamic`: request a read-only ELF dynamic table without
+    /// the loader-written DT_DEBUG entry.
+    pub read_only_dynamic: bool,
     /// `-z relro` (default) / `-z norelro`.
     pub relro: bool,
     /// `-z separate-code` and friends. `None` means the target default.
@@ -2283,6 +2286,7 @@ impl LinkOptions {
             isa_level_report: Default::default(),
             error_textrel: Default::default(),
             bind_now: Default::default(),
+            read_only_dynamic: false,
             relro: Default::default(),
             separate_code: Default::default(),
             rosegment: Default::default(),

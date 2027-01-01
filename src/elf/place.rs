@@ -283,6 +283,19 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         })
         .collect();
 
+    // Keep the read-only dynamic table with the lookup tables instead
+    // of splitting the writable RELRO region with another load segment.
+    if options.read_only_dynamic
+        && let Some(strings) = outputs
+            .iter()
+            .position(|o| o.synthetic == Synthetic::DynStr)
+        && let Some(dynamic) = outputs
+            .iter_mut()
+            .find(|o| o.synthetic == Synthetic::Dynamic)
+    {
+        dynamic.rank = (u16::try_from(strings).unwrap_or(u16::MAX), 1);
+    }
+
     // Sequential: number orphans by first appearance.
     let mut orphan_ids: HashMap<(&'a [u8], OrphanClass), u32, foldhash::fast::FixedState> =
         HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x6f72_7068));

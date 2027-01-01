@@ -1557,7 +1557,7 @@ fn dynamic_entries<F: crate::elf::read::ElfFormat>(
     entries.push((DT_SYMTAB, Address(Synthetic::DynSym)));
     entries.push((DT_STRSZ, Size(Synthetic::DynStr)));
     entries.push((DT_SYMENT, Value(plan.kind.sym_size())));
-    if mode.executable() {
+    if mode.executable() && !options.read_only_dynamic {
         entries.push((DT_DEBUG, Value(0)));
     }
     // `-z mark-plt`: the PLT that `JUMP_SLOT` relocations point into.

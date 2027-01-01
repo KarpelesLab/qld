@@ -1459,7 +1459,8 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
             continue;
         }
         let names = synthetic_names(kind, dynamic);
-        let (sh_flags, sh_type) = crate::elf::layout::synthetic_flags(kind);
+        let (sh_flags, sh_type) =
+            crate::elf::layout::synthetic_flags(kind, options.read_only_dynamic);
         let found = descs.iter().find(|d| {
             names
                 .iter()
@@ -1749,7 +1750,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     };
     placement.compute_flags(files, sections);
     if !script.order.is_empty() {
-        super::order::apply(script, &mut placement);
+        super::order::apply_with(script, &mut placement, options.read_only_dynamic);
         rename_symbols(script, &mut placement);
     }
     placement

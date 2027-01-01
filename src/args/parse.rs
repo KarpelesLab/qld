@@ -1602,6 +1602,7 @@ impl GnuParser {
         match z.action {
             ZAction::None => {}
             ZAction::Now(on) => o.bind_now = on,
+            ZAction::ReadOnlyDynamic => o.read_only_dynamic = true,
             ZAction::Relro(on) => o.relro = on,
             ZAction::Defs(on) => o.no_undefined = Some(on),
             ZAction::Muldefs => o.allow_multiple_definition = true,

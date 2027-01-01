@@ -1289,7 +1289,7 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
             .map_or(0, |o| o.flags);
         for entry in self.entries.get(index as usize).into_iter().flatten() {
             if let Member::Synthetic(kind) = entry.member {
-                flags |= synthetic_flags(kind).0;
+                flags |= synthetic_flags(kind, self.input.options.read_only_dynamic).0;
             }
         }
         self.enter_segment(super::order::segment_flags(self.input.options, flags));
@@ -2288,7 +2288,7 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         if let Some(list) = entries.get(index) {
             for entry in list {
                 if let Member::Synthetic(kind) = entry.member {
-                    let (sh_flags, sh_type) = synthetic_flags(kind);
+                    let (sh_flags, sh_type) = synthetic_flags(kind, options.read_only_dynamic);
                     let f = gnu_flags(sh_flags | SHF_ALLOC, sh_type, b"");
                     out.input_flags |= f & !sec::READONLY;
                     if sh_flags & SHF_WRITE != 0 {
@@ -2997,7 +2997,7 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
         let mut first_synthetic = true;
         for e in list {
             if let Member::Synthetic(kind) = e.member {
-                let (extra, synth_type) = synthetic_flags(kind);
+                let (extra, synth_type) = synthetic_flags(kind, options.read_only_dynamic);
                 flags |= extra | SHF_ALLOC;
                 if (!object_inputs && first_synthetic)
                     || (synth_type != SHT_NOBITS && sh_type == SHT_NOBITS)

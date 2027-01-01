@@ -2151,3 +2151,80 @@ fn just_symbols_distinguishes_runtime_paths_and_rejects_dsos() {
         assert!(err.contains(file) && err.contains(message), "{err}");
     }
 }
+
+#[test]
+fn read_only_dynamic_table_has_no_loader_write_slot() {
+    use qld::elf::read::consts::{DT_DEBUG, PF_W, PT_DYNAMIC, PT_LOAD, SHF_WRITE};
+    use qld::elf::read::{Elf64Le, ElfFile, Source};
+    require!("as");
+    let dir = scratch("read-only-dynamic");
+    assemble(
+        &dir,
+        "start",
+        ".globl _start\n_start: ret\n.data\n.quad _start",
+    );
+    fs::write(dir.join("implicit.ld"), "extra = 1;").unwrap();
+    fs::write(
+        dir.join("explicit.ld"),
+        r#"
+        PHDRS {
+          text PT_LOAD FILEHDR PHDRS FLAGS(5);
+          info PT_DYNAMIC;
+          data PT_LOAD FLAGS(6);
+        }
+        SECTIONS {
+          . = SIZEOF_HEADERS;
+          .text : { *(.text) } :text
+          .dynamic : { *(.dynamic) } :text :info
+          . = ALIGN(0x1000);
+          .data : { *(.data) } :data
+        }
+    "#,
+    )
+    .unwrap();
+    for args in [
+        &["-pie"][..],
+        &["-shared", "-z", "now"],
+        &["-pie", "implicit.ld"],
+        &["-pie", "-T", "explicit.ld"],
+        &["-pie", "--section-order=EHDR PHDR RODATA TEXT DATA BSS"],
+    ] {
+        for read_only in [false, true] {
+            let extra = if read_only {
+                &["-z", "rodynamic"][..]
+            } else {
+                &[]
+            };
+            run_ok(
+                &dir,
+                QLD,
+                &[args, extra, &["start.o", "-o", "out"]].concat(),
+            );
+            let image = Image::read(&dir, "out");
+            let file =
+                ElfFile::<Elf64Le>::parse(&image.bytes, Source::new(Path::new("out"))).unwrap();
+            let (_, dynamic) = file.section_by_name(b".dynamic").unwrap();
+            assert_eq!(dynamic.sh_flags & SHF_WRITE == 0, read_only, "{args:?}");
+            let tags = image.words(".dynamic");
+            let debug = tags
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| pair[0] == DT_DEBUG as u64);
+            assert_eq!(debug, !read_only && args.contains(&"-pie"), "{args:?}");
+            let segments = file.segments();
+            let header = segments.iter().find(|s| s.p_type == PT_DYNAMIC).unwrap();
+            assert_eq!(header.p_flags & PF_W == 0, read_only, "{args:?}");
+            if read_only {
+                let load = segments
+                    .iter()
+                    .find(|s| {
+                        s.p_type == PT_LOAD
+                            && s.file_offset_of(dynamic.sh_addr) == Some(dynamic.sh_offset)
+                    })
+                    .unwrap();
+                assert_eq!(load.p_flags & PF_W, 0, "{args:?}");
+            }
+        }
+    }
+}

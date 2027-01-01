@@ -58,6 +58,9 @@ pub fn default_script(options: &LinkOptions) -> String {
 .gnu.version_r : { *(.gnu.version_r) }
 ",
     );
+    if options.read_only_dynamic {
+        s.push_str(".dynamic : { *(.dynamic) }\n");
+    }
     let rela_groups: [(&str, &str); 17] = [
         (".rela.init", "*(.rela.init)"),
         (
@@ -238,9 +241,11 @@ PROVIDE (etext = .);
 }
 .jcr : { KEEP (*(.jcr)) }
 .data.rel.ro : { *(.data.rel.ro.local* .gnu.linkonce.d.rel.ro.local.*) *(.data.rel.ro .data.rel.ro.* .gnu.linkonce.d.rel.ro.*) }
-.dynamic : { *(.dynamic) }
 ",
     );
+    if !options.read_only_dynamic {
+        s.push_str(".dynamic : { *(.dynamic) }\n");
+    }
     if options.bind_now && options.relro {
         s.push_str(".got : { *(.got.plt) *(.igot.plt) *(.got .toc) *(.igot) }\n");
         if data_segment {
