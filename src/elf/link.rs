@@ -707,6 +707,13 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
         return complete(output, None);
     }
 
+    if options
+        .inputs
+        .iter()
+        .any(|spec| spec.attrs.imported_sections.is_some())
+    {
+        super::just_symbols::finalize_commons(files, &symbols, &resolution);
+    }
     let mut placed = Placed {
         options,
         files,

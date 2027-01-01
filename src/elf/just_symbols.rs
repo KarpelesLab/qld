@@ -7,9 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::args::{InputFormat, InputKind, LinkOptions, OutputKind};
+use crate::args::{InputFormat, InputKind, LinkOptions};
 use crate::error::{Error, Result};
+use crate::ids::FileId;
 use crate::input::{FileSystem, FileTable, Source as InputSource};
+use crate::symbols::{DefinitionKind, Resolution, SymbolTable};
 
 use super::read::consts::{ET_DYN, ET_EXEC, ET_REL, SHN_ABS, SHT_STRTAB, SHT_SYMTAB, STB_LOCAL};
 use super::read::{
@@ -47,12 +49,7 @@ pub(super) fn prepare(options: &LinkOptions) -> Result<(LinkOptions, Vec<PathBuf
             })?;
             let mut imported_sections = Vec::new();
             let object = super::read::format::with_format!(kind, |F| {
-                convert::<F>(
-                    data,
-                    path,
-                    options.kind == OutputKind::Relocatable,
-                    &mut imported_sections,
-                )?
+                convert::<F>(data, path, &mut imported_sections)?
             });
             files.push(path.clone());
             spec.kind = InputKind::Bytes {
@@ -77,7 +74,6 @@ fn too_large() -> Error {
 fn convert<F: ElfFormat>(
     data: &[u8],
     path: &Path,
-    partial: bool,
     imported_sections: &mut Vec<bool>,
 ) -> Result<Vec<u8>> {
     let source = Source::new(path);
@@ -117,10 +113,6 @@ fn convert<F: ElfFormat>(
                         .ok_or_else(too_large)?;
                 }
                 raw.st_shndx = SHN_ABS;
-            }
-            SectionIndex::Common if !partial => {
-                raw.st_shndx = SHN_ABS;
-                raw.st_value = 0;
             }
             SectionIndex::Common | SectionIndex::Absolute => {}
             SectionIndex::Reserved(_) => continue,
@@ -191,4 +183,30 @@ fn convert<F: ElfFormat>(
         .ok_or_else(too_large)?
         .copy_from_slice(F::encode_ehdr(&file).as_bytes());
     Ok(out)
+}
+
+/// Common declarations participate in resolution with their original
+/// size and alignment. A winning `-R` common has no storage to allocate:
+/// regular references to its SHN_COMMON record resolve to absolute zero
+/// (see `refs::local_def`). A partial link leaves the declaration common.
+pub(super) fn finalize_commons<F: ElfFormat>(
+    files: &[super::inputs::ElfInput<'_, F>],
+    symbols: &SymbolTable<'_>,
+    resolution: &Resolution<'_>,
+) {
+    for (index, input) in files.iter().enumerate() {
+        if input.imported_sections.is_none() || !input.object.as_ref().is_some_and(|o| o.has_common)
+        {
+            continue;
+        }
+        let file = FileId::new(index);
+        for &id in resolution.symbol_ids(file) {
+            let mut def = symbols.definition(id);
+            if def.kind == DefinitionKind::Common && def.file == file {
+                def.kind = DefinitionKind::Regular;
+                def.aux = 0;
+                symbols.replace_definition(id, &def);
+            }
+        }
+    }
 }

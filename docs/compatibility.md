@@ -116,8 +116,10 @@ object or executable without linking its contents. For example,
 `qld -R bootloader.elf application.o -o application.elf` can resolve
 calls to fixed firmware addresses. Section definitions become absolute
 symbols. A relocatable object contributes its section address plus the
-symbol offset. Absolute definitions keep their values. Common symbols
-stay common under `-r` and have value zero in a final link.
+symbol offset. Absolute definitions keep their values. Imported common
+symbols retain their size and alignment during resolution, so a strong
+definition or a larger common can override them. They stay common under
+`-r`. A winning imported common has absolute value zero in a final link.
 
 qld uses the regular symbol table, skips local and undefined symbols and
 keeps the source binding, visibility, type and size. Like GNU ld, qld
@@ -433,6 +435,10 @@ succeed. The error message names the missing search path.
 
 ### Common symbols, `--unique` and `--execute-only`
 
+- When a strong absolute definition wins over a common declaration,
+  qld preserves the winner's type and size. If the winner has no type
+  and size zero, GNU ld 2.46 can take both from the common declaration.
+  Both linkers use the strong definition's value.
 - **`-z common`** and **`-z nocommon`** select `STT_COMMON` or
   `STT_OBJECT` for ordinary common symbols in `-r` output. By default the
   input type is preserved. Thread-local commons retain `STT_TLS`, and

@@ -2247,6 +2247,64 @@ fn duplicates_distinguish_imported_sections_and_absolute_values() {
 }
 
 #[test]
+fn imported_commons_keep_their_precedence_until_the_final_link() {
+    require!("as", "readelf");
+    let dir = scratch("imported-common");
+    assemble(&dir, "small", ".comm var,8,8");
+    assemble(&dir, "large", ".comm var,16,16");
+    assemble(
+        &dir,
+        "strong",
+        ".globl var\n.type var,@object\nvar = 77\n.size var,4",
+    );
+    assemble(&dir, "weak", ".weak var\nvar = 22");
+    assemble(&dir, "use", ".globl _start\n_start: ret\n.data\n.quad var");
+    for linker in linkers("ld.bfd") {
+        for (a, b, size, absolute) in [
+            ("-Rsmall.o", "large.o", 16, None),
+            ("-Rlarge.o", "small.o", 16, Some(0)),
+            ("-Rsmall.o", "-Rlarge.o", 16, Some(0)),
+            ("-Rsmall.o", "strong.o", 4, Some(77)),
+            ("-Rsmall.o", "weak.o", 8, Some(0)),
+        ] {
+            for pair in [[a, b], [b, a]] {
+                run_ok(&dir, linker, &[pair[0], pair[1], "use.o", "-o", "out"]);
+                let symbols = run_ok(&dir, "readelf", &["-Ws", "out"]);
+                let var = symbols.lines().find(|l| l.ends_with(" var")).unwrap();
+                let fields: Vec<_> = var.split_whitespace().collect();
+                let value = u64::from_str_radix(fields[1], 16).unwrap();
+                assert_eq!(fields[2], size.to_string(), "{linker} {pair:?}: {var}");
+                assert_eq!(fields[4], "GLOBAL", "{linker} {pair:?}: {var}");
+                assert_eq!(
+                    (fields[6] == "ABS").then_some(value),
+                    absolute,
+                    "{linker} {pair:?}: {var}"
+                );
+                if absolute.is_none() {
+                    assert_ne!(value, 0);
+                }
+                assert_eq!(
+                    Image::read(&dir, "out").words(".data"),
+                    [value],
+                    "{linker} {pair:?}"
+                );
+            }
+        }
+        run_ok(
+            &dir,
+            linker,
+            &["-r", "-Rsmall.o", "use.o", "-o", "partial.o"],
+        );
+        let syms = run_ok(&dir, "readelf", &["-Ws", "partial.o"]);
+        assert!(
+            syms.lines()
+                .any(|l| l.contains(" COM ") && l.ends_with(" var")),
+            "{linker}: {syms}"
+        );
+    }
+}
+
+#[test]
 fn just_symbols_distinguishes_runtime_paths_and_rejects_dsos() {
     require!("as", "readelf");
     let dir = scratch("just-symbols-paths");

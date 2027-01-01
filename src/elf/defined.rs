@@ -531,6 +531,8 @@ pub(super) fn symbol_def<F: crate::elf::read::ElfFormat>(
                     value: raw.st_value,
                 },
                 Ok(SectionIndex::Absolute) => SymbolDef::Absolute(raw.st_value),
+                // `-R` common declarations promoted by finalize_commons.
+                Ok(SectionIndex::Common) => SymbolDef::Absolute(0),
                 _ => SymbolDef::Other,
             }
         }
