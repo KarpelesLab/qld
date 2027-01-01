@@ -280,6 +280,24 @@ were identical. Peak RSS rose by 1.73 and 4.40 MiB on one and four
 workers and fell by 0.54 MiB on eight. Whole-link CPU and elapsed time
 varied in both directions.
 
+In a separate test with the dense export planner and the original
+string builder, indexing exact version rules by the interned symbol
+hash reduced the exact-rule link from 1,546 to 1,424 million instructions
+and the driver from 4,757 to 4,730 million. With the rules in name
+order the median elapsed time increased at all three worker counts
+in nine interleaved trials. Shuffling the 150,000 rules with Python's
+`random.Random(101).shuffle` gave these medians over 13 trials.
+
+| Workers | CPU before / after (ms) | Elapsed before / after (ms) | Peak RSS before / after (MiB) |
+| ---: | ---: | ---: | ---: |
+| 1 | 419.24 / 402.05 | 510.70 / 463.60 | 77.85 / 78.27 |
+| 4 | 429.66 / 397.56 | 457.14 / 455.89 | 90.72 / 92.20 |
+| 8 | 436.36 / 405.46 | 447.42 / 492.70 | 95.57 / 95.76 |
+
+The shuffled test used a fixed soname so the linker's default base
+version name was independent of the output path. The hashes agreed
+within each test across builds and worker counts.
+
 ## Deep call chains and identical code folding
 
 ```sh

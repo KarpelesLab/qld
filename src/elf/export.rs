@@ -33,7 +33,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use hashbrown::HashSet;
+use hashbrown::{HashSet, HashTable};
 
 use rayon::prelude::*;
 
@@ -156,8 +156,11 @@ pub struct VersionScript {
     pub defs: Vec<VersionDef>,
     /// Version for unmatched globals under `--default-symver`.
     fallback: Option<u16>,
-    /// Exact patterns, sorted by name and then by script order.
+    /// All exact patterns in script order, including shadowed rules
+    /// whose names --no-undefined-version must still check.
     exact: Vec<Exact>,
+    /// Winning rule per (name, language), by index into `exact`.
+    exact_index: HashTable<usize>,
     /// `(pattern, C++, version index, local)`, in script order.
     globs: Vec<(Pattern, bool, u16, bool)>,
     /// Whether any pattern is in an `extern "C++"` block, so that names
@@ -171,8 +174,6 @@ struct Exact {
     name: Vec<u8>,
     /// Matched against the demangled name.
     cxx: bool,
-    /// Position in the script: the first pattern naming a symbol wins.
-    order: usize,
     /// Version index, 0 for the anonymous node.
     index: u16,
     local: bool,
@@ -261,11 +262,9 @@ impl VersionScript {
                             .globs
                             .push((Pattern::file(&pattern.pattern), cxx, index, local));
                     } else {
-                        let order = script.exact.len();
                         script.exact.push(Exact {
                             name: pattern.pattern,
                             cxx,
-                            order,
                             index,
                             local,
                         });
@@ -276,9 +275,23 @@ impl VersionScript {
         script.fallback = default_name
             .as_deref()
             .and_then(|name| script.index_of(name));
-        script
-            .exact
-            .sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.order.cmp(&b.order)));
+        // Store indices only. The first global always overrides a local
+        // and the first of two equally visible rules wins.
+        let rules = &script.exact;
+        let hash = |i: &usize| SymbolName::new(&rules[*i].name).hash();
+        script.exact_index = HashTable::with_capacity(rules.len());
+        for (i, rule) in rules.iter().enumerate() {
+            let key = hash(&i);
+            if let Some(winner) = script.exact_index.find_mut(key, |&j| {
+                rules[j].cxx == rule.cxx && rules[j].name == rule.name
+            }) {
+                if rules[*winner].local && !rule.local {
+                    *winner = i;
+                }
+            } else {
+                script.exact_index.insert_unique(key, i, hash);
+            }
+        }
         Ok(script)
     }
 
@@ -347,7 +360,6 @@ impl VersionScript {
                 plain.contains(e.name.as_slice())
             }
         });
-        missing.sort_by_key(|e| e.order);
         missing
             .into_iter()
             .map(|e| {
@@ -370,50 +382,48 @@ impl VersionScript {
             .and_then(|p| p.checked_add(2))
     }
 
-    /// The exact patterns naming `key` in the language `cxx` says.
-    fn exact(&self, key: &[u8], cxx: bool) -> impl Iterator<Item = &Exact> {
-        let start = self.exact.partition_point(|e| e.name.as_slice() < key);
-        self.exact
-            .get(start..)
-            .unwrap_or_default()
-            .iter()
-            .take_while(move |e| e.name == key)
-            .filter(move |e| e.cxx == cxx)
+    fn exact(&self, key: SymbolName<'_>, cxx: bool) -> Option<usize> {
+        self.exact_index
+            .find(key.hash(), |&i| {
+                let entry = &self.exact[i];
+                entry.cxx == cxx && entry.name == key.bytes()
+            })
+            .copied()
     }
 
     /// Looks `name` up: `(version index, local)`.
     #[must_use]
     pub fn lookup(&self, name: &[u8]) -> Option<(u16, bool)> {
+        self.lookup_symbol(SymbolName::new(name))
+    }
+
+    fn lookup_symbol(&self, name: SymbolName<'_>) -> Option<(u16, bool)> {
         match self.match_pattern(name) {
             None | Some((0, false)) if self.fallback.is_some() => self.fallback.map(|v| (v, false)),
             result => result,
         }
     }
 
-    fn match_pattern(&self, name: &[u8]) -> Option<(u16, bool)> {
+    fn match_pattern(&self, symbol: SymbolName<'_>) -> Option<(u16, bool)> {
+        let name = symbol.bytes();
         let demangled = if self.cxx {
             crate::demangle::try_demangle(name)
         } else {
             None
         };
         let cxx_name = demangled.as_deref().map_or(name, str::as_bytes);
-        let exact = self.exact(name, false).chain(
-            if self.cxx {
-                Some(self.exact(cxx_name, true))
-            } else {
-                None
-            }
-            .into_iter()
-            .flatten(),
-        );
-        let (mut global, mut local): (Option<&Exact>, Option<&Exact>) = (None, None);
-        for entry in exact {
-            let best = if entry.local { &mut local } else { &mut global };
-            if best.is_none_or(|b| entry.order < b.order) {
-                *best = Some(entry);
-            }
-        }
-        if let Some(entry) = global.or(local) {
+        let plain = self.exact(symbol, false);
+        let winner = if self.cxx {
+            let demangled = self.exact(SymbolName::new(cxx_name), true);
+            plain
+                .into_iter()
+                .chain(demangled)
+                .min_by_key(|&i| (self.exact[i].local, i))
+        } else {
+            plain
+        };
+        if let Some(i) = winner {
+            let entry = &self.exact[i];
             return Some((entry.index, entry.local));
         }
         let mut local_glob = None;
@@ -820,7 +830,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                             version = if hidden { index | VERSYM_HIDDEN } else { index };
                         }
                         (Some(_), None) => {}
-                        (None, Some(script)) => match script.lookup(name.bytes()) {
+                        (None, Some(script)) => match script.lookup_symbol(name) {
                             Some((_, true)) => {
                                 set |= FORCED_LOCAL;
                                 visibility = STV_HIDDEN;
@@ -960,6 +970,30 @@ mod tests {
                V2 { global: extern "C++" { "f()"; }; };"#,
         );
         assert_eq!(versions.lookup(b"_Z1fv"), Some((2, false)));
+    }
+
+    #[test]
+    fn exact_globals_override_locals_without_losing_shadowed_rules() {
+        let versions = script(
+            r#"A { local: item; other; _Z1fv; extern "C++" { "g()"; }; };
+               B { global: item; extern "C++" { "f()"; }; _Z1gv; local: other; };
+               C { global: item; _Z1fv; extern "C++" { "g()"; }; };"#,
+        );
+        for name in [&b"item"[..], b"_Z1fv", b"_Z1gv"] {
+            assert_eq!(versions.lookup(name), Some((3, false)));
+        }
+        assert_eq!(versions.lookup(b"other"), Some((2, true)));
+        assert_eq!(
+            versions.undefined_names(&SymbolTable::new()),
+            [
+                (&b"item"[..], &b"B"[..]),
+                (b"f()", b"B"),
+                (b"_Z1gv", b"B"),
+                (b"item", b"C"),
+                (b"_Z1fv", b"C"),
+                (b"g()", b"C"),
+            ]
+        );
     }
 
     #[test]
