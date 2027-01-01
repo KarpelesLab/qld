@@ -36,7 +36,9 @@ impl<'a> StringTable<'a> {
     pub fn get(&self, offset: u32) -> Option<&'a [u8]> {
         let start = usize::try_from(offset).ok()?;
         let tail = self.data.get(start..)?;
-        let len = find_nul(tail)?;
+        // -ffunction-sections and Rust codegen put long mangled names
+        // in .shstrtab as well as in the symbol table.
+        let len = find_long_nul(tail)?;
         tail.get(..len)
     }
 
@@ -84,7 +86,7 @@ fn find_terminator<const IGNORE: u8>(bytes: &[u8]) -> Option<usize> {
     Some(base.wrapping_add(end))
 }
 
-/// Like `find_nul`, for merge sections known to contain long strings.
+/// Like `find_nul`, for tables that may contain many long strings.
 #[inline]
 pub(crate) fn find_long_nul(bytes: &[u8]) -> Option<usize> {
     find_terminator::<0>(bytes)
@@ -176,6 +178,20 @@ mod tests {
                 }
                 assert_eq!(find_long_nul(&data), Some(len));
             }
+        }
+    }
+
+    #[test]
+    fn long_table_offsets_and_unterminated_tails() {
+        let mut data = vec![0xff; 512];
+        for i in [0, 7, 24, 56, 89, 121, 250, 420] {
+            data[i] = 0;
+        }
+        let table = StringTable::new(&data, 0);
+        for start in 0..=data.len() {
+            let tail = &data[start..];
+            let expected = tail.iter().position(|&b| b == 0).map(|n| &tail[..n]);
+            assert_eq!(table.get(start as u32), expected, "start {start}");
         }
     }
 
