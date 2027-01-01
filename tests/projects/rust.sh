@@ -58,7 +58,7 @@ default-linker-linux-override = "off"
 EOF
 
 # RUST_CLEAN=1 rebuilds (and relinks) stage 1 from scratch.
-if [ -n "${RUST_CLEAN:-}" ]; then
+if [ "${RUST_CLEAN:-0}" = 1 ]; then
   rm -rf build/x86_64-unknown-linux-gnu/stage1 build/x86_64-unknown-linux-gnu/stage1-*
 fi
 : > "$QLD_LINK_LOG"
@@ -66,7 +66,23 @@ fi
 t0=$(now)
 python3 x.py build --stage 1 > build.log 2>&1
 t1=$(now)
-check_linked_by_qld build/x86_64-unknown-linux-gnu/stage1 build/x86_64-unknown-linux-gnu/stage1-rustc || true
+# The sysroot ships tools copied from LLVM. Verify the actual bytes of
+# each copy, and exempt only the cc crate's separate compiler flag probes.
+host=x86_64-unknown-linux-gnu
+stage=build/$host/stage1
+llvm_bin=$("$llvm_config" --bindir)
+bootstrap_tool() {
+  case "$1" in
+    "$stage/lib/rustlib/$host/bin/rust-objcopy")
+      cmp -s "$1" "$llvm_bin/llvm-objcopy" ||
+        cmp -s "$1" "build/$host/stage0/lib/rustlib/$host/bin/rust-objcopy" ;;
+    "$stage/lib/rustlib/$host/bin/"*)
+      cmp -s "$1" "$llvm_bin/${1##*/}" ;;
+    "$stage-rustc/$host/release/build/"*/out/flag_check) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+check_linked_by_qld --allow-unmarked bootstrap_tool "$stage" "$stage-rustc"
 set +e
 if [ $# -eq 0 ]; then set -- tests/ui library/std; fi
 python3 x.py test --stage 1 --no-fail-fast "$@" > test.log 2>&1

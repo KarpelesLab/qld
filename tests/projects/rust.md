@@ -4,7 +4,7 @@
   (`https://static.rust-lang.org/dist/rustc-1.98.1-src.tar.xz`); stage 0 is
   the downloaded 1.97.1 beta toolchain
 - **Script:** `tests/projects/rust.sh QLD SCRATCH [test paths...]`
-  (`RUST_CLEAN=1` rebuilds stage 1 from scratch)
+  (`RUST_CLEAN=1` rebuilds stage 1 from scratch, `RUST_CLEAN=0` keeps it)
 - **LLVM:** the system LLVM 22.1.8 (`llvm-config`, `link-shared = true`),
   to avoid building LLVM a second time
 
@@ -48,12 +48,13 @@ The library link is still performed with qld.
 | `tests/ui` (compiletest, 21552 tests) | 21288 passed, 0 failed, 264 ignored | 46 s |
 | `library/std` unit, integration and doc-less tests | all pass (563 + 337 + 1405 + smaller suites) | |
 
-About 7100 links went through qld during the build and tests. The
-`linked-by-qld` check lists 17 ELF files without `Linker: qld`, none of which
-qld was asked to link: the LLVM tools bootstrap copies from the system LLVM
-into the sysroot (`llvm-ar`, `llc`, `opt`, …), `rust-objcopy` (copied from
-stage 0), and two `flag_check` probes the `cc` crate links with the compiler
-default.
+About 7,100 links went through qld during the build and tests. The
+script fails if an executable or shared library lacks the `Linker: qld`
+marker, with two exceptions. It checks the copied sysroot tools
+byte for byte against the configured LLVM installation, including
+`rust-objcopy` against `llvm-objcopy` or the stage 0 copy. It also
+allows the `cc` crate's `flag_check` compiler probes, which use the
+compiler default.
 
 ## Additional Rust 1.98.1 bootstrap
 
@@ -71,9 +72,16 @@ succeeded without that override. A subsequent stage 1 bootstrap and
 standard library run with the default stack passed 2,470 tests with
 29 ignored. The original crash has no confirmed cause.
 
+With qld at `0d49132`, a fresh stage 1 build and forced test run
+recorded 7,098 linker invocations. The UI suite passed 21,288 cases
+with 264 ignored. The standard library passed 2,470 with 29 ignored.
+An incremental check verified 56 marked outputs, 15 byte-identical LLVM
+tool copies and two compiler probes. It rebuilt the hello-world UI case
+without changing the compiler's modification time.
+
 To exercise the linker again on an existing tree, force compiletest
-to rebuild the UI cases. With qld at `d463af2` and again with the
-changes through `82e22a5`, the following command passed 21,288 tests
+to rebuild the UI cases. With qld at `d463af2`, `82e22a5` and
+`0d49132`, the following command passed 21,288 tests
 with 264 ignored. The wrapper recorded 6,056 linker invocations per run.
 
 ```sh
