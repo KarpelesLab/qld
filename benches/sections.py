@@ -70,7 +70,7 @@ def assembly(count, pattern):
         return gc_groups(count)
     if pattern == "chains":
         return chains(count)
-    if pattern in EXPORTS or pattern == "versions":
+    if pattern in EXPORTS or pattern in ("versions", "dynamic-list"):
         names = (export_name(i) for i in range(count))
         return (".text\n" + "".join(f".globl {name}\n{name}: nop\n" for name in names)
                 + '.section .note.GNU-stack,"",@progbits\n')
@@ -149,6 +149,14 @@ def check_versions(directory, count):
         raise RuntimeError("incorrect versioned export set")
 
 
+def check_dynamic_list(directory, count):
+    table = subprocess.check_output(["readelf", "-W", "--dyn-syms", "out.o"],
+                                    cwd=directory, text=True)
+    names = re.findall(r" (symbolPrefix_[0-9]+_export)$", table, re.MULTILINE)
+    if sorted(names) != sorted(export_name(i) for i in range(0, count, 2)):
+        raise RuntimeError("incorrect dynamic list exports")
+
+
 def check_chains(directory, count):
     symbols = subprocess.check_output(["nm", "--defined-only", "out.o"], cwd=directory, text=True)
     addresses = {}
@@ -197,6 +205,11 @@ def measure(linker, directory, count, repeat, pattern):
         flags = ["-shared", "--version-script=exports.map", "--no-undefined-version",
                  "-soname", "exports.so"]
         stage = "placement"
+    elif pattern == "dynamic-list":
+        names = "".join(f" {export_name(i)};\n" for i in range(0, count, 2))
+        (directory / "exports.list").write_text("{\n" + names + "};\n")
+        flags = ["-pie", "-e", export_name(0), "--dynamic-list=exports.list"]
+        stage = "placement"
     elif pattern == "chains":
         flags, stage = ["--icf=all"], "icf"
     elif pattern in EXPORTS:
@@ -222,6 +235,8 @@ def measure(linker, directory, count, repeat, pattern):
                 check_gc(directory, count)
             elif pattern == "versions":
                 check_versions(directory, count)
+            elif pattern == "dynamic-list":
+                check_dynamic_list(directory, count)
             elif pattern == "chains":
                 check_chains(directory, count)
             elif pattern in EXPORTS:
@@ -239,9 +254,10 @@ def main():
     parser.add_argument("qld", type=Path)
     parser.add_argument("--pattern", default="code",
                         choices=["code", "mixed", "notes", "groups", "large-group", "merge",
-                                 "gc", "versions", "chains", *POINTERS, *EXPORTS],
+                                 "gc", "versions", "dynamic-list", "chains", *POINTERS, *EXPORTS],
                         help="code, mixed data, notes, many groups, one large group, "
-                             "mergeable records, GC groups, versions, call chains, pointers or exports")
+                             "mergeable records, GC groups, versions, dynamic lists, call chains, "
+                             "pointers or exports")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--sizes", type=int, nargs="+",
                         help="section, record pair, pointer or export counts, or chain depths")
@@ -251,7 +267,7 @@ def main():
             args.sizes = [65536, 262144, 1048576]
         elif args.pattern == "chains":
             args.sizes = [32, 256, 1024, 4096]
-        elif args.pattern in EXPORTS or args.pattern == "versions":
+        elif args.pattern in EXPORTS or args.pattern in ("versions", "dynamic-list"):
             args.sizes = [10000, 50000, 150000]
         elif args.pattern == "merge":
             args.sizes = [65536, 1048576, 4194304]
@@ -267,6 +283,8 @@ def main():
         unit, stage = "groups", "gc"
     elif args.pattern == "versions":
         unit = "versions"
+    elif args.pattern == "dynamic-list":
+        unit = "symbols"
     elif args.pattern == "chains":
         unit, stage = "depth", "icf"
     elif args.pattern in EXPORTS:

@@ -69,7 +69,7 @@ enum Tok {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Glob(Option<Box<[Tok]>>);
 
-fn has_wildcard(text: &[u8]) -> bool {
+pub(super) fn has_wildcard(text: &[u8]) -> bool {
     text.iter().any(|&b| matches!(b, b'*' | b'?' | b'['))
 }
 

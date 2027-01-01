@@ -1933,6 +1933,46 @@ fn dynamic_export_files_use_dynamic_list_syntax() {
 }
 
 #[test]
+fn dynamic_export_lists_respect_quoted_wildcards() {
+    require!("as", "readelf");
+    let dir = scratch("quoted-dynamic-exports");
+    assemble(
+        &dir,
+        "start",
+        r#".globl _start, NameA, "Name*", "Name?", also
+_start: ret
+NameA: ret
+"Name*": ret
+"Name?": ret
+also: ret"#,
+    );
+    fs::write(dir.join("exports"), r#"{ "Name*"; also; also; };"#).unwrap();
+    for option in [
+        "--dynamic-list=exports",
+        "--export-dynamic-symbol-list=exports",
+    ] {
+        for linker in linkers("ld.bfd") {
+            run_ok(&dir, linker, &["-pie", "-oout", "start.o", option]);
+            let names = run_ok(&dir, "readelf", &["--dyn-syms", "-W", "out"]);
+            for (symbol, expected) in [
+                ("NameA", false),
+                ("Name*", true),
+                ("Name?", false),
+                ("also", true),
+            ] {
+                assert_eq!(
+                    names
+                        .lines()
+                        .any(|line| line.split_whitespace().last() == Some(symbol)),
+                    expected,
+                    "{linker} {option} {symbol}: {names}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn output_backings_agree_on_build_ids_and_file_contents() {
     require!("as");
     let dir = scratch("backing");

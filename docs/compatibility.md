@@ -852,6 +852,12 @@ differences:
   added when the output keeps GNU TLS or TLS descriptors and a needed
   library defines the version, as GNU ld 2.46 does; `--no-gnu-tls-tag` and
   `--no-gnu2-tls-tag` turn them off. lld has neither option.
+- **`--dynamic-list` and `--export-dynamic-symbol-list`** treat quoted
+  names literally, as GNU ld does. This includes `*`, `?` and `[` in a
+  name such as `extern "C++" { "ns::Array::operator[](int)"; };`.
+  Leave a wildcard unquoted to select multiple symbols. Exact names in
+  these files and repeated `--export-dynamic-symbol` arguments are indexed
+  separately from wildcard patterns.
 - **`--dynamic-list-cpp-new` and `--dynamic-list-cpp-typeinfo`** match the
   mangled prefixes `_Znw*`, `_Zna*`, `_Zdl*`, `_Zda*`, `_ZTI*` and `_ZTS*`.
   GNU ld matches the demangled names through `extern "C++"`; under Itanium

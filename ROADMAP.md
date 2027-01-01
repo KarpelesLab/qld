@@ -17,7 +17,8 @@ flavor), and the finished parts of M5 and M9.
 - Measure Chromium with the [benchmark suite](tests/projects/bench.md)
   and publish the full corpus per commit. Linux CI covers a debug qld link and
   synthetic section placement, mergeable records, dynamic relocations,
-  symbol exports, version scripts, COMDAT garbage collection and deep call chains.
+  symbol exports, dynamic lists, version scripts, COMDAT garbage collection
+  and deep call chains.
 - Thread scaling: qld stops scaling at 12–16 threads. Not met against mold
   at 8 threads or on one thread; wild leads on every large link. What is
   left, in order: page faults, the write at its backing's floor, the

@@ -216,11 +216,12 @@ These timings measure the synthetic `-r` workload on a shared host.
 At 66,000 sections the output uses extended ELF section indices.
 The two builds produced identical bytes for all three patterns.
 
-## Garbage collection and version scripts
+## Garbage collection, version scripts and dynamic lists
 
 ```sh
 python3 benches/sections.py target/release/qld --pattern gc --sizes 4000 32000 98000
 python3 benches/sections.py target/release/qld --pattern versions --sizes 10000 50000 150000
+python3 benches/sections.py target/release/qld --pattern dynamic-list --sizes 10000 50000 150000
 ```
 
 The GC input forms a binary call tree over three quarters of the
@@ -234,7 +235,11 @@ default version in the dynamic symbol table. A fixed soname keeps the base
 version identical across output paths. The traced placement time includes
 script parsing, export planning and strict definition checks.
 
-For both workloads, the driver compares the default and traced single-thread
+The dynamic list selects every other symbol for export from a PIE.
+The check reads the dynamic symbol table and verifies the complete list
+of matching names, including the absence of odd-numbered symbols.
+
+For all three workloads, the driver compares the default and traced single-thread
 outputs after every link. CI saves the timings in `groups.json` and
 `symbols.json`.
 

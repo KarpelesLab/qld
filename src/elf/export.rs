@@ -44,7 +44,7 @@ use crate::elf::read::consts::{
 };
 use crate::error::{Error, Result};
 use crate::ids::{FileId, SymbolId};
-use crate::script::{Pattern, VersionNode, VersionPattern};
+use crate::script::{Pattern, PatternSet, VersionNode, VersionPattern};
 use crate::symbols::{DefinitionKind, Resolution, SymbolFlags, SymbolName, SymbolTable, SymbolUse};
 
 use super::defined::LinkerSymbols;
@@ -545,12 +545,9 @@ pub(super) fn scripts_for_link(
         Some(VersionScript::compile(nodes, default_name)?)
     };
     let mut list = DynamicList::default();
-    list.plain.extend(
-        options
-            .export_dynamic_symbols
-            .iter()
-            .map(|p| Pattern::file(p.as_bytes())),
-    );
+    for name in &options.export_dynamic_symbols {
+        list.plain.insert_symbol(name.as_bytes().to_vec(), false);
+    }
     // The two options use the same grammar. Only --dynamic-list changes
     // binding of symbols outside the list (see has_dynamic_list).
     for path in options
@@ -562,13 +559,13 @@ pub(super) fn scripts_for_link(
         for node in crate::script::parse_version_script(&data, path)
             .map_err(|e| Error::Script(Box::new(e)))?
         {
-            for pattern in &node.globals {
-                let compiled = Pattern::file(&pattern.pattern);
-                if is_cxx(pattern.language.as_deref()) {
-                    list.cxx.push(compiled);
+            for pattern in node.globals {
+                let set = if is_cxx(pattern.language.as_deref()) {
+                    &mut list.cxx
                 } else {
-                    list.plain.push(compiled);
-                }
+                    &mut list.plain
+                };
+                set.insert_symbol(pattern.pattern, pattern.literal);
             }
         }
     }
@@ -576,12 +573,15 @@ pub(super) fn scripts_for_link(
     // against demangled names (`operator new*`, `typeinfo for*`); under
     // Itanium mangling the two sets are exactly these mangled prefixes,
     // which need no demangling.
-    if options.dynamic_list_cpp_new {
-        list.plain.extend(CPP_NEW.iter().map(|p| Pattern::file(p)));
-    }
-    if options.dynamic_list_cpp_typeinfo {
-        list.plain
-            .extend(CPP_TYPEINFO.iter().map(|p| Pattern::file(p)));
+    for (enabled, patterns) in [
+        (options.dynamic_list_cpp_new, CPP_NEW),
+        (options.dynamic_list_cpp_typeinfo, CPP_TYPEINFO),
+    ] {
+        if enabled {
+            for p in patterns {
+                list.plain.insert_symbol(p.to_vec(), false);
+            }
+        }
     }
     Ok((script, list))
 }
@@ -591,8 +591,8 @@ pub(super) fn scripts_for_link(
 /// match the demangled name, as in [`VersionScript`].
 #[derive(Debug, Default)]
 pub struct DynamicList {
-    plain: Vec<Pattern>,
-    cxx: Vec<Pattern>,
+    plain: PatternSet,
+    cxx: PatternSet,
 }
 
 impl DynamicList {
@@ -605,7 +605,7 @@ impl DynamicList {
     /// Whether the list names `name`.
     #[must_use]
     pub fn matches(&self, name: &[u8]) -> bool {
-        if self.plain.iter().any(|p| p.matches(name)) {
+        if self.plain.matches(name) {
             return true;
         }
         if self.cxx.is_empty() {
@@ -613,7 +613,7 @@ impl DynamicList {
         }
         let demangled = crate::demangle::try_demangle(name);
         let name = demangled.as_deref().map_or(name, str::as_bytes);
-        self.cxx.iter().any(|p| p.matches(name))
+        self.cxx.matches(name)
     }
 }
 
@@ -1053,8 +1053,8 @@ mod tests {
     fn dynamic_lists_match_cxx_patterns_demangled() {
         let mut list = DynamicList::default();
         assert!(list.is_empty());
-        list.cxx.push(Pattern::file(b"ns::f(double)"));
-        list.plain.push(Pattern::file(b"cfunc"));
+        list.cxx.insert_symbol(b"ns::f(double)".to_vec(), true);
+        list.plain.insert_symbol(b"cfunc".to_vec(), false);
         assert!(list.matches(b"_ZN2ns1fEd"));
         assert!(list.matches(b"cfunc"));
         assert!(!list.matches(b"_ZN2ns1fEi"));

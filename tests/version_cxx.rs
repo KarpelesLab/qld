@@ -44,6 +44,8 @@ namespace ns {
 int f(int x) { return x; }
 int f(double x) { return (int)x; }
 int g() { return 2; }
+struct Array { int operator[](int); };
+int Array::operator[](int n) { return n; }
 struct S { int m(); static int n; };
 int S::m() { return 3; }
 int S::n = 4;
@@ -153,6 +155,21 @@ V2 {
         "{ours:?}"
     );
     assert!(!ours.iter().any(|s| s.contains("_ZN2ns1fEd")), "{ours:?}");
+}
+
+#[test]
+fn quoted_subscript_operator_is_an_exact_dynamic_list_name() {
+    let Some(tools) = setup("operator-list") else {
+        return;
+    };
+    fs::write(
+        tools.dir.join("d.list"),
+        r#"{ extern "C++" { "ns::Array::operator[](int)"; }; };"#,
+    )
+    .unwrap();
+    let (ours, theirs) = tools.compare(&["-pie", "-e", "cfunc", "--dynamic-list=d.list"]);
+    assert_eq!(ours, theirs);
+    assert_eq!(ours, ["GLOBAL _ZN2ns5ArrayixEi"]);
 }
 
 #[test]
