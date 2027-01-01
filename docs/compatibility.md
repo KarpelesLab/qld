@@ -187,7 +187,6 @@ above `--warn-*` are in `qld --help` too.
 | `--warn-constructors`, `--warn-multiple-gp`, `--warn-alternate-em` | Nothing: they are about targets and formats qld does not have |
 | `--warn-once` | Nothing: an undefined symbol is always reported once, with its references |
 | `--warn-ifunc-textrel` | Nothing, as in current lld |
-| `-z pauth-report=` | No report |
 | `--error-handling-script`, `--qmagic`, `-z noreloc-overflow` | Nothing |
 | `--toc-optimize`, `--tls-get-addr-optimize`, `--power10-stubs`, `--pcrel-optimize` and their `no-` forms | qld chooses by itself |
 | `--lto-*`, `--thinlto-*`, `--opt-remarks-*`, `-mllvm`, `--save-temps`, `--load-pass-plugin` | The LTO plugin takes its options from `-plugin-opt` |
@@ -1222,6 +1221,21 @@ What the readers do where GNU ld, lld and MSVC differ:
   are copied once per distinct byte sequence. Unknown mandatory subsections
   produce an error.
 
+- **Pointer authentication ABI metadata** comes from the required
+  `aeabi_pauthabi` subsection or `GNU_PROPERTY_AARCH64_FEATURE_PAUTH`.
+  Both the platform and the 64-bit schema must agree across live
+  objects. This check is independent of the PAC instruction feature bit.
+  Partial and final links preserve the pair in the output property note.
+  When emitting build attributes, qld translates the reserved property
+  pair `(0, 0)` to the incompatible attribute pair `(0, 1)`. Attribute
+  values `(0, 0)` mean unspecified.
+  With `-z pauth-report=warning` or `error`, qld diagnoses each unmarked
+  object if another object declares the ABI. The default `none` still
+  rejects conflicting declarations. As with the other property reports,
+  shared libraries and unextracted members do not participate. This
+  metadata does not enable `-z pac-plt` or add authenticated relocation
+  support.
+
 - **ADRP relaxations** (ADRP+LDR→ADRP+ADD, ADRP+ADD→NOP+ADR) are on by
   default, as in lld. GNU ld does neither; `--no-relax` gives GNU ld's code.
 - **Cortex-A53 843419** is always fixed through a veneer, as in lld. GNU ld
@@ -1463,8 +1477,9 @@ headers, the hybrid metadata and the import tables.
   the other landing pad scheme, and are errors for other architectures, as
   in lld. An output marked with unlabeled landing pads gets lld's PLT with
   `lpad 0`; one marked `func-sig` keeps the plain PLT, as in lld. The
-  options that report unmarked objects (`-z zicfiss-report=` and the like)
-  are not known.
+  options `-z zicfiss-report=`, `-z zicfilp-unlabeled-report=` and
+  `-z zicfilp-func-sig-report=` accept `none`, `warning` or `error` to
+  diagnose unmarked objects.
 - **Endianness:** big-endian RISC-V (`elf64briscv`) is rejected.
 
 ## s390x

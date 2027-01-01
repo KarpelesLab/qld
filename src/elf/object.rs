@@ -468,6 +468,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
         let mut has_gnu_stack_note = false;
         let mut exec_stack = false;
         let mut properties: Option<GnuProperties> = None;
+        let mut pauth = None;
         let mut deferred = None;
         let mut group_indices = Vec::new();
         let mut aarch64_attributes: Option<Box<super::arch::aarch64_attributes::Input>> = None;
@@ -567,6 +568,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                             &header,
                             bytes,
                             properties.get_or_insert_default(),
+                            &mut pauth,
                         )?;
                     }
                     SectionKind::Ignored
@@ -737,6 +739,12 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             splits.push(split);
         }
 
+        if let Some(pauth) = pauth {
+            aarch64_attributes
+                .get_or_insert_default()
+                .merge_pauth(pauth)
+                .map_err(|what| source.malformed(0, what))?;
+        }
         if let Some(attrs) = &aarch64_attributes {
             attrs.apply(&mut properties);
         }

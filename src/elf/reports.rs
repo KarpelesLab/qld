@@ -58,6 +58,9 @@ pub fn inputs<F: ElfFormat>(
             }
         }
     }
+    if arch == Arch::AArch64 {
+        errors = errors.saturating_add(pauth(files, resolution, options, diagnostics));
+    }
     if options.property_reports.is_empty() && options.isa_level_report == [false; 2] {
         return errors;
     }
@@ -106,6 +109,65 @@ pub fn inputs<F: ElfFormat>(
                 }
             }
         }
+    }
+    errors
+}
+
+/// A missing PAuth ABI declaration is meaningful only if another live
+/// object declares one. A mismatch is always an error, including with
+/// `-z pauth-report=none`. The PAC instruction feature bit is independent.
+fn pauth<F: ElfFormat>(
+    files: &[ElfInput<'_, F>],
+    resolution: &Resolution<'_>,
+    options: &LinkOptions,
+    diagnostics: &dyn DiagnosticSink,
+) -> usize {
+    let objects = || {
+        files.iter().enumerate().filter_map(|(i, file)| {
+            let object = file.object.as_ref()?;
+            if !resolution.is_live(FileId::new(i)) || super::synth::is_package_note(file) {
+                return None;
+            }
+            Some((
+                file,
+                object.aarch64_attributes.as_ref().and_then(|a| a.pauth),
+            ))
+        })
+    };
+    let Some((reference, expected)) = objects().find_map(|(file, info)| Some((file, info?))) else {
+        return 0;
+    };
+    let level = options
+        .property_reports
+        .iter()
+        .find(|(property, _)| *property == PropertyReport::PAuth)
+        .map_or(ReportLevel::None, |(_, level)| *level);
+    let mut errors = 0usize;
+    for (file, info) in objects() {
+        let (error, message) = match info {
+            None if level != ReportLevel::None => (
+                level == ReportLevel::Error,
+                format!(
+                    "{}: -z pauth-report: file does not have AArch64 PAuth core info while '{}' has one",
+                    file.display(),
+                    reference.display()
+                ),
+            ),
+            Some(got) if got != expected => (
+                true,
+                format!(
+                    "incompatible values of AArch64 PAuth core info found: {} (platform {:#x}, version {:#x}) and {} (platform {:#x}, version {:#x})",
+                    reference.display(),
+                    expected.platform,
+                    expected.version,
+                    file.display(),
+                    got.platform,
+                    got.version
+                ),
+            ),
+            _ => continue,
+        };
+        errors = errors.saturating_add(emit(diagnostics, error, message));
     }
     errors
 }
@@ -183,8 +245,8 @@ fn missing<F: ElfFormat>(
             GNU_PROPERTY_RISCV_FEATURE_1_CFI_SS,
             "zicfiss-report: file does not have GNU_PROPERTY_RISCV_FEATURE_1_CFI_SS",
         ),
-        // About sections: `execute_only`.
-        P::ExecuteOnly => return None,
+        // Handled by `execute_only` and `pauth`.
+        P::ExecuteOnly | P::PAuth => return None,
     };
     if !applies || features.unwrap_or(0) & bit != 0 {
         return None;

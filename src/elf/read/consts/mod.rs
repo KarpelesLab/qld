@@ -671,6 +671,8 @@ pub const GNU_PROPERTY_HIUSER: u32 = 0xffff_ffff;
 
 /// AArch64 feature bits, combined with AND.
 pub const GNU_PROPERTY_AARCH64_FEATURE_1_AND: u32 = 0xc000_0000;
+/// AArch64 PAuth ABI core information (platform and version).
+pub const GNU_PROPERTY_AARCH64_FEATURE_PAUTH: u32 = 0xc000_0001;
 /// AArch64: branch target identification.
 pub const GNU_PROPERTY_AARCH64_FEATURE_1_BTI: u32 = 1 << 0;
 /// AArch64: pointer authentication.

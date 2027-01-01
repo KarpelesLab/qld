@@ -15,17 +15,21 @@ use crate::elf::read::consts::{
     GNU_PROPERTY_AARCH64_FEATURE_1_BTI as BTI, GNU_PROPERTY_AARCH64_FEATURE_1_GCS as GCS,
     GNU_PROPERTY_AARCH64_FEATURE_1_PAC as PAC,
 };
+use crate::elf::read::note::PAuth;
 use crate::elf::read::{ElfFormat, GnuProperties};
 use crate::elf::synth;
 use crate::error::{Error, Result};
 
 const FEATURES: &[u8] = b"aeabi_feature_and_bits\0\x01\0";
+const PAUTH: &[u8] = b"aeabi_pauthabi\0\0\0";
 const KNOWN: u32 = BTI | PAC | GCS;
 
 /// Only allocated for objects with an attributes section.
 #[derive(Default, Debug)]
 pub(crate) struct Input {
     features: Option<u32>,
+    pub(crate) pauth: Option<PAuth>,
+    has_pauth_attributes: bool,
     other: Vec<Vec<u8>>,
 }
 
@@ -45,6 +49,31 @@ fn uleb(data: &mut &[u8]) -> Option<u64> {
     None
 }
 
+/// BuildAttr64 (0,0) means unspecified and (0,1) means incompatible.
+/// The corresponding GNU property for the latter is (0,0).
+fn parse_pauth(mut data: &[u8]) -> std::result::Result<Option<PAuth>, &'static str> {
+    let (mut platform, mut schema) = (None, None);
+    while !data.is_empty() {
+        let slot = match uleb(&mut data).ok_or("invalid AArch64 PAuth attribute tag")? {
+            1 => &mut platform,
+            2 => &mut schema,
+            _ => return Err("unrecognized mandatory AArch64 PAuth attribute"),
+        };
+        if slot.is_some() {
+            return Err("duplicate AArch64 PAuth attribute");
+        }
+        *slot = Some(uleb(&mut data).ok_or("invalid AArch64 PAuth attribute value")?);
+    }
+    Ok(match (platform.unwrap_or(0), schema.unwrap_or(0)) {
+        (0, 0) => None,
+        (0, 1) => Some(PAuth {
+            platform: 0,
+            version: 0,
+        }),
+        (platform, version) => Some(PAuth { platform, version }),
+    })
+}
+
 impl Input {
     pub(crate) fn parse(&mut self, data: &[u8]) -> std::result::Result<(), &'static str> {
         if data.is_empty() {
@@ -62,6 +91,16 @@ impl Input {
                 .ok_or("AArch64 attributes subsection extends past section")?;
             let payload = part.get(4..).ok_or("invalid AArch64 attributes length")?;
             data = rest;
+            if let Some(fields) = payload.strip_prefix(PAUTH) {
+                if self.has_pauth_attributes {
+                    return Err("duplicate aeabi_pauthabi subsection");
+                }
+                self.has_pauth_attributes = true;
+                if let Some(pauth) = parse_pauth(fields)? {
+                    self.merge_pauth(pauth)?;
+                }
+                continue;
+            }
             let Some(mut fields) = payload.strip_prefix(FEATURES) else {
                 let end = payload
                     .iter()
@@ -101,14 +140,35 @@ impl Input {
         Ok(())
     }
 
+    pub(crate) fn merge_pauth(&mut self, info: PAuth) -> std::result::Result<(), &'static str> {
+        if self.pauth.is_some_and(|old| old != info) {
+            return Err("conflicting AArch64 PAuth data in GNU properties and build attributes");
+        }
+        self.pauth = Some(info);
+        Ok(())
+    }
+
     /// Both representations participate in PLT planning and diagnostics.
     /// For conflicting declarations of a feature, use their intersection.
     pub(crate) fn apply(&self, props: &mut Option<GnuProperties>) {
+        if self.pauth.is_some() {
+            // Linker scripts may place .note.gnu.property explicitly even
+            // when the input only has build attributes.
+            props.get_or_insert_default();
+        }
         if let Some(bits) = self.features {
             let word = &mut props.get_or_insert_default().aarch64_feature_1_and;
             *word = Some(word.map_or(bits, |old| old & bits));
         }
     }
+}
+
+fn write_uleb(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 128 {
+        out.push(value as u8 | 128);
+        value >>= 7;
+    }
+    out.push(value as u8);
 }
 
 pub(crate) fn plan<F: ElfFormat>(
@@ -119,7 +179,8 @@ pub(crate) fn plan<F: ElfFormat>(
         return Ok(None);
     }
     let mut mask = 0;
-
+    let mut pauth = None;
+    let mut pauth_attributes = false;
     let mut others = BTreeSet::new();
     for file in files {
         let Some(obj) = &file.object else { continue };
@@ -130,6 +191,8 @@ pub(crate) fn plan<F: ElfFormat>(
             mask |= KNOWN | features;
         }
         if let Some(attrs) = &obj.aarch64_attributes {
+            pauth = pauth.or(attrs.pauth);
+            pauth_attributes |= attrs.has_pauth_attributes;
             others.extend(attrs.other.iter().map(Vec::as_slice));
         }
     }
@@ -139,7 +202,7 @@ pub(crate) fn plan<F: ElfFormat>(
     if options.aarch64.gcs != FeatureMark::Implicit {
         mask |= GCS;
     }
-    if mask == 0 && others.is_empty() {
+    if mask == 0 && others.is_empty() && !(pauth_attributes && pauth.is_some()) {
         return Ok(None);
     }
 
@@ -157,6 +220,31 @@ pub(crate) fn plan<F: ElfFormat>(
             .map_err(|_| Error::Limit("AArch64 attributes size".into()))?;
         if let Some(slot) = out.get_mut(1..5) {
             slot.copy_from_slice(&size.to_le_bytes());
+        }
+    }
+    // The GNU pair (0,1) has no equivalent build attribute. Encoding
+    // it literally would change its meaning to incompatible on relink.
+    if let Some(info) = pauth.filter(|p| p.platform != 0 || p.version != 1) {
+        // Retain a required subsection if the input supplied one. Also
+        // keep any feature attributes consistent with the output note.
+        let start = out.len();
+        out.extend([0; 4]);
+        out.extend(PAUTH);
+        out.push(1);
+        write_uleb(&mut out, info.platform);
+        out.push(2);
+        write_uleb(
+            &mut out,
+            if info.platform == 0 && info.version == 0 {
+                1
+            } else {
+                info.version
+            },
+        );
+        let size = u32::try_from(out.len().saturating_sub(start))
+            .map_err(|_| Error::Limit("AArch64 attributes size".into()))?;
+        if let Some(slot) = out.get_mut(start..).and_then(|s| s.first_chunk_mut::<4>()) {
+            *slot = size.to_le_bytes();
         }
     }
     for part in others {
@@ -204,6 +292,32 @@ mod tests {
         input.parse(&data).unwrap();
         assert_eq!(input.other, [expected]);
         assert_eq!(input.features, Some(GCS));
+    }
+
+    #[test]
+    fn pauth_schema_uses_full_width_and_distinguishes_reserved_values() {
+        assert_eq!(parse_pauth(&[1, 0, 2, 0]).unwrap(), None);
+        assert_eq!(
+            parse_pauth(&[2, 1, 1, 0]).unwrap(),
+            Some(PAuth {
+                platform: 0,
+                version: 0
+            })
+        );
+        let mut fields = vec![1];
+        write_uleb(&mut fields, u64::MAX);
+        fields.push(2);
+        write_uleb(&mut fields, 1_u64 << 63);
+        assert_eq!(
+            parse_pauth(&fields).unwrap(),
+            Some(PAuth {
+                platform: u64::MAX,
+                version: 1_u64 << 63
+            })
+        );
+        for fields in [&[1, 0, 1, 0][..], &[2, 0x80], &[3, 1], &[0], &[0x80; 11]] {
+            assert!(Input::default().parse(&section(PAUTH, fields)).is_err());
+        }
     }
 
     #[test]

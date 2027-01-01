@@ -592,6 +592,8 @@ pub enum PropertyReport {
     LamU57,
     /// `-z bti-report=` (AArch64): branch target identification.
     Bti,
+    /// `-z pauth-report=` (AArch64): missing pointer authentication ABI metadata.
+    PAuth,
     /// `-z gcs-report=` (AArch64): the guarded control stack.
     Gcs,
     /// `-z zicfilp-unlabeled-report=` (RISC-V): unlabeled landing pads.

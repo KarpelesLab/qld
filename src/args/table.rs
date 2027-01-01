@@ -3658,7 +3658,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
         Z::PropertyReport(&[PropertyReport::Gcs]),
         "Report AArch64 inputs lacking GCS: none, warning or error",
     ),
-    zign("pauth-report", ZV),
+    zimp(
+        "pauth-report",
+        ZV,
+        Z::PropertyReport(&[PropertyReport::PAuth]),
+        "Report missing AArch64 pointer authentication ABI information: none, warning or error",
+    ),
     zimp(
         "execute-only-report",
         ZV,

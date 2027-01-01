@@ -196,6 +196,14 @@ impl<'a, E: Endian> Iterator for GnuPropertyIter<'a, E> {
     }
 }
 
+/// PAuthABI64 uses a pair of 64-bit values, separate from the PAC bit
+/// in FEATURE_1_AND. Only AArch64 objects with metadata need to store it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PAuth {
+    pub platform: u64,
+    pub version: u64,
+}
+
 /// The GNU properties of one file, merged across its property notes.
 ///
 /// `None` means the property is absent, which for "AND" feature properties
@@ -256,6 +264,18 @@ impl GnuProperties {
         file_offset: u64,
         source: Source<'_>,
     ) -> Result<()> {
+        self.merge_note_with_pauth::<E>(desc, word_size, e_machine, file_offset, source, &mut None)
+    }
+
+    pub(crate) fn merge_note_with_pauth<E: Endian>(
+        &mut self,
+        desc: &[u8],
+        word_size: usize,
+        e_machine: u16,
+        file_offset: u64,
+        source: Source<'_>,
+        pauth: &mut Option<PAuth>,
+    ) -> Result<()> {
         for prop in GnuPropertyIter::<E>::new(desc, word_size, file_offset, source) {
             let prop = prop?;
             let as_u32 = || {
@@ -302,6 +322,27 @@ impl GnuProperties {
                 }
                 GNU_PROPERTY_AARCH64_FEATURE_1_AND if e_machine == EM_AARCH64 => {
                     and(&mut self.aarch64_feature_1_and, as_u32()?);
+                }
+                super::consts::GNU_PROPERTY_AARCH64_FEATURE_PAUTH if e_machine == EM_AARCH64 => {
+                    if pauth.is_some() {
+                        return Err(source.malformed(
+                            file_offset,
+                            "multiple GNU_PROPERTY_AARCH64_FEATURE_PAUTH entries",
+                        ));
+                    }
+                    let bad_size = || {
+                        source.malformed(
+                            file_offset,
+                            "GNU_PROPERTY_AARCH64_FEATURE_PAUTH must be 16 bytes",
+                        )
+                    };
+                    if prop.data.len() != 16 {
+                        return Err(bad_size());
+                    }
+                    *pauth = Some(PAuth {
+                        platform: read_u64::<E>(prop.data, 0).ok_or_else(bad_size)?,
+                        version: read_u64::<E>(prop.data, 8).ok_or_else(bad_size)?,
+                    });
                 }
                 GNU_PROPERTY_RISCV_FEATURE_1_AND if e_machine == EM_RISCV => {
                     and(&mut self.riscv_feature_1_and, as_u32()?);

@@ -1479,7 +1479,15 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
         .into_iter()
         .filter(|&(_, value)| value != 0)
         .collect();
-        return encode_property_note::<F::Endian>(&properties, options.memory_seal, F::WORD_SIZE);
+        let pauth = files
+            .iter()
+            .find_map(|f| f.object.as_ref()?.aarch64_attributes.as_ref()?.pauth);
+        return encode_property_note::<F::Endian>(
+            &properties,
+            options.memory_seal,
+            F::WORD_SIZE,
+            pauth,
+        );
     }
     if matches!(arch, Some(Arch::RiscV64 | Arch::RiscV32)) {
         // Nor do they to RISC-V.
@@ -1493,7 +1501,12 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
         .into_iter()
         .filter(|&(_, value)| value != 0)
         .collect();
-        return encode_property_note::<F::Endian>(&properties, options.memory_seal, F::WORD_SIZE);
+        return encode_property_note::<F::Endian>(
+            &properties,
+            options.memory_seal,
+            F::WORD_SIZE,
+            None,
+        );
     }
     if !matches!(arch, Some(Arch::I386 | Arch::X32 | Arch::X86_64)) {
         let needed = [(GNU_PROPERTY_1_NEEDED, needed_1)];
@@ -1501,6 +1514,7 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
             if needed_1 == 0 { &[] } else { &needed },
             options.memory_seal,
             F::WORD_SIZE,
+            None,
         );
     }
     let mut features = features;
@@ -1536,7 +1550,7 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
     .into_iter()
     .filter(|&(_, value)| value != 0)
     .collect();
-    encode_property_note::<F::Endian>(&properties, options.memory_seal, F::WORD_SIZE)
+    encode_property_note::<F::Endian>(&properties, options.memory_seal, F::WORD_SIZE, None)
 }
 
 /// Encodes `.note.gnu.property` from `(type, value)` pairs, in type order,
@@ -1548,8 +1562,9 @@ fn encode_property_note<E: crate::elf::read::Endian>(
     properties: &[(u32, u32)],
     seal: bool,
     word: usize,
+    pauth: Option<super::read::note::PAuth>,
 ) -> Option<Vec<u8>> {
-    if properties.is_empty() && !seal {
+    if properties.is_empty() && !seal && pauth.is_none() {
         return None;
     }
     let entry = 8usize.saturating_add(4usize.next_multiple_of(word.max(1)));
@@ -1557,7 +1572,8 @@ fn encode_property_note<E: crate::elf::read::Endian>(
     let descsz = properties
         .len()
         .saturating_mul(entry)
-        .saturating_add(sealed);
+        .saturating_add(sealed)
+        .saturating_add(if pauth.is_some() { 24 } else { 0 });
     let descsz = u32::try_from(descsz).ok()?;
     let mut note = Vec::with_capacity(16usize.saturating_add(descsz as usize));
     note.extend_from_slice(&E::put_u32(4));
@@ -1573,6 +1589,14 @@ fn encode_property_note<E: crate::elf::read::Endian>(
         note.extend_from_slice(&E::put_u32(4));
         note.extend_from_slice(&E::put_u32(value));
         note.resize(note.len().next_multiple_of(word.max(1)), 0);
+    }
+    if let Some(info) = pauth {
+        note.extend_from_slice(&E::put_u32(
+            super::read::consts::GNU_PROPERTY_AARCH64_FEATURE_PAUTH,
+        ));
+        note.extend_from_slice(&E::put_u32(16));
+        note.extend_from_slice(&E::put_u64(info.platform));
+        note.extend_from_slice(&E::put_u64(info.version));
     }
     Some(note)
 }

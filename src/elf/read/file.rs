@@ -326,9 +326,15 @@ impl<'a, F: ElfFormat> ElfFile<'a, F> {
     /// Returns `Error::Malformed` if a property note is malformed.
     pub fn gnu_properties(&self) -> Result<GnuProperties> {
         let mut props = GnuProperties::default();
+        let mut pauth = None;
         for (_, hdr) in self.enumerate_sections() {
             if hdr.sh_type == SHT_NOTE && self.section_name(&hdr)? == b".note.gnu.property" {
-                self.merge_property_section(&hdr, self.section_data(&hdr)?, &mut props)?;
+                self.merge_property_section(
+                    &hdr,
+                    self.section_data(&hdr)?,
+                    &mut props,
+                    &mut pauth,
+                )?;
             }
         }
         Ok(props)
@@ -341,18 +347,20 @@ impl<'a, F: ElfFormat> ElfFile<'a, F> {
         hdr: &SectionHeader,
         data: &[u8],
         props: &mut GnuProperties,
+        pauth: &mut Option<super::note::PAuth>,
     ) -> Result<()> {
         for note in NoteIter::<F::Endian>::new(data, hdr.sh_addralign, hdr.sh_offset, self.source())
         {
             let note = note?;
             if note.name == ELF_NOTE_GNU && note.n_type == NT_GNU_PROPERTY_TYPE_0 {
                 let at = hdr.sh_offset.saturating_add(to_u64(note.offset));
-                props.merge_note::<F::Endian>(
+                props.merge_note_with_pauth::<F::Endian>(
                     note.desc,
                     F::WORD_SIZE,
                     self.header().e_machine,
                     at,
                     self.source(),
+                    pauth,
                 )?;
             }
         }

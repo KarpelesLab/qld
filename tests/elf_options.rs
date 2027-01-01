@@ -1129,6 +1129,162 @@ fn x86_property_reports() {
 
 /// AArch64 and RISC-V properties, in lld's words. lld 20 has the first two.
 #[test]
+fn aarch64_pauth_metadata_and_reports() {
+    require!("llvm-mc");
+    let dir = scratch("aarch64-pauth");
+    let make = |name: &str, source: &str| {
+        fs::write(dir.join("in.s"), format!(".text\nnop\n{source}\n")).unwrap();
+        run_ok(
+            &dir,
+            "llvm-mc",
+            &["-filetype=obj", "-triple=aarch64", "in.s", "-o", name],
+        );
+    };
+    let note = |platform: u64, version: u64| {
+        format!(
+            r#"
+        .section .note.gnu.property,"a",%note
+        .p2align 3
+        .long 4,24,5
+        .asciz "GNU"
+        .long 0xc0000001,16
+        .quad {platform},{version}
+    "#
+        )
+    };
+    let attributes = |platform: u64, schema: u64| {
+        format!(
+            r#"
+        .section .ARM.attributes,"",%0x70000003
+        .byte 65
+        1: .long 2f-1b
+        .asciz "aeabi_pauthabi"
+        .byte 0,0,1
+        .uleb128 {platform}
+        .byte 2
+        .uleb128 {schema}
+        2:
+    "#
+        )
+    };
+    make("plain.o", "");
+    make("note.o", &note(49, 19));
+    make("attr.o", &attributes(49, 19));
+    make("other.o", &note(49, 20));
+    make("conflict.o", &(note(49, 20) + &attributes(49, 19)));
+    make(
+        "double.o",
+        &note(49, 19).replace("4,24,5", "4,48,5").replace(
+            ".quad 49,19",
+            ".quad 49,19\n.long 0xc0000001,16\n.quad 49,19",
+        ),
+    );
+    make(
+        "short.o",
+        &note(49, 19)
+            .replace("4,24,5", "4,16,5")
+            .replace("0001,16", "0001,8")
+            .replace(".quad 49,19", ".quad 49"),
+    );
+    make("invalid.o", &attributes(0, 1));
+    make("wide.o", &attributes(0x123456789, 0x1000000001));
+    let info = |file: &str| {
+        let words = Image::read(&dir, file).words(".note.gnu.property");
+        assert_eq!(words.len(), 5, "{file}");
+        assert_eq!(words[2], (16u64 << 32) | 0xc0000001, "{file}");
+        (words[3], words[4])
+    };
+    run_ok(&dir, QLD, &["-r", "attr.o", "note.o", "-o", "partial.o"]);
+    assert_eq!(info("partial.o"), (49, 19));
+    run_ok(&dir, QLD, &["-shared", "partial.o", "-o", "final.so"]);
+    assert_eq!(info("final.so"), (49, 19));
+    for (file, expected) in [
+        ("invalid.o", (0, 0)),
+        ("wide.o", (0x123456789, 0x1000000001)),
+    ] {
+        run_ok(&dir, QLD, &["-r", file, "-o", "again.o"]);
+        assert_eq!(info("again.o"), expected);
+        run_ok(&dir, QLD, &["-shared", "again.o", "-o", "final.so"]);
+        assert_eq!(info("final.so"), expected);
+    }
+    for (file, why) in [
+        ("other.o", "incompatible values of AArch64 PAuth core info"),
+        ("conflict.o", "conflicting AArch64 PAuth data"),
+        ("short.o", "must be 16 bytes"),
+        ("double.o", "multiple GNU_PROPERTY_AARCH64_FEATURE_PAUTH"),
+    ] {
+        let result = run(
+            &dir,
+            QLD,
+            &["-r", "note.o", file, "-z", "pauth-report=none", "-o", "bad"],
+        );
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && msg.contains(why),
+            "{file}: {msg}"
+        );
+    }
+    for linker in linkers("ld.lld") {
+        let args = [
+            "-r",
+            "plain.o",
+            "note.o",
+            "-o",
+            "mixed.o",
+            "-z",
+            "pauth-report=warning",
+        ];
+        let (ok, warning) = messages(&dir, linker, &args);
+        if linker != QLD && warning.iter().any(|m| m.contains("unknown -z value")) {
+            continue;
+        }
+        assert!(ok, "{linker}: {warning:?}");
+        assert_eq!(
+            warning,
+            [
+                "warning: plain.o: -z pauth-report: file does not have AArch64 PAuth core info while 'note.o' has one"
+            ],
+            "{linker}"
+        );
+        assert_eq!(info("mixed.o"), (49, 19));
+        let mut args = args.to_vec();
+        args.extend(["-z", "pauth-report=error"]);
+        assert!(!run(&dir, linker, &args).status.success());
+        args.extend(["-z", "pauth-report=none"]);
+        assert_eq!(messages(&dir, linker, &args), (true, Vec::new()));
+    }
+    run_ok(
+        &dir,
+        QLD,
+        &[
+            "-r",
+            "plain.o",
+            "-z",
+            "pauth-report=error",
+            "-o",
+            "plain-out.o",
+        ],
+    );
+    run_ok(
+        &dir,
+        QLD,
+        &[
+            "-r",
+            "note.o",
+            "--start-lib",
+            "plain.o",
+            "other.o",
+            "--end-lib",
+            "-z",
+            "pauth-report=error",
+            "-o",
+            "lazy.o",
+        ],
+    );
+    assert_eq!(info("lazy.o"), (49, 19));
+}
+
+#[test]
 fn other_property_reports() {
     require!("llvm-mc");
     let dir = scratch("other-reports");
