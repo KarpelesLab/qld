@@ -1148,7 +1148,13 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     synth.interp = synth::plan_interp(options, mode, context.arch);
     synth.fde_count = u64::try_from(eh_frames.live_fdes()).unwrap_or(0);
     synth.eh_frame_hdr = options.eh_frame_hdr && synth.fde_count > 0;
-    synth.eh_frame_end = eh_frames.sections.iter().any(|s| s.size > 0);
+    // crtend can supply just a zero terminator, especially on Arm where
+    // the unwind tables normally live in .ARM.exidx. Keep exactly one
+    // terminator even when there are no live FDEs to index.
+    synth.eh_frame_end = eh_frames
+        .sections
+        .iter()
+        .any(|s| s.size > 0 || s.data.starts_with(&[0; 4]));
     synth.common = (commons.size, commons.align);
 
     let has_output = |name: &[u8]| {

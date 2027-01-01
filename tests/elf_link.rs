@@ -3598,6 +3598,31 @@ fn protection_features_by_option() {
     }
 }
 
+#[test]
+fn standalone_eh_frame_terminator_survives_once_without_an_index() {
+    require!("as", "readelf");
+    let dir = scratch("eh-frame-end");
+    assemble(&dir, "start", EXIT_42);
+    assemble(&dir, "end", ".section .eh_frame,\"a\",@progbits\n.long 0\n");
+    for extra in [&[][..], &["--gc-sections", "end.o"]] {
+        let mut args = vec!["start.o", "end.o", "--eh-frame-hdr", "-o", "app"];
+        args.extend_from_slice(extra);
+        qld_ok(&dir, &args);
+        assert_eq!(
+            readelf_section(&fs::read(dir.join("app")).unwrap(), ".eh_frame"),
+            [0; 4]
+        );
+        assert!(!readelf(&dir, &["-S", "app"]).contains(".eh_frame_hdr"));
+    }
+    fs::write(
+        dir.join("script.ld"),
+        "SECTIONS { . = 0x401000; .text : { *(.text) } /DISCARD/ : { *(.eh_frame) } }",
+    )
+    .unwrap();
+    qld_ok(&dir, &["-Tscript.ld", "start.o", "end.o", "-o", "app"]);
+    assert!(!readelf(&dir, &["-S", "app"]).contains(".eh_frame"));
+}
+
 /// The contents of section `name` of a little-endian ELF64 file.
 fn readelf_section(data: &[u8], name: &str) -> Vec<u8> {
     let elf = qld::elf::read::ElfFile::<qld::elf::read::Elf64Le>::parse(
