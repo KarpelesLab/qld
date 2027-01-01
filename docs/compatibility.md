@@ -186,10 +186,16 @@ above `--warn-*` are in `qld --help` too.
 | --- | --- |
 | `--warn-constructors`, `--warn-multiple-gp`, `--warn-alternate-em` | Nothing: they are about targets and formats qld does not have |
 | `--warn-once` | Nothing: an undefined symbol is always reported once, with its references |
-| `--warn-ifunc-textrel` | Nothing, as in current lld |
 | `--error-handling-script`, `--qmagic`, `-z noreloc-overflow` | Nothing |
 | `--toc-optimize`, `--tls-get-addr-optimize`, `--power10-stubs`, `--pcrel-optimize` and their `no-` forms | qld chooses by itself |
 | `--lto-*`, `--thinlto-*`, `--opt-remarks-*`, `-mllvm`, `--save-temps`, `--load-pass-plugin` | The LTO plugin takes its options from `-plugin-opt` |
+
+`--warn-ifunc-textrel` adds one diagnostic for a dynamic ELF image with
+text relocations and a locally resolved or exported IFUNC. Some loaders
+temporarily disable execution on pages they must modify. Importing an
+IFUNC alone does not trigger the warning. The last of this switch and
+`--no-warn-ifunc-textrel` wins. The separate `DT_TEXTREL` diagnostic
+and `-z text` still apply.
 
 Options for one PowerPC or RISC-V linker that are still errors:
 

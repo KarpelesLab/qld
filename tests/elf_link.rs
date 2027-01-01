@@ -4608,3 +4608,45 @@ fn missing_version_diagnostics_are_stable_across_thread_counts() {
         assert_eq!(&stderr, expected.get_or_insert_with(|| stderr.clone()));
     }
 }
+
+#[test]
+fn ifunc_textrel_warning_tracks_resolvers_in_the_output() {
+    require!("as");
+    let dir = scratch("ifunc-textrel");
+    assemble(
+        &dir,
+        "textrel",
+        ".text\n.globl pointer\npointer: .quad pointer\n",
+    );
+    assemble(
+        &dir,
+        "export",
+        ".text\n.globl indirect\n.type indirect,@gnu_indirect_function\nindirect: ret\n",
+    );
+    assemble(
+        &dir,
+        "local",
+        ".text\n.type private,@gnu_indirect_function\nprivate: ret\n.globl caller\ncaller: call private\nret\n",
+    );
+    assemble(
+        &dir,
+        "import",
+        ".text\n.globl client\nclient: call indirect@PLT\nret\n",
+    );
+    let on = "--warn-ifunc-textrel";
+    let off = "--no-warn-ifunc-textrel";
+    let warn = |inputs: &[&str]| {
+        let mut args = vec!["-shared", "-o", "out.so"];
+        args.extend_from_slice(inputs);
+        qld_ok(&dir, &args).matches("IFUNC resolvers").count()
+    };
+    assert_eq!(warn(&["textrel.o", "export.o"]), 0);
+    assert_eq!(warn(&[on, "textrel.o"]), 0);
+    assert_eq!(warn(&[on, "local.o"]), 0);
+    assert_eq!(warn(&[on, "textrel.o", "local.o"]), 1);
+    assert_eq!(warn(&[off, on, "textrel.o", "export.o"]), 1);
+    assert_eq!(warn(&[on, "textrel.o", "export.o", "local.o"]), 1);
+    assert_eq!(warn(&[on, off, "textrel.o", "local.o"]), 0);
+    qld_ok(&dir, &["-shared", "-o", "lib.so", "export.o"]);
+    assert_eq!(warn(&[on, "textrel.o", "import.o", "lib.so"]), 0);
+}

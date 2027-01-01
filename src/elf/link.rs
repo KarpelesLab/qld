@@ -1236,6 +1236,22 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     // comes first; the rest of the dynamic plan changes nothing the symbol
     // table plan reads, and the two run side by side.
     let chosen = narrow.run(|| dynsym::choose(&input));
+    // A loader can temporarily remove execute permission from text
+    // pages while applying relocations. An IFUNC resolver in this image
+    // may run during that window. Count exported resolvers and those
+    // called via local IRELATIVE slots, excluding imports and dead code.
+    if options.warn_ifunc_textrel
+        && mode.dynamic
+        && scan.text_relocs()
+        && (!synth.iplt.is_empty()
+            || chosen
+                .iter()
+                .any(|&(id, defined)| defined && refs.global_target(id, false).is_ifunc()))
+    {
+        diagnostics.emit(Diagnostic::warning(
+            "IFUNC resolvers may run while text relocations make code non-executable".to_owned(),
+        ));
+    }
     // Each version definition gets a symbol in both tables.
     let version_names: Vec<Vec<u8>> = exports
         .script

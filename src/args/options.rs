@@ -1788,6 +1788,8 @@ pub struct LinkOptions {
     pub warn_backrefs_exclude: Vec<String>,
     /// `--warn-textrel`: warn when the output needs `DT_TEXTREL`.
     pub warn_textrel: bool,
+    /// Warn when an ELF image combines IFUNC resolvers and text relocations.
+    pub warn_ifunc_textrel: bool,
     /// `--warn-execstack`, `--no-warn-execstack` and
     /// `--warn-execstack-objects`.
     pub warn_execstack: WarnExecStack,
@@ -2355,6 +2357,7 @@ impl LinkOptions {
             warn_backrefs: Default::default(),
             warn_backrefs_exclude: Default::default(),
             warn_textrel: Default::default(),
+            warn_ifunc_textrel: Default::default(),
             warn_execstack: Default::default(),
             warn_section_align: Default::default(),
             error_execstack: Default::default(),
