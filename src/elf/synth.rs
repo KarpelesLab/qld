@@ -30,7 +30,8 @@ use rayon::prelude::*;
 use crate::args::{BuildId, FeatureMark, LandingPads, LinkOptions};
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::elf::read::consts::{
-    GNU_PROPERTY_1_NEEDED, GNU_PROPERTY_AARCH64_FEATURE_1_AND, GNU_PROPERTY_AARCH64_FEATURE_1_BTI,
+    GNU_PROPERTY_1_NEEDED, GNU_PROPERTY_1_NEEDED_INDIRECT_EXTERN_ACCESS,
+    GNU_PROPERTY_AARCH64_FEATURE_1_AND, GNU_PROPERTY_AARCH64_FEATURE_1_BTI,
     GNU_PROPERTY_AARCH64_FEATURE_1_GCS, GNU_PROPERTY_MEMORY_SEAL, GNU_PROPERTY_X86_FEATURE_1_AND,
     GNU_PROPERTY_X86_FEATURE_1_IBT, GNU_PROPERTY_X86_FEATURE_1_LAM_U48,
     GNU_PROPERTY_X86_FEATURE_1_LAM_U57, GNU_PROPERTY_X86_FEATURE_1_SHSTK,
@@ -1419,6 +1420,25 @@ pub fn feature_warnings<F: crate::elf::read::ElfFormat>(
     warnings
 }
 
+/// A regular x86 input can opt the entire link into indirect access.
+/// Apply the same override as the output note before scanning relocations.
+pub(super) fn indirect_extern_access<F: crate::elf::read::ElfFormat>(
+    arch: Arch,
+    files: &[ElfInput<'_, F>],
+    options: &LinkOptions,
+) -> bool {
+    matches!(arch, Arch::I386 | Arch::X32 | Arch::X86_64)
+        && options.x86.indirect_extern_access.unwrap_or_else(|| {
+            files.iter().any(|file| {
+                file.object
+                    .as_ref()
+                    .and_then(|object| object.properties?.needed_1)
+                    .is_some_and(|bits| bits & GNU_PROPERTY_1_NEEDED_INDIRECT_EXTERN_ACCESS != 0)
+                    && !is_package_note(file)
+            })
+        })
+}
+
 /// Merges the inputs' GNU properties into the output note, as GNU ld does:
 ///
 /// - x86 feature bits (`FEATURE_1_AND`) are ANDed across inputs (an input
@@ -1516,6 +1536,13 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
             F::WORD_SIZE,
             None,
         );
+    }
+    if let Some(on) = options.x86.indirect_extern_access {
+        if on {
+            needed_1 |= GNU_PROPERTY_1_NEEDED_INDIRECT_EXTERN_ACCESS;
+        } else {
+            needed_1 &= !GNU_PROPERTY_1_NEEDED_INDIRECT_EXTERN_ACCESS;
+        }
     }
     let mut features = features;
     if arch == Some(Arch::X86_64) {

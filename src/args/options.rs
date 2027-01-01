@@ -282,6 +282,9 @@ pub struct X86Features {
     pub ibt: bool,
     /// `-z force-ibt`: also diagnose live inputs missing the IBT property.
     pub force_ibt: bool,
+    /// `-z [no]indirect-extern-access`: override the input property and
+    /// disable copy relocations when indirect access is required.
+    pub indirect_extern_access: Option<bool>,
     /// `-z lam-u48`: mark x86-64 output compatible with both LAM widths.
     pub lam_u48: bool,
     /// `-z lam-u57`: mark x86-64 output compatible with LAM_U57.

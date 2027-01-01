@@ -63,7 +63,7 @@ pub enum Problem {
     /// A local-exec TLS reference in a shared object, or to a shared
     /// library's variable.
     LocalExecTls,
-    /// A copy relocation is needed but `-z nocopyreloc` was given.
+    /// A direct data reference needs a copy relocation and copies are disabled.
     NoCopyReloc,
     /// The offset of a PLT entry (m68k `R_68K_PLT*O`) of a symbol that is
     /// defined in the output or has no dynamic linker to bind it, so that
@@ -515,7 +515,16 @@ fn decide_general<F: crate::elf::read::ElfFormat>(
                     // GNU ld's x86 and m68k backends resolve an undefined weak
                     // symbol to 0 in an executable, with no dynamic
                     // relocation (crtbegin.o's `_ITM_*`).
-                } else if mode.shared || writable || !p.shared {
+                } else if mode.shared
+                    || writable
+                    || !p.shared
+                    || (!context.copy_relocs
+                        && !p.function
+                        && matches!(context.arch, Arch::I386 | Arch::X32 | Arch::X86_64))
+                {
+                    // On x86, a full-width pointer to imported data can
+                    // keep a loader relocation even in a read-only section.
+                    // The normal DT_TEXTREL and -z text rules apply.
                     decision.dynamic = Dynamic::Symbolic(DynKind::Abs64);
                     decision.flags |= SymbolFlags::NEEDS_DYNSYM;
                 } else {

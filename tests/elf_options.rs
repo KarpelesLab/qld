@@ -903,6 +903,79 @@ fn executable_stacks_and_segments() {
 }
 
 #[test]
+fn indirect_external_access_controls_properties_and_copy_relocations() {
+    use qld::elf::read::{Elf64Le, ElfFile, Source};
+    require!("as", "readelf");
+    let dir = scratch("indirect-access");
+    assemble(
+        &dir,
+        "lib",
+        ".data\n.globl var\n.type var,@object\n.size var,4\nvar: .long 1",
+    );
+    assemble(&dir, "direct", ".globl _start\n_start: mov var(%rip), %eax");
+    assemble(
+        &dir,
+        "got",
+        ".globl _start\n_start: mov var@GOTPCREL(%rip), %rax",
+    );
+    assemble(
+        &dir,
+        "pointer",
+        ".globl _start\n_start: ret\n.section .rodata\n.quad var+2",
+    );
+    let needed = |file: &str| {
+        let data = fs::read(dir.join(file)).unwrap();
+        ElfFile::<Elf64Le>::parse(&data, Source::new(Path::new(file)))
+            .unwrap()
+            .gnu_properties()
+            .unwrap()
+            .needed_1
+            .unwrap_or(0)
+    };
+    let enable = "-zindirect-extern-access";
+    let disable = "-znoindirect-extern-access";
+    for linker in linkers("ld.bfd") {
+        if linker != QLD && !run_ok(&dir, linker, &["--help"]).contains("indirect-extern-access") {
+            continue;
+        }
+        let link = |args: &[&str]| run_ok(&dir, linker, args);
+        link(&["-shared", "lib.o", enable, "-olib.so"]);
+        assert_eq!(needed("lib.so") & 1, 1);
+        // Only regular objects propagate the requirement.
+        link(&["direct.o", "lib.so", "-oout"]);
+        assert_eq!(needed("out") & 1, 0);
+        assert!(run_ok(&dir, "readelf", &["-r", "out"]).contains("R_X86_64_COPY"));
+        link(&["-r", "direct.o", disable, enable, "-opart.o"]);
+        assert_eq!(needed("part.o") & 1, 1);
+        assert!(
+            !run(&dir, linker, &["part.o", "lib.so", "-oout"])
+                .status
+                .success()
+        );
+        link(&["part.o", "lib.so", enable, disable, "-oout"]);
+        assert_eq!(needed("out") & 1, 0);
+        assert!(run_ok(&dir, "readelf", &["-r", "out"]).contains("R_X86_64_COPY"));
+        link(&["got.o", "lib.so", enable, "-oout"]);
+        assert_eq!(needed("out") & 1, 1);
+        assert!(run_ok(&dir, "readelf", &["-r", "out"]).contains("R_X86_64_GLOB_DAT"));
+        for flag in [enable, "-znocopyreloc"] {
+            link(&["pointer.o", "lib.so", flag, "-oout"]);
+            assert_eq!(relocation_places(&dir, "out"), [(1, 2, 0)]);
+            assert!(run_ok(&dir, "readelf", &["-d", "out"]).contains("TEXTREL"));
+            assert!(
+                !run(
+                    &dir,
+                    linker,
+                    &["pointer.o", "lib.so", flag, "-ztext", "-oout"]
+                )
+                .status
+                .success()
+            );
+        }
+    }
+}
+
+#[test]
 fn forced_x86_features_mark_output_and_report_missing_inputs() {
     use qld::elf::read::{Elf64Le, ElfFile, Source};
     require!("as");

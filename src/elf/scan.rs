@@ -490,8 +490,8 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
                         type_name(context.arch, rel.r_type)
                     ),
                     Problem::NoCopyReloc => format!(
-                        "unresolvable relocation {} against symbol '{name}'; recompile with -fPIC \
-                         or remove '-z nocopyreloc'",
+                        "unresolvable relocation {} against symbol '{name}' with copy relocations \
+                         disabled; recompile with -fPIC",
                         type_name(context.arch, rel.r_type)
                     ),
                     Problem::NoPltEntry => format!(

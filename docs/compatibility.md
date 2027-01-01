@@ -869,6 +869,17 @@ differences:
 - **`-z lam-u48`** marks x86-64 output for LAM_U48 and LAM_U57.
   **`-z lam-u57`** sets just the latter bit. A forced bit suppresses
   the corresponding missing-property report, as in GNU ld.
+- **`-z indirect-extern-access`** sets the x86 indirect external access
+  bit in `GNU_PROPERTY_1_NEEDED` and disables copy relocations.
+  Regular objects propagate this requirement through partial and final
+  links. Shared libraries do not. **`-z noindirect-extern-access`** clears
+  the bit, leaving any explicit `-z nocopyreloc` in effect. The last
+  indirect access option wins. With copies disabled, full-width pointers
+  to imported data can use a dynamic relocation in a read-only section
+  unless `-z text` forbids it. Use PIC for direct references that cannot
+  be resolved without a copy. qld rejects narrow absolute references
+  and PC-relative data loads even when GNU ld would defer their range
+  checks to the loader.
 - **`-z rewrite-endbr`** is mold's: in x86-64 output, the `endbr64` at the
   start of a function whose address nothing takes becomes a `nop`. A
   function counts as taken when anything but a direct branch refers to it,

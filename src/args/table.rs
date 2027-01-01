@@ -455,6 +455,7 @@ pub(crate) enum ZAction {
     KeepTextSectionPrefix(bool),
     Ibt,
     ForceIbt,
+    IndirectExternAccess(bool),
     LamU48,
     LamU57,
     Shstk,
@@ -3652,7 +3653,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
         Z::CommonType(false),
         "Use STT_OBJECT for unallocated common symbols",
     ),
-    zign("noindirect-extern-access", ZF),
+    zimp(
+        "noindirect-extern-access",
+        ZF,
+        Z::IndirectExternAccess(false),
+        "Clear the x86 indirect external access requirement",
+    ),
     zimp(
         "nounique-symbol",
         ZF,
@@ -3806,7 +3812,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
         Z::CommonType(true),
         "Use STT_COMMON for unallocated common symbols",
     ),
-    zuns("indirect-extern-access", ZF, NOT_PLANNED),
+    zimp(
+        "indirect-extern-access",
+        ZF,
+        Z::IndirectExternAccess(true),
+        "Require indirect access to external data on x86 and disable copy relocations",
+    ),
     zimp(
         "unique-symbol",
         ZF,

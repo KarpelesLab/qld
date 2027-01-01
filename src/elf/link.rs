@@ -976,7 +976,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     let context = reloc::Context {
         mode,
         relax: options.relax,
-        copy_relocs: options.copy_relocs,
+        copy_relocs: options.copy_relocs && !synth::indirect_extern_access(arch, files, options),
         split_addresses: [
             options.ignore_function_address_equality,
             options.ignore_data_address_equality,
@@ -1047,8 +1047,10 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     if scan.text_relocs() && mode.dynamic {
         let message = if mode.shared {
             "creating DT_TEXTREL in a shared object"
-        } else {
+        } else if mode.pic {
             "creating DT_TEXTREL in a PIE"
+        } else {
+            "creating DT_TEXTREL in an executable"
         };
         if options.error_textrel {
             diagnostics.emit(Diagnostic::error(message.to_string()));
