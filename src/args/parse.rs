@@ -1029,7 +1029,10 @@ impl GnuParser {
                     self.shared = false;
                 }
             }
-            Action::Relocatable => self.relocatable = true,
+            Action::Relocatable(constructors) => {
+                self.relocatable = true;
+                o.build_constructors = constructors;
+            }
             Action::DynamicLinker => o.dynamic_linker = Some(path(m)?),
             Action::NoDynamicLinker => o.no_dynamic_linker = true,
             Action::Entry => o.entry = Some(text(m)?),

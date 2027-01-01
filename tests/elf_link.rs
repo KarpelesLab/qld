@@ -4656,3 +4656,27 @@ fn ifunc_textrel_warning_tracks_resolvers_in_the_output() {
     qld_ok(&dir, &["-shared", "-o", "lib.so", "export.o"]);
     assert_eq!(warn(&[on, "textrel.o", "import.o", "lib.so"]), 0);
 }
+
+#[test]
+fn last_partial_link_keeps_elf_constructors_relocatable() {
+    require!("cc");
+    let dir = scratch("last-partial");
+    compile_with(
+        &dir,
+        "init",
+        "
+        static int state;
+        __attribute__((constructor)) static void init(void) { state = 42; }
+        int main(void) { return state; }
+    ",
+        &["-ffunction-sections"],
+    );
+    qld_ok(&dir, &["-r", "init.o", "-o", "plain.o"]);
+    qld_ok(&dir, &["-Ur", "init.o", "-o", "last.o"]);
+    assert_eq!(
+        fs::read(dir.join("plain.o")).unwrap(),
+        fs::read(dir.join("last.o")).unwrap()
+    );
+    cc_link_ok(&dir, &["last.o", "-o", "out"]);
+    assert_eq!(exit_code(&dir, "out"), 42);
+}

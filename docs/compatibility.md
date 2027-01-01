@@ -140,6 +140,11 @@ options. Use `-rpath` to request that meaning unconditionally.
 
 - The last of `-shared` and `-pie`/`-no-pie` wins, as in GNU ld. `-r`
   combined with either is an error.
+- `-Ur` requests the last partial link with constructor tables. On ELF
+  the result is the same as `-r`. The constructor entries and their
+  relocations stay in the object for the final link. On MinGW see
+  the constructor table behavior below. The last of `-r`, `-i`,
+  `--relocatable` and `-Ur` wins.
 - Whether the output is static is decided by the `-Bstatic`/`-Bdynamic` state
   at the **end** of the command line, as in mold. rustc's
   `-Bstatic … -Bdynamic` sequence therefore still produces a dynamic PIE, and
@@ -1095,6 +1100,14 @@ Diagnostics, map files and `--print-*` output demangle names unless
     function no longer describe any code.
   - `--print-icf-sections` works for PE, in the words lld has for ELF.
   - `--icf` is refused for ARM64EC and ARM64X.
+- MinGW `-Ur` gathers `.ctors`, `.ctor` and name-sorted `.ctors.*` inputs
+  in `.rdata`, then the corresponding destructor sections. Each list has
+  a pointer-sized -1 header and zero terminator. Both the two- and
+  three-underscore forms of `__CTOR_LIST__` and `__DTOR_LIST__` name the
+  headers. Use this for consumers of prebuilt tables only. The default
+  MinGW final link defines its own list symbols, overriding the partial
+  link's definitions as in GNU ld. Use `-r` for ordinary multi-step links
+  so that constructors are collected by the final link.
 - `-r` writes what GNU ld's does, and further:
   - There is one section symbol for each output section; those of the inputs
     are kept where their contents are not at its start.

@@ -5,6 +5,8 @@
 //! - Sections of one name merge unless selected by `--unique`. A COMDAT stays a
 //!   section of its own, with its selection, so that a later link can still
 //!   drop it; of several copies the usual one is kept.
+//! - With `-Ur`, constructor and destructor inputs are gathered into two
+//!   pointer lists in `.rdata`, with the GNU script's four public aliases.
 //! - Relocations stay as they are but for the place and the symbol. A symbol
 //!   that is local to an object, its section symbols included, keeps a
 //!   symbol of its own, so that no field has to change.
@@ -101,6 +103,21 @@ pub struct Request<'r, 'a> {
 /// An input section: the index of its file, and its 1-based number.
 type Section = (usize, u32);
 
+/// Script rank, name, input, alignment and size.
+type Constructor<'a> = (u8, &'a [u8], Section, u32, u32);
+
+fn constructor_order(name: &[u8]) -> Option<(usize, u8)> {
+    match name {
+        b".ctors" => Some((0, 0)),
+        b".ctor" => Some((0, 1)),
+        b".dtors" => Some((1, 0)),
+        b".dtor" => Some((1, 1)),
+        _ if name.starts_with(b".ctors.") => Some((0, 2)),
+        _ if name.starts_with(b".dtors.") => Some((1, 2)),
+        _ => None,
+    }
+}
+
 /// A section of the output.
 #[derive(Debug, Default)]
 struct Out<'a> {
@@ -161,6 +178,8 @@ struct Object<'r, 'a> {
     /// The output's record for each record of each file.
     maps: Vec<Vec<u32>>,
     globals: HashMap<SymbolId, u32>,
+    /// -Ur: output section index and offsets of the two -1 markers.
+    lists: Option<(usize, [u32; 2])>,
 }
 
 fn too_large(what: &str) -> Error {
@@ -198,6 +217,7 @@ pub(super) fn write_after_gc(
             .map(|file| vec![NONE; file.object().map_or(0, |parsed| parsed.targets.len())])
             .collect(),
         globals: HashMap::default(),
+        lists: None,
     };
     let addrsig = object.place_sections()?;
     let commons = object.place_commons()?;
@@ -314,6 +334,7 @@ impl<'a> Object<'_, 'a> {
         // are known by their names.
         let mut anonymous: HashMap<&'a [u8], usize> = HashMap::default();
         let mut addrsig = None;
+        let mut constructors = [Vec::new(), Vec::new()];
         for (file, parsed) in Self::objects(request) {
             let has = parsed
                 .sections
@@ -341,6 +362,12 @@ impl<'a> Object<'_, 'a> {
                     continue;
                 }
                 let own = (file, section.number);
+                if request.options.build_constructors
+                    && let Some((list, rank)) = constructor_order(name)
+                {
+                    constructors[list].push((rank, name, own, section.align, section.size));
+                    continue;
+                }
                 let mut comdat = section
                     .comdat
                     .map(|comdat| (comdat.selection, comdat.associative, comdat.check_sum));
@@ -426,12 +453,70 @@ impl<'a> Object<'_, 'a> {
             .into_iter()
             .filter_map(|at| outs.get_mut(at)?.take())
             .collect();
+        if request.options.build_constructors {
+            self.place_constructors(constructors)?;
+        }
         for (at, out) in self.outs.iter().enumerate() {
             for &(section, offset) in &out.parts {
                 self.places.insert(section, (at, offset));
             }
         }
         Ok(addrsig == Some(true))
+    }
+
+    /// GNU's -Ur script appends the lists even when both are empty.
+    /// Normal section placement below then remaps all symbols and
+    /// relocations in the gathered entries using the new offsets.
+    fn place_constructors(&mut self, lists: [Vec<Constructor<'a>>; 2]) -> Result<()> {
+        let width = self.request.machine.pointer_size();
+        let index = self
+            .outs
+            .iter()
+            .position(|out| out.name == b".rdata" && out.comdat.is_none())
+            .unwrap_or_else(|| {
+                let i = self.outs.partition_point(|out| {
+                    matches!(
+                        out.name.split(|&b| b == b'$').next(),
+                        Some(b".text" | b".data")
+                    )
+                });
+                self.outs.insert(
+                    i,
+                    Out {
+                        name: b".rdata",
+                        ..Out::default()
+                    },
+                );
+                i
+            });
+        let out = &mut self.outs[index];
+        out.flags &= !IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+        out.flags |= super::read::consts::IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+        // GNU's PE32+ script gives even a new .rdata 16-byte alignment.
+        // The lists inside it only require pointer alignment.
+        out.align = out.align.max(if width == 8 { 16 } else { 4 });
+        out.size = align_up32(out.size, width);
+        let mut heads = [0; 2];
+        let limit = || too_large("constructor or destructor list");
+        for (head, mut inputs) in heads.iter_mut().zip(lists) {
+            *head = out.size;
+            out.size = out.size.checked_add(width).ok_or_else(limit)?;
+            // Stable for same-name sections: preserve command-line order.
+            inputs.sort_by_key(|&(rank, name, ..)| (rank, name));
+            for (_, _, own, align, size) in inputs {
+                out.align = out.align.max(align);
+                let offset = align_up32(out.size, align.max(1));
+                out.size = offset.checked_add(size).ok_or_else(limit)?;
+                out.parts.push((own, offset));
+            }
+            out.size = out.size.checked_add(width).ok_or_else(limit)?;
+        }
+        out.size = align_up32(out.size, out.align);
+        if out.size == u32::MAX {
+            return Err(limit());
+        }
+        self.lists = Some((index, heads));
+        Ok(())
     }
 
     /// Puts the common symbols in `.bss`, and returns where each is.
@@ -523,6 +608,32 @@ impl<'a> Object<'_, 'a> {
                 class: IMAGE_SYM_CLASS_STATIC,
                 aux: Some(Aux::Section(at)),
             }));
+        }
+        if let Some((at, heads)) = self.lists {
+            let section =
+                i32::try_from(at.saturating_add(1)).map_err(|_| too_large("section number"))?;
+            let aliases: [[&[u8]; 2]; 2] = [
+                [b"__CTOR_LIST__", b"___CTOR_LIST__"],
+                [b"__DTOR_LIST__", b"___DTOR_LIST__"],
+            ];
+            for (value, names) in heads.into_iter().zip(aliases) {
+                for name in names {
+                    let index = self.push(OutSymbol {
+                        name,
+                        value,
+                        section,
+                        symbol_type: 0,
+                        class: IMAGE_SYM_CLASS_EXTERNAL,
+                        aux: None,
+                    });
+                    if let Some(id) = request
+                        .symbols
+                        .lookup(&crate::symbols::SymbolName::new(name))
+                    {
+                        self.globals.insert(id, index);
+                    }
+                }
+            }
         }
         if let Some(value) = features(request) {
             self.push(OutSymbol {
@@ -854,6 +965,18 @@ impl<'a> Object<'_, 'a> {
             } else {
                 self.contents(out)
             });
+        }
+        if let Some((at, heads)) = self.lists {
+            let width = self.request.machine.pointer_size() as usize;
+            // The zero-filled allocation already contains both terminators.
+            for head in heads {
+                let start = head as usize;
+                contents
+                    .get_mut(at)
+                    .and_then(|data| data.get_mut(start..start.saturating_add(width)))
+                    .ok_or_else(|| Error::Internal("constructor list head outside .rdata".into()))?
+                    .fill(0xff);
+            }
         }
         if addrsig {
             let bytes = self.addrsig();

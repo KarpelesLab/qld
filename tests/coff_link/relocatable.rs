@@ -689,3 +689,90 @@ discard_{name}: ret
     let error = qld_link(&options, &PeOptions::from_link_options(&options)).unwrap_err();
     assert!(error.contains("requires a defined symbol root"), "{error}");
 }
+
+#[test]
+fn last_partial_link_collects_constructor_tables() {
+    use qld::coff::read::{CoffObject, Source};
+
+    for (arch, emulation, target, width, word) in [
+        ("i686", "i386pe", i386_target(), 4, ".long"),
+        ("x86_64", "i386pep", pe_target(), 8, ".quad"),
+    ] {
+        let dir = scratch(&format!("ur-{arch}"));
+        let asm = format!(
+            r#"
+.section .ctors.200,"dr"
+{word} later
+.section .ctors.100,"dr"
+{word} earlier
+.section .ctor,"dr"
+{word} second
+.section .ctors,"dr"
+{word} first
+.section .dtors,"dr"
+{word} last
+.data
+{word} __CTOR_LIST__
+{word} ___DTOR_LIST__
+"#
+        );
+        std::fs::write(dir.join("init.s"), asm).unwrap();
+        let triple = format!("--target={arch}-w64-windows-gnu");
+        if run("clang", &[&triple, "-c", "init.s", "-o", "init.o"], &dir).is_none() {
+            continue;
+        }
+        combine(&dir, emulation, target, &["-Ur", "init.o"], "tables.o");
+        let path = dir.join("tables.o");
+        let bytes = std::fs::read(&path).unwrap();
+        let object = CoffObject::parse(&bytes, Source::new(&path)).unwrap();
+        assert!(object.sections_named(b".ctors").next().is_none());
+        let section = object.sections_named(b".rdata").next().unwrap().unwrap();
+        let data = object.section_data(&section.header).unwrap();
+        assert_eq!(data.len(), if width == 8 { 80 } else { 36 });
+        for pos in [0, 6] {
+            assert!(
+                data[pos * width..(pos + 1) * width]
+                    .iter()
+                    .all(|&v| v == 0xff)
+            );
+        }
+        for pos in [5, 8] {
+            assert!(data[pos * width..(pos + 1) * width].iter().all(|&v| v == 0));
+        }
+        let relocs = object.relocations(&section.header).unwrap();
+        assert_eq!(relocs.len(), 5);
+        for (i, (pos, name)) in [
+            (1, "first"),
+            (2, "second"),
+            (3, "earlier"),
+            (4, "later"),
+            (7, "last"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let rel = relocs.get(i).unwrap();
+            assert_eq!(rel.virtual_address as usize, pos * width);
+            assert_eq!(
+                object.symbol(rel.symbol_table_index).unwrap().name,
+                name.as_bytes()
+            );
+        }
+        for (name, pos) in [
+            ("__CTOR_LIST__", 0),
+            ("___CTOR_LIST__", 0),
+            ("__DTOR_LIST__", 6),
+            ("___DTOR_LIST__", 6),
+        ] {
+            let symbols: Vec<_> = object
+                .symbols()
+                .iter()
+                .map(Result::unwrap)
+                .filter(|s| s.name == name.as_bytes())
+                .collect();
+            assert_eq!(symbols.len(), 1);
+            assert_eq!(symbols[0].value as usize, pos * width);
+            assert_eq!(symbols[0].section().section(), Some(section.number));
+        }
+    }
+}

@@ -1924,6 +1924,9 @@ pub struct LinkOptions {
     /// `--force-group-allocation`: in a partial link, turn members of
     /// retained section groups into ordinary input sections.
     pub force_group_allocation: bool,
+    /// `-Ur`: build constructor and destructor tables in the last partial
+    /// link on targets that need them (MinGW).
+    pub build_constructors: bool,
     /// `--no-define-common`: a shared object leaves its common symbols
     /// undefined, for another module to define. An error in any other kind
     /// of output.
@@ -2411,6 +2414,7 @@ impl LinkOptions {
             emit_relocs: Default::default(),
             define_common: Default::default(),
             force_group_allocation: false,
+            build_constructors: false,
             no_define_common: Default::default(),
             fortran_common: true,
             unique_orphans: Default::default(),

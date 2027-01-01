@@ -1963,3 +1963,14 @@ fn shuffle_rules_accept_lld_and_mold_spellings() {
         assert!(error(&[&arg, "in.o"]).contains("shuffle-sections"), "{arg}");
     }
 }
+
+#[test]
+fn last_partial_link_flag_selects_constructor_handling() {
+    let selected = link(&["-r", "-Ur", "a.o"]);
+    assert_eq!(selected.kind, OutputKind::Relocatable);
+    assert!(selected.build_constructors);
+    for reset in ["-r", "-i", "--relocatable"] {
+        assert!(!link(&["-Ur", reset, "a.o"]).build_constructors);
+    }
+    assert!(error(&["-Ur", "-shared", "a.o"]).contains("may not be used together"));
+}
