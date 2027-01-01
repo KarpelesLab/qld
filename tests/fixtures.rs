@@ -54,7 +54,7 @@ fn fixture_files_are_valid() {
     assert!(fixtures.len() >= 15, "expected at least 15 fixtures");
     for fixture in &fixtures {
         assert!(
-            fixture.run.is_some() || !fixture.expect_readelf.is_empty() || fixture.skip.is_some(),
+            fixture.run.is_some() || fixture.inspects_output() || fixture.skip.is_some(),
             "{}: a fixture must run something or inspect its output",
             fixture.name
         );
@@ -223,6 +223,62 @@ fn readelf_patterns_per_architecture() {
         !pie.expect_readelf.iter().any(|p| p.contains("R_X86_64")),
         "architecture-specific patterns belong in expect.readelf_arch"
     );
+}
+
+#[test]
+fn filecheck_directives_are_validated_before_linking() {
+    let dir = common::scratch::scratch_dir("fixtures", "filecheck-parse");
+    for (key, text, error) in [
+        ("unknown", "CHECK: Name", "unknown FileCheck inspector"),
+        ("readelf", "   ", "expected FileCheck directives"),
+    ] {
+        let doc = format!("link = '-o out input.o'\nexpect.filecheck.{key} = '{text}'\n");
+        std::fs::write(dir.join("test.toml"), doc).unwrap();
+        assert!(Fixture::load(&dir).unwrap_err().contains(error));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn filecheck_inspects_main_and_named_outputs() {
+    let tools = common::tools::tools();
+    if tools.filecheck.is_none() || tools.readobj.is_none() || tools.readelf.is_none() {
+        common::tools::skip("this test needs FileCheck, llvm-readobj and readelf");
+        return;
+    }
+    let dir = common::scratch::scratch_dir("fixtures", "filecheck");
+    let doc = r#"
+link = "-o out input.o"
+expect.readelf_args = "-h"
+expect.readelf = ["ELF Header"]
+expect.filecheck.readelf = '''
+CHECK: ELF Header:
+CHECK: Class: ELF{{32|64}}
+CHECK-NEXT: Data:
+'''
+expect.llvm_readobj_args = "--file-headers"
+expect.filecheck.llvm_readobj."another file" = '''
+CHECK: File: {{.*}}another file
+CHECK-NEXT: Format: elf
+CHECK: ElfHeader {
+'''
+"#;
+    let inspect = |input: &str| {
+        std::fs::write(dir.join("test.toml"), input).unwrap();
+        let fixture = Fixture::load(&dir).unwrap();
+        let mut problems = Vec::new();
+        fixture::check_readelf(&fixture, "host", &Linker::Qld, &dir, &mut problems).unwrap();
+        problems
+    };
+    for file in ["out", "another file"] {
+        std::fs::copy(std::env::current_exe().unwrap(), dir.join(file)).unwrap();
+    }
+    let problems = inspect(doc);
+    assert!(problems.is_empty(), "{problems:?}");
+    let problems = inspect(&doc.replace("CHECK-NEXT: Data:", "CHECK-NEXT: Missing:"));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("FileCheck on readelf out"));
+    assert!(problems[0].contains("Missing:"));
 }
 
 #[test]

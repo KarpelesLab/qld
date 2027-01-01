@@ -10,6 +10,8 @@
 //! | `QLD_TEST_CXX` | C++ compiler driver | `c++`, `g++`, `clang++` |
 //! | `QLD_TEST_AR` | archiver | `ar`, `llvm-ar` |
 //! | `QLD_TEST_READELF` | readelf | `readelf`, `llvm-readelf` |
+//! | `QLD_TEST_LLVM_READOBJ` | LLVM object reader | `llvm-readobj` |
+//! | `QLD_TEST_FILECHECK` | LLVM pattern checker | `FileCheck` |
 //! | `QLD_TEST_GNU_LD` | GNU ld (BFD) | `ld.bfd`, then `ld` if it reports "GNU ld" |
 //! | `QLD_TEST_LLD` | lld | `ld.lld`, `lld` |
 //! | `QLD_TEST_MOLD` | mold | `mold` |
@@ -228,6 +230,9 @@ pub struct Tools {
     pub ar: Option<PathBuf>,
     /// `readelf` (GNU preferred, `llvm-readelf` accepted).
     pub readelf: Option<PathBuf>,
+    /// LLVM tools for fixtures with FileCheck expectations.
+    pub readobj: Option<PathBuf>,
+    pub filecheck: Option<PathBuf>,
     /// GNU ld (BFD).
     pub gnu_ld: Option<PathBuf>,
     /// lld (ELF).
@@ -268,6 +273,8 @@ impl Tools {
             cxx: find_with_override("QLD_TEST_CXX", &["c++", "g++", "clang++"]),
             ar: find_with_override("QLD_TEST_AR", &["ar", "llvm-ar"]),
             readelf: find_with_override("QLD_TEST_READELF", &["readelf", "llvm-readelf"]),
+            readobj: find_with_override("QLD_TEST_LLVM_READOBJ", &["llvm-readobj"]),
+            filecheck: find_with_override("QLD_TEST_FILECHECK", &["FileCheck"]),
             gnu_ld,
             lld: find_with_override("QLD_TEST_LLD", &["ld.lld", "lld"]),
             mold: find_with_override("QLD_TEST_MOLD", &["mold"]),

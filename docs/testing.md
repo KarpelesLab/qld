@@ -87,9 +87,11 @@ Every fixture is validated against GNU ld:
 `cargo test --test fixtures -- --ignored` runs them all with it. A fixture
 where qld intentionally differs from GNU ld is marked `gnu_ld = "fail"`.
 
-Checks are substring matches today. FileCheck-style patterns against
-`readelf`/`llvm-readobj` output are planned, so that test ideas can be adapted
-from existing linker test suites.
+Use `expect.readelf` for simple substring checks. For ordered patterns,
+captures or regular expressions, supply LLVM FileCheck directives in
+`expect.filecheck.readelf` or `expect.filecheck.llvm_readobj`. The runner
+invokes FileCheck only for fixtures that request it. See the
+[examples and tool overrides](../tests/README.md#ordered-and-regular-expression-checks).
 
 ### Cross-target differential comparisons
 

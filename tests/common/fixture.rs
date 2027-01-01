@@ -4,6 +4,7 @@
 //!
 //! The format is documented for fixture authors in `tests/README.md`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,6 +41,20 @@ pub enum GnuLdExpectation {
     /// GNU ld rejects the link, and qld intentionally accepts it
     /// (see `docs/compatibility.md`).
     Fail,
+}
+
+/// Source of the text to check with LLVM FileCheck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Inspector {
+    Readelf,
+    Readobj,
+}
+
+#[derive(Clone, Debug)]
+struct FileCheck {
+    inspector: Inspector,
+    file: Option<String>,
+    directives: String,
 }
 
 /// One parsed `tests/fixtures/<name>/test.toml`.
@@ -81,6 +96,8 @@ pub struct Fixture {
     pub expect_readelf_linker: Vec<(Linker, Option<String>, Vec<String>)>,
     /// Arguments given to `readelf -W` for pattern checks (default `-a`).
     pub readelf_args: Vec<String>,
+    readobj_args: Vec<String>,
+    filechecks: Vec<FileCheck>,
     /// Targets the fixture applies to (empty: the host, if it is Linux).
     pub targets: Vec<String>,
     /// Run the determinism check.
@@ -126,6 +143,15 @@ impl Fixture {
             .collect()
     }
 
+    /// Whether the fixture checks the contents of any linked file.
+    pub fn inspects_output(&self) -> bool {
+        !self.expect_readelf.is_empty()
+            || !self.expect_readelf_files.is_empty()
+            || !self.expect_readelf_arch.is_empty()
+            || !self.expect_readelf_linker.is_empty()
+            || !self.filechecks.is_empty()
+    }
+
     /// Loads and validates `dir/test.toml`.
     pub fn load(dir: &Path) -> Result<Self, String> {
         let name = dir
@@ -153,6 +179,8 @@ impl Fixture {
             expect_readelf_arch: Vec::new(),
             expect_readelf_linker: Vec::new(),
             readelf_args: vec!["-a".to_string()],
+            readobj_args: vec!["--file-headers".to_string()],
+            filechecks: Vec::new(),
             targets: Vec::new(),
             determinism: false,
             gnu_ld: GnuLdExpectation::Pass,
@@ -259,6 +287,25 @@ impl Fixture {
                 ["expect", "readelf"] => fixture.expect_readelf = strings()?,
                 ["expect", "readelf_args"] => {
                     fixture.readelf_args = process::split_words(&string()?).map_err(at)?;
+                }
+                ["expect", "llvm_readobj_args"] => {
+                    fixture.readobj_args = process::split_words(&string()?).map_err(at)?;
+                }
+                ["expect", "filecheck", tool, file @ ..] if file.len() <= 1 => {
+                    let inspector = match *tool {
+                        "readelf" => Inspector::Readelf,
+                        "llvm_readobj" => Inspector::Readobj,
+                        _ => return Err(at(format!("unknown FileCheck inspector {tool:?}"))),
+                    };
+                    let directives = string()?;
+                    if directives.trim().is_empty() {
+                        return Err(at("expected FileCheck directives".into()));
+                    }
+                    fixture.filechecks.push(FileCheck {
+                        inspector,
+                        file: file.first().map(|s| (*s).to_owned()),
+                        directives,
+                    });
                 }
                 ["expect", "readelf_files", file] => {
                     fixture
@@ -1077,8 +1124,8 @@ pub fn check_run(fixture: &Fixture, output: &Output, problems: &mut Vec<String>)
     }
 }
 
-/// Checks `expect.readelf`, `expect.readelf_arch` (for architecture
-/// `arch`), `expect.readelf_linker` and `expect.readelf_files` in `dir`.
+/// Read each output once per inspector, even when the fixture combines
+/// shared, target-specific, linker-specific and FileCheck expectations.
 pub fn check_readelf(
     fixture: &Fixture,
     arch: &str,
@@ -1086,47 +1133,88 @@ pub fn check_readelf(
     dir: &Path,
     problems: &mut Vec<String>,
 ) -> Result<(), Status> {
-    let mut checks: Vec<(String, &[String])> = Vec::new();
-    if !fixture.expect_readelf.is_empty() {
-        checks.push((fixture.main_output(), &fixture.expect_readelf));
+    #[derive(Default)]
+    struct Checks<'a> {
+        patterns: Vec<&'a String>,
+        directives: Vec<&'a str>,
     }
-    for (_, file, patterns) in fixture
-        .expect_readelf_arch
-        .iter()
-        .filter(|(a, ..)| a == arch)
-    {
-        let file = file.clone().unwrap_or_else(|| fixture.main_output());
-        checks.push((file, patterns));
+    let mut checks = BTreeMap::<(Inspector, String), Checks<'_>>::new();
+    let main = || fixture.main_output();
+    let mut add = |file: String, patterns| {
+        checks
+            .entry((Inspector::Readelf, file))
+            .or_default()
+            .patterns
+            .extend(patterns);
+    };
+    if !fixture.expect_readelf.is_empty() {
+        add(main(), &fixture.expect_readelf);
+    }
+    for (wanted, file, patterns) in &fixture.expect_readelf_arch {
+        if wanted == arch {
+            add(file.clone().unwrap_or_else(main), patterns);
+        }
     }
     for (wanted, file, patterns) in &fixture.expect_readelf_linker {
         if wanted == linker {
-            checks.push((
-                file.clone().unwrap_or_else(|| fixture.main_output()),
-                patterns,
-            ));
+            add(file.clone().unwrap_or_else(main), patterns);
         }
     }
     for (file, patterns) in &fixture.expect_readelf_files {
-        checks.push((file.clone(), patterns));
+        add(file.clone(), patterns);
     }
-    if checks.is_empty() {
-        return Ok(());
+    for check in &fixture.filechecks {
+        let file = check.file.clone().unwrap_or_else(main);
+        checks
+            .entry((check.inspector, file))
+            .or_default()
+            .directives
+            .push(&check.directives);
     }
-    let readelf = tools()
-        .readelf
-        .clone()
-        .ok_or_else(|| Status::missing("readelf"))?;
-    for (file, patterns) in checks {
-        let text = match super::readelf::run(&readelf, &fixture.readelf_args, &dir.join(&file)) {
+    for ((inspector, file), checks) in checks {
+        let path = dir.join(&file);
+        let (tool, result) = match inspector {
+            Inspector::Readelf => {
+                let readelf = tools()
+                    .readelf
+                    .as_deref()
+                    .ok_or_else(|| Status::missing("readelf"))?;
+                (
+                    "readelf",
+                    super::readelf::run(readelf, &fixture.readelf_args, &path),
+                )
+            }
+            Inspector::Readobj => {
+                let readobj = tools()
+                    .readobj
+                    .as_deref()
+                    .ok_or_else(|| Status::missing("llvm-readobj"))?;
+                (
+                    "llvm-readobj",
+                    super::readelf::inspect(readobj, &fixture.readobj_args, &path),
+                )
+            }
+        };
+        let text = match result {
             Ok(text) => text,
             Err(error) => {
                 problems.push(error);
                 continue;
             }
         };
-        let saved = dir.join(format!("readelf.{}.txt", file.replace('/', "_")));
-        let _ = std::fs::write(&saved, &text);
-        for pattern in patterns {
+        let saved = dir.join(format!("{tool}.{}.txt", file.replace('/', "_")));
+        std::fs::write(&saved, &text)
+            .map_err(|e| Status::Fail(format!("{}: {e}", saved.display())))?;
+        for (i, directives) in checks.directives.iter().enumerate() {
+            let filecheck = tools()
+                .filecheck
+                .as_deref()
+                .ok_or_else(|| Status::missing("FileCheck"))?;
+            if let Err(error) = super::readelf::filecheck(filecheck, &saved, directives, i) {
+                problems.push(format!("FileCheck on {tool} {file}: {error}"));
+            }
+        }
+        for pattern in checks.patterns {
             let (negated, needle) = match pattern.strip_prefix('!') {
                 Some(needle) => (true, needle),
                 None => (false, pattern.as_str()),

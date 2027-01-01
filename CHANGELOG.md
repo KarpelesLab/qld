@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Fixtures can run LLVM FileCheck on `readelf` and `llvm-readobj`
+  output, including checks on individual files from a multi-output link.
 - ELF version scripts support `--version-exports-section`,
   `--default-imported-symver` and PowerPC64 `--[no-]dotsyms`. Explicit
   version rules can coexist with a default soname version.

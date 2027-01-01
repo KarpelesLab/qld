@@ -18,13 +18,21 @@ use super::process;
 
 /// Runs `readelf -W <args> <file>` and returns its standard output.
 pub fn run(readelf: &Path, args: &[String], file: &Path) -> Result<String, String> {
-    let mut command = Command::new(readelf);
-    command.arg("-W").args(args).arg(file).env("LC_ALL", "C");
+    let mut flags = vec!["-W".to_owned()];
+    flags.extend_from_slice(args);
+    inspect(readelf, &flags, file)
+}
+
+/// Run a binary inspection tool with the fixture's flags.
+pub fn inspect(tool: &Path, args: &[String], file: &Path) -> Result<String, String> {
+    let mut command = Command::new(tool);
+    command.args(args).arg(file).env("LC_ALL", "C");
     let output = process::run(&mut command, Duration::from_secs(60))
-        .map_err(|e| format!("cannot run {}: {e}", readelf.display()))?;
+        .map_err(|e| format!("cannot run {}: {e}", tool.display()))?;
     if !output.success() {
         return Err(format!(
-            "readelf -W {} {} failed ({}):\n{}",
+            "{} {} {} failed ({}):\n{}",
+            tool.display(),
             args.join(" "),
             file.display(),
             output.describe_status(),
@@ -32,6 +40,29 @@ pub fn run(readelf: &Path, args: &[String], file: &Path) -> Result<String, Strin
         ));
     }
     Ok(output.stdout_text())
+}
+
+/// Run LLVM FileCheck on saved inspector output, preserving the check
+/// file next to the input so a failing match can be reproduced.
+pub fn filecheck(tool: &Path, input: &Path, directives: &str, index: usize) -> Result<(), String> {
+    let script = input.with_extension(format!("{index}.check"));
+    std::fs::write(&script, directives).map_err(|e| format!("{}: {e}", script.display()))?;
+    let mut command = Command::new(tool);
+    command
+        .arg(&script)
+        .arg("--input-file")
+        .arg(input)
+        .env("LC_ALL", "C");
+    let result = process::run(&mut command, Duration::from_secs(60))
+        .map_err(|e| format!("cannot run {}: {e}", tool.display()))?;
+    if !result.success() {
+        return Err(format!(
+            "{}\n{}",
+            result.describe_status(),
+            result.stderr_text()
+        ));
+    }
+    Ok(())
 }
 
 /// A dynamic symbol table entry.

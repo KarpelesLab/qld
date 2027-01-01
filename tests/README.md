@@ -7,7 +7,7 @@ so CI stays green while the pipeline is being built.
 
 | Path | What |
 | --- | --- |
-| `fixtures.rs` | Fixture runner: compile, link with qld, run, check output and `readelf` |
+| `fixtures.rs` | Fixture runner for compile, link, execution and binary inspection checks |
 | `fixtures/<name>/` | One fixture: sources plus `test.toml` |
 | `differential.rs` | Links every fixture with GNU ld and qld, compares normalized properties |
 | `corpus.rs`, `corpus/*.txt` | Real linker argv from gcc/clang/rustc/CMake/Meson, fed to `qld::args::parse_gnu` |
@@ -50,6 +50,7 @@ the summary; without it, output is shown only when the suite fails.
 | `QLD_TEST_JOBS` | Parallel fixture jobs (default: available parallelism) |
 | `QLD_TEST_CC`, `QLD_TEST_CXX`, `QLD_TEST_AR` | Compiler driver and archiver (default `cc`/`gcc`/`clang`, `c++`/`g++`/`clang++`, `ar`/`llvm-ar`) |
 | `QLD_TEST_READELF` | `readelf` to use (default `readelf`, then `llvm-readelf`) |
+| `QLD_TEST_FILECHECK`, `QLD_TEST_LLVM_READOBJ` | Optional LLVM tools for `expect.filecheck` (default `FileCheck` and `llvm-readobj`) |
 | `QLD_TEST_GNU_LD`, `QLD_TEST_LLD`, `QLD_TEST_MOLD`, `QLD_TEST_GOLD` | Reference linker binaries |
 
 An empty value for a `QLD_TEST_*` tool variable means "treat it as not
@@ -61,7 +62,8 @@ A fixture job is reported as skipped, not failed, when:
 
 - qld's output on a failed link contains `not implemented yet` (the text of
   `qld::Error::Unimplemented`), during the main link or a determinism relink;
-- a required tool is missing: `sh`, the compiler, `ar`, `readelf`, the
+- a required tool is missing, such as `sh`, the compiler, `ar`, `readelf`,
+  `FileCheck` or `llvm-readobj` for fixtures using them, the
   reference linker, or for a non-host target the cross compiler and
   `qemu-<arch>` (`QLD_REQUIRE_TOOLS` turns these into failures);
 - the host is not a Linux target (the fixtures produce ELF);
@@ -132,7 +134,36 @@ diff.ignore_arch.aarch64 = ["TLSDESC"]  # the same, only on that host architectu
 diff.skip = "reason"              # differential: skip this fixture
 ```
 
-Keys outside this list are errors, so typos do not silently disable checks.
+### Ordered and regular expression checks
+
+Use LLVM FileCheck for assertions that depend on line order, captures
+or regular expressions. The default input for each tool is the main
+output. A quoted filename selects another output. This example checks
+the main ELF header and the dynamic symbols of a shared library.
+
+```toml
+expect.readelf_args = "-h"
+expect.filecheck.readelf = '''
+CHECK: ELF Header:
+CHECK: Class: ELF{{32|64}}
+CHECK-NEXT: Data:
+'''
+expect.llvm_readobj_args = "--dyn-symbols"
+expect.filecheck.llvm_readobj."libfoo.so" = '''
+CHECK-LABEL: DynamicSymbols [
+CHECK: Name: foo_qld
+CHECK: Binding: Global
+'''
+```
+
+`readelf -W` defaults to `-a`, and `llvm-readobj` defaults to
+`--file-headers`. To check multiple files with the same tool, name
+every file explicitly, including the main output. The harness runs
+each inspector once per file and shares its output with any substring
+checks. The scratch directory retains the text and the `.check` files.
+Use the tool overrides for versioned binaries such as `FileCheck-18`.
+
+Keys outside the documented set are errors, so typos do not silently disable checks.
 The TOML parser (`common/toml.rs`) supports strings (basic, literal,
 multi-line), integers, booleans, arrays, dotted and quoted keys, `[tables]`
 and comments; not floats, dates or inline tables.
