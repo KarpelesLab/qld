@@ -532,15 +532,9 @@ void _start(void) {
         "gcc-ar",
         &["rcs", "liblibrary.a", "original.o", "first.o", "strftime.o"],
     );
-    let bin = dir.join("bin");
-    fs::create_dir(&bin).unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_qld"), bin.join("ld")).unwrap();
-    run_ok(
+    cc_link_ok(
         &dir,
-        "cc",
         &[
-            "-B",
-            "bin",
             "-O2",
             "-flto",
             "-nostdlib",

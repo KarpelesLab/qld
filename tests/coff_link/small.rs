@@ -200,13 +200,22 @@ fn base_file() {
     let dir = scratch("base-file");
     let mut kits = vec![(gcc, "i386pep", pe_target())];
     kits.extend(i386_gcc().map(|gcc| (gcc, "i386pe", i386_target())));
-    let read = |name: &str| {
+    let read = |name: &str, count: Option<usize>| {
         let bytes = std::fs::read(dir.join(name)).unwrap();
+        // qld uses u64. BFD may write a 32-bit host word per address.
+        let width = if count.is_some_and(|n| bytes.len() == n * 4) {
+            4
+        } else {
+            8
+        };
+        assert_eq!(bytes.len() % width, 0);
         let mut sites: Vec<u64> = bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|site| u64::from_le_bytes(*site))
+            .chunks_exact(width)
+            .map(|site| {
+                let mut word = [0; 8];
+                word[..width].copy_from_slice(site);
+                u64::from_le_bytes(word)
+            })
             .collect();
         sites.sort_unstable();
         sites
@@ -220,19 +229,19 @@ fn base_file() {
         let ours = format!("--base-file={}", dir.join("ours.base").display());
         let args = [&common[..], &[ours.as_str()]].concat();
         link(&args, &dir.join("base.dll"), target);
-        let sites = read("ours.base");
+        let sites = read("ours.base", None);
         assert!(sites.len() >= 3, "{sites:x?}");
         let args = [&common[..], &["--base-file=gnu.base", "-o", "gnu.dll"]].concat();
-        // A 32-bit ld writes 4 bytes for each.
-        if cfg!(windows) || tool(&mingw("ld")).is_none() {
-            skip("GNU ld for this host's base file not found");
-            return;
-        }
-        if run(&mingw("ld"), &args, &dir).is_none() {
+        let ld = if cfg!(windows) && emulation == "i386pe" {
+            mingw32("ld")
+        } else {
+            mingw("ld")
+        };
+        if run(&ld, &args, &dir).is_none() {
             return;
         }
         // The data is the same distance apart, wherever each puts it.
-        let gnu = read("gnu.base");
+        let gnu = read("gnu.base", Some(sites.len()));
         let gaps = |sites: &[u64]| -> Vec<u64> {
             let data = sites.iter().rev().take(3).copied().collect::<Vec<_>>();
             data.windows(2).map(|pair| pair[0] - pair[1]).collect()
@@ -677,16 +686,7 @@ fn pe_control_and_side_files_can_stay_in_memory() {
 fn lazy_coff_archive_reports() {
     let dir = scratch("lazy-coff-report");
     let Some(_) = map_input(&dir) else { return };
-    let Some(ar) = tool("llvm-ar").or_else(|| tool("ar")) else {
-        skip("no archiver");
-        return;
-    };
-    let status = Command::new(ar)
-        .current_dir(&dir)
-        .args(["crs", "library.a", "simple.o"])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    common::archive::single(&dir.join("library.a"), "simple.o", false, Some("start"));
     for mode in [&["-r", "-u", "start"][..], &["-e", "start"]] {
         let result = Command::new(env!("CARGO_BIN_EXE_qld"))
             .current_dir(&dir)
@@ -724,24 +724,10 @@ fn thin_coff_archives_and_external_dependencies() {
     let Some(member) = map_input(&dir) else {
         return;
     };
-    let Some(ar) = tool("llvm-ar").or_else(|| tool("ar")) else {
-        skip("no archiver");
-        return;
-    };
     let out = dir.join("out");
-    for (kind, flags) in [("indexed", "crsT"), ("unindexed", "crST")] {
+    for (kind, symbol) in [("indexed", Some("start")), ("unindexed", None)] {
         let archive = dir.join(format!("lib{kind}.a"));
-        let result = Command::new(&ar)
-            .current_dir(&dir)
-            .arg(flags)
-            .arg(&archive)
-            .arg("simple.o")
-            .output()
-            .unwrap();
-        if !result.status.success() {
-            skip("ar does not support thin archives");
-            return;
-        }
+        common::archive::single(&archive, "simple.o", true, symbol);
         for mode in [&["-r", "-u", "start"][..], &["-e", "start"]] {
             let mut args = words(&["-m", "i386pep", "-L", dir.to_str().unwrap()]);
             args.extend(words(mode));

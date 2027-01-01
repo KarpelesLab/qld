@@ -1677,16 +1677,36 @@ fn required_symbols_and_relocatable_gc_need_real_definitions() {
             &["-r", "-T", "roots.ld", "--require-defined=script_root"],
             true,
         );
-        invoke(
+        // Some Ubuntu builds of BFD reject a root defined only by the
+        // script. Always check qld's result, including the emitted symbol.
+        let result = run(
+            &dir,
+            linker,
             &[
                 "-r",
                 "--gc-sections",
                 "-T",
                 "roots.ld",
                 "--require-defined=script_root",
+                "-o",
+                "script.o",
+                "start.o",
             ],
-            true,
         );
+        if result.status.success() {
+            let names = run_ok(&dir, "nm", &["--defined-only", "script.o"]);
+            assert!(
+                names.lines().any(|l| l.ends_with(" script_root")),
+                "{names}"
+            );
+        } else {
+            assert!(
+                linker == "ld.bfd"
+                    && String::from_utf8_lossy(&result.stderr)
+                        .contains("--gc-sections requires a defined symbol root"),
+                "{linker}: {result:?}"
+            );
+        }
         for root in [&["-e", "missing"], &["-u", "missing"], &["-u", "x"]] {
             invoke(&["-r", "--gc-sections", root[0], root[1]], false);
         }

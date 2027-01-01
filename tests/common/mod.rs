@@ -16,6 +16,7 @@
 
 #![allow(dead_code)]
 
+pub mod archive;
 pub mod determinism;
 pub mod fixture;
 pub mod oracle;

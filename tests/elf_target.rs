@@ -352,13 +352,15 @@ fn providers_scripts_and_archives_select_the_target() {
     fs::create_dir(dir.join("sub")).unwrap();
     fs::write(dir.join("outer.ld"), "GROUP(sub/inner.ld)").unwrap();
     fs::write(dir.join("sub/inner.ld"), "INPUT(../a.o)").unwrap();
-    let mut inputs: Vec<&[&str]> = vec![&["a.o"], &["outer.ld"], &["-T", "outer.ld"]];
-    if let Some(ar) = in_path("llvm-ar").or_else(|| in_path("ar")) {
-        run_ok(&dir, &ar, &["rcsT", "libthin.a", "a.o"]);
-        inputs.push(&["--whole-archive", "libthin.a"]);
-        inputs.push(&["--whole-archive", "-L.", "-lthin"]);
-    }
-    for input in inputs {
+    common::archive::single(&dir.join("libthin.a"), "a.o", true, Some("_start"));
+    let inputs: &[&[&str]] = &[
+        &["a.o"],
+        &["outer.ld"],
+        &["-T", "outer.ld"],
+        &["--whole-archive", "libthin.a"],
+        &["--whole-archive", "-L.", "-lthin"],
+    ];
+    for &input in inputs {
         let args = [&["--print-output-format", "-o", "out"][..], input].concat();
         let output = qld(&dir, &args);
         assert!(output.status.success(), "{args:?}: {output:?}");

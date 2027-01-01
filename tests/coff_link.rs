@@ -94,7 +94,9 @@ fn scratch(name: &str) -> PathBuf {
 
 /// Runs a command, returning its output on success.
 fn run(program: &str, args: &[&str], dir: &Path) -> Option<std::process::Output> {
-    let output = match Command::new(program)
+    // Windows does not append .exe to names such as ld.lld.
+    let executable = tool(program).unwrap_or_else(|| PathBuf::from(program));
+    let output = match Command::new(executable)
         .args(args)
         .current_dir(dir)
         .env("LC_ALL", "C")
@@ -2126,13 +2128,23 @@ fn output_is_deterministic() {
 // i386 (PE32): workstream W33
 // ---------------------------------------------------------------------------
 
-/// The name to invoke an i686 MinGW tool by: `i686-w64-mingw32-<base>`,
-/// which cross toolchains and MSYS2's MINGW32 environment both provide, or
-/// the prefix `QLD_MINGW32_PREFIX` names.
+/// MSYS2 installs prefixed compilers alongside unprefixed binutils.
+/// Look beside the i686 compiler, since PATH also contains 64-bit tools.
 fn mingw32(base: &str) -> String {
-    let prefix =
-        std::env::var("QLD_MINGW32_PREFIX").unwrap_or_else(|_| "i686-w64-mingw32-".to_owned());
-    format!("{prefix}{base}")
+    if let Ok(prefix) = std::env::var("QLD_MINGW32_PREFIX") {
+        return format!("{prefix}{base}");
+    }
+    let prefixed = format!("i686-w64-mingw32-{base}");
+    if cfg!(windows)
+        && tool(&prefixed).is_none()
+        && let Some(gcc) = tool("i686-w64-mingw32-gcc")
+    {
+        let sibling = gcc.with_file_name(format!("{base}.exe"));
+        if sibling.is_file() {
+            return sibling.to_string_lossy().into_owned();
+        }
+    }
+    prefixed
 }
 
 /// The i686 MinGW compiler, or `None` (after [`skip`]) when it is missing.

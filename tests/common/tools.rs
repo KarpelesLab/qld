@@ -50,7 +50,10 @@ pub fn find_program(name: impl AsRef<OsStr>) -> Option<PathBuf> {
             return Some(candidate);
         }
         if cfg!(windows) {
-            let candidate = candidate.with_extension("exe");
+            // Append the suffix so ld.lld resolves to ld.lld.exe, not ld.exe.
+            let mut candidate = candidate.into_os_string();
+            candidate.push(".exe");
+            let candidate = PathBuf::from(candidate);
             if is_executable(&candidate) {
                 return Some(candidate);
             }
