@@ -654,6 +654,8 @@ struct GnuParser {
     saved: Vec<InputAttrs>,
     /// `--time-trace-granularity`, which alone writes no trace.
     time_trace_granularity: Option<u64>,
+    /// Resolve mold's --repro after the last -o has been parsed.
+    auto_repro: bool,
     /// The number of the last [`InputAttrs::group`].
     groups: u32,
     shared: bool,
@@ -674,6 +676,7 @@ impl GnuParser {
             attrs: InputAttrs::default(),
             saved: Vec::new(),
             time_trace_granularity: None,
+            auto_repro: false,
             groups: 0,
             shared: false,
             pie: None,
@@ -707,7 +710,7 @@ impl GnuParser {
         // positional-looking values) from filenames and flags.
         let mut replay = args
             .iter()
-            .any(|arg| arg.starts_with(b"--reproduce") || arg.starts_with(b"-reproduce"))
+            .any(|arg| arg.starts_with(b"--repro") || arg.starts_with(b"-repro"))
             .then(Vec::new);
         let mut args = args.into_iter();
         let mut only_inputs = false;
@@ -747,6 +750,11 @@ impl GnuParser {
                     )));
                 }
             }
+        }
+        if self.auto_repro {
+            let mut archive = self.options.output_path().into_os_string();
+            archive.push(".repro.tar");
+            self.options.reproduce = Some(archive.into());
         }
         if self.options.reproduce.is_some() {
             self.options.reproduce_args = replay.map(Into::into);
@@ -1423,7 +1431,12 @@ impl GnuParser {
             Action::WhyExtract => o.why_extract = Some(path(m)?),
             Action::PrintArchiveStats => o.print_archive_stats = Some(path(m)?),
             Action::PrintSymbolCounts => o.print_symbol_counts = Some(path(m)?),
-            Action::Reproduce => o.reproduce = Some(path(m)?),
+            Action::Reproduce => {
+                self.auto_repro = m.value.is_none();
+                if !self.auto_repro {
+                    o.reproduce = Some(path(m)?);
+                }
+            }
             Action::RemapInputs => o
                 .remap_inputs
                 .push(crate::input::remap::rule(required(m)?, &m.spelling)?),

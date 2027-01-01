@@ -253,6 +253,23 @@ fn unsupported_options_name_themselves() {
 }
 
 #[test]
+fn repro_uses_the_last_output_and_respects_explicit_overrides() {
+    for (argv, archive) in [
+        (&["--repro", "a.o"][..], "a.out.repro.tar"),
+        (
+            &["-o", "first", "--repro", "-o", "dir/f.so", "a.o"],
+            "dir/f.so.repro.tar",
+        ),
+        (&["-repro", "--reproduce=case.tar", "a.o"], "case.tar"),
+        (&["--reproduce=other", "-repro", "a.o"], "a.out.repro.tar"),
+    ] {
+        assert_eq!(link(argv).reproduce.as_deref(), Some(Path::new(archive)));
+    }
+    assert!(link(&["--", "--repro"]).reproduce.is_none());
+    assert!(link(&["-o", "--repro", "a.o"]).reproduce.is_none());
+}
+
+#[test]
 fn double_dash_ends_options() {
     let options = link(&["a.o", "--", "-lc", "--whole-archive", "-"]);
     let kinds: Vec<_> = options.inputs.iter().map(|i| i.kind.clone()).collect();
@@ -893,8 +910,7 @@ fn powerpc64_options() {
 #[test]
 fn messages_name_no_milestone() {
     for args in [
-        &["--repro", "a.o"][..],
-        &["--incremental", "a.o"],
+        &["--incremental", "a.o"][..],
         &["-z", "retpolineplt", "a.o"],
     ] {
         let message = error(args);

@@ -556,7 +556,6 @@ const INCREMENTAL: &str = "incremental linking is not supported";
 const NOT_PLANNED: &str = "not supported by qld";
 const BB_SECTIONS: &str = "it edits the jumps between the basic block sections of \
     -fbasic-block-sections=all, which qld does not relax";
-const REPORT: &str = "writing this report is not supported yet";
 
 use Action as A;
 use PeAction as P;
@@ -2619,7 +2618,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "FILE",
         "Archive inputs and a replay command in a tar file",
     ),
-    uns("repro", F, REPORT),
+    imp(
+        "repro",
+        F,
+        A::Reproduce,
+        "",
+        "Archive inputs and a replay command in OUTPUT.repro.tar",
+    ),
     imp(
         "why-extract",
         EV,

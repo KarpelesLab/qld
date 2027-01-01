@@ -81,7 +81,8 @@ These rules follow GNU ld's parser:
   to the whole path. Dependencies use the replacement paths. Script
   matching, binary symbol names and diagnostics keep the logical path.
 - `--reproduce=FILE` saves a tar archive of the expanded GNU command
-  and inputs for ELF and MinGW replay. See
+  and inputs for ELF and MinGW replay. Mold's `--repro` derives the
+  archive name by appending `.repro.tar` to the last `-o` path. See
   [Reproducing a link](testing.md#reproducing-a-link) for the procedure,
   limitations and what to check before sharing.
 - `--chroot=DIR` prefixes absolute input paths before remapping. This

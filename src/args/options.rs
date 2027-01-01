@@ -2186,7 +2186,7 @@ pub struct LinkOptions {
     /// order files and export lists. Files expanded during argument parsing
     /// (such as response files) use the parser's file reader.
     pub input_provider: Option<std::sync::Arc<dyn crate::input::source::InputProvider>>,
-    /// `--reproduce=FILE` archives the expanded GNU command and files
+    /// `--reproduce=FILE` or `--repro` archives the expanded GNU command and files
     /// opened by the linker. Set by the GNU argument parser, which saves
     /// the command line for replay. The archive can include private data.
     pub reproduce: Option<PathBuf>,

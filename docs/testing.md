@@ -15,6 +15,10 @@ tar -xf case.tar -C replay
 (cd replay/repro && qld @response.txt)
 ```
 
+For mold-style automatic naming, `gcc -Wl,--repro main.o -o app`
+creates `app.repro.tar`. Without an explicit output name the archive is
+`a.out.repro.tar`. If both options appear, the last one wins.
+
 **Review the contents before sharing.** The tar can contain private
 libraries, debug information, absolute paths and command-line arguments.
 Inspect other people's examples before running them. A response file can

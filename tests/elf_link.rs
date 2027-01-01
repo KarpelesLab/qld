@@ -4267,6 +4267,12 @@ fn reproduce_replays_nested_responses_scripts_and_thin_members() {
         fs::read(dir.join("one.tar")).unwrap(),
         fs::read(dir.join("two.tar")).unwrap()
     );
+    again[0] = "--repro";
+    qld_ok(&dir, &again);
+    assert_eq!(
+        fs::read(dir.join("one.tar")).unwrap(),
+        fs::read(dir.join("app.repro.tar")).unwrap()
+    );
     fs::rename(&src, dir.join("old")).unwrap();
     let listing = run_ok(&dir, "tar", &["tf", "one.tar"]);
     assert!(
