@@ -53,6 +53,7 @@ none (only "default" is run); the others take `--threads=N`.
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -61,6 +62,7 @@ import shlex
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 HOME = os.path.expanduser("~")
@@ -107,14 +109,31 @@ def argv_for(spec, kind, linker, threads, out, extra=()):
     return [linker, *args, *extra]
 
 
-def run_one(argv, cwd, env):
+def run_one(argv, cwd, env, prefix=0):
+    try:
+        return timed_link(argv, cwd, env)
+    except OSError as error:
+        if error.errno != errno.E2BIG:
+            raise
+    # A Chromium link can exceed ARG_MAX. Do not count preparing the
+    # response file or the failed exec in the link time. If perf wraps
+    # the linker, leave its arguments and the executable outside the file.
+    start = prefix + 1
+    with tempfile.NamedTemporaryFile(mode="w", errors="surrogateescape") as rsp:
+        rsp.write(shlex.join(argv[start:]))
+        rsp.flush()
+        return timed_link([*argv[:start], "@" + rsp.name], cwd, env)
+
+
+def timed_link(argv, cwd, env):
     load = os.getloadavg()[0]
     start = time.monotonic()
-    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    stderr = proc.stderr.read()
-    _, status, usage = os.wait4(proc.pid, 0)
-    wall = time.monotonic() - start
-    proc.returncode = os.waitstatus_to_exitcode(status)
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE) as proc:
+        stderr = proc.stderr.read()
+        _, status, usage = os.wait4(proc.pid, 0)
+        wall = time.monotonic() - start
+        proc.returncode = os.waitstatus_to_exitcode(status)
     return {
         "ok": proc.returncode == 0,
         "stderr": stderr.decode(errors="replace"),
@@ -334,9 +353,10 @@ def laps(o, linkers, specs):
                     os.sync()
                 argv = argv_for(spec, c[0], linkers[c[0]], c[1], out, ["--no-fork", *shlex.split(o.qld_args)])
                 stat = os.path.join(o.outdir, "perf-stat.csv")
+                prefix = []
                 if o.perf:
-                    argv = [o.perf, "stat", "-x", ",", "-e", "instructions:u", "-o", stat, "--", *argv]
-                r = run_one(argv, spec["cwd"], env)
+                    prefix = [o.perf, "stat", "-x", ",", "-e", "instructions:u", "-o", stat, "--"]
+                r = run_one([*prefix, *argv], spec["cwd"], env, len(prefix))
                 if not r["ok"]:
                     sys.stderr.write(r["stderr"][-2000:])
                     raise SystemExit(f"{spec['name']}: {c[0]} failed at {c[1]} threads")

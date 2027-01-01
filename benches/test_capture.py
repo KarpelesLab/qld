@@ -3,10 +3,13 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+
+import run
 
 HERE = Path(__file__).resolve().parent
 
@@ -56,6 +59,63 @@ class BenchTools(unittest.TestCase):
         current = self.capture("live", "--", "-o", "out", "old.o")
         self.assertEqual(Path(current["args"][-1]).read_bytes(), b"replacement")
         self.assertFalse(previous.exists())
+
+    @unittest.skipUnless(shutil.which("ninja") and shutil.which("clang"), "needs Ninja and Clang")
+    def test_clang_ninja_with_wrapper_and_response_file(self):
+        (self.tree / "NEVER.py").write_text("open('ran', 'w').close()\n")
+        (self.tree / "chrome").write_bytes(b"original")
+        (self.tree / "chrome.rsp").write_text("stale")
+        (self.tree / "with spaces.o").touch()
+        rule = r'''rule link
+  command = python3 NEVER.py --output=$out -- clang -o $out -Wl,-rpath,"\$$ORIGIN/lib" @$out.rsp && touch ran
+  rspfile = $out.rsp
+  rspfile_content = $in
+build ./chrome: link with$ spaces.o
+build browser: phony chrome
+'''
+        ninja = self.tree / "build.ninja"
+        ninja.write_text(rule)
+        spec = self.capture("clang-ninja", ".", "chrome")
+        self.assertEqual(spec["cwd"], str(self.tree))
+        self.assertEqual(Path(spec["args"][spec["output_index"]]), Path("chrome"))
+        self.assertIn("with spaces.o", spec["args"])
+        self.assertIn("$ORIGIN/lib", spec["args"])
+        self.assertFalse(any(arg.startswith("@") for arg in spec["args"]))
+        for target, change, expected in [
+            ("browser", "clang", b"concrete Ninja link"),
+            ("chrome", "gcc", b"no Clang driver"),
+            ("chrome", "/missing/clang", b"No such file"),
+            ("chrome", "clang -invalid-flag-for-capture", b"Clang failed"),
+            ("chrome", "clang -Wl,-Map,chrome.map", b"side outputs"),
+        ]:
+            ninja.write_text(rule.replace("clang", change))
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.capture("clang-ninja", ".", target)
+            self.assertIn(expected, error.exception.stderr)
+            self.assertNotIn(b"Traceback", error.exception.stderr)
+            self.assertEqual(json.loads((self.root / "specs/sample/link.json").read_text()), spec)
+        self.assertFalse((self.tree / "ran").exists())
+        self.assertEqual((self.tree / "chrome").read_bytes(), b"original")
+        self.assertEqual((self.tree / "chrome.rsp").read_text(), "stale")
+
+    def test_replay_oversize_arguments(self):
+        driver = self.tree / "driver"
+        driver.write_text(f"#!{sys.executable}\n" + r'''
+import json, shlex, sys
+from pathlib import Path
+assert len(sys.argv) == 2 and sys.argv[1].startswith("@")
+path = Path(sys.argv[1][1:])
+Path("replay").write_text(json.dumps([str(path), shlex.split(path.read_text())]))
+''')
+        driver.chmod(0o755)
+        args = ["x" * 512] * (1 + os.sysconf("SC_ARG_MAX") // 512)
+        args += ["-o", "out file", "it's\\here", ""]
+        for prefix in ([], ["sh", "-c", 'exec "$@"', "perf"]):
+            result = run.run_one([*prefix, str(driver), *args], self.tree, os.environ, len(prefix))
+            self.assertTrue(result["ok"], result["stderr"])
+            path, got = json.loads((self.tree / "replay").read_text())
+            self.assertEqual(got, args)
+            self.assertFalse(Path(path).exists())
 
     def test_relative_paths_and_strict_smoke_checks(self):
         self.capture("argv", "--cwd", ".", "--", "-o", "out")

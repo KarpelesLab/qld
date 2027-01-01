@@ -19,6 +19,10 @@ Usage:
       the linker replaced by a capturing shim (`-fuse-ld=` for clang,
       `-B` for gcc). Nothing is linked.
 
+  capture.py SPECS NAME --smoke CMD clang-ninja BUILD_DIR TARGET
+      Reads the Ninja link rule with expanded response files. Clang -###
+      prints the linker invocation without running GN or CMake wrappers.
+
   capture.py SPECS NAME --smoke CMD make BUILD_DIR TARGET OBJECT
       Uses make -n -W OBJECT V=1 TARGET to find the driver command that
       would relink TARGET. Runs only that compiler command with the shim.
@@ -129,6 +133,86 @@ def make_link(build, target, obj, shimdir):
     raise SystemExit(f"no driver command for {target} in make's dry run")
 
 
+def driver_words(line):
+    # shlex keeps the backslash in "\$ORIGIN". Both CMake and Clang
+    # escape dollar signs this way. Keep single-quoted paths literal
+    # and leave escaped backslashes and quotes to shlex.
+    if "\\$" in line:
+        def unescape(match):
+            text = match[0]
+            if text.startswith('"'):
+                return re.sub(r'\\(.)', lambda m: "$" if m[1] == "$" else m[0], text)
+            return text
+        line = re.sub(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.""", unescape, line)
+    return shlex.split(line)
+
+
+def clang_ninja_link(build, target):
+    """Ask Ninja to expand its own rspfile and Clang to print the link.
+
+    This also works with GN's gcc_link_wrapper.py. Running that wrapper
+    would strip, rename or replace files in the existing build.
+    """
+    build = os.path.abspath(build)
+
+    def ninja(*args):
+        return subprocess.run(["ninja", "-t", *args], cwd=build, check=True,
+                              stdout=subprocess.PIPE, text=True).stdout
+
+    rule = re.search(r"^  input: (.+)$", ninja("query", target), re.MULTILINE)
+    if not rule or rule[1] == "phony":
+        raise SystemExit(f"expected a concrete Ninja link target, got {target}")
+    # Restrict compdb to one rule. Asking for every compile command can
+    # produce gigabytes of JSON on a browser build.
+    target = os.path.normpath(target)
+    entries = json.loads(ninja("compdb", "-x", rule[1]))
+    command = next((entry["command"] for entry in entries
+                    if os.path.normpath(entry["output"]) == target), None)
+    if not command:
+        raise SystemExit(f"no link rule for {target} in Ninja compilation database")
+    words = driver_words(command)
+    driver = next((i for i, word in enumerate(words)
+                   if re.fullmatch(r"clang(?:\+\+)?(?:-[0-9]+)?", os.path.basename(word))), None)
+    if driver is None:
+        raise SystemExit(f"no Clang driver in command for {target}")
+    args = []
+    for word in words[driver + 1:]:
+        if word in ("&&", "||", ";", "|"):
+            break
+        args.append(word)
+    if not any(a == "-o" and os.path.normpath(b) == target for a, b in zip(args, args[1:])):
+        raise SystemExit(f"expected Clang -o {target}")
+    # Keep the compiler command below the OS argument size limit too.
+    with tempfile.NamedTemporaryFile(mode="w") as rsp:
+        rsp.write(shlex.join(args))
+        rsp.flush()
+        result = subprocess.run([words[driver], "-###", "@" + rsp.name], cwd=build,
+                                text=True, stderr=subprocess.PIPE)
+    if result.returncode:
+        diagnostics = [line for line in result.stderr.splitlines() if "error:" in line]
+        raise SystemExit(f"Clang failed for {target}: " +
+                         "\n".join(diagnostics or [result.stderr])[-1000:].strip())
+    for line in reversed(result.stderr.splitlines()):
+        if not line.lstrip().startswith('"'):
+            continue
+        command = driver_words(line)
+        if not command or "-cc1" in command:
+            continue
+        args = command[1:]
+        for i, (key, value) in enumerate(zip(args, args[1:])):
+            if key != "-o" or os.path.normpath(value) != target:
+                continue
+            if args.count("-o") != 1:
+                raise SystemExit(f"ambiguous linker output for {target}")
+            if any(a.startswith("@") for a in args):
+                raise SystemExit(f"unexpanded linker response file for {target}")
+            if any(a.startswith(("-Map", "--Map", "--dependency-file", "--reproduce",
+                                 "--time-trace", "--thinlto-cache-dir")) for a in args):
+                raise SystemExit(f"disable linker side outputs before capturing {target}")
+            return {"cwd": build, "args": args, "output_index": i + 1}
+    raise SystemExit(f"no Clang link for {target}: {result.stderr[-1000:].strip()}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("specs")
@@ -136,9 +220,10 @@ def main():
     p.add_argument("--smoke", required=True, help="shell command checking {out}")
     p.add_argument("--env", action="append", default=[], help="KEY=VALUE for the replayed link")
     sub = p.add_subparsers(dest="mode", required=True)
-    n = sub.add_parser("ninja")
-    n.add_argument("build")
-    n.add_argument("target")
+    for mode in ("ninja", "clang-ninja"):
+        n = sub.add_parser(mode)
+        n.add_argument("build")
+        n.add_argument("target")
     m = sub.add_parser("make")
     m.add_argument("build")
     m.add_argument("target")
@@ -181,7 +266,7 @@ def main():
             json.dump(spec, f, indent=1)
         os.replace(manifest, destination)
         keep = "capture_id" in spec
-    except subprocess.CalledProcessError as error:
+    except (subprocess.CalledProcessError, OSError, ValueError) as error:
         raise SystemExit(str(error)) from None
     finally:
         if not keep:
@@ -197,7 +282,11 @@ def capture(o, stage):
     raw = os.path.join(stage, "captured.json")
     if o.mode in ("argv", "live"):
         args = o.args[1:] if o.args[:1] == ["--"] else o.args
-    if o.mode == "argv":
+    if o.mode == "clang-ninja":
+        spec = clang_ninja_link(o.build, o.target)
+        with open(raw, "w") as f:
+            json.dump(spec, f)
+    elif o.mode == "argv":
         idx = [i + 1 for i, x in enumerate(args[:-1]) if x == "-o"]
         if not idx:
             raise SystemExit("argv capture needs -o OUTPUT")

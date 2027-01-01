@@ -33,6 +33,38 @@ RELA with RELR. `depth.json` measures identical code folding and
 commit, tool versions and CPU
 count. CI checks the outputs and reports timings without a speed threshold.
 
+## Capturing Chromium and other Ninja links
+
+Use an existing Linux Chromium output directory with native Clang objects.
+Suitable GN settings include `is_debug=false`, `is_component_build=false`
+and `use_thin_lto=false`. Build `chrome` first and keep the tree intact
+until replay finishes. Set `CHROMIUM_TARGET` to the concrete executable
+path relative to the build directory if it differs from `chrome`.
+
+```sh
+CHROMIUM_BUILD=/path/to/chromium/src/out/Release \
+  sh tests/projects/bench-capture.sh "$PWD/specs"
+python3 benches/run.py specs chromium --only qld --strict --runs 3 --threads 1,8
+python3 benches/run.py specs chromium --determinism target/release/qld --det-threads 1,2,8
+```
+
+The smoke check runs the replayed binary with `--version`. To capture
+only this link, use `python3 benches/capture.py specs chromium --smoke
+'{out} --version' clang-ninja /path/to/out/Release chrome`. The
+`clang-ninja` mode uses `ninja -t query` and `ninja -t compdb -x` to
+expand the link rule's response file. It runs the Clang driver with
+`-###`, leaving GN wrappers, post-link steps and existing outputs alone.
+Use a rule with a direct Clang command, one explicit `-o` and no side
+outputs such as link maps, dependency files or time traces. Commands
+that depend on shell expansion or wrapper-generated inputs need a
+different capture mode. For links exceeding the OS argument limit,
+the replay driver writes a temporary response file outside the timed
+interval.
+
+The workflow has been checked on the static Clang 22.1.8 link and a
+small GN-style Ninja rule with a wrapper and a response file. Chromium
+measurements are still outstanding.
+
 ## Capturing GNU gold and the Rust compiler
 
 Keep the build trees and the captured specs on disk until the last replay.

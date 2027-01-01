@@ -14,8 +14,8 @@ flavor), and the finished parts of M5 and M9.
 
 ## M5: Performance
 
-- Extend the [benchmark suite](tests/projects/bench.md) to Chromium and
-  publish the full corpus per commit. Linux CI covers a debug qld link and
+- Measure Chromium with the [benchmark suite](tests/projects/bench.md)
+  and publish the full corpus per commit. Linux CI covers a debug qld link and
   synthetic section placement, mergeable records, dynamic relocations,
   symbol exports, version scripts, COMDAT garbage collection and deep call chains.
 - Thread scaling: qld stops scaling at 12–16 threads. Not met against mold

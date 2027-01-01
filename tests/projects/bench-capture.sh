@@ -11,6 +11,8 @@
 #   GOLD_BUILD   GNU binutils build with all-gold (~/.cache/qld-bench/build/binutils)
 #   KERNEL_TREE  the qld-linked kernel tree from kernel.sh (~/.cache/qld-verify-kernel/build/linux-7.2.5-qld)
 #   QLD_SRC      a copy of the qld sources to build in debug mode (~/.cache/qld-bench/build/qld-debug)
+#   CHROMIUM_BUILD  optional GN output directory for an existing non-component build
+#   CHROMIUM_TARGET  concrete Ninja output in CHROMIUM_BUILD (chrome)
 #
 # A benchmark whose tree is missing is skipped with a message. Links are
 # replayed in place later by benches/run.py, so the trees must stay.
@@ -28,6 +30,11 @@ GOLD_BUILD=${GOLD_BUILD:-$C/qld-bench/build/binutils}
 KERNEL_TREE=${KERNEL_TREE:-$C/qld-verify-kernel/build/linux-7.2.5-qld}
 QLD_SRC=${QLD_SRC:-$C/qld-bench/build/qld-debug}
 CLANG_SMOKE="{out} --version >/dev/null && echo 'int main(void){return 0;}' | {out} -x c -c - -o /dev/null"
+
+if [ -n "${CHROMIUM_BUILD:-}" ]; then
+  python3 "$CAPTURE" "$SPECS" chromium --smoke "{out} --version" \
+    clang-ninja "$CHROMIUM_BUILD" "${CHROMIUM_TARGET:-chrome}"
+fi
 
 # Ninja targets embed the LLVM version of each build tree.
 llvm_version_part() {
