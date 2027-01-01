@@ -48,11 +48,14 @@ reference graph is built only when `--why-live` needs it.
 - `--ignore-function-address-equality` and `--ignore-data-address-equality`:
   no function, or no read-only data, has a significant address, so that
   `safe` folds all of them that are identical.
-- **Algorithm:** a parallel initial hash over contents, flags and relocation
-  shapes, followed by iterative refinement: each round rehashes every section
-  using the current equivalence class of its relocation targets, until no
-  class splits. Within a class, the section that appears first in input order
-  is kept, so the result is deterministic.
+- The first round hashes contents, flags and relocation shapes in parallel.
+  Subsequent rounds compare the classes of corresponding relocation targets.
+  Hash matches always get an exact comparison. If classes still split after
+  six rounds, the pass builds a reverse index for the remaining references.
+  It then splits callers by which target class each relocation reaches. A
+  split only queues the smaller half again, so differences propagate up
+  long call chains without repeated scans of the whole input. Both paths
+  stop at the same fixed point and keep the first input section in each class.
 - `--print-icf-sections`, and `--keep-unique=<symbol>` to exempt the section
   that defines a symbol.
 

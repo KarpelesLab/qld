@@ -26,7 +26,8 @@
 //!    ids of its relocation targets (reading a snapshot: class ids are only
 //!    written after all comparisons of the round), then splits each class by
 //!    hash and exact comparison of target classes.
-//! 3. Stop when a round splits no class.
+//! 3. Stop when a round splits no class. If splits persist, use a queue
+//!    of target classes to split their predecessors to a fixed point.
 //!
 //! A class's id is its lowest `SectionId`, which is also the representative
 //! the other members fold into. Singleton classes, and classes whose members
@@ -38,9 +39,9 @@
 //! collision, possibly adversarial) is split by a comparison sort, so the
 //! worst case is `O(k log k)` comparisons rather than quadratic.
 //!
-//! Each round costs `O(W log W)` for `W` sections still in play. The number
-//! of rounds is bounded by the length of the longest chain of references that
-//! tells two otherwise identical sections apart; in practice it is small.
+//! Long reference chains require only a bounded number of full hash rounds.
+//! In the queue, each edge is visited at most once per halving of its target
+//! class. Edges entering one splitter are sorted by relocation position.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::hash::Hasher;
@@ -48,7 +49,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use rayon::prelude::*;
 
-use super::csr::{Csr, InputError};
+use super::csr::{Csr, CsrBuilder, InputError};
 use super::hash::hasher;
 use crate::ids::{SectionId, SymbolId};
 
@@ -356,6 +357,139 @@ impl Folder<'_, '_> {
     }
 }
 
+/// After a few parallel rounds a long chain can keep the whole working
+/// set alive for just one split per round. Finish it by propagating splits
+/// backwards along matching relocation positions (Hopcroft refinement).
+/// Classes removed in earlier rounds have immutable ids, and we just
+/// compared those ids. Keep *this* round's singletons as splitters.
+fn refine_predecessors(folder: &Folder<'_, '_>, work: &[Slot]) -> Result<(), InputError> {
+    let mut dense = vec![u32::MAX; folder.input.len()];
+    for (i, slot) in work.iter().enumerate() {
+        dense[slot.id as usize] = i as u32;
+    }
+    let mut incoming = CsrBuilder::new(work.len());
+    for (source, slot) in work.iter().enumerate() {
+        for (ordinal, reloc) in folder.relocs(slot.id).iter().enumerate() {
+            if let IcfTarget::Section { section, .. } = reloc.target {
+                let target = dense[section.index()];
+                if target != u32::MAX {
+                    incoming.push(target as usize, (ordinal, source));
+                }
+            }
+        }
+    }
+    drop(dense);
+    let incoming = incoming.build()?;
+    let mut partition = Partition::new(work);
+    let mut edges = Vec::new();
+    let mut touched = Vec::new();
+    let mut next = 0;
+    while next < partition.groups.len() {
+        // Snapshot the incoming edges before splitting. A cycle may
+        // change the splitter itself while we process these edges.
+        edges.clear();
+        for &target in &partition.order[partition.groups[next].members.clone()] {
+            edges.extend_from_slice(incoming.row(target));
+        }
+        next += 1;
+        edges.sort_unstable_by_key(|&(ordinal, _)| ordinal);
+        for label in edges.chunk_by(|a, b| a.0 == b.0) {
+            // Each source has at most one target at this ordinal.
+            for &(_, source) in label {
+                partition.mark(source, &mut touched);
+            }
+            for group in touched.drain(..) {
+                partition.split(group);
+            }
+        }
+    }
+    for group in partition.groups {
+        let members = &partition.order[group.members];
+        let Some(rep) = members.iter().map(|&i| work[i].id).min() else {
+            continue;
+        };
+        for &i in members {
+            folder.class[work[i].id as usize].store(rep, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+/// Members of a class occupy one contiguous run. Marking a predecessor
+/// moves it to the front of its run in constant time.
+struct Group {
+    members: std::ops::Range<usize>,
+    marked: usize,
+}
+
+struct Partition {
+    order: Vec<usize>,
+    position: Vec<usize>,
+    group_of: Vec<usize>,
+    groups: Vec<Group>,
+}
+
+impl Partition {
+    fn new(work: &[Slot]) -> Self {
+        let mut group_of = Vec::with_capacity(work.len());
+        let mut groups = Vec::new();
+        for class in work.chunk_by(|_, next| !next.start) {
+            let start = group_of.len();
+            group_of.resize(start + class.len(), groups.len());
+            groups.push(Group {
+                members: start..group_of.len(),
+                marked: 0,
+            });
+        }
+        let order: Vec<_> = (0..work.len()).collect();
+        Self {
+            position: order.clone(),
+            order,
+            group_of,
+            groups,
+        }
+    }
+
+    fn mark(&mut self, source: usize, touched: &mut Vec<usize>) {
+        let id = self.group_of[source];
+        let group = &mut self.groups[id];
+        if group.marked == 0 {
+            touched.push(id);
+        }
+        let front = group.members.start + group.marked;
+        let old = self.position[source];
+        self.position[self.order[front]] = old;
+        self.order.swap(front, old);
+        self.position[source] = front;
+        group.marked += 1;
+    }
+
+    fn split(&mut self, id: usize) {
+        let group = &mut self.groups[id];
+        let count = std::mem::take(&mut group.marked);
+        if count == group.members.len() {
+            return;
+        }
+        // Retain the larger half under the old id. If that id has been
+        // processed, its whole set already distinguished predecessors,
+        // so only the smaller half needs to be queued. Otherwise both
+        // halves are pending. Each member changes ids at most log2(n) times.
+        let mid = group.members.start + count;
+        let smaller = if count <= group.members.len() / 2 {
+            std::mem::replace(&mut group.members.start, mid)..mid
+        } else {
+            mid..std::mem::replace(&mut group.members.end, mid)
+        };
+        for &member in &self.order[smaller.clone()] {
+            self.group_of[member] = self.groups.len();
+        }
+        self.groups.push(Group {
+            members: smaller,
+            marked: 0,
+        });
+    }
+}
+
 fn target_shape(target: IcfTarget) -> (u8, u64) {
     match target {
         IcfTarget::Section { offset, .. } => (0, offset),
@@ -424,6 +558,10 @@ pub fn fold_identical(input: &IcfInput<'_>, mode: IcfMode) -> IcfResult {
         work.par_chunk_by_mut(|_, next| !next.start)
             .for_each(|class| folder.split_class(class, &variable));
         let after = count_classes(&work);
+        // Fall back to the hash rounds if the reverse index cannot be built.
+        if rounds == 6 && after > before && refine_predecessors(&folder, &work).is_ok() {
+            break;
+        }
         folder.commit(&mut work);
         if after == before {
             break;

@@ -181,8 +181,10 @@ merge sections by the piece they land on, not by input section and offset.
    order.
 2. **ICF** hashes section contents together with their relocation targets
    (references into merge sections resolved to merged pieces) and refines
-   equivalence classes over parallel rounds until nothing splits. `safe` mode
-   uses the address-significance tables.
+   equivalence classes in parallel. If the sixth hash round still splits
+   classes, a queue propagates the remaining splits through incoming
+   references until the classes are stable. `safe` mode uses the
+   address-significance tables.
 
 ### 9. Synthetic sections
 

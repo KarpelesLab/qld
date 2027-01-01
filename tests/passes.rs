@@ -542,6 +542,76 @@ fn icf_folds_replicated_cycles() {
     );
 }
 
+/// Equal tails and two distinct tails. A caller with the same set of
+/// targets in a different order must split even if its targets only become
+/// distinguishable late. A third edge introduces cycles and repeated targets.
+fn deep_icf_graph(n: usize) -> Vec<TestSection> {
+    let mut sections = Vec::new();
+    for copy in 0..4 {
+        let base = n * copy;
+        for i in 0..n {
+            let mut targets = [base + (i + 1) % n, base + i, base + i];
+            if copy == 2 && i == 0 {
+                targets.swap(0, 1);
+            }
+            sections.push(TestSection {
+                contents: vec![if i + 1 < n {
+                    0
+                } else if copy == 3 {
+                    2
+                } else {
+                    1
+                }],
+                key: 0,
+                foldable: true,
+                address_significant: copy == 1 && i == n / 2,
+                relocs: targets
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ordinal, target)| IcfReloc {
+                        offset: ordinal as u64,
+                        kind: 1,
+                        addend: 0,
+                        target: IcfTarget::Section {
+                            section: id(target),
+                            offset: 0,
+                        },
+                    })
+                    .collect(),
+            });
+        }
+    }
+    sections
+}
+
+#[test]
+fn icf_refines_deep_cycles_by_relocation_position() {
+    let sections = deep_icf_graph(19);
+    let input = icf_input(&sections);
+    for mode in [IcfMode::Safe, IcfMode::All] {
+        let expected = naive_icf(&sections, mode);
+        for threads in [1, 2, 8] {
+            let result = in_pool(threads, || fold_identical(&input, mode));
+            assert_eq!(result.fold_into(), expected);
+        }
+    }
+}
+
+#[test]
+fn icf_bounds_full_scans_of_long_chains() {
+    let n = 4096;
+    let sections = deep_icf_graph(n);
+    let input = icf_input(&sections);
+    for threads in [1, 4] {
+        let result = in_pool(threads, || fold_identical(&input, IcfMode::All));
+        assert!(result.rounds() <= 8);
+        for i in 0..4 * n {
+            let expected = if (n..2 * n).contains(&i) { i - n } else { i };
+            assert_eq!(result.representative(id(i)), id(expected));
+        }
+    }
+}
+
 #[test]
 fn icf_is_permutation_invariant() {
     let mut rng = Rng(5);
