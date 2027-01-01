@@ -169,6 +169,18 @@ impl OutSection<'_> {
     }
 }
 
+/// Reserve PT_NULL slots before laying out the first load. PN_XNUM
+/// signals an extended count, which the ELF writer does not emit.
+pub(crate) fn program_header_count(options: &LinkOptions, used: usize) -> Result<usize> {
+    let count = used.saturating_add(usize::from(options.spare_program_headers));
+    if count >= usize::from(crate::elf::read::consts::PN_XNUM) {
+        return Err(Error::Limit(
+            "too many program headers (maximum 65534 including spare slots)".into(),
+        ));
+    }
+    Ok(count)
+}
+
 /// A program header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Segment {
@@ -1257,6 +1269,8 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         .saturating_add(usize::from(has_attributes))
         .saturating_add(usize::from(has_pgste))
         .saturating_add(usize::from(has_exidx));
+    let used_headers = phnum;
+    let phnum = program_header_count(input.options, used_headers)?;
     let phnum_u64 = u64::try_from(phnum).unwrap_or(u64::MAX);
 
     // 4. Addresses. Each new PT_LOAD starts on a page boundary; a writable
@@ -1772,12 +1786,13 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             align: 8,
         });
     }
-    if segments.len() != phnum {
+    if segments.len() != used_headers {
         return Err(Error::Internal(format!(
-            "program header count changed during layout ({phnum} planned, {} made)",
+            "program header count changed during layout ({used_headers} planned, {} made)",
             segments.len()
         )));
     }
+    segments.resize(phnum, Segment::default());
     set_links(&mut out_sections, input.synth);
 
     // Per input section addresses.

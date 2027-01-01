@@ -565,6 +565,8 @@ pub fn assign(
     }
     segments.append(&mut loads);
     segments.append(&mut others);
+    let phnum = crate::elf::layout::program_header_count(options, segments.len())?;
+    segments.resize(phnum, Segment::default());
     let count = u64::try_from(segments.len()).map_err(|_| too_large())?;
     if count.saturating_mul(input.kind.phdr_size()) > table && !input.defer_room_error {
         return Err(Error::Internal(

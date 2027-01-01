@@ -2439,6 +2439,18 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
             .saturating_add(input.kind().phdr_size().saturating_mul(segs))
     };
 
+    // A retry uses the actual table size, already including PT_NULL slots.
+    let headers_size = if headers_override.is_none() && !raw_output {
+        headers_size.saturating_add(
+            input
+                .kind()
+                .phdr_size()
+                .saturating_mul(u64::from(options.spare_program_headers)),
+        )
+    } else {
+        headers_size
+    };
+
     let mut regions: Vec<RegionState> = Vec::with_capacity(script.regions.len().saturating_add(1));
     let mut sym_index: HashMap<&[u8], usize, foldhash::fast::FixedState> =
         HashMap::with_hasher(hasher());

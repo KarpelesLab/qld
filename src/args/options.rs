@@ -1829,6 +1829,9 @@ pub struct LinkOptions {
     pub rewrite_endbr: bool,
     /// `--spare-dynamic-tags`.
     pub spare_dynamic_tags: Option<u64>,
+    /// `--spare-program-headers`: trailing empty PT_NULL entries in
+    /// final ELF files, for post-link tools.
+    pub spare_program_headers: u16,
     /// `-q` / `--emit-relocs`: keep relocations in the output.
     pub emit_relocs: bool,
     /// `-d`, `-dc`, `-dp`: allocate common symbols even for `-r`.
@@ -2302,6 +2305,7 @@ impl LinkOptions {
             riscv: Default::default(),
             rewrite_endbr: Default::default(),
             spare_dynamic_tags: Default::default(),
+            spare_program_headers: 0,
             emit_relocs: Default::default(),
             define_common: Default::default(),
             force_group_allocation: false,

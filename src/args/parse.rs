@@ -1025,6 +1025,11 @@ impl GnuParser {
             Action::Depaudit => o.depaudit.push(text(m)?),
             Action::Filter => o.filter.push(text(m)?),
             Action::SpareDynamicTags => o.spare_dynamic_tags = Some(integer(m)?),
+            Action::SpareProgramHeaders => {
+                let count = integer(m)?;
+                o.spare_program_headers =
+                    u16::try_from(count).map_err(|_| bad_value(m, &count.to_string()))?;
+            }
 
             Action::Undefined => o.undefined.push(text(m)?),
             Action::UndefinedGlob => o.undefined_glob.push(text(m)?),

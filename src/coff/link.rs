@@ -1523,6 +1523,11 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
             "--call-graph-ordering-file",
         ),
         (!options.shuffle_sections.is_empty(), "--shuffle-sections"),
+        (
+            options.spare_program_headers != 0,
+            "--spare-program-headers",
+        ),
+        (options.force_group_allocation, "--force-group-allocation"),
         (options.dynamic_flags.global_audit, "-z globalaudit"),
         (!options.audit.is_empty(), "--audit"),
         (!options.depaudit.is_empty(), "--depaudit"),

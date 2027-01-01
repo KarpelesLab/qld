@@ -90,7 +90,11 @@ fn sample(name: &str) -> &'static str {
         "got" => "multigot",
         "hunkattr" => ".data=2",
         "O" | "lto-O" | "lto-CGO" => "2",
-        "threads" | "thread-count" | "error-limit" | "spare-dynamic-tags" => "4",
+        "threads"
+        | "thread-count"
+        | "error-limit"
+        | "spare-dynamic-tags"
+        | "spare-program-headers" => "4",
         "image-base" => "0x400000",
         "Ttext" | "Tdata" | "Tbss" | "Ttext-segment" | "Trodata-segment" | "Tldata-segment" => {
             "1000"

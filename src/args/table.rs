@@ -144,6 +144,7 @@ pub(crate) enum Action {
     Depaudit,
     Filter,
     SpareDynamicTags,
+    SpareProgramHeaders,
     // Symbols.
     Undefined,
     UndefinedGlob,
@@ -1670,7 +1671,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "ADDRESS",
         "Set the physical address of the first load segment (mold)",
     ),
-    uns("spare-program-headers", V, NOT_PLANNED),
+    imp(
+        "spare-program-headers",
+        V,
+        A::SpareProgramHeaders,
+        "COUNT",
+        "Reserve COUNT empty program header entries at the end of the ELF table",
+    ),
     uns("relocatable-merge-sections", F, NOT_PLANNED),
     imp(
         "execute-only",

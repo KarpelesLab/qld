@@ -780,6 +780,11 @@ differences:
   function counts as taken when anything but a direct branch refers to it,
   when it is exported from a dynamic output, and when it is an entry point.
   Other architectures ignore it, as in mold.
+- **`--spare-program-headers=COUNT`** reserves trailing zero-filled
+  `PT_NULL` entries for post-link tools, as in mold. They count toward
+  `SIZEOF_HEADERS` and the size of `PT_PHDR`, including with an explicit
+  `PHDRS` script. The total must fit in 65,534 entries. ELF partial links
+  ignore the option. Raw formats and PE do not support spare slots.
 - **`--section-order=LIST`** and **`--physical-image-base=ADDRESS`** are
   mold's, for ELF output only (an error for the other formats, and without
   effect on `-r`). The list holds output section names, the groups `TEXT`,
@@ -1852,9 +1857,6 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
   file of that name on the command line would be: `-b binary`
   (`InputAttrs::format`) wraps it as data, and a linker script with layout
   commands is an implicit script that adds to the built-in layout.
-- GNU ld 2.46 adds the `GLIBC_ABI_GNU_TLS` / `GLIBC_ABI_GNU2_TLS` version
-  dependencies (`--gnu-tls-tag`, `--gnu2-tls-tag`); qld adds neither yet, on
-  x86-64 as well.
 
 ## PowerPC64 LE
 

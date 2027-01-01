@@ -1825,3 +1825,91 @@ fn partial_map_includes_input_offsets_locals_and_cross_references() {
         assert_eq!(line.split_whitespace().next(), Some(value), "{line}");
     }
 }
+
+#[test]
+fn spare_program_headers_cover_the_whole_table() {
+    require!("as");
+    let dir = scratch("spare-headers");
+    assemble(
+        &dir,
+        "main",
+        ".globl _start\n_start: mov $60,%eax\nxor %edi,%edi\nsyscall",
+    );
+    fs::write(
+        dir.join("explicit.ld"),
+        "PHDRS {
+        ph PT_PHDR PHDRS;
+        text PT_LOAD FILEHDR PHDRS FLAGS(5);
+    }
+    SECTIONS {
+        . = 0x400000 + SIZEOF_HEADERS;
+        .text : { *(.text) } :text
+    }",
+    )
+    .unwrap();
+    fs::write(dir.join("implicit.ld"), "extra = 1;").unwrap();
+    for flags in [
+        &["-pie", "--dynamic-linker=/lib/ld.so"][..],
+        &["-pie", "--dynamic-linker=/lib/ld.so", "implicit.ld"][..],
+        &["-T", "explicit.ld"][..],
+        &[
+            "--section-order=EHDR PHDR RODATA TEXT DATA BSS",
+            "--physical-image-base=0x100000",
+        ][..],
+    ] {
+        let link = |extra: &[&str]| {
+            run_ok(
+                &dir,
+                QLD,
+                &[flags, extra, &["main.o", "-o", "out"]].concat(),
+            );
+            fs::read(dir.join("out")).unwrap()
+        };
+        let count = |data: &[u8]| usize::from(u16::from_le_bytes(data[56..58].try_into().unwrap()));
+        let word =
+            |data: &[u8], at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        let normal = link(&[]);
+        assert!(normal == link(&["--spare-program-headers=0"]));
+        let data = link(&["--spare-program-headers=1", "--spare-program-headers", "3"]);
+        let total = count(&data);
+        assert_eq!(total, count(&normal) + 3, "{flags:?}");
+        let phoff = word(&data, 32) as usize;
+        let table = &data[phoff..phoff + total * 56];
+        assert!(table[(total - 3) * 56..].iter().all(|&b| b == 0));
+        let phdr = table
+            .as_chunks::<56>()
+            .0
+            .iter()
+            .find(|p| p[..4] == 6u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(word(phdr, 32), table.len() as u64, "{flags:?}");
+        assert_eq!(word(phdr, 40), table.len() as u64, "{flags:?}");
+        if flags.contains(&"explicit.ld") {
+            assert_eq!(word(&data, 24), 0x400000 + 64 + total as u64 * 56);
+            run_ok(&dir, "./out", &[]);
+        }
+    }
+    run_ok(&dir, QLD, &["-r", "main.o", "-o", "partial"]);
+    run_ok(
+        &dir,
+        QLD,
+        &["-r", "--spare-program-headers=2", "main.o", "-o", "spare"],
+    );
+    assert!(fs::read(dir.join("partial")).unwrap() == fs::read(dir.join("spare")).unwrap());
+    let raw = run(
+        &dir,
+        QLD,
+        &["--oformat=binary", "--spare-program-headers=2", "main.o"],
+    );
+    assert!(!raw.status.success());
+    assert!(String::from_utf8_lossy(&raw.stderr).contains("--spare-program-headers"));
+    for count in ["-1", "65534", "65535", "65536", "4294967297", "invalid"] {
+        let result = run(&dir, QLD, &["--spare-program-headers", count, "main.o"]);
+        assert!(!result.status.success(), "{count}");
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            err.contains("too many program headers") || err.contains("spare-program-headers"),
+            "{count}: {err}"
+        );
+    }
+}

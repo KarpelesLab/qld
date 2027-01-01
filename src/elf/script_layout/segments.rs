@@ -536,7 +536,8 @@ pub fn assign(input: &SegmentInput<'_>, sections: &mut [OutSection<'_>]) -> Resu
         None => default_maps(input, sections, input.reserved_headers),
     };
     // The table holds at least as many entries as the layout assumed.
-    let count = u64::try_from(maps.len()).map_err(|_| too_large())?;
+    let phnum = crate::elf::layout::program_header_count(options, maps.len())?;
+    let count = u64::try_from(phnum).map_err(|_| too_large())?;
     let table = input.kind.phdr_size().saturating_mul(count).max(estimate);
     let max_page = if paged {
         options
@@ -585,7 +586,7 @@ pub fn assign(input: &SegmentInput<'_>, sections: &mut [OutSection<'_>]) -> Resu
             .then(a.cmp(&b))
     });
 
-    let mut segments = vec![Segment::default(); maps.len()];
+    let mut segments = vec![Segment::default(); phnum];
     let mut off = input.kind.ehdr_size();
     let phdr_load = order
         .iter()

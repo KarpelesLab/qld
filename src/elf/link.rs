@@ -386,6 +386,16 @@ fn check_supported(options: &LinkOptions) -> Result<()> {
         // nothing in relocatable output, as with lld: the final link
         // orders the sections.
     }
+    if options.spare_program_headers != 0
+        && options
+            .output_format
+            .as_ref()
+            .is_some_and(crate::args::OutputFormat::is_raw)
+    {
+        return Err(Error::Option(
+            "--spare-program-headers needs ELF output".into(),
+        ));
+    }
     if options.separate_debug_file.is_some()
         && (options.kind == OutputKind::Relocatable
             || options
