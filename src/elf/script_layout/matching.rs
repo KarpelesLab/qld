@@ -482,6 +482,9 @@ struct Placer<'p, 'a> {
     /// The outputs of `statements` by name (orphan lookups by name would
     /// otherwise scan every statement for every orphan section).
     by_name: hashbrown::HashMap<&'a [u8], u32, foldhash::fast::FixedState>,
+    /// Only names with multiple statements need a cached match. Index
+    /// by the two compatibility bits LOAD and ALLOC.
+    compatible: hashbrown::HashMap<&'a [u8], [u32; 4], foldhash::fast::FixedState>,
     orphans: Vec<OutputStmt>,
     orphan_names: Vec<&'a [u8]>,
     /// GNU flags of each output: from its inputs (0 when it has none).
@@ -541,6 +544,41 @@ impl<'a> Placer<'_, 'a> {
 
     fn find(&self, name: &[u8]) -> Option<u32> {
         self.find_matching(name, |_| true)
+    }
+
+    fn compatible_output(&mut self, name: &'a [u8], flags: u32) -> Option<u32> {
+        let class = flags & (sec::LOAD | sec::ALLOC);
+        let accepts = |i: usize| {
+            !self.has_input.get(i).copied().unwrap_or(false)
+                || self.flags.get(i).copied().unwrap_or(0) & (sec::LOAD | sec::ALLOC) == class
+        };
+        let &id = self.by_name.get(name)?;
+        if id != NONE {
+            return (self.enabled.get(id as usize).copied().unwrap_or(false)
+                && accepts(id as usize))
+            .then_some(id);
+        }
+        // Appending real input to an empty, tentative output can make
+        // that output incompatible. Recheck it before using a cached ID.
+        if let Some(&cached) = self
+            .compatible
+            .get(name)
+            .and_then(|v| v.get(class as usize))
+            && cached != NONE
+            && accepts(cached as usize)
+        {
+            return Some(cached);
+        }
+        let output = self.find_matching(name, accepts)?;
+        if let Some(slot) = self
+            .compatible
+            .entry(name)
+            .or_insert([NONE; 4])
+            .get_mut(class as usize)
+        {
+            *slot = output;
+        }
+        Some(output)
     }
 
     fn position_of(&self, output: u32) -> Option<Position> {
@@ -698,11 +736,7 @@ impl<'a> Placer<'_, 'a> {
         // An existing statement of this name with compatible flags, in
         // statement order.
         if !orphan.special
-            && let Some(output) = self.find_matching(name, |i| {
-                !self.has_input.get(i).copied().unwrap_or(false)
-                    || (self.flags.get(i).copied().unwrap_or(0) ^ orphan.flags) & (LOAD | ALLOC)
-                        == 0
-            })
+            && let Some(output) = self.compatible_output(name, orphan.flags)
         {
             return self.append(output, orphan.flags, orphan.tentative);
         }
@@ -814,9 +848,13 @@ impl<'a> Placer<'_, 'a> {
         self.enabled.push(true);
         self.appended_sub.push(0);
         let at = self.statements.insert(at, Step::Output(index));
+        // A new statement can precede an earlier match in script order.
         self.by_name
             .entry(name)
-            .and_modify(|v| *v = NONE)
+            .and_modify(|v| {
+                *v = NONE;
+                self.compatible.remove(name);
+            })
             .or_insert(index);
         if let Some(hold) = hold
             && let Some(slot) = self.last.get_mut(hold.index())
@@ -1465,6 +1503,9 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         script,
         statements: Order::new(&script.statements),
         by_name,
+        compatible: hashbrown::HashMap::with_hasher(foldhash::fast::FixedState::with_seed(
+            0x0063_6c61_7373,
+        )),
         orphans: Vec::new(),
         orphan_names: Vec::new(),
         flags,
