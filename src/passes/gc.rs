@@ -138,33 +138,38 @@ pub fn mark_reachable<E>(sections: usize, roots: &[SectionId], edges: &E) -> Liv
 where
     E: Fn(SectionId, &mut Vec<SectionId>) + Sync,
 {
-    let marks = AtomicBitSet::new(sections);
-    let bits = &marks;
     if rayon::current_num_threads() <= 1 {
+        let mut bits = BitSet::new(sections);
         let mut stack: Vec<SectionId> = roots
             .iter()
             .copied()
-            .filter(|root| bits.set(root.index()))
+            .filter(|root| bits.insert(root.index()))
             .collect();
         let mut targets = Vec::new();
         while let Some(section) = stack.pop() {
             edges(section, &mut targets);
-            stack.extend(targets.drain(..).filter(|target| bits.set(target.index())));
+            stack.extend(
+                targets
+                    .drain(..)
+                    .filter(|target| bits.insert(target.index())),
+            );
         }
-    } else {
-        rayon::scope(|scope| {
-            for chunk in roots.chunks(LAZY_SPLIT_THRESHOLD) {
-                let stack: Vec<SectionId> = chunk
-                    .iter()
-                    .copied()
-                    .filter(|root| bits.set(root.index()))
-                    .collect();
-                if !stack.is_empty() {
-                    scope.spawn(move |scope| mark_lazy_task(scope, edges, bits, stack));
-                }
-            }
-        });
+        return LiveSet { bits };
     }
+    let marks = AtomicBitSet::new(sections);
+    let bits = &marks;
+    rayon::scope(|scope| {
+        for chunk in roots.chunks(LAZY_SPLIT_THRESHOLD) {
+            let stack: Vec<SectionId> = chunk
+                .iter()
+                .copied()
+                .filter(|root| bits.set(root.index()))
+                .collect();
+            if !stack.is_empty() {
+                scope.spawn(move |scope| mark_lazy_task(scope, edges, bits, stack));
+            }
+        }
+    });
     LiveSet {
         bits: marks.into_bitset(),
     }

@@ -32,7 +32,7 @@ use crate::elf::read::consts::{
     SHF_ALLOC, SHF_LINK_ORDER, SHT_GROUP, SHT_NOTE, STV_DEFAULT, STV_PROTECTED,
 };
 use crate::error::{Error, Result};
-use crate::ids::SectionId;
+use crate::ids::{SectionId, SymbolId};
 use crate::passes::{ReferenceTree, SectionGraph, collect_garbage, mark_reachable};
 use crate::symbols::SymbolName;
 
@@ -43,6 +43,73 @@ use super::inputs::InternalNames;
 use super::object::SectionKind;
 use super::place::Placement;
 use super::refs::{Def, Refs};
+
+/// Sorted group, link-order and unwind edges. A mark can visit hundreds
+/// of thousands of sections. Restrict the search to one block of source
+/// IDs, including for sections that have no extra edges at all.
+struct ExtraEdges {
+    pairs: Vec<(SectionId, SectionId)>,
+    starts: Vec<u32>,
+    shift: u32,
+}
+
+impl ExtraEdges {
+    fn new(mut pairs: Vec<(SectionId, SectionId)>, total: usize) -> Self {
+        pairs.par_sort_unstable();
+        pairs.dedup();
+        // Dense: one offset per source. Sparse: grow the block until the
+        // index costs at most one u32 per pair. Tiny lists can be searched
+        // directly, as can lists too long for u32 offsets.
+        let mut starts = Vec::new();
+        let mut shift = 0;
+        if pairs.len() >= 32
+            && let Ok(len) = u32::try_from(pairs.len())
+        {
+            let width = total.div_ceil(pairs.len()).next_power_of_two();
+            shift = width.trailing_zeros();
+            starts.reserve_exact(total.div_ceil(width).saturating_add(1));
+            for (index, &(from, _)) in pairs.iter().enumerate() {
+                let block = from.index() >> shift;
+                if starts.len() <= block {
+                    starts.resize(block.saturating_add(1), index as u32);
+                }
+            }
+            starts.push(len);
+        }
+        Self {
+            pairs,
+            starts,
+            shift,
+        }
+    }
+
+    #[inline]
+    fn from(&self, section: SectionId) -> &[(SectionId, SectionId)] {
+        let pairs = if self.starts.is_empty() {
+            &self.pairs[..]
+        } else {
+            let block = section.index() >> self.shift;
+            let Some(&[start, end]) = self.starts.get(block..=block.saturating_add(1)) else {
+                return &[];
+            };
+            let slice = self
+                .pairs
+                .get(start as usize..end as usize)
+                .unwrap_or_default();
+            if self.shift == 0 || slice.is_empty() {
+                return slice;
+            }
+            slice
+        };
+        let start = pairs.partition_point(|(from, _)| *from < section);
+        let rest = pairs.get(start..).unwrap_or_default();
+        if rest.first().is_none_or(|&(from, _)| from != section) {
+            return &[];
+        }
+        let len = rest.partition_point(|(from, _)| *from == section);
+        rest.get(..len).unwrap_or_default()
+    }
+}
 
 /// Runs garbage collection. Returns the sections it removes, in input
 /// order (the caller clears their live bits), and, when `want_graph` (for
@@ -133,8 +200,7 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
     for edges in per_file {
         extra.extend(edges);
     }
-    extra.par_sort_unstable();
-    extra.dedup();
+    let extra = ExtraEdges::new(extra, total);
     // PowerPC64 ELFv1: `(function's section, the `.opd` with its
     // descriptor)`. A live function keeps its descriptor in the output.
     let mut described: Vec<(SectionId, SectionId)> = Vec::new();
@@ -203,10 +269,9 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
         refs.target_section(target)
     };
     roots.par_extend(
-        refs.symbols
-            .ids()
-            .collect::<Vec<_>>()
+        (0..refs.symbols.len())
             .into_par_iter()
+            .map(SymbolId::new)
             .filter(|&id| {
                 let flags = refs.symbols.flags(id);
                 flags.contains(exported)
@@ -301,11 +366,7 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
                 }
             }
         }
-        let from = extra.partition_point(|(f, _)| *f < section);
-        for &(source, target) in extra.get(from..).unwrap_or_default() {
-            if source != section {
-                break;
-            }
+        for &(_, target) in extra.from(section) {
             push(target);
             // No symbol says which descriptor of a `.opd` is meant (a
             // personality routine named by a CIE): keep them all.
@@ -334,9 +395,7 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
                 return count;
             }
             let base = relocation_count(refs, section);
-            let from = extra.partition_point(|(f, _)| *f < section);
-            let to = extra.partition_point(|(f, _)| *f <= section);
-            base.saturating_add(to.saturating_sub(from))
+            base.saturating_add(extra.from(section).len())
         };
         let fill = |section: SectionId, slot: &mut [SectionId]| -> usize {
             let mut written = 0usize;
@@ -520,5 +579,40 @@ pub fn print_removed<F: crate::elf::read::ElfFormat>(
             )
             .order(file.position.raw()),
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_edges_match_a_linear_search_for_dense_and_sparse_inputs() {
+        let id = SectionId::new;
+        for (sections, count) in [(0, 0), (63, 0), (128, 31), (64, 32), (64, 256), (8193, 96)] {
+            let mut pairs = Vec::new();
+            // Leave gaps at the front and back and include repeated
+            // targets, several edges per source and nonconsecutive blocks.
+            for i in (0..count).rev() {
+                let edge = (id(3 + (i * 73) % (sections - 8)), id(i % sections));
+                pairs.extend([edge, edge]);
+            }
+            let edges = ExtraEdges::new(pairs.clone(), sections);
+            pairs.sort_unstable();
+            pairs.dedup();
+            for index in 0..=sections {
+                let expected = pairs
+                    .iter()
+                    .copied()
+                    .filter(|&(from, _)| from == id(index))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    edges.from(id(index)),
+                    expected,
+                    "source {index} of {sections}"
+                );
+            }
+        }
     }
 }

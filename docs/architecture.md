@@ -21,8 +21,8 @@ disagree, fix one of them.
    shared across threads without reference counting, and avoids lifetime
    tangles.
 4. **Do work lazily and only once.** An archive member is parsed only when it
-   is extracted. Relocations are scanned once to build the GC graph and the
-   GOT/PLT requirements. DWARF line tables are parsed only to render a
+   is extracted. Garbage collection follows relocations from reachable
+   sections. The relocation scan plans GOT and PLT entries for live code. DWARF line tables are parsed only to render a
    diagnostic.
 5. **Monomorphize the hot paths.** ELF class and endianness (`Elf64Le`,
    `Elf32Be`, …) and the target architecture are type parameters. The inner
@@ -52,8 +52,8 @@ flowchart TD
     E --> F[Symbol resolution<br/>+ archive extraction to fixpoint]
     F --> LTO{IR inputs?}
     LTO -- yes --> P[LTO plugin<br/>compile & re-add objects] --> F
-    LTO -- no --> G[Relocation scan<br/>GC graph, GOT/PLT/TLS needs]
-    G --> H[Garbage collection<br/>parallel mark]
+    LTO -- no --> G[Garbage collection<br/>parallel mark]
+    G --> H[Relocation scan<br/>GOT/PLT/TLS needs]
     H --> I[Merge sections, then ICF<br/>parallel]
     I --> J[Synthesize sections<br/>GOT, PLT, dynamic, eh_frame_hdr, ...]
     J --> K[Layout<br/>output sections, segments, addresses, thunks, relaxation]
@@ -156,12 +156,26 @@ resulting native objects replace the IR inputs, and resolution runs a second
 time from a fresh symbol table (exactly twice, not a loop). See
 [optimizations.md](optimizations.md#lto).
 
-### 6. Relocation scan
+### 6. Garbage collection
+
+`--gc-sections` runs a parallel graph mark. It starts from the roots: the entry
+point, `-u`/`--undefined`, exported and dynamic symbols, `KEEP` sections,
+init/fini arrays, `SHF_GNU_RETAIN`, and non-allocated sections. The ELF mark
+reads relocations as it visits sections. It sorts and deduplicates
+group, link-order and unwind edges and indexes them in blocks by source
+section. Block width grows with sparsity to bound the offset table.
+Only `--why-live` needs a full graph. Parallel workers claim mark bits
+atomically. A single worker walking the inputs uses an ordinary bit set.
+
+Unmarked sections are removed, along with their FDEs in `.eh_frame`. Symbols
+that are then no longer referenced are dropped from GOT/PLT and from the
+dynamic symbol table. See [optimizations.md](optimizations.md#garbage-collection-tree-shaking).
+
+### 7. Relocation scan
 
 Relocations of all live sections are scanned once, in parallel. The scan does
-three things:
+two things:
 
-- It records the edges of the section reachability graph (for GC).
 - It sets per-symbol flags: needs GOT, needs PLT, needs copy relocation, needs
   TLS GOT/descriptor, address-taken. The flags are atomic bit sets, so threads
   can OR them in without locks.
@@ -172,17 +186,6 @@ The scan and writer use the same relocation decisions. On x86-64, a
 symbols. It uses the instruction decoder to distinguish address loads
 that can become `lea` from references that need a GOT slot. IFUNCs go
 through the full relocation decision.
-
-### 7. Garbage collection
-
-`--gc-sections` runs a parallel graph mark. It starts from the roots: the entry
-point, `-u`/`--undefined`, exported and dynamic symbols, `KEEP` sections,
-init/fini arrays, `SHF_GNU_RETAIN`, and non-allocated sections. Work spreads
-over rayon scopes, and each section's mark bit is claimed atomically (a cheap
-read first, then an atomic OR).
-Unmarked sections are removed, along with their FDEs in `.eh_frame`. Symbols
-that are then no longer referenced are dropped from GOT/PLT and from the
-dynamic symbol table. See [optimizations.md](optimizations.md#garbage-collection-tree-shaking).
 
 ### 8. Merging, then folding
 
