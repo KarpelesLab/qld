@@ -1,6 +1,6 @@
 //! Common symbol allocation.
 //!
-//! A common symbol that wins resolution gets space at the end of `.bss`,
+//! A winning common symbol gets space at the end of `.bss` or, for TLS, `.tbss`,
 //! with the size of the largest tentative definition (resolution already
 //! picked it) and the largest alignment any live declaration needs.
 //! Symbols are laid out
@@ -16,27 +16,83 @@ use crate::ids::{FileId, SymbolId};
 use crate::symbols::{Definition, DefinitionKind, Resolution, SymbolFlags, SymbolTable, SymbolUse};
 
 use super::inputs::ElfInput;
+use super::layout::{Layout, Member};
+use super::read::consts::{SHN_ABS, STT_OBJECT, STT_TLS};
 use super::refs::Refs;
 use super::resolve::AUX_COMDAT;
+use super::rules::Synthetic;
 
 /// Allocated common symbols.
 #[derive(Debug, Default)]
 pub struct Commons {
     /// `(symbol, offset in the common block)`, sorted by symbol.
     pub entries: Vec<(SymbolId, u64)>,
-    /// Total size.
+    /// Total size of the ordinary block.
     pub size: u64,
-    /// Largest alignment.
+    /// Largest alignment in the ordinary block.
     pub align: u64,
+    /// IDs whose offsets are relative to the TLS block, sorted.
+    pub tls: Vec<SymbolId>,
+    /// Size of the TLS block.
+    pub tls_size: u64,
+    /// Largest alignment in the TLS block.
+    pub tls_align: u64,
 }
 
 impl Commons {
-    /// Offset of `id` in the common block.
+    /// Whether a common symbol requires thread-local storage.
+    pub(super) fn is_tls(&self, id: SymbolId) -> bool {
+        self.tls.binary_search(&id).is_ok()
+    }
+
+    /// Find both section indices once per symbol table. A NOBITS TLS
+    /// section can share its address with an ordinary section, so a
+    /// lookup by symbol value alone would be ambiguous.
+    pub(super) fn symbol_info(&self, layout: &Layout<'_>) -> impl Fn(SymbolId) -> (u8, u16) + '_ {
+        let section = |kind, present: bool| {
+            if !present {
+                return SHN_ABS;
+            }
+            layout
+                .sections
+                .iter()
+                .position(|s| {
+                    s.members
+                        .iter()
+                        .rev()
+                        .any(|m| m.member == Member::Synthetic(kind))
+                })
+                .and_then(|i| u16::try_from(i.saturating_add(1)).ok())
+                .unwrap_or(SHN_ABS)
+        };
+        let ordinary = section(Synthetic::Common, self.entries.len() > self.tls.len());
+        let tls = section(Synthetic::TlsCommon, !self.tls.is_empty());
+        move |id| {
+            if self.is_tls(id) {
+                (STT_TLS, tls)
+            } else {
+                (STT_OBJECT, ordinary)
+            }
+        }
+    }
+
+    /// Offset of `id` in its common block.
     #[must_use]
     pub fn offset(&self, id: SymbolId) -> Option<u64> {
         let at = self.entries.binary_search_by_key(&id, |(i, _)| *i).ok()?;
         self.entries.get(at).map(|(_, offset)| *offset)
     }
+}
+
+/// The ELF parser records TLS symbol indices relative to the first global.
+pub(super) fn is_tls<F: crate::elf::read::ElfFormat>(
+    refs: &Refs<'_, '_, F>,
+    def: &Definition,
+) -> bool {
+    refs.files
+        .get(def.file.index())
+        .and_then(|f| f.object.as_ref())
+        .is_some_and(|o| o.tls.binary_search(&def.index).is_ok())
 }
 
 /// Turns the common symbols that won resolution into undefined ones, for
@@ -135,7 +191,7 @@ pub fn allocate<F: crate::elf::read::ElfFormat>(
     gc: bool,
 ) -> Commons {
     let symbols = refs.symbols;
-    let mut winners: Vec<(u64, u32, SymbolId, u64, u64)> = alignments(refs)
+    let mut winners: Vec<_> = alignments(refs)
         .into_iter()
         .filter_map(|(id, align)| {
             let def = symbols.definition(id);
@@ -149,6 +205,7 @@ pub fn allocate<F: crate::elf::read::ElfFormat>(
                 def.index,
                 id,
                 def.aux & !AUX_COMDAT,
+                is_tls(refs, &def),
                 align,
             ))
         })
@@ -167,21 +224,30 @@ pub fn allocate<F: crate::elf::read::ElfFormat>(
     }
     let mut commons = Commons {
         entries: Vec::with_capacity(winners.len()),
-        size: 0,
         align: 1,
+        tls_align: 1,
+        ..Commons::default()
     };
-    for (_, _, id, size, align) in winners {
-        let Some(offset) = commons
-            .size
+    for (_, _, id, size, tls, align) in winners {
+        let (total, max_align) = if tls {
+            (&mut commons.tls_size, &mut commons.tls_align)
+        } else {
+            (&mut commons.size, &mut commons.align)
+        };
+        let Some(offset) = total
             .checked_add(align.wrapping_sub(1))
             .map(|v| v & !align.wrapping_sub(1))
         else {
             continue;
         };
-        commons.size = offset.saturating_add(size);
-        commons.align = commons.align.max(align);
+        *total = offset.saturating_add(size);
+        *max_align = (*max_align).max(align);
+        if tls {
+            commons.tls.push(id);
+        }
         commons.entries.push((id, offset));
     }
     commons.entries.sort_unstable();
+    commons.tls.sort_unstable();
     commons
 }

@@ -1,0 +1,19 @@
+description = "TLS commons get independent, aligned storage next to ordinary TLS in a shared library"
+targets = ["x86_64-linux-gnu"]
+compile = [
+  "cc -c common.s",
+  "cc -O2 -fPIC -c bump.c",
+  "cc -O2 -fPIE -pthread -c main.c",
+]
+driver = "cc"
+link = [
+  "-shared -Wl,--gc-sections,-soname,libcommon.so -o libcommon.so common.o bump.o",
+  "-pie -pthread -o out main.o -L. -lcommon -Wl,-rpath,$ORIGIN",
+]
+run = "./out"
+expect.stdout = """
+worker 2 2 1
+main 4 4 2 total 3
+"""
+expect.readelf_files."libcommon.so" = [".tbss", "TLS ", "counter", "total"]
+determinism = true

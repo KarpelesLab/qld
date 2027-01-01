@@ -150,10 +150,12 @@ impl<'x, 'a, F: crate::elf::read::ElfFormat> Addresses<'x, 'a, F> {
     }
 
     fn common_address(&self, id: SymbolId) -> u64 {
-        let base = self
-            .layout
-            .synthetic(Synthetic::Common)
-            .map_or(0, |(addr, ..)| addr);
+        let kind = if self.commons.is_tls(id) {
+            Synthetic::TlsCommon
+        } else {
+            Synthetic::Common
+        };
+        let base = self.layout.synthetic(kind).map_or(0, |(addr, ..)| addr);
         self.commons
             .offset(id)
             .map_or(0, |offset| base.wrapping_add(offset))

@@ -153,6 +153,8 @@ pub enum Synthetic {
     DynBss,
     /// Common symbols, at the end of `.bss`.
     Common,
+    /// Thread-local common symbols at the end of `.tbss`.
+    TlsCommon,
     /// Linker identification appended to `.comment`.
     Comment,
     /// The zero terminator at the end of `.eh_frame`.
@@ -189,7 +191,7 @@ pub struct OutputRule {
     pub inputs: &'static [InputRule],
     /// Matched sections are GC roots (`KEEP`).
     pub keep: bool,
-    /// Synthetic content, placed before (or, for `Common`, `Comment` and
+    /// Synthetic content, placed before (or, for `Common`, `TlsCommon`, `Comment` and
     /// `EhFrameEnd`, after) the input sections.
     pub synthetic: Synthetic,
     /// Orphans of this class go right after this output section.
@@ -356,12 +358,15 @@ macro_rules! default_rules {
                 OrphanClass::Tdata,
             )),
             relro(hold(
-                rule(
-                    ".tbss",
-                    &[
-                        plain(&[".tbss", ".tbss.*", ".gnu.linkonce.tb.*"]),
-                        plain(&[".tcommon"]),
-                    ],
+                synth(
+                    rule(
+                        ".tbss",
+                        &[
+                            plain(&[".tbss", ".tbss.*", ".gnu.linkonce.tb.*"]),
+                            plain(&[".tcommon"]),
+                        ],
+                    ),
+                    Synthetic::TlsCommon,
                 ),
                 OrphanClass::Tbss,
             )),

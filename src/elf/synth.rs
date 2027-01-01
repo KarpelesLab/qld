@@ -227,6 +227,8 @@ pub struct Synth {
     pub eh_frame_end: bool,
     /// Common block size and alignment.
     pub common: (u64, u64),
+    /// Thread-local common block size and alignment.
+    pub tls_common: (u64, u64),
     /// The program interpreter, NUL-terminated, if `.interp` is written.
     pub interp: Option<Vec<u8>>,
     /// Sizes and alignments of the dynamic linking sections planned by
@@ -946,6 +948,7 @@ impl Synth {
             Synthetic::DynBss => self.dynbss,
             Synthetic::DynRelro => self.dynrelro,
             Synthetic::Common => self.common,
+            Synthetic::TlsCommon => self.tls_common,
             Synthetic::Comment => (u64::try_from(comment().len()).unwrap_or(0), 1),
         }
     }

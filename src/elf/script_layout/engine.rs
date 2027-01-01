@@ -1975,7 +1975,7 @@ fn build_entries<F: crate::elf::read::ElfFormat>(
         if size == 0 || (raw && matches!(place.kind, Synthetic::GnuProperty | Synthetic::BuildId)) {
             continue;
         }
-        let class = if place.kind == Synthetic::Common {
+        let class = if matches!(place.kind, Synthetic::Common | Synthetic::TlsCommon) {
             2
         } else {
             0

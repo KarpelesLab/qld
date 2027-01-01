@@ -1833,6 +1833,7 @@ pub fn write_dynsym<F: ElfFormat>(
     }
     let (null, rest) = out.split_at_mut(entry_size);
     null.fill(0);
+    let common_info = addresses.commons.symbol_info(addresses.layout);
     rest.par_chunks_exact_mut(entry_size)
         .zip(plan.entries.par_iter())
         .zip(plan.names.par_iter())
@@ -1935,12 +1936,15 @@ pub fn write_dynsym<F: ElfFormat>(
                     },
                 ),
                 Def::Absolute(_) => (raw.binding(), raw.kind(), raw.st_size, SHN_ABS),
-                Def::Common(_) => (
-                    STB_GLOBAL,
-                    STT_OBJECT,
-                    symbols.definition(id).aux & !super::resolve::AUX_COMDAT,
-                    shndx_of_address(addresses, value),
-                ),
+                Def::Common(_) => {
+                    let (kind, shndx) = common_info(id);
+                    (
+                        STB_GLOBAL,
+                        kind,
+                        symbols.definition(id).aux & !super::resolve::AUX_COMDAT,
+                        shndx,
+                    )
+                }
                 Def::Linker(_) => {
                     let absolute = flags.contains(super::defined::ABSOLUTE)
                         && symbols.definition(id).file != LINKER_FILE;

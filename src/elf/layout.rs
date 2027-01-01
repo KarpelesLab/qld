@@ -525,7 +525,7 @@ struct Key {
 fn synthetic_goes_last(kind: Synthetic) -> bool {
     matches!(
         kind,
-        Synthetic::Common | Synthetic::Comment | Synthetic::EhFrameEnd
+        Synthetic::Common | Synthetic::TlsCommon | Synthetic::Comment | Synthetic::EhFrameEnd
     )
 }
 
@@ -2550,6 +2550,7 @@ pub(crate) fn synthetic_flags(kind: Synthetic, read_only_dynamic: bool) -> (u64,
         }
         Synthetic::Dynamic if read_only_dynamic => (SHF_ALLOC, SHT_DYNAMIC),
         Synthetic::Dynamic => (SHF_ALLOC | SHF_WRITE, SHT_DYNAMIC),
+        Synthetic::TlsCommon => (SHF_ALLOC | SHF_WRITE | SHF_TLS, SHT_NOBITS),
         Synthetic::Common | Synthetic::DynBss => (SHF_ALLOC | SHF_WRITE, SHT_NOBITS),
         Synthetic::Comment => (
             crate::elf::read::consts::SHF_MERGE | crate::elf::read::consts::SHF_STRINGS,

@@ -829,6 +829,7 @@ fn write_symtab_as<F: ElfFormat>(
             }
         });
 
+    let common_info = addresses.commons.symbol_info(addresses.layout);
     let global_entry = |id: SymbolId, local: bool, name_offset: usize, entry: &mut [u8]| {
         let target = refs.global_target(id, true);
         let value = addresses.globals.get(id.index()).copied().unwrap_or(0);
@@ -859,11 +860,12 @@ fn write_symtab_as<F: ElfFormat>(
             }
             Def::Common(_) => {
                 let def = refs.symbols.definition(id);
+                let (kind, shndx) = common_info(id);
                 (
                     STB_GLOBAL,
-                    STT_OBJECT,
+                    kind,
                     STV_DEFAULT,
-                    shndx_of_address(addresses, value),
+                    shndx,
                     def.aux & !super::resolve::AUX_COMDAT,
                 )
             }

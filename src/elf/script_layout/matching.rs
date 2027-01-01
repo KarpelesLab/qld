@@ -161,6 +161,8 @@ pub struct ScriptPlacement {
     pub synthetic: Vec<SyntheticPlace>,
     /// A KEEP directive selected the common block.
     pub keep_common: bool,
+    /// A KEEP directive selected the thread-local common block.
+    pub keep_tls_common: bool,
     /// Whether each output statement is used (not dropped by a constraint).
     pub enabled: Vec<bool>,
     /// What `--section-order` does besides, each step before the statement
@@ -230,6 +232,7 @@ pub fn synthetic_names(kind: Synthetic, dynamic: bool) -> &'static [&'static [u8
         Synthetic::GotPlt => &[b".got.plt"],
         Synthetic::DynBss => &[b".dynbss"],
         Synthetic::Common => &[b"COMMON"],
+        Synthetic::TlsCommon => &[b".tcommon"],
     }
 }
 
@@ -259,6 +262,7 @@ pub const SYNTHETIC_KINDS: &[Synthetic] = &[
     Synthetic::GotPlt,
     Synthetic::DynBss,
     Synthetic::Common,
+    Synthetic::TlsCommon,
 ];
 
 /// Whether a section's flags meet `INPUT_SECTION_FLAGS`.
@@ -1451,6 +1455,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     let mut synthetic = Vec::new();
     let mut synthetic_orphans = Vec::new();
     let mut keep_common = false;
+    let mut keep_tls_common = false;
     let dynamic =
         crate::elf::export::Mode::new(options, files.iter().any(|f| f.shared.is_some())).dynamic;
     let aarch64 = crate::elf::arch::Arch::of_files(files) == Some(crate::elf::arch::Arch::AArch64);
@@ -1466,8 +1471,11 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                 .iter()
                 .any(|name| matches_desc(d.description, b"", None, name, sh_flags))
         });
-        if kind == Synthetic::Common {
-            keep_common = found.is_some_and(|desc| desc.keep && !discard_output(desc.output));
+        let kept = || found.is_some_and(|desc| desc.keep && !discard_output(desc.output));
+        match kind {
+            Synthetic::Common => keep_common = kept(),
+            Synthetic::TlsCommon => keep_tls_common = kept(),
+            _ => {}
         }
         match found {
             Some(desc) if discard_output(desc.output) => synthetic.push(SyntheticPlace {
@@ -1623,12 +1631,17 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
             }
             continue;
         }
-        // COMMON goes to .bss.
-        let (output, orphan_sub) = if synthetic_kind == Some(Synthetic::Common) {
-            match placer.find(b".bss") {
+        // Common blocks follow the matching kind of zero-filled storage.
+        let common_output: Option<&[u8]> = match synthetic_kind {
+            Some(Synthetic::Common) => Some(b".bss"),
+            Some(Synthetic::TlsCommon) => Some(b".tbss"),
+            _ => None,
+        };
+        let (output, orphan_sub) = if let Some(name) = common_output {
+            match placer.find(name) {
                 Some(bss) => placer.append(bss, orphan.flags, orphan.tentative),
                 None => placer.place(&Orphan {
-                    name: b".bss",
+                    name,
                     sh_type: SHT_NOBITS,
                     flags: orphan.flags,
                     align: 8,
@@ -1641,10 +1654,8 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         } else {
             placer.place(orphan)
         };
-        if synthetic_kind.is_none() || synthetic_kind == Some(Synthetic::Common) {
-            // Linker-generated sections are reported at layout, where their
-            // sizes are known; COMMON is never an orphan in GNU ld.
-        }
+        // Linker-generated sections are reported at layout, when their
+        // sizes are known.
         if synthetic_kind.is_none() && handling != crate::args::OrphanHandling::Place {
             let output_name = String::from_utf8_lossy(placer.name(output)).into_owned();
             let section = String::from_utf8_lossy(orphan.name).into_owned();
@@ -1733,6 +1744,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         orphans: placer.orphans,
         synthetic,
         keep_common,
+        keep_tls_common,
         enabled: placer.enabled,
         order_steps: Vec::new(),
         unordered: Vec::new(),

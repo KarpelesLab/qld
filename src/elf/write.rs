@@ -325,7 +325,9 @@ pub fn write<F: crate::elf::read::ElfFormat>(
                             push_merge(group, start, placed.size, &mut chunks);
                             continue;
                         }
-                        Member::Synthetic(Synthetic::DynBss | Synthetic::Common) => continue,
+                        Member::Synthetic(
+                            Synthetic::DynBss | Synthetic::Common | Synthetic::TlsCommon,
+                        ) => continue,
                         Member::Synthetic(kind) => Chunk::Synthetic(kind),
                         Member::TocGot(group) => Chunk::TocGot(group),
                     };
@@ -779,7 +781,11 @@ fn write_synthetic_as<F: ElfFormat>(
     let synth = addresses.synth;
     let plan = input.dynamic;
     match kind {
-        Synthetic::None | Synthetic::EhFrameEnd | Synthetic::Common | Synthetic::DynBss => {}
+        Synthetic::None
+        | Synthetic::EhFrameEnd
+        | Synthetic::Common
+        | Synthetic::TlsCommon
+        | Synthetic::DynBss => {}
         Synthetic::DynRelro => out.fill(0),
         Synthetic::BuildId => {
             write_build_id_header::<F::Endian>(out, synth.build_id.unwrap_or(0));

@@ -1168,6 +1168,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         .iter()
         .any(|s| s.size > 0 || s.data.starts_with(&[0; 4]));
     synth.common = (commons.size, commons.align);
+    synth.tls_common = (commons.tls_size, commons.tls_align);
 
     let has_output = |name: &[u8]| {
         placement

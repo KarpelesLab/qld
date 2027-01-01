@@ -84,8 +84,8 @@ use crate::elf::read::consts::{
     SHF_LINK_ORDER, SHF_MERGE, SHF_STRINGS, SHF_TLS, SHF_WRITE, SHN_ABS, SHN_COMMON, SHN_LORESERVE,
     SHN_UNDEF, SHN_XINDEX, SHT_GROUP, SHT_LLVM_ADDRSIG, SHT_NOBITS, SHT_NOTE, SHT_NULL,
     SHT_PROGBITS, SHT_REL, SHT_RELA, SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_GLOBAL,
-    STB_LOCAL, STB_WEAK, STT_COMMON, STT_NOTYPE, STT_OBJECT, STT_SECTION, STV_DEFAULT, STV_HIDDEN,
-    STV_INTERNAL, STV_PROTECTED,
+    STB_LOCAL, STB_WEAK, STT_COMMON, STT_NOTYPE, STT_OBJECT, STT_SECTION, STT_TLS, STV_DEFAULT,
+    STV_HIDDEN, STV_INTERNAL, STV_PROTECTED,
 };
 use crate::elf::read::{
     ElfFormat, Endian, RawRecord, RawSymbol, Relocation, Relocations, SectionHeader, SectionIndex,
@@ -317,7 +317,7 @@ struct OutSection<'a> {
     /// For `SHF_LINK_ORDER`, the linked-to input section `(file, section)`.
     link_source: Option<(u32, u32)>,
     members: Vec<Member>,
-    /// Offset of the common block, for `.bss` with `-d`.
+    /// Offset of the common block, for `.bss` or `.tbss` with `-d`.
     commons: Option<u64>,
     /// Index (in the output section list) of the group this section is in.
     group: u32,
@@ -1385,34 +1385,50 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         property = None;
     }
 
-    // Common symbols with `-d`: at the end of `.bss`.
-    let mut commons_place = None;
-    if let Some(commons) = input.commons.filter(|c| !c.entries.is_empty()) {
-        let key = Key::Named {
-            name: b".bss",
-            sh_type: if bss_apart { SHT_NOBITS } else { SHT_PROGBITS },
-            flags: SHF_ALLOC,
-        };
-        // A linker script's `.bss` takes them.
-        let script_bss = outs
-            .iter()
-            .position(|o| o.script.is_some() && o.name == b".bss" && o.kind == OutKind::Content)
-            .and_then(|o| u32::try_from(o).ok());
-        let out_index = match script_bss.or_else(|| keys.get(&key).copied()) {
-            Some(out) => out,
-            None => {
-                let out = index_u32(outs.len())?;
-                let mut bss = OutSection::new(b".bss", OutKind::Content, SHT_NOBITS);
-                bss.flags = SHF_ALLOC | SHF_WRITE;
-                outs.push(bss);
-                out
+    // With -d allocate in two blocks, preserving TLS for the next link.
+    let mut commons_place = [None; 2];
+    if let Some(commons) = input.commons {
+        for (slot, (name, flags, align, present)) in commons_place.iter_mut().zip([
+            (
+                b".bss".as_slice(),
+                SHF_ALLOC,
+                commons.align,
+                commons.entries.len() > commons.tls.len(),
+            ),
+            (
+                b".tbss".as_slice(),
+                SHF_ALLOC | SHF_TLS,
+                commons.tls_align,
+                !commons.tls.is_empty(),
+            ),
+        ]) {
+            if !present {
+                continue;
             }
-        };
-        if let Some(out) = outs.get_mut(out_index as usize) {
-            out.commons = Some(0);
-            out.align = out.align.max(commons.align.max(1));
+            let key = Key::Named {
+                name,
+                sh_type: if bss_apart { SHT_NOBITS } else { SHT_PROGBITS },
+                flags,
+            };
+            let scripted = outs
+                .iter()
+                .position(|o| o.script.is_some() && o.name == name && o.kind == OutKind::Content)
+                .and_then(|o| u32::try_from(o).ok());
+            let out_index = match scripted.or_else(|| keys.get(&key).copied()) {
+                Some(out) => out,
+                None => {
+                    let out = index_u32(outs.len())?;
+                    outs.push(OutSection::new(name, OutKind::Content, SHT_NOBITS));
+                    out
+                }
+            };
+            if let Some(out) = outs.get_mut(out_index as usize) {
+                out.flags |= flags | SHF_WRITE;
+                out.commons = Some(0);
+                out.align = out.align.max(align.max(1));
+            }
+            *slot = Some(out_index);
         }
-        commons_place = Some(out_index);
     }
 
     // `.eh_frame` records of sections that are not in the output go.
@@ -1525,9 +1541,14 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         if out.commons.is_some()
             && let Some(commons) = input.commons
         {
-            let offset = align_to(size, commons.align)?;
+            let (bytes, align) = if out.flags & SHF_TLS != 0 {
+                (commons.tls_size, commons.tls_align)
+            } else {
+                (commons.size, commons.align)
+            };
+            let offset = align_to(size, align)?;
             out.commons = Some(offset);
-            size = add(offset, commons.size)?;
+            size = add(offset, bytes)?;
         }
         out.size = if keep_offsets {
             out.size.saturating_sub(shift).max(size)
@@ -1535,13 +1556,13 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             size
         };
     }
-    let commons = match commons_place {
+    let commons = commons_place.map(|place| match place {
         Some(out) => outs
             .get(out as usize)
             .and_then(|o| o.commons)
             .map(|offset| (out, offset)),
         None => None,
-    };
+    });
 
     // Relocations and referenced locals, per file.
     let member_symbols = std::sync::OnceLock::new();
@@ -2310,7 +2331,7 @@ const fn visibility_rank(visibility: u8) -> u8 {
 fn plan_globals<F: crate::elf::read::ElfFormat>(
     input: &RelocatableInput<'_, '_, F>,
     context: &Context<'_, '_, '_, F>,
-    commons: Option<(u32, u64)>,
+    commons: [Option<(u32, u64)>; 2],
 ) -> Result<Vec<Global>> {
     let refs = context.refs;
     let symbols = refs.symbols;
@@ -2414,11 +2435,13 @@ fn plan_globals<F: crate::elf::read::ElfFormat>(
                         .symbols()
                         .get_raw((def.index as usize).checked_add(object.first_global)?)?;
                     let size = def.aux & !AUX_COMDAT;
-                    let (place, value, info) = match (commons, input.commons) {
+                    let tls = raw.kind() == STT_TLS;
+                    let block = commons.get(usize::from(tls)).copied().flatten();
+                    let (place, value, info) = match (block, input.commons) {
                         (Some((out, base)), Some(block)) => (
                             Place::Out(out),
                             base.wrapping_add(block.offset(id).unwrap_or(0)),
-                            (STB_GLOBAL << 4) | STT_OBJECT,
+                            (STB_GLOBAL << 4) | if tls { STT_TLS } else { STT_OBJECT },
                         ),
                         _ => (
                             Place::Common,

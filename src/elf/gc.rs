@@ -183,6 +183,19 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
     // COMMON has no input section to mark. Record its explicit roots in
     // the same flag the scan sets for references from live sections.
     let keep_common = placement.script.as_ref().is_some_and(|p| p.keep_common);
+    let keep_tls_common = placement.script.as_ref().is_some_and(|p| p.keep_tls_common);
+    let kept_common = |id| {
+        if !keep_common && !keep_tls_common {
+            return false;
+        }
+        let def = refs.symbols.definition(id);
+        def.kind == crate::symbols::DefinitionKind::Common
+            && if super::common::is_tls(refs, &def) {
+                keep_tls_common
+            } else {
+                keep_common
+            }
+    };
     let root_section = |target: &super::refs::Target| {
         if let Def::Common(id) = target.def {
             refs.symbols.set_flags(id, super::scan::REF_LIVE);
@@ -199,9 +212,7 @@ pub fn collect<F: crate::elf::read::ElfFormat>(
                 flags.contains(exported)
                     || flags.contains(super::dso::REF_DYNAMIC)
                     || keep_visible(flags)
-                    || (keep_common
-                        && refs.symbols.definition_kind(id)
-                            == crate::symbols::DefinitionKind::Common)
+                    || kept_common(id)
                     || (!options.undefined_glob.is_empty()
                         && globs.matches(refs.symbols.name(id).bytes()))
             })

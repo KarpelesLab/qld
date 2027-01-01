@@ -412,6 +412,11 @@ succeed. The error message names the missing search path.
   `STT_OBJECT` for ordinary common symbols in `-r` output. By default the
   input type is preserved. Thread-local commons retain `STT_TLS`, and
   allocating ordinary commons with `-d` or a final link yields `STT_OBJECT`.
+- **Thread-local commons** join `.tbss` after ordinary TLS inputs. Scripts
+  can place and retain the block with `*(.tcommon)` and `KEEP(*(.tcommon))`
+  independently of `*(COMMON)`. For `-r -d`, qld also allocates these
+  symbols in `.tbss` so the next link sees their TLS storage. GNU ld
+  2.46 on x86-64 puts them in ordinary `.bss` for this combination.
 - **`--fortran-common`** is the default, as in GNU ld: a common symbol
   extracts a later archive member that holds a global data definition of it
   (not a weak one, a function, or another common). lld defaults to

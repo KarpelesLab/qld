@@ -2345,3 +2345,71 @@ fn choose_common_symbol_type_for_partial_links() {
         }
     }
 }
+
+#[test]
+fn allocate_tls_commons_separately_and_honor_script_keep() {
+    require!("as", "readelf");
+    let dir = scratch("common-tls");
+    assemble(
+        &dir,
+        "start",
+        ".globl _start\n_start: ret\n.tls_common private,8,32\n.comm ordinary,4,8",
+    );
+    assemble(
+        &dir,
+        "more",
+        ".section .tbss,\"awT\",@nobits\n.space 3\n.tls_common private,4,64",
+    );
+    run_ok(
+        &dir,
+        QLD,
+        &["-r", "-d", "start.o", "more.o", "-o", "part.o"],
+    );
+    for file in ["part.o", "out"] {
+        if file == "out" {
+            run_ok(&dir, QLD, &["part.o", "-o", file]);
+        }
+        let info = run_ok(&dir, "readelf", &["-WSl", file]);
+        let tls = info
+            .lines()
+            .find(|line| line.contains(".tbss ") && line.contains("NOBITS"))
+            .unwrap();
+        assert!(tls.contains("WAT") && tls.ends_with(" 64"), "{info}");
+        let table = run_ok(&dir, "readelf", &["-Ws", file]);
+        let row: Vec<_> = table
+            .lines()
+            .find(|l| l.ends_with(" private"))
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert_eq!(
+            &row[1..4],
+            &["0000000000000040", "8", "TLS"],
+            "{file} {table}"
+        );
+        assert!(
+            table
+                .lines()
+                .any(|l| l.ends_with(" ordinary") && l.contains("OBJECT"))
+        );
+    }
+
+    for (keep, drop) in [(".tcommon", "COMMON"), ("COMMON", ".tcommon")] {
+        let script = format!(
+            "SECTIONS {{ . = 0x401000; .text : {{ *(.text) }}
+            .kept : {{ KEEP(*({keep})) }} .unused : {{ *({drop}) }} }}"
+        );
+        fs::write(dir.join("keep.ld"), script).unwrap();
+        run_ok(
+            &dir,
+            QLD,
+            &["--gc-sections", "-T", "keep.ld", "start.o", "-o", "out"],
+        );
+        let table = run_ok(&dir, "readelf", &["-Ws", "out"]);
+        let has_tls = keep == ".tcommon";
+        assert_eq!(table.contains(" private"), has_tls, "{table}");
+        assert_eq!(table.contains(" ordinary"), !has_tls, "{table}");
+        let segments = run_ok(&dir, "readelf", &["-Wl", "out"]);
+        assert_eq!(segments.contains(" TLS "), has_tls, "{segments}");
+    }
+}
