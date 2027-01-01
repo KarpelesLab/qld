@@ -4572,3 +4572,39 @@ fn gnu_unique_conversion_applies_only_to_final_symbol_tables() {
         check("lib.so", binding, 2);
     }
 }
+
+#[test]
+fn missing_version_diagnostics_are_stable_across_thread_counts() {
+    require!("as");
+    let dir = scratch("missing-version-order");
+    fs::write(dir.join("versions"), "API { global: func*; };").unwrap();
+    let mut source = String::from(".text\n");
+    for i in 0..1024 {
+        source.push_str(&format!(
+            ".globl f{i}\nf{i}: ret\n.symver f{i},func{i}@@ABSENT{i}\n"
+        ));
+    }
+    assemble(&dir, "many", &source);
+    let mut expected = None;
+    for threads in [1, 2, 4, 8] {
+        let result = qld(
+            &dir,
+            &[
+                "--no-fork",
+                &format!("--threads={threads}"),
+                "-shared",
+                "--version-script=versions",
+                "many.o",
+                "-o",
+                "out.so",
+            ],
+        );
+        assert!(!result.status.success());
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            stderr.contains("version node not found for symbol func"),
+            "{stderr}"
+        );
+        assert_eq!(&stderr, expected.get_or_insert_with(|| stderr.clone()));
+    }
+}

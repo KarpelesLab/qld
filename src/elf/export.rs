@@ -713,7 +713,8 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
         options.exclude_libs.contains(&base)
     };
 
-    let any_explicit_version = mode.shared
+    let any_explicit_version = script.is_none()
+        && mode.shared
         && files
             .iter()
             .filter_map(|f| f.object.as_ref())
@@ -723,175 +724,188 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
     // assign version indices to those definitions as for a shared object.
     let assign_versions = mode.dynamic && (script.is_some() || any_explicit_version);
 
-    let ids: Vec<SymbolId> = symbols.ids().collect();
-    let results: Vec<Result<u16>> = ids
-        .par_iter()
-        .map(|&id| -> Result<u16> {
-            let def = symbols.definition(id);
-            let flags = symbols.flags(id);
-            let mut visibility = merged_visibility(flags);
-            let mut set = SymbolFlags::EMPTY;
-            let mut version = 0u16;
-            match def.kind {
-                DefinitionKind::Shared => {
-                    // A library retained independently can supply a -u
-                    // symbol. Its import keeps the strong binding.
-                    if flags.contains(SymbolFlags::FORCED_UNDEFINED) {
-                        set |= super::dso::REF_REGULAR | super::dso::REF_REGULAR_STRONG;
-                    }
-                    if mode.dynamic {
-                        set |= PREEMPTIBLE;
+    let plan_symbol = |id: SymbolId| -> Result<u16> {
+        let def = symbols.definition(id);
+        let flags = symbols.flags(id);
+        let mut visibility = merged_visibility(flags);
+        let mut set = SymbolFlags::EMPTY;
+        let mut version = 0u16;
+        match def.kind {
+            DefinitionKind::Shared => {
+                // A library retained independently can supply a -u
+                // symbol. Its import keeps the strong binding.
+                if flags.contains(SymbolFlags::FORCED_UNDEFINED) {
+                    set |= super::dso::REF_REGULAR | super::dso::REF_REGULAR_STRONG;
+                }
+                if mode.dynamic {
+                    set |= PREEMPTIBLE;
+                }
+            }
+            DefinitionKind::Undefined | DefinitionKind::Lazy => {
+                // gold weakens unresolved references only after archive
+                // extraction, --as-needed and linker definitions have
+                // had a chance to supply a strong definition.
+                let weaken = options.weak_unresolved_symbols
+                    && flags
+                        .intersects(super::dso::REF_REGULAR_STRONG | SymbolFlags::FORCED_UNDEFINED);
+                if weaken {
+                    symbols
+                        .clear_flags(id, SymbolFlags::REFERENCED | super::dso::REF_REGULAR_STRONG);
+                    set |= SymbolFlags::WEAK_REFERENCED | SymbolFlags::WEAKENED;
+                } else if flags.contains(SymbolFlags::FORCED_UNDEFINED) {
+                    set |= super::dso::REF_REGULAR_STRONG;
+                }
+                let weak_only = weaken || !flags.contains(SymbolFlags::REFERENCED);
+                let bound = if weak_only {
+                    mode.weak_undefined == Some(false)
+                } else {
+                    !mode.shared
+                };
+                if mode.dynamic
+                    && visibility == STV_DEFAULT
+                    && !bound
+                    && mode.kind != OutputKind::StaticPie
+                {
+                    set |= PREEMPTIBLE;
+                }
+            }
+            DefinitionKind::Regular | DefinitionKind::Weak | DefinitionKind::Common => {
+                if !mode.dynamic {
+                    return Ok(0);
+                }
+                let name = symbols.name(id);
+                let file = files.get(def.file.index());
+                let linker_defined = def.file == LINKER_FILE || def.file.index() == 0;
+                let raw = file.and_then(|f| {
+                    let object = f.object.as_ref()?;
+                    object
+                        .elf
+                        .symbols()
+                        .get_raw((def.index as usize).checked_add(object.first_global)?)
+                });
+                if file.is_some_and(excluded) && !linker_defined {
+                    set |= FORCED_LOCAL;
+                    visibility = STV_HIDDEN;
+                }
+                // `_GLOBAL_OFFSET_TABLE_`, `_DYNAMIC`, `__ehdr_start` and the
+                // other PROVIDE_HIDDEN symbols are per-module: never exported,
+                // not even with --export-dynamic (as in GNU ld and lld).
+                // `__start_SEC`/`__stop_SEC` are protected, so the module's
+                // own references to them are not preempted.
+                if def.file == LINKER_FILE
+                    && let Some((_, value)) = linker.get(def.index)
+                {
+                    visibility = super::defined::visibility(value, options);
+                    if visibility == STV_PROTECTED {
+                        set |= VIS_PROTECTED;
                     }
                 }
-                DefinitionKind::Undefined | DefinitionKind::Lazy => {
-                    // gold weakens unresolved references only after archive
-                    // extraction, --as-needed and linker definitions have
-                    // had a chance to supply a strong definition.
-                    let weaken = options.weak_unresolved_symbols
-                        && flags.intersects(
-                            super::dso::REF_REGULAR_STRONG | SymbolFlags::FORCED_UNDEFINED,
-                        );
-                    if weaken {
-                        symbols.clear_flags(
-                            id,
-                            SymbolFlags::REFERENCED | super::dso::REF_REGULAR_STRONG,
-                        );
-                        set |= SymbolFlags::WEAK_REFERENCED | SymbolFlags::WEAKENED;
-                    } else if flags.contains(SymbolFlags::FORCED_UNDEFINED) {
-                        set |= super::dso::REF_REGULAR_STRONG;
-                    }
-                    let weak_only = weaken || !flags.contains(SymbolFlags::REFERENCED);
-                    let bound = if weak_only {
-                        mode.weak_undefined == Some(false)
-                    } else {
-                        !mode.shared
-                    };
-                    if mode.dynamic
-                        && visibility == STV_DEFAULT
-                        && !bound
-                        && mode.kind != OutputKind::StaticPie
-                    {
-                        set |= PREEMPTIBLE;
+                // Explicit versions from `name@VERSION` and
+                // `name@@VERSION`.
+                let explicit = file
+                    .and_then(|f| f.object.as_ref())
+                    .and_then(|o| o.default_version(def.index as usize))
+                    .map(|v| (v, false))
+                    .or_else(|| name.version().map(|v| (v, true)));
+                if assign_versions && visibility != STV_HIDDEN && visibility != STV_INTERNAL {
+                    match (explicit, &script) {
+                        (Some((v, hidden)), Some(script)) => {
+                            let index = script.index_of(v).ok_or_else(|| {
+                                Error::Option(format!(
+                                    "version node not found for symbol {}@{}",
+                                    String::from_utf8_lossy(name.bytes()),
+                                    String::from_utf8_lossy(v)
+                                ))
+                            })?;
+                            version = if hidden { index | VERSYM_HIDDEN } else { index };
+                        }
+                        (Some(_), None) => {}
+                        (None, Some(script)) => match script.lookup(name.bytes()) {
+                            Some((_, true)) => {
+                                set |= FORCED_LOCAL;
+                                visibility = STV_HIDDEN;
+                            }
+                            Some((index, false)) => version = index,
+                            None => {}
+                        },
+                        (None, None) => {}
                     }
                 }
-                DefinitionKind::Regular | DefinitionKind::Weak | DefinitionKind::Common => {
-                    if !mode.dynamic {
-                        return Ok(0);
-                    }
-                    let name = symbols.name(id);
-                    let file = files.get(def.file.index());
-                    let linker_defined = def.file == LINKER_FILE || def.file.index() == 0;
-                    let raw = file.and_then(|f| {
-                        let object = f.object.as_ref()?;
-                        object
-                            .elf
-                            .symbols()
-                            .get_raw((def.index as usize).checked_add(object.first_global)?)
-                    });
-                    if file.is_some_and(excluded) && !linker_defined {
-                        set |= FORCED_LOCAL;
-                        visibility = STV_HIDDEN;
-                    }
-                    // `_GLOBAL_OFFSET_TABLE_`, `_DYNAMIC`, `__ehdr_start` and the
-                    // other PROVIDE_HIDDEN symbols are per-module: never exported,
-                    // not even with --export-dynamic (as in GNU ld and lld).
-                    // `__start_SEC`/`__stop_SEC` are protected, so the module's
-                    // own references to them are not preempted.
-                    if def.file == LINKER_FILE
-                        && let Some((_, value)) = linker.get(def.index)
-                    {
-                        visibility = super::defined::visibility(value, options);
-                        if visibility == STV_PROTECTED {
-                            set |= VIS_PROTECTED;
-                        }
-                    }
-                    // Explicit versions from `name@VERSION` and
-                    // `name@@VERSION`.
-                    let explicit = file
-                        .and_then(|f| f.object.as_ref())
-                        .and_then(|o| o.default_version(def.index as usize))
-                        .map(|v| (v, false))
-                        .or_else(|| name.version().map(|v| (v, true)));
-                    if assign_versions && visibility != STV_HIDDEN && visibility != STV_INTERNAL {
-                        match (explicit, &script) {
-                            (Some((v, hidden)), Some(script)) => {
-                                let index = script.index_of(v).ok_or_else(|| {
-                                    Error::Option(format!(
-                                        "version node not found for symbol {}@{}",
-                                        String::from_utf8_lossy(name.bytes()),
-                                        String::from_utf8_lossy(v)
-                                    ))
-                                })?;
-                                version = if hidden { index | VERSYM_HIDDEN } else { index };
-                            }
-                            (Some(_), None) => {}
-                            (None, Some(script)) => match script.lookup(name.bytes()) {
-                                Some((_, true)) => {
-                                    set |= FORCED_LOCAL;
-                                    visibility = STV_HIDDEN;
-                                }
-                                Some((index, false)) => version = index,
-                                None => {}
-                            },
-                            (None, None) => {}
-                        }
-                    }
-                    let local_visibility = matches!(visibility, STV_HIDDEN | STV_INTERNAL);
-                    let kind = raw.map_or(0, |r| r.kind());
-                    let function = kind == STT_FUNC || kind == STT_GNU_IFUNC;
-                    // `--dynamic-list-data` puts every defined data symbol
-                    // on the dynamic list, as GNU ld does: objects and
-                    // commons, not functions and not `STT_NOTYPE`.
-                    let data = matches!(kind, STT_OBJECT | STT_COMMON)
-                        || def.kind == DefinitionKind::Common;
-                    let listed = (name.version().is_none()
-                        && !dynamic_patterns.is_empty()
-                        && dynamic_patterns.matches(name.bytes()))
-                        || (options.dynamic_list_data && data);
-                    let exported = !local_visibility
-                        && (mode.shared
-                            || (options.export_dynamic && mode.kind != OutputKind::StaticPie)
-                            || flags.contains(REF_DYNAMIC)
-                            || listed);
-                    if exported {
-                        set |= SymbolFlags::EXPORTED;
-                        if mode.shared && visibility == STV_DEFAULT {
-                            let weak = raw.is_some_and(|r| r.binding() == STB_WEAK);
-                            let symbolic = match options.symbolic {
-                                SymbolicMode::None => false,
-                                SymbolicMode::All => true,
-                                SymbolicMode::Functions => function,
-                                SymbolicMode::NonWeak => !weak,
-                                SymbolicMode::NonWeakFunctions => function && !weak,
-                            };
-                            let bound_by_list = has_dynamic_list(options) && !listed;
-                            let absolute = raw
-                                .is_some_and(|r| r.st_shndx == crate::elf::read::consts::SHN_ABS);
-                            // A symbol on the dynamic list stays
-                            // preemptible even under `-Bsymbolic`, as GNU
-                            // ld's `h->dynamic` does.
-                            if (listed || (!symbolic && !bound_by_list)) && !absolute {
-                                set |= PREEMPTIBLE;
-                            }
+                let local_visibility = matches!(visibility, STV_HIDDEN | STV_INTERNAL);
+                let kind = raw.map_or(0, |r| r.kind());
+                let function = kind == STT_FUNC || kind == STT_GNU_IFUNC;
+                // `--dynamic-list-data` puts every defined data symbol
+                // on the dynamic list, as GNU ld does: objects and
+                // commons, not functions and not `STT_NOTYPE`.
+                let data =
+                    matches!(kind, STT_OBJECT | STT_COMMON) || def.kind == DefinitionKind::Common;
+                let listed = (name.version().is_none()
+                    && !dynamic_patterns.is_empty()
+                    && dynamic_patterns.matches(name.bytes()))
+                    || (options.dynamic_list_data && data);
+                let exported = !local_visibility
+                    && (mode.shared
+                        || (options.export_dynamic && mode.kind != OutputKind::StaticPie)
+                        || flags.contains(REF_DYNAMIC)
+                        || listed);
+                if exported {
+                    set |= SymbolFlags::EXPORTED;
+                    if mode.shared && visibility == STV_DEFAULT {
+                        let weak = raw.is_some_and(|r| r.binding() == STB_WEAK);
+                        let symbolic = match options.symbolic {
+                            SymbolicMode::None => false,
+                            SymbolicMode::All => true,
+                            SymbolicMode::Functions => function,
+                            SymbolicMode::NonWeak => !weak,
+                            SymbolicMode::NonWeakFunctions => function && !weak,
+                        };
+                        let bound_by_list = has_dynamic_list(options) && !listed;
+                        let absolute =
+                            raw.is_some_and(|r| r.st_shndx == crate::elf::read::consts::SHN_ABS);
+                        // A symbol on the dynamic list stays
+                        // preemptible even under `-Bsymbolic`, as GNU
+                        // ld's `h->dynamic` does.
+                        if (listed || (!symbolic && !bound_by_list)) && !absolute {
+                            set |= PREEMPTIBLE;
                         }
                     }
                 }
             }
-            if !set.is_empty() {
-                symbols.set_flags(id, set);
-            }
-            Ok(version)
-        })
-        .collect();
+        }
+        if !set.is_empty() {
+            symbols.set_flags(id, set);
+        }
+        Ok(version)
+    };
+
+    // IDs are dense. Each worker writes its own version slots, so we
+    // never materialize an ID list or a Result (including space for a
+    // full linker error) for every symbol. Keep error order independent
+    // of which worker encounters an unknown version first.
     let mut versions = Vec::new();
     if assign_versions {
-        versions.reserve(results.len());
-    }
-    for result in results {
-        let version = result?;
-        if assign_versions {
-            versions.push(version);
+        versions.resize(symbols.len(), 0);
+        // Search for errors by chunk. A parallel find per symbol would
+        // repeatedly consult shared cancellation state in the hot loop.
+        const CHUNK: usize = 256;
+        let first_error = versions
+            .par_chunks_mut(CHUNK)
+            .enumerate()
+            .map(|(chunk, slots)| -> Result<()> {
+                let base = chunk.saturating_mul(CHUNK);
+                for (i, slot) in slots.iter_mut().enumerate() {
+                    *slot = plan_symbol(SymbolId::new(base.saturating_add(i)))?;
+                }
+                Ok(())
+            })
+            .find_first(Result::is_err);
+        if let Some(result) = first_error {
+            result?;
         }
+    } else {
+        (0..symbols.len())
+            .into_par_iter()
+            .try_for_each(|index| plan_symbol(SymbolId::new(index)).map(drop))?;
     }
     Ok(Exports { script, versions })
 }
