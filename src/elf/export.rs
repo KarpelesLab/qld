@@ -33,7 +33,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::HashSet;
+use hashbrown::HashSet;
 
 use rayon::prelude::*;
 
@@ -45,7 +45,7 @@ use crate::elf::read::consts::{
 use crate::error::{Error, Result};
 use crate::ids::{FileId, SymbolId};
 use crate::script::{Pattern, VersionNode};
-use crate::symbols::{DefinitionKind, Resolution, SymbolFlags, SymbolTable, SymbolUse};
+use crate::symbols::{DefinitionKind, Resolution, SymbolFlags, SymbolName, SymbolTable, SymbolUse};
 
 use super::defined::LinkerSymbols;
 use super::dso::{Needed, REF_DYNAMIC};
@@ -257,33 +257,66 @@ impl VersionScript {
     /// order of the script. Wildcards do not count.
     #[must_use]
     pub fn undefined_names(&self, symbols: &SymbolTable<'_>) -> Vec<(&[u8], &[u8])> {
-        let defined: Vec<&[u8]> = symbols
-            .ids()
-            .filter(|&id| {
-                matches!(
-                    symbols.definition_kind(id),
-                    DefinitionKind::Regular | DefinitionKind::Weak | DefinitionKind::Common
-                )
-            })
-            .map(|id| symbols.name(id).bytes())
-            .collect();
-        let plain: HashSet<&[u8]> = defined.iter().copied().collect();
-        let demangled: HashSet<String> = if self.cxx {
-            defined
-                .iter()
-                .filter_map(|name| crate::demangle::try_demangle(name))
-                .collect()
-        } else {
-            HashSet::new()
+        let defined = |id| {
+            matches!(
+                symbols.definition_kind(id),
+                DefinitionKind::Regular | DefinitionKind::Weak | DefinitionKind::Common
+            )
         };
+        // Most compiler-generated scripts name existing, unversioned
+        // symbols. Use their interned definitions directly, without
+        // allocating or hashing a second copy of every definition.
         let mut missing: Vec<&Exact> = self
             .exact
             .iter()
-            .filter(|e| !e.local && !plain.contains(e.name.as_slice()))
+            .filter(|e| !e.local)
             .filter(|e| {
-                !e.cxx || std::str::from_utf8(&e.name).is_ok_and(|n| !demangled.contains(n))
+                !symbols
+                    .lookup(&SymbolName::new(&e.name))
+                    .is_some_and(defined)
             })
             .collect();
+        if missing.is_empty() {
+            return Vec::new();
+        }
+
+        // A non-default version can still satisfy its base name. Only
+        // demangle while unresolved C++ patterns remain, keeping the
+        // working set bounded by the number of unmatched script entries.
+        let mut plain = HashSet::new();
+        let mut cxx = HashSet::new();
+        for e in &missing {
+            if !e.cxx {
+                plain.insert(e.name.as_slice());
+            } else if std::str::from_utf8(&e.name).is_ok() {
+                cxx.insert(e.name.as_slice());
+            }
+        }
+        for id in symbols.ids() {
+            if plain.is_empty() && cxx.is_empty() {
+                return Vec::new();
+            }
+            let name = symbols.name(id);
+            if (name.version().is_none() && cxx.is_empty()) || !defined(id) {
+                continue;
+            }
+            if name.version().is_some() {
+                plain.remove(name.bytes());
+                cxx.remove(name.bytes());
+            }
+            if !cxx.is_empty()
+                && let Some(text) = crate::demangle::try_demangle(name.bytes())
+            {
+                cxx.remove(text.as_bytes());
+            }
+        }
+        missing.retain(|e| {
+            if e.cxx {
+                cxx.contains(e.name.as_slice())
+            } else {
+                plain.contains(e.name.as_slice())
+            }
+        });
         missing.sort_by_key(|e| e.order);
         missing
             .into_iter()
@@ -809,6 +842,59 @@ mod tests {
                V2 { global: extern "C++" { "f()"; }; };"#,
         );
         assert_eq!(versions.lookup(b"_Z1fv"), Some((2, false)));
+    }
+
+    #[test]
+    fn undefined_versions_check_exact_names_in_script_order() {
+        use crate::symbols::Definition;
+
+        let mut symbols = SymbolTable::new();
+        for (name, version, kind) in [
+            (&b"plain"[..], None, DefinitionKind::Regular),
+            (b"weak", None, DefinitionKind::Weak),
+            (b"common", None, DefinitionKind::Common),
+            (b"legacy", None, DefinitionKind::Undefined),
+            (b"legacy", Some(&b"Old"[..]), DefinitionKind::Regular),
+            (b"_ZN2ns1fEi", None, DefinitionKind::Regular),
+            (b"_ZN2ns1gEv", Some(b"Old"), DefinitionKind::Regular),
+            (b"from_dso", None, DefinitionKind::Shared),
+            (b"from_archive", None, DefinitionKind::Lazy),
+        ] {
+            let id = symbols.intern(SymbolName::with_version(name, version));
+            symbols.replace_definition(
+                id,
+                &Definition {
+                    kind,
+                    ..Definition::undefined()
+                },
+            );
+        }
+        for text in [
+            "V { global: plain; weak; common; local: *; };",
+            "V { global: legacy; local: missing; };",
+            r#"V { global: extern "C++" { "ns::f(int)"; "ns::g()"; }; };"#,
+            "V { global: not_found*; local: local_ignored; };",
+        ] {
+            assert!(script(text).undefined_names(&symbols).is_empty(), "{text}");
+        }
+        let map = script(
+            r#"
+            V1 { global: z; plain; legacy; extern "C++" { "ns::f(int)"; "ns::h()"; }; };
+            V2 { global: from_dso; a; from_archive; "ns::f(int)"; z; } V1;
+        "#,
+        );
+        assert_eq!(
+            map.undefined_names(&symbols),
+            [
+                (&b"z"[..], &b"V1"[..]),
+                (b"ns::h()", b"V1"),
+                (b"from_dso", b"V2"),
+                (b"a", b"V2"),
+                (b"from_archive", b"V2"),
+                (b"ns::f(int)", b"V2"),
+                (b"z", b"V2"),
+            ]
+        );
     }
 
     #[test]

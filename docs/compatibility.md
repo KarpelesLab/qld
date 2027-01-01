@@ -889,6 +889,12 @@ differences:
     `-T*-segment` options too, not only with `--section-start`.
 - **`--optimize-bb-jumps`** is an error: it deletes jumps between the
   sections of `-fbasic-block-sections`, which qld has no other support for.
+- **`--no-undefined-version`** checks exact global patterns against
+  regular, weak and common definitions. A versioned definition can
+  supply its base name. Local patterns and globs need no matching
+  definition. qld looks up ordinary names directly, then checks
+  unresolved entries against versioned or demangled names. Missing
+  entries are diagnosed in script order.
 - **`extern "C++"` patterns** in version scripts and dynamic lists match
   the demangled name (`ns::f(int)`, as `c++filt` prints it), or the name
   itself when it is not mangled, as in GNU ld. The language name is
