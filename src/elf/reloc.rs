@@ -24,7 +24,9 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::elf::read::Relocation;
-use crate::elf::read::consts::{SHF_ALLOC, SHF_WRITE, STT_FUNC, STT_GNU_IFUNC, STT_TLS};
+use crate::elf::read::consts::{
+    SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, STT_FUNC, STT_GNU_IFUNC, STT_TLS,
+};
 use crate::symbols::SymbolFlags;
 
 use super::arch::{
@@ -318,6 +320,38 @@ pub fn decide<F: crate::elf::read::ElfFormat>(
             problem: None,
         });
     }
+    // GOTPCREL to an ordinary definition either relaxes in place or
+    // requests an address slot. Neither case needs TLS or PLT analysis.
+    if F::WORD_SIZE == 8
+        && context.arch == Arch::X86_64
+        && rel.r_type == crate::elf::read::consts::x86_64::R_X86_64_GOTPCREL
+        && matches!(target.def, Def::Section { .. })
+        && !target.is_ifunc()
+    {
+        let relax_code = section_flags & SHF_EXECINSTR != 0
+            && context.relax
+            && !(target.global.is_some() && flags.contains(PREEMPTIBLE))
+            && !(context.mode.pic && flags.contains(super::defined::ABSOLUTE));
+        let class = super::arch::x86_64::gotpcrel(data, rel.offset, rel.addend, relax_code);
+        let slot = section_flags & SHF_ALLOC != 0 && class.kind == Kind::Got;
+        return Ok(Decision {
+            class,
+            dynamic: Dynamic::None,
+            text: false,
+            flags: if slot && target.global.is_some() {
+                SymbolFlags::NEEDS_GOT
+            } else {
+                SymbolFlags::EMPTY
+            },
+            local: if slot && target.global.is_none() {
+                LocalNeed::Got
+            } else {
+                LocalNeed::None
+            },
+            tls_ld: false,
+            problem: None,
+        });
+    }
     decide_general::<F>(context, rel, data, target, flags, section_flags)
 }
 
@@ -334,7 +368,7 @@ fn decide_general<F: crate::elf::read::ElfFormat>(
     // the decision below are made of: read the symbol once.
     let p = props(target, flags);
     let mut classify = classify_context_of(context, &p);
-    classify.code = section_flags & crate::elf::read::consts::SHF_EXECINSTR != 0;
+    classify.code = section_flags & SHF_EXECINSTR != 0;
     // Only ELF32 links can be i386 ones: for the other formats this is
     // gone at compile time, and costs their relocation loops nothing.
     if F::WORD_SIZE == 4 && context.weak_zero {
@@ -574,6 +608,73 @@ mod tests {
         }
         for arch in [Arch::Ppc64Be, Arch::S390x] {
             check_pointers::<Elf64Be>(arch);
+        }
+    }
+
+    #[test]
+    fn gotpcrel_matches_full_relocation_decisions() {
+        for kind in [
+            OutputKind::Shared,
+            OutputKind::Pie,
+            OutputKind::StaticExecutable,
+        ] {
+            let options = LinkOptions {
+                kind,
+                ..LinkOptions::default()
+            };
+            let mode = Mode::new(&options, true);
+            let mut context = Context {
+                mode,
+                relax: true,
+                copy_relocs: true,
+                split_addresses: [false; 2],
+                keep_tls: false,
+                arch: Arch::X86_64,
+                weak_zero: Context::weak_zero(Arch::X86_64, mode),
+                got_pointer: None,
+                arm_targets: super::super::arch::arm::Targets::new(&options),
+            };
+            for (global, flags) in [
+                (None, SymbolFlags::EMPTY),
+                (Some(SymbolId::new(1)), SymbolFlags::EMPTY),
+                (Some(SymbolId::new(1)), PREEMPTIBLE),
+                (Some(SymbolId::new(1)), super::super::defined::ABSOLUTE),
+            ] {
+                let target = Target {
+                    global,
+                    def: Def::Section {
+                        file: 1,
+                        section: 1,
+                        value: 16,
+                    },
+                    raw: Some(RawSymbol::default()),
+                };
+                for section in [0, SHF_ALLOC, SHF_ALLOC | SHF_EXECINSTR] {
+                    for (bytes, addend) in [
+                        (&[0x8b, 0x05][..], -4),
+                        (&[0xff, 0x15], -4),
+                        (&[0x8b, 0x05], 0),
+                        (&[], -4),
+                    ] {
+                        let rel = Relocation {
+                            r_type: crate::elf::read::consts::x86_64::R_X86_64_GOTPCREL,
+                            offset: bytes.len() as u64,
+                            addend,
+                            ..Relocation::default()
+                        };
+                        for relax in [true, false] {
+                            context.relax = relax;
+                            assert_eq!(
+                                decide::<Elf64Le>(&context, &rel, bytes, &target, flags, section),
+                                decide_general::<Elf64Le>(
+                                    &context, &rel, bytes, &target, flags, section
+                                ),
+                                "{kind:?} flags={flags:?} section={section} bytes={bytes:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

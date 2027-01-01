@@ -160,6 +160,12 @@ three things:
   can OR them in without locks.
 - It counts the dynamic relocations each output section will need.
 
+The scan and writer use the same relocation decisions. On x86-64, a
+`GOTPCREL` reference to a section definition has a short path for ordinary
+symbols. It uses the instruction decoder to distinguish address loads
+that can become `lea` from references that need a GOT slot. IFUNCs go
+through the full relocation decision.
+
 ### 7. Garbage collection
 
 `--gc-sections` runs a parallel graph mark. It starts from the roots: the entry

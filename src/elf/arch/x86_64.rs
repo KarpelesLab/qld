@@ -59,6 +59,22 @@ fn byte_after(data: &[u8], offset: u64, forward: u64) -> Option<u8> {
     data.get(at).copied()
 }
 
+/// GNU ld also turns `mov foo@GOTPCREL(%rip), %reg` into `lea` for
+/// the original GOTPCREL encoding (common in rustc output). The same
+/// relocation in a data section always refers to the slot itself.
+#[inline]
+pub(crate) fn gotpcrel(data: &[u8], offset: u64, addend: i64, relax_code: bool) -> Class {
+    if relax_code
+        && addend == -4
+        && byte_before(data, offset, 2) == Some(0x8b)
+        && byte_before(data, offset, 1).is_some_and(|m| m & 0xc7 == 0x05)
+    {
+        class(Kind::RelaxGotPc, Width::I32)
+    } else {
+        class(Kind::Got, Width::I32)
+    }
+}
+
 /// Classifies relocation `r_type` at `offset` in section `data`.
 ///
 /// `context.relax_got` says whether GOT-indirect accesses to the symbol may
@@ -89,22 +105,7 @@ pub fn classify(
         R_X86_64_PC32 | R_X86_64_PLT32 => class(K::Pc, W::I32),
         R_X86_64_PC16 => class(K::Pc, W::I16),
         R_X86_64_PC8 => class(K::Pc, W::I8),
-        R_X86_64_GOTPCREL => {
-            // GNU ld also turns `mov foo@GOTPCREL(%rip), %reg` into `lea`
-            // when the relocation predates GOTPCRELX (rustc emits these).
-            let op = byte_before(data, offset, 2);
-            let modrm = byte_before(data, offset, 1);
-            if relax_got
-                && context.code
-                && addend == -4
-                && op == Some(0x8b)
-                && modrm.is_some_and(|m| m & 0xc7 == 0x05)
-            {
-                class(K::RelaxGotPc, W::I32)
-            } else {
-                class(K::Got, W::I32)
-            }
-        }
+        R_X86_64_GOTPCREL => gotpcrel(data, offset, addend, relax_got && context.code),
         R_X86_64_GOTPCREL64 => class(K::Got, W::W64),
         R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
             let op = byte_before(data, offset, 2);
