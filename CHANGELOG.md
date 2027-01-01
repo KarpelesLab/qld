@@ -7,6 +7,219 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/KarpelesLab/qld/compare/v0.2.1...v0.2.2) - 2027-01-01
+
+### Added
+
+- *(ppc64)* expand dotted version and export patterns in option order
+- *(x86)* honor indirect external access declarations and avoid data copies
+- *(link)* support -Ur for ELF and build MinGW partial constructor lists
+- *(args)* support mold --repro with output-derived archive names
+- *(elf)* diagnose IFUNC resolvers in images with text relocations on request
+- *(debug)* rebuild line-only DWARF units for final ELF links
+- *(elf)* honor --default-imported-symver when resolving and emitting imports
+- *(elf)* emit the OpenBSD WXNEEDED program header on request
+- *(elf)* support GNU --version-exports-section through GC, partial links and LTO
+- *(aarch64)* preserve PAuth ABI declarations and implement -z pauth-report
+- *(debug)* strip obsolete DWARF indexes while preserving DWARF 5 line lookup
+- *(script)* honor linker version controls in final and relocatable output
+- *(args)* honor mmap output switches before environment defaults
+- *(elf)* report output padding once with --warn-section-align
+- *(elf)* report dynamic relative relocations including RELR and GOT slots
+- *(elf)* support gold --weak-unresolved-symbols after resolving libraries
+- *(aarch64)* write Android heap and stack memory tagging requests
+- *(elf)* support -z common and -z nocommon for unallocated symbols
+- *(elf)* number local symbols in input order with -z unique-symbol
+- *(elf)* place read-only dynamic tables and omit DT_DEBUG with -z rodynamic
+- *(elf)* support forced IBT and x86-64 LAM property policies
+- *(elf)* import object and executable addresses with -R and --just-symbols
+- *(elf)* randomize section padding with reproducible lld seeds
+- *(elf)* reserve spare program headers across all ELF layouts
+- *(elf)* force group allocation and retain script addresses in partial links
+- *(macho)* fold equivalent functions before layout and dyld fixups
+- *(elf)* honor --no-gnu-unique in both final symbol tables
+- *(elf)* read and write Android RELR section and dynamic tags
+- *(elf)* emit audit and dependency audit tags and propagate named library requests
+- *(elf)* shuffle and reverse sections with lld-compatible seeds and reproducible replay
+- capture GNU-flavor links as deterministic replayable tar archives
+- remap GNU linker inputs and support alternate filesystem roots
+- *(elf)* merge AArch64 build attributes with GNU feature properties
+- *(macho)* report dependencies, cross-references and timings per link
+- *(reports)* list symbol dependencies between ELF and COFF input sections
+- report per-input definition and archive counts in gold format
+- *(coff)* select archive symbols by pattern and preserve unique sections in partial links
+- *(coff)* collect partial links and explain live section references
+- *(macho)* explain dead-strip roots and mark a compact atom graph
+- *(coff)* read thin archives and index imports and ARM64X twins
+- *(macho)* link thin archives from disk or memory with native and LTO members
+- *(macho)* trace loaded inputs and report archive extractions per slice
+- *(link)* write PE and Mach-O time traces and COFF cross-reference tables
+- *(link)* explain archive extractions and report member counts for ELF and COFF
+- *(api)* return timings, dependencies and section layouts in per-link reports
+- *(macho)* render ld64 maps for final, partial and universal links
+- *(macho)* emit binary dependency info across architectures and LTO
+- *(coff)* write maps and make dependencies and expose PE side buffers
+- *(elf)* emit partial link maps with symbols and cross-references
+- *(elf)* --no-tls-optimize, --[no-]save-restore-funcs, --[no-]check-uleb128
+- *(elf)* -O0, --sort-common, --stats, --time-trace, --print-map-discarded/-locals
+- *(elf)* executable stack, RWX segment and property reports
+- *(elf)* --warn-backrefs, --warn-backrefs-exclude
+- *(elf)* --ignore-data-address-equality, --ignore-function-address-equality
+- *(elf)* -z mark-plt; direct references to protected symbols are errors
+- *(elf)* --apply-dynamic-relocs, -z keep-text-section-prefix
+- *(elf)* --dependent-libraries
+- *(elf)* --copy-dt-needed-entries
+- *(coff)* --guard-cf and --guard-longjmp
+- *(coff)* -r
+- *(coff)* the small MinGW options
+- *(coff)* --icf and --print-icf-sections
+- *(coff)* --delayload
+- *(elf)* options that were accepted and did nothing
+- *(elf)* LoongArch pages are 64 KiB at most and 16 KiB commonly
+- *(coff)* --defsym, --wrap, --appcontainer and numeric entry points
+- *(coff)* --gc-sections for PE images
+- *(elf)* --section-order and --physical-image-base
+- *(m68k)* -r output has GNU ld's section order and fills
+- *(arm)* --fix-v4bx, --fix-v4bx-interworking, --vfp11-denorm-fix, --fix-stm32l4xx-629360
+- *(elf)* PowerPC64 dot symbols and PLT options, section ordering files, non-contiguous regions, section compression, landing pads
+
+### Fixed
+
+- *(args)* preserve StripMode discriminants and order modes by stripping strength
+- *(elf)* share imports for plain and explicitly versioned calls to the same definition
+- *(elf)* combine explicit version rules with the soname fallback
+- *(elf)* resolve -R common declarations before assigning absolute zero
+- *(elf)* distinguish equal absolute definitions from section symbols imported by -R
+- *(s390x)* relax reachable static GOT loads and preserve indirect fallbacks
+- *(riscv)* use the GNU data window for gp relaxation and export its boundaries
+- *(elf)* distinguish archive roots from dynamic references under -u
+- *(x86)* honor -z call-nop and retain accurate relaxed relocation records
+- *(elf)* give thread-local common symbols their own aligned TLS storage
+- *(elf)* preserve distinct group members and build partial group lists in linear time
+- *(elf)* publish static Arm IFUNC stubs and use native Arm and LoongArch startup tables
+- *(elf)* keep a standalone unwind terminator without generating an empty index
+- *(elf)* avoid nested Rayon work inside partial-link COMDAT cache initialization
+- *(aarch64)* use the ABI GOT base and reserve static PLT header slots
+- *(elf)* honor executable version scripts and export public RISC-V and s390x GOT symbols
+- *(arm)* allow different optimization goals in the same link
+- *(coff)* keep unresolved archive requests optional after section GC
+- *(darwin)* reject empty report destinations before consuming inputs
+- *(macho)* resolve explicit exports and honor symbol lists during dead stripping
+- *(inputs)* honor providers for control files and record late dependencies
+- *(elf)* keep trailing dot assignments ahead of orphan sections before /DISCARD/
+- *(elf)* keep script library attributes on GCC LTO replay
+- *(elf)* infer and validate output targets through the input provider and scripts
+- *(link)* enforce required definitions and validate relocatable GC roots
+- *(elf)* merge common alignments and discard unreachable commons
+- *(elf)* finalize debug companions and side files before publishing output
+- *(api)* route time traces through the configured text writer
+- *(elf)* keep unconditional DSOs and parse export files as dynamic lists
+- *(ppc64)* a call to .opd plus an offset reaches its own function when .opd lost descriptors
+- *(m68k)* undefined weak symbols are 0 in a position-dependent executable, without DT_TEXTREL
+- *(coff)* run images that use an old dlltool's delay import library
+- *(coff)* keep the mark of the sections --gc-sections drops
+- *(plugin)* no milestone name in the message of a build without LTO
+- *(elf)* LTO keeps archive definitions a later library member may need
+- *(elf)* undefined thread-local symbols have type STT_TLS
+- *(elf)* weak symbols resolved to zero leave .symtab, as with GNU ld
+- *(elf)* a TLS and a non-TLS view of one symbol are an error
+- *(elf)* PowerPC64 .dynsym keeps the local entry point bits of st_other
+- *(elf)* a section's entry size divides its size, or is 0
+- *(coff)* a DLL given directly is the last choice for a symbol
+- *(coff)* export PRIVATE symbols, refuse names with no ARM64EC form
+- *(elf)* script and -Ttext links use the target's page sizes
+- *(elf)* debug files of images with program headers elsewhere
+- *(elf)* symbols assigned a number are absolute before the relocation scan
+
+### Other
+
+- compare compiler links in reverse order and at lower host load
+- record GNU ld comparisons, LLVM relinks and packed SQLite results
+- *(demangle)* preserve wide Rust constants across the 64-bit boundary
+- *(fixtures)* check readelf and llvm-readobj output with LLVM FileCheck
+- summarize the linker updates and publish measured Clang and Rust comparisons
+- *(elf)* index exact dynamic exports and match quoted operator names literally
+- *(args)* exercise both IFUNC text relocation warning settings and their default
+- *(elf)* index exact version rules by symbol hash while retaining script order
+- *(elf)* reuse dynamic string sort order and bypass batching on one worker
+- *(elf)* plan exports in dense batches and preserve version error order
+- *(elf)* cache dynamic string suffixes and remap first occurrences in order
+- capture GN and CMake Clang links without running wrappers and replay large argument lists
+- *(gc)* index extra edges by source and use local mark bits on one thread
+- validate reachable COMDAT groups and strict versioned exports in CI
+- *(elf)* reuse interned symbols for strict version script validation
+- *(elf)* attach relocation headers and merge property notes during section classification
+- verify deep ICF chains and dynamic symbol lookup across hash styles
+- *(x86_64)* streamline GOTPCREL decisions for section definitions
+- *(elf)* pin s390x IFUNC coverage and compare Arm partial scripts with binutils 2.46
+- *(elf)* reuse export hash buckets and validate the shared version index space
+- *(elf)* stream partial-link chunks in file order and honor code padding around FILL
+- *(icf)* propagate deep class splits through incoming relocations
+- *(elf)* compare AArch64 feature bits with pre-2.46 GNU ld
+- *(macho)* verify arm64e ICF rebases using the relocations clang emitted
+- update supported architectures, unreleased features and cross-target results
+- publish merge and dynamic relocation timings and validate RELA and RELR sizes in CI
+- *(elf)* collect only offsets for RELR and skip packed records in the writer
+- *(elf)* avoid instruction classification for local ELF64 pointers
+- *(elf)* cache partial-link symbol IDs and skip unused unwind redirects
+- *(args)* classify -z nounique-symbol as the local naming default
+- *(elf)* index global GOT and PLT entries with bounded storage
+- *(elf)* reuse section names and debug classification when parsing objects
+- *(elf)* validate merge records without splitting or hashing for -r
+- *(elf)* index only referenced link-order targets in partial links
+- *(elf)* scan long section names in vectorizable blocks
+- *(script)* consume version patterns once and scan long names by byte class
+- *(elf)* stream ordered partial-link relocations and defer symbol lookups
+- *(elf)* cache compatible duplicate output sections by load flags
+- *(elf)* plan dynamic entries once and index copy relocation aliases by address
+- *(elf)* avoid repeated full script scans when orphan section names collide
+- match dlltool delay imports to undecorated i386 DLL exports
+- use the target compiler’s libc before QEMU can select a host multilib
+- make ELF and COFF checks portable across native CI toolchains
+- summarize new linker features, fixes and performance work for the next release
+- compare cross-target runtime behavior and ELF properties with GNU ld
+- check linker-specific ELF properties and align PowerPC64 test inputs
+- locate cross-compiler C++ runtimes outside the QEMU sysroot
+- reproduce ELF, PE and Darwin scaling and document real-link allocator results
+- *(elf)* scan unversioned symbol names once and skip long debug string blocks
+- publish Linux self-link and section benchmarks with determinism checks
+- *(coff)* stream relocation records and index discarded unwind entries
+- *(elf)* reuse reference chains and skip unused symbol fields during GC
+- *(macho)* borrow universal slices and infer a unique archive architecture
+- *(elf)* streamline debug relocations, retained symbols and string counting
+- capture gold and rustc driver links and verify replayed outputs
+- *(elf)* keep stable positions for interleaved orphan sections
+- correct installed driver paths and verify packaging and MSRV guidance in CI
+- *(elf)* bound the per-object search when folding output flags
+- *(elf)* cache orphan positions and skip unnecessary note scans
+- use an option that is still ignored as the example of one
+- Debian packages on loong64, m68k and ppc64; M4 is done
+- *(projects)* debian.sh builds in a Debian sid root for loong64, m68k and ppc64
+- *(elf)* thread-local mismatch check skips symbols nobody refers to
+- results of building Ubuntu packages with qld
+- archive order in _decimal, exported aliases of environ
+- *(m68k)* undefined thread-local symbols have type STT_TLS, as from as
+- --as-needed libraries with versioned symbols under LTO
+- archive order and LTO as-needed differences seen in packages
+- *(projects)* debian.sh builds Ubuntu packages with qld as the system linker
+- *(coff)* direct DLLs against GNU ld; empty functions, missing llvm tools
+- *(coff)* skip the ARM64EC name check with an lld that cannot link it
+- *(coff)* --gc-sections, --defsym and --wrap for PE
+- *(coff)* --defsym, --wrap, PRIVATE exports and ARM64EC names
+- *(coff)* --gc-sections against GNU ld, and the images run
+- *(arm)* clippy and rustdoc in the erratum fixes
+- *(src)* comments no longer refer to old milestones and workstreams
+- *(elf)* drop an unused import
+- *(alloc)* one thread is within 1% of glibc's peak RSS
+- *(alloc)* off by default, one thread is still above glibc's peak RSS
+- *(alloc)* free ranges keep 2 MiB plus 1 MiB per thread
+- *(alloc)* keep free memory by thread, prefer what this thread freed
+- *(elf)* the relocation loops decide a plain x86-64 PC32 or PLT32 at once
+- *(elf)* 64-byte InputSection, merge groups written a block at a time
+- *(alloc)* slabs and coalescing heaps in the binary's allocator, on by default
+- *(ppc64)* dot symbols, PLT options and R_PPC64_REL24_P9NOTOC
+- *(elf)* compare section ordering, regions, compression and protection marks with GNU ld and lld
+
 ### Added
 
 - Fixtures can run LLVM FileCheck on `readelf` and `llvm-readobj`
