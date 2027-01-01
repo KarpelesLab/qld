@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The default Arm and LoongArch static IFUNC layouts use `.iplt` and
+  startup relocations in `.rel.dyn` or `.rela.dyn`. Static Arm links
+  also reserve the three ABI header words at the start of the GOT.
 - ELF links preserve a standalone `.eh_frame` terminator from startup
   files even when there are no unwind records to index.
 - Partial ELF links initialize discarded COMDAT symbol information per

@@ -1394,6 +1394,13 @@ headers, the hybrid metadata and the import tables.
 
 ## 32-bit Arm
 
+- With the default layout, a static executable puts IFUNC stubs in
+  `.iplt`, their startup relocations in `.rel.dyn` and their slots in the
+  single `.got` after its three reserved words. The function symbol names
+  the stub as in lld. The relocation addend retains the resolver address
+  including its Thumb bit. A lazy dynamic link keeps
+  `.got.plt` separate so that ordinary GOT entries can use RELRO while
+  lazy slots remain writable. GNU ld combines the two on Arm.
 - Exception-index entries are merged per input section, as lld does, rather
   than per entry as GNU ld does (`--no-merge-exidx-entries` turns it off).
   qld always writes the trailing sentinel and aligns `.ARM.exidx` to 4, as
@@ -1893,6 +1900,11 @@ GNU ld (`elf32-m68k.c`) is the reference; lld has no m68k backend.
 
 ## LoongArch64
 
+- The default static IFUNC layout uses `.iplt` and `.rela.dyn` as GNU ld
+  does. Startup relocations have zero `sh_info` and no `SHF_INFO_LINK`.
+- As in lld, qld can rewrite adjacent initial-exec TLS instructions to
+  local-exec even without `R_LARCH_RELAX` markers. In a PIE, GNU ld can
+  keep a GOT load and `DF_STATIC_TLS` for such an input.
 - The maximum page size is 64 KiB and the common one 16 KiB, as in GNU ld
   2.44 and later; older releases have 16 KiB for both. lld has 64 KiB and
   4 KiB.

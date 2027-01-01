@@ -816,10 +816,14 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             let mut list: Vec<Member> = Vec::with_capacity(keys.len().saturating_add(2));
             // With `-z now` there is no lazy binding, and GNU ld puts
             // `.got.plt` at the start of `.got`, inside the RELRO region.
-            let bind_now = input.options.bind_now;
+            // A static Arm link also has one GOT, with the IFUNC slots
+            // following its three reserved words. Lazy dynamic slots must
+            // remain writable after the loader has protected the GOT.
+            let single_got =
+                input.options.bind_now || (input.synth.arch.is_arm() && !input.synth.dynamic());
             match synthetic {
-                Synthetic::GotPlt if bind_now => {}
-                Synthetic::Got if bind_now => {
+                Synthetic::GotPlt if single_got => {}
+                Synthetic::Got if single_got => {
                     list.push(Member::Synthetic(Synthetic::GotPlt));
                     list.push(Member::Synthetic(Synthetic::Got));
                 }
@@ -964,6 +968,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             dropped.push((output_index, placed));
             continue;
         }
+        let mut name = output.name;
         let mut flags = output.flags;
         let mut sh_type = output.sh_type;
         // Zero flags alone don't make an output synthetic: non-allocated
@@ -975,6 +980,24 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         {
             // Purely synthetic: take flags from the kind.
             (flags, sh_type) = synthetic_flags(output.synthetic);
+            // The Arm and LoongArch default scripts put static IFUNC
+            // stubs and their startup relocations in separate sections.
+            // The relocations have no dynamic symbols or sh_info target.
+            let arch = input.synth.arch;
+            if !input.synth.dynamic() && (arch.is_arm() || arch == Arch::LoongArch64) {
+                match output.synthetic {
+                    Synthetic::Plt => name = b".iplt",
+                    Synthetic::RelaPlt => {
+                        name = if arch.uses_rel() {
+                            b".rel.dyn"
+                        } else {
+                            b".rela.dyn"
+                        };
+                        flags = SHF_ALLOC;
+                    }
+                    _ => {}
+                }
+            }
         } else if output.synthetic != Synthetic::None
             && placed
                 .iter()
@@ -991,7 +1014,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             *slot = u32::try_from(out_sections.len()).unwrap_or(NONE);
         }
         out_sections.push(OutSection {
-            name: output.name,
+            name,
             output: u32::try_from(output_index).unwrap_or(NONE),
             trailer: Trailer::None,
             sh_type,
@@ -2337,7 +2360,9 @@ pub(crate) fn set_links(sections: &mut [OutSection<'_>], synth: &Synth) {
                 }
                 Synthetic::RelaPlt => {
                     section.link = dynsym;
-                    section.info = got_plt;
+                    if section.flags & crate::elf::read::consts::SHF_INFO_LINK != 0 {
+                        section.info = got_plt;
+                    }
                     section.entsize = synth.arch.dyn_reloc_size();
                     if synth.arch.uses_rel() {
                         section.sh_type = crate::elf::read::consts::SHT_REL;
@@ -2360,7 +2385,9 @@ pub(crate) fn set_links(sections: &mut [OutSection<'_>], synth: &Synth) {
                 }
                 // Arm PLT entries are 12 bytes, which is not the 16 the
                 // other architectures use; lld leaves the entry size out.
-                Synthetic::Plt if synth.arch.is_arm() => section.entsize = 0,
+                Synthetic::Plt if synth.arch.is_arm() || section.name == b".iplt" => {
+                    section.entsize = 0;
+                }
                 // PowerPC64 ELFv1: `.plt` is the ABI's `.glink`, whose lazy
                 // entries are not of one size; the call stubs are, and
                 // `.got.plt` is the ABI's `.plt` of function descriptors.

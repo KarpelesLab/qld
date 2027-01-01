@@ -2688,7 +2688,10 @@ fn exception_tables_match_lld_in() {
 const IFUNC_C: &str = r#"
 static int impl_one(void) { return 1; }
 static int impl_two(void) { return 2; }
-static void *resolve_pick(void) { return (void *)impl_two; }
+// Force a real IFUNC call and address relocation even when clang can
+// see the entire resolver at compile time.
+static volatile int choice;
+static void *resolve_pick(void) { return choice ? (void *)impl_one : (void *)impl_two; }
 int pick(void) __attribute__((ifunc("resolve_pick")));
 int (*pointer)(void) = pick;
 void _start(void) {
@@ -2714,6 +2717,22 @@ fn ifunc_links_match_lld_in() {
         ("ifunc-thumb", &["-static", "-e", "_start", "ifunc-thumb.o"]),
     ] {
         let (lld, ours) = link_both(tools, &dir, name, args);
+        let image = Image::load(tools, &dir, &ours);
+        for name in [".iplt", ".rel.dyn", ".got"] {
+            assert!(image.sections.iter().any(|s| s.name == name), "{name}");
+        }
+        assert!(!image.sections.iter().any(|s| s.name == ".got.plt"));
+        let address = |name: &str| image.symbols.iter().find(|(_, _, n)| n == name).unwrap().0;
+        let stub = address("pick");
+        assert_eq!(image.section_of(stub).unwrap().name, ".iplt");
+        assert_eq!(image.word(address("pointer")).map(u64::from), Some(stub));
+        let slot = image.plt_slot(stub).unwrap();
+        let got = image.section_of(slot).unwrap();
+        assert_eq!(got.name, ".got");
+        assert_eq!(slot, got.addr + 12);
+        let resolver = address("resolve_pick");
+        let thumb = u64::from(image.thumb.contains(&resolver));
+        assert_eq!(image.word(slot).map(u64::from), Some(resolver | thumb));
         assert_same(tools, &dir, &lld, &ours);
     }
 }

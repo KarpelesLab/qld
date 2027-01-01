@@ -401,9 +401,10 @@ impl Synth {
             || self.tlsld
             || scan.uses_got_base();
         // A static executable has no dynamic linker to use the reserved
-        // `.got.plt` words; GNU ld's i386, AArch64, s390x and m68k backends still
+        // `.got.plt` words; GNU ld's i386, Arm, AArch64, s390x and m68k backends still
         // reserve them. AArch64 has a separate header at the start of .got.
         let reserve = (dynamic
+            || self.arch.is_arm()
             || matches!(
                 self.arch,
                 Arch::I386 | Arch::AArch64 | Arch::S390x | Arch::M68k

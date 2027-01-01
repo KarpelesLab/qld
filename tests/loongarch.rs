@@ -1743,6 +1743,11 @@ void _start(void) {
         &["--no-relax"],
     );
     assert_same_code(&dir, "out", false);
+    let elf = Elf::read(&dir.join("out.qld"));
+    assert!(elf.section(".iplt").is_some());
+    let rela = elf.section(".rela.dyn").unwrap();
+    assert_eq!(rela.flags, SHF_ALLOC);
+    assert_eq!(rela.link, 0);
     let dynamic = |name: &str| dynamic_relocations(&Elf::read(&dir.join(name)));
     assert_eq!(dynamic("out.lld"), dynamic("out.qld"));
     assert!(

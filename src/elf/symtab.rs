@@ -23,8 +23,8 @@ use rayon::prelude::*;
 
 use crate::args::{DiscardMode, LinkOptions, StripMode};
 use crate::elf::read::consts::{
-    SHN_ABS, SHN_UNDEF, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FILE, STT_OBJECT, STT_SECTION,
-    STT_TLS, STV_DEFAULT, STV_HIDDEN, STV_INTERNAL,
+    SHN_ABS, SHN_UNDEF, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FILE, STT_FUNC, STT_GNU_IFUNC,
+    STT_OBJECT, STT_SECTION, STT_TLS, STV_DEFAULT, STV_HIDDEN, STV_INTERNAL,
 };
 use crate::elf::read::{ElfFormat, ElfKind, RawRecord, RawSymbol, SectionIndex};
 use crate::ids::SymbolId;
@@ -35,6 +35,7 @@ use super::dso::{REF_REGULAR, REF_REGULAR_STRONG};
 use super::dynsym::shndx_of_address;
 use super::export::{Mode, PREEMPTIBLE};
 use super::refs::{Def, Refs};
+use super::synth::Owner;
 use super::values::Addresses;
 
 /// For large, reasonably dense lists, a relocation can look up its
@@ -617,18 +618,30 @@ fn name_len(name: crate::symbols::SymbolName<'_>) -> usize {
     }
 }
 
-/// In executables and shared objects, a TLS symbol's value is its offset in
-/// the TLS template.
-fn tls_relative<F: crate::elf::read::ElfFormat>(
+/// The public symbol and its definition can have different addresses.
+/// In a static Arm executable the callable symbol names the A32 IFUNC
+/// stub. The slot's IRELATIVE addend must still name the original
+/// resolver, including its Thumb bit, so change only the symbol table.
+fn output_definition<F: ElfFormat>(
     addresses: &Addresses<'_, '_, F>,
+    owner: Owner,
     kind: u8,
-    value: u64,
     shndx: u16,
-) -> u64 {
-    if kind != STT_TLS || shndx == SHN_ABS || shndx == SHN_UNDEF {
-        return value;
+    mut value: u64,
+    size: u64,
+) -> (u8, u16, u64, u64) {
+    if kind == STT_GNU_IFUNC
+        && addresses.synth.arch.is_arm()
+        && !addresses.synth.dynamic()
+        && let Some(stub) = addresses.iplt_address(owner)
+    {
+        return (STT_FUNC, shndx_of_address(addresses, stub), stub, 0);
     }
-    value.wrapping_sub(addresses.layout.tls.map_or(0, |t| t.start))
+    // A TLS symbol's value is its offset in the TLS template.
+    if kind == STT_TLS && shndx != SHN_ABS && shndx != SHN_UNDEF {
+        value = value.wrapping_sub(addresses.layout.tls.map_or(0, |t| t.start));
+    }
+    (kind, shndx, value, size)
 }
 
 fn put_sym<F: ElfFormat>(
@@ -828,11 +841,16 @@ fn write_symtab_as<F: ElfFormat>(
                     ),
                     _ => (SHN_ABS, raw.st_value, raw.st_size),
                 };
-                let value = tls_relative(addresses, raw.kind(), value, shndx);
+                let owner = Owner::Local {
+                    file: u32::try_from(file_index).unwrap_or(u32::MAX),
+                    symbol: index as u32,
+                };
+                let (kind, shndx, value, size) =
+                    output_definition(addresses, owner, raw.kind(), shndx, value, size);
                 put_sym::<F>(
                     entry,
                     name_offset,
-                    raw.st_info,
+                    (raw.st_info & 0xf0) | kind,
                     raw.st_other,
                     shndx,
                     value,
@@ -930,7 +948,8 @@ fn write_symtab_as<F: ElfFormat>(
         } else {
             (binding, other)
         };
-        let value = tls_relative(addresses, kind, value, shndx);
+        let (kind, shndx, value, size) =
+            output_definition(addresses, Owner::Global(id), kind, shndx, value, size);
         put_sym::<F>(
             entry,
             name_offset,
