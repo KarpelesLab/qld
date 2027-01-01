@@ -287,12 +287,24 @@ impl StrTab {
     /// Adds `texts` in order and returns their offsets: the same offsets
     /// and contents as calling [`add`](Self::add) on each, in parallel.
     ///
-    /// Hashing, finding strings already present, and copying run in
+    /// Large batches hash, find strings already present, and copy in
     /// parallel. Duplicates within `texts` are found by sorting the new
     /// strings by hash; the offsets are then assigned in order, where each
     /// string's first occurrence takes the next free offset.
     fn add_all(&mut self, texts: &[&[u8]]) -> Result<Vec<u32>> {
         let too_large = || Error::Limit("dynamic string table larger than 4 GiB".into());
+        // With no parallel copies to overlap, append directly and use
+        // the same hash table as later additions. Avoid the sort and the
+        // temporary leader, hash and copy lists for small or serial links.
+        if texts.len() <= STRINGS_PER_TASK || rayon::current_num_threads() == 1 {
+            self.seen.reserve(texts.len(), |&(hash, _)| hash);
+            let offsets = texts
+                .iter()
+                .map(|text| self.add(text))
+                .collect::<Result<_>>()?;
+            u32::try_from(self.data.len()).map_err(|_| too_large())?;
+            return Ok(offsets);
+        }
         let this = &*self;
         let found: Vec<(u64, Option<u32>)> = texts
             .par_iter()
@@ -326,8 +338,6 @@ impl StrTab {
                 }
             }
         }
-        drop(order);
-
         let mut offsets = vec![0u32; texts.len()];
         let mut cursor = self.data.len();
         // Leaders, in order, with their offsets: what to copy.
@@ -381,9 +391,20 @@ impl StrTab {
                 }
             });
         }
-        self.bulk
-            .extend(copies.iter().map(|&(i, offset)| (found[i].0, offset)));
-        self.bulk.par_sort_unstable();
+        // The new strings are already ordered by (hash, position).
+        // Their first occurrences were copied in increasing offset order.
+        // A single batch (the normal case) needs no second sort.
+        let first_batch = self.bulk.is_empty();
+        self.bulk.reserve(copies.len());
+        self.bulk.extend(
+            order
+                .into_iter()
+                .filter(|&i| leader[i as usize] == i)
+                .map(|i| (found[i as usize].0, offsets[i as usize])),
+        );
+        if !first_batch {
+            self.bulk.par_sort_unstable();
+        }
         Ok(offsets)
     }
 }
@@ -2083,6 +2104,36 @@ mod tests {
         merged.remap_names(&mut offsets, start);
         for (&got, &old) in offsets.iter().zip(&expected) {
             assert_eq!(got, merged.offset(old));
+        }
+    }
+
+    #[test]
+    fn repeated_batches_share_names_in_serial_and_parallel() {
+        let words: Vec<_> = (0..12_000).map(|i| format!("word-{i}")).collect();
+        let refs: Vec<_> = words.iter().map(String::as_bytes).collect();
+        let mut expected = StrTab::new();
+        let first: Vec<_> = refs[..8000]
+            .iter()
+            .map(|s| expected.add(s).unwrap())
+            .collect();
+        let second: Vec<_> = refs[4000..]
+            .iter()
+            .map(|s| expected.add(s).unwrap())
+            .collect();
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut actual = StrTab::new();
+                assert_eq!(actual.add_all(&refs[..8000]).unwrap(), first);
+                assert_eq!(actual.add_all(&refs[4000..]).unwrap(), second);
+                assert_eq!(actual.data, expected.data);
+                for name in &refs {
+                    assert_eq!(actual.lookup(name), expected.lookup(name));
+                }
+            });
         }
     }
 

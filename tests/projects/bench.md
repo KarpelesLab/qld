@@ -270,6 +270,16 @@ interleaved runs of the exact-rule link, median peak RSS rose by
 0.7–1.7 MiB. Wall times on the busy build host varied in both
 directions. All outputs compared byte for byte.
 
+Reusing the first hash sort for parallel string batches and inserting
+directly into the string table on one worker reduced the exact-rule
+link from 1,359 to 1,217 million instructions. The driver went from
+4,761 to 4,743 million. In 11 interleaved trials of the exact-rule link,
+median dynamic-stage time fell from 130.30 to 122.55 ms on one worker,
+93.58 to 84.39 ms on four and 93.33 to 91.28 ms on eight. The outputs
+were identical. Peak RSS rose by 1.73 and 4.40 MiB on one and four
+workers and fell by 0.54 MiB on eight. Whole-link CPU and elapsed time
+varied in both directions.
+
 ## Deep call chains and identical code folding
 
 ```sh
