@@ -194,6 +194,13 @@ The format backend creates its linker-generated content: GOT, PLT, `.dynamic`,
 relocations, Mach-O stubs, fixups and `__unwind_info`. At this point each one
 knows its size, or at least an upper bound.
 
+The ELF dynamic symbol table keeps imports first. For GNU hash output,
+the bucket order of the exports also determines the order of the hash
+chains. The writer reuses the hash and bucket from the sort. SysV-only
+output keeps exports in input order. Version definitions and requirements
+share 15 bits of each version index. The planner checks their combined
+count and emits the requirements in runs grouped by library.
+
 ELF relocation writers look up global GOT and PLT entries by symbol ID.
 These tables and the `--emit-relocs` symbol lists share a reverse index.
 Dense lists use direct offsets, sparser lists use a base and presence mask

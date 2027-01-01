@@ -39,7 +39,7 @@ use crate::elf::read::consts::{
     DT_RUNPATH, DT_SONAME, DT_STRSZ, DT_STRTAB, DT_SYMBOLIC, DT_SYMENT, DT_SYMTAB, DT_TEXTREL,
     DT_VERDEF, DT_VERDEFNUM, DT_VERNEED, DT_VERNEEDNUM, DT_VERSYM, SHN_ABS, SHN_UNDEF, STB_GLOBAL,
     STB_WEAK, STT_FUNC, STT_GNU_IFUNC, STT_NOTYPE, STT_OBJECT, STT_TLS, STV_DEFAULT, STV_PROTECTED,
-    VER_FLG_BASE, VER_NDX_GLOBAL,
+    VER_FLG_BASE, VER_NDX_GLOBAL, VERSYM_HIDDEN,
 };
 use crate::elf::read::format::with_format;
 use crate::elf::read::{DynEntry, ElfFormat, ElfKind, RawRecord, RawSymbol};
@@ -879,6 +879,16 @@ pub fn choose<F: crate::elf::read::ElfFormat>(
     with_strong_aliases(refs, input.synth, chosen)
 }
 
+/// Local and global occupy 0 and 1. Definitions and imports share the
+/// remaining low 15 bits of each versym. Bit 15 marks a hidden version.
+fn first_needed_version(definitions: usize, imports: usize) -> Result<u16> {
+    let first = definitions.saturating_add(2);
+    if first.saturating_add(imports) > usize::from(VERSYM_HIDDEN) {
+        return Err(Error::Limit("too many symbol versions".into()));
+    }
+    u16::try_from(first).map_err(|_| Error::Limit("too many symbol versions".into()))
+}
+
 /// The rest of [`plan`], from the symbols [`choose`] picked.
 ///
 /// # Errors
@@ -903,15 +913,15 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     }
     plan.enabled = true;
 
-    let mut imports: Vec<SymbolId> = Vec::new();
+    plan.entries.reserve(chosen.len());
     let mut exports: Vec<Entry> = Vec::new();
-    for &(id, defined) in &chosen {
+    for (id, defined) in chosen {
         // A canonical PLT entry gives an undefined symbol an address the
         // dynamic linker must find by hash, as GNU ld does.
         if defined || symbols.flags(id).contains(SymbolFlags::NEEDS_CANONICAL_PLT) {
             exports.push(Entry::Symbol(id));
         } else {
-            imports.push(id);
+            plan.entries.push(Entry::Symbol(id));
         }
     }
     let version_script = input.exports.script.as_ref();
@@ -936,20 +946,16 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     };
     let gnu = options.hash_style != HashStyle::Sysv;
     let sysv = options.hash_style != HashStyle::Gnu;
-    let hashed_count = exports.len();
-    let nbuckets = if gnu {
-        bucket_count(hashed_count, true)
-    } else {
-        1
-    };
-    let mut hashed: Vec<(u32, Entry, u32)> = exports
-        .par_iter()
-        .map(|&entry| {
-            let hash = gnu_hash(entry_name(entry));
-            (hash, entry, hash.checked_rem(nbuckets).unwrap_or(0))
-        })
-        .collect();
-    if gnu {
+    plan.first_hashed = plan.entries.len();
+    let nbuckets = bucket_count(exports.len(), true);
+    let hashed = if gnu {
+        let mut hashed: Vec<_> = exports
+            .into_par_iter()
+            .map(|entry| {
+                let hash = gnu_hash(entry_name(entry));
+                (hash, entry, hash.checked_rem(nbuckets).unwrap_or(0))
+            })
+            .collect();
         // Keys are unique, so an unstable sort orders like a stable one.
         hashed.par_sort_unstable_by_key(|&(_, entry, bucket)| {
             let key = match entry {
@@ -958,11 +964,14 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
             };
             (bucket, key)
         });
-    }
-    plan.entries = imports.iter().map(|&id| Entry::Symbol(id)).collect();
-    plan.first_hashed = plan.entries.len();
-    plan.entries
-        .extend(hashed.iter().map(|&(_, entry, _)| entry));
+        plan.entries
+            .extend(hashed.iter().map(|&(_, entry, _)| entry));
+        hashed
+    } else {
+        // A SysV-only table preserves the input order of the exports.
+        plan.entries.extend(exports);
+        Vec::new()
+    };
     if u32::try_from(plan.entries.len().saturating_add(1)).is_err() {
         return Err(Error::Limit("too many dynamic symbols".into()));
     }
@@ -988,26 +997,15 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
         .collect();
     // Versions needed: (file, version name) in file order, then name.
     let mut need_list: Vec<(usize, &[u8])> = imported.iter().flatten().copied().collect();
-    need_list.sort_unstable();
     // glibc refuses an object whose loader is too old for it unless the
     // output names the matching `GLIBC_ABI_*` version, which its libc.so
     // defines for that purpose.
-    let glibc_abi = glibc_abi_versions(refs, input.needed, input.synth, options);
-    if !glibc_abi.is_empty() {
-        need_list.extend(glibc_abi);
-        need_list.sort_unstable();
-    }
+    need_list.extend(glibc_abi_versions(refs, input.needed, input.synth, options));
+    need_list.sort_unstable();
     need_list.dedup();
     let verdef_count = version_script.map_or(0, |s| s.defs.len());
     let has_verdef = verdef_count > 0;
-    let first_need_index = if has_verdef {
-        u16::try_from(verdef_count)
-            .ok()
-            .and_then(|n| n.checked_add(2))
-            .ok_or_else(|| Error::Limit("too many symbol versions".into()))?
-    } else {
-        2
-    };
+    let first_need_index = first_needed_version(verdef_count, need_list.len())?;
     let need_index = |file: usize, name: &[u8]| -> u16 {
         need_list
             .binary_search_by(|probe| probe.0.cmp(&file).then(probe.1.cmp(name)))
@@ -1074,12 +1072,8 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     let (names, hashes) = rayon::join(
         || dynstr.add_all(&texts),
         || -> Result<(Vec<u8>, Vec<u8>)> {
-            let hashed_names: Vec<(u32, &[u8])> = hashed
-                .iter()
-                .map(|&(hash, entry, _)| (hash, entry_name(entry)))
-                .collect();
             let gnu_hash = if gnu {
-                build_gnu_hash(&hashed_names, nbuckets, plan.first_hashed, kind)?
+                build_gnu_hash(&hashed, nbuckets, plan.first_hashed, kind)?
             } else {
                 Vec::new()
             };
@@ -1091,33 +1085,35 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
             Ok((gnu_hash, sysv_hash))
         },
     );
+    drop(hashed);
+    drop(texts);
     let names = names?;
     (plan.gnu_hash, plan.sysv_hash) = hashes?;
 
     // The version tables' strings, then the table is complete: names that
     // are tails of other names share their bytes.
-    let version_files: Vec<usize> = {
-        let mut files: Vec<usize> = need_list.iter().map(|&(file, _)| file).collect();
-        files.dedup();
-        files
-    };
+    // The sort above makes each library's versions one contiguous run.
+    let versions_by_file = || need_list.chunk_by(|a, b| a.0 == b.0);
     let needed_name_of = |file: usize| -> &[u8] {
         refs.files
             .get(file)
             .and_then(|f| f.shared.as_ref())
             .map_or(&[][..], |s| s.needed_name.as_slice())
     };
-    for &file in &version_files {
-        dynstr.add(needed_name_of(file))?;
+    for versions in versions_by_file() {
+        if let Some(&(file, _)) = versions.first() {
+            dynstr.add(needed_name_of(file))?;
+            plan.verneed_count = plan.verneed_count.saturating_add(1);
+        }
     }
     for &(_, name) in &need_list {
         dynstr.add(name)?;
     }
-    let base_name: Vec<u8> = input.soname.clone().unwrap_or_default();
+    let base_name = input.soname.as_deref().unwrap_or_default();
     if let Some(script) = version_script
         && has_verdef
     {
-        dynstr.add(&base_name)?;
+        dynstr.add(base_name)?;
         for def in &script.defs {
             dynstr.add(&def.name)?;
             for parent in &def.parents {
@@ -1173,20 +1169,17 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
 
     // `.gnu.version_r`.
     if !need_list.is_empty() {
-        let files = &version_files;
-        plan.verneed_count = u64::try_from(files.len()).unwrap_or(u64::MAX);
         let mut data = Vec::new();
-        for (file_position, &file) in files.iter().enumerate() {
-            let versions: Vec<&[u8]> = need_list
-                .iter()
-                .filter(|(f, _)| *f == file)
-                .map(|&(_, name)| name)
-                .collect();
+        let mut groups = versions_by_file().peekable();
+        let mut index = first_need_index;
+        while let Some(versions) = groups.next() {
+            let Some(&(file, _)) = versions.first() else {
+                continue;
+            };
             let file_name = needed_name_of(file);
             let count = u16::try_from(versions.len())
                 .map_err(|_| Error::Limit("too many needed versions".into()))?;
-            let last_file = file_position.saturating_add(1) == files.len();
-            let next = if last_file {
+            let next = if groups.peek().is_none() {
                 0u32
             } else {
                 u32::from(count).saturating_mul(16).saturating_add(16)
@@ -1196,11 +1189,12 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
             data.extend_from_slice(&e32(kind, string(file_name)));
             data.extend_from_slice(&e32(kind, 16));
             data.extend_from_slice(&e32(kind, next));
-            for (position, &name) in versions.iter().enumerate() {
+            for (position, &(_, name)) in versions.iter().enumerate() {
                 let last = position.saturating_add(1) == versions.len();
                 data.extend_from_slice(&e32(kind, sysv_hash(name)));
                 data.extend_from_slice(&e16(kind, 0));
-                data.extend_from_slice(&e16(kind, need_index(file, name)));
+                data.extend_from_slice(&e16(kind, index));
+                index = index.saturating_add(1);
                 data.extend_from_slice(&e32(kind, string(name)));
                 data.extend_from_slice(&e32(kind, if last { 0 } else { 16 }));
             }
@@ -1212,45 +1206,35 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     if let Some(script) = version_script
         && has_verdef
     {
-        // (flags, index, name, parents)
-        type VerDefEntry = (u16, u16, Vec<u8>, Vec<Vec<u8>>);
-        let mut defs: Vec<VerDefEntry> = Vec::new();
-        defs.push((VER_FLG_BASE, 1, base_name, Vec::new()));
-        for (index, def) in script.defs.iter().enumerate() {
-            let version = u16::try_from(index)
-                .ok()
-                .and_then(|i| i.checked_add(2))
-                .unwrap_or(u16::MAX);
-            defs.push((0, version, def.name.clone(), def.parents.clone()));
-        }
-        plan.verdef_count = u64::try_from(defs.len()).unwrap_or(u64::MAX);
+        // The DSO's base name comes first. Borrow parent names from
+        // the script and resolve their offsets while writing each record.
+        let defs = std::iter::once((VER_FLG_BASE, base_name, &[][..])).chain(
+            script
+                .defs
+                .iter()
+                .map(|def| (0, def.name.as_slice(), def.parents.as_slice())),
+        );
+        let count = script.defs.len().saturating_add(1);
+        plan.verdef_count = u64::try_from(count).unwrap_or(u64::MAX);
         let mut data = Vec::new();
-        let count = defs.len();
-        let mut offsets: Vec<(u32, Vec<u32>)> = Vec::with_capacity(count);
-        for (_, _, name, parents) in &defs {
-            let own = string(name);
-            let mut parent_offsets = Vec::with_capacity(parents.len());
-            for parent in parents {
-                parent_offsets.push(string(parent));
-            }
-            offsets.push((own, parent_offsets));
-        }
-        for (position, ((flags, index, name, parents), (own, parent_offsets))) in
-            defs.iter().zip(&offsets).enumerate()
-        {
+        for (position, (flags, name, parents)) in defs.enumerate() {
+            let index = u16::try_from(position.saturating_add(1))
+                .map_err(|_| Error::Limit("too many symbol versions".into()))?;
             let aux_count = parents.len().saturating_add(1);
             let cnt = u16::try_from(aux_count)
                 .map_err(|_| Error::Limit("too many version parents".into()))?;
             let size = 20u32.saturating_add(u32::from(cnt).saturating_mul(8));
             let last = position.saturating_add(1) == count;
             data.extend_from_slice(&e16(kind, 1));
-            data.extend_from_slice(&e16(kind, *flags));
-            data.extend_from_slice(&e16(kind, *index));
+            data.extend_from_slice(&e16(kind, flags));
+            data.extend_from_slice(&e16(kind, index));
             data.extend_from_slice(&e16(kind, cnt));
             data.extend_from_slice(&e32(kind, sysv_hash(name)));
             data.extend_from_slice(&e32(kind, 20));
             data.extend_from_slice(&e32(kind, if last { 0 } else { size }));
-            let names = std::iter::once(*own).chain(parent_offsets.iter().copied());
+            let names = std::iter::once(name)
+                .chain(parents.iter().map(Vec::as_slice))
+                .map(string);
             for (aux, offset) in names.enumerate() {
                 let last_aux = aux.saturating_add(1) == aux_count;
                 data.extend_from_slice(&e32(kind, offset));
@@ -1262,15 +1246,18 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
 
     plan.dynstr = merged.data;
 
-    let entry_ids: Vec<Option<SymbolId>> = plan
-        .entries
-        .iter()
-        .map(|entry| match entry {
-            Entry::Symbol(id) => Some(*id),
-            Entry::Version(_) => None,
-        })
-        .collect();
-    plan.other = crate::elf::arch::aarch64::variant_pcs_marks(refs, input.synth.arch, &entry_ids);
+    if input.synth.arch == Arch::AArch64 {
+        let entry_ids: Vec<Option<SymbolId>> = plan
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Symbol(id) => Some(*id),
+                Entry::Version(_) => None,
+            })
+            .collect();
+        plan.other =
+            crate::elf::arch::aarch64::variant_pcs_marks(refs, input.synth.arch, &entry_ids);
+    }
 
     plan.dynamic = dynamic_entries(
         input,
@@ -1331,7 +1318,7 @@ fn audit_names<'a>(
 }
 
 fn build_gnu_hash(
-    hashed: &[(u32, &[u8])],
+    hashed: &[(u32, Entry, u32)],
     nbuckets: u32,
     symoffset: usize,
     kind: ElfKind,
@@ -1353,9 +1340,8 @@ fn build_gnu_hash(
     let shift = 26u32;
     let mut bloom = vec![0u64; mask_words];
     let mut buckets = vec![0u32; nbuckets as usize];
-    let mut chains = vec![0u32; count];
     let symoffset32 = u32::try_from(symoffset.saturating_add(1)).map_err(|_| too_big())?;
-    for (position, &(hash, _)) in hashed.iter().enumerate() {
+    for (position, &(hash, _, bucket)) in hashed.iter().enumerate() {
         let word = hash
             .checked_div(word_bits)
             .and_then(|w| w.checked_rem(mask_words32))
@@ -1364,7 +1350,6 @@ fn build_gnu_hash(
             let bit = |h: u32| 1u64 << h.checked_rem(word_bits).unwrap_or(0);
             *slot |= bit(hash) | bit(hash >> shift);
         }
-        let bucket = hash.checked_rem(nbuckets).unwrap_or(0);
         let dynsym_index = u32::try_from(position)
             .ok()
             .and_then(|p| p.checked_add(symoffset32))
@@ -1373,12 +1358,6 @@ fn build_gnu_hash(
             && *slot == 0
         {
             *slot = dynsym_index;
-        }
-        let last = hashed
-            .get(position.saturating_add(1))
-            .is_none_or(|&(next, _)| next.checked_rem(nbuckets).unwrap_or(0) != bucket);
-        if let Some(slot) = chains.get_mut(position) {
-            *slot = if last { hash | 1 } else { hash & !1 };
         }
     }
     let word_size = usize::try_from(kind.word_size()).unwrap_or(8);
@@ -1400,7 +1379,13 @@ fn build_gnu_hash(
     for bucket in buckets {
         data.extend_from_slice(&e32(kind, bucket));
     }
-    for chain in chains {
+    // The bucket ids are already in order. Write chains straight into
+    // the final table, setting bit zero on the last entry in each bucket.
+    for (position, &(hash, _, bucket)) in hashed.iter().enumerate() {
+        let last = hashed
+            .get(position.saturating_add(1))
+            .is_none_or(|&(_, _, next)| next != bucket);
+        let chain = if last { hash | 1 } else { hash & !1 };
         data.extend_from_slice(&e32(kind, chain));
     }
     Ok(data)
@@ -2013,6 +1998,16 @@ pub fn write_dynamic<F: ElfFormat>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn definitions_and_imports_share_the_version_index_space() {
+        assert_eq!(first_needed_version(0, 0).unwrap(), 2);
+        assert_eq!(first_needed_version(32_765, 1).unwrap(), 32_767);
+        assert!(first_needed_version(32_766, 0).is_ok());
+        assert!(first_needed_version(32_765, 2).is_err());
+        assert!(first_needed_version(0, 32_767).is_err());
+        assert!(first_needed_version(1, usize::MAX).is_err());
+    }
 
     #[test]
     fn add_all_matches_adding_one_by_one() {
