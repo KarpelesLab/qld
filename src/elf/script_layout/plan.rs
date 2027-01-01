@@ -334,6 +334,7 @@ fn every_section_named(name: &[u8]) -> InputSectionDescription {
 #[derive(Debug, Default)]
 pub struct Builder {
     plan: LayoutScript,
+    omit_linker_version: bool,
     /// Statements of `SECTIONS` commands not followed by `INSERT`.
     base: Vec<Statement>,
     /// `INSERT` blocks: position, anchor section, statements.
@@ -349,6 +350,15 @@ pub struct Builder {
 }
 
 impl Builder {
+    /// Drop disabled commands before matching so they cannot keep an empty
+    /// output section alive or move the location counter.
+    pub(super) fn with_linker_version(enabled: bool) -> Self {
+        Self {
+            omit_linker_version: !enabled,
+            ..Self::default()
+        }
+    }
+
     /// Adds the layout commands of a parsed script. Commands that are not
     /// about layout (`INPUT`, `ENTRY`, ...) are ignored here.
     ///
@@ -788,6 +798,7 @@ impl Builder {
                 }
                 OutputSectionCommandKind::Fill(fill) => Item::Fill(fill.clone()),
                 OutputSectionCommandKind::Asciz(text) => Item::Asciz(text.clone()),
+                OutputSectionCommandKind::LinkerVersion if self.omit_linker_version => continue,
                 OutputSectionCommandKind::LinkerVersion => Item::LinkerVersion,
                 OutputSectionCommandKind::Assert(assert) => {
                     self.note_expr(&assert.expr, false);

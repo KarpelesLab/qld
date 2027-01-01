@@ -87,7 +87,7 @@ impl Prepared {
             &mut FsReader::default(),
         )
         .map_err(|e| Error::Internal(format!("built-in linker script: {e}")))?;
-        let mut builder = Builder::default();
+        let mut builder = Builder::with_linker_version(self.options.linker_version == Some(true));
         builder.add(&defsym_script(&self.options)?)?;
         builder.add(&default)?;
         if let Some(ordering) = &self.ordering {
@@ -732,7 +732,7 @@ pub(crate) fn prepare_with(
         // Relocatable links have no default layout: sections no script
         // statement takes are orphans of the relocatable writer, and
         // addresses (`-Ttext`, ...) do not apply.
-        let mut builder = Builder::default();
+        let mut builder = Builder::with_linker_version(options.linker_version != Some(false));
         builder.add(&defsyms)?;
         for (script, _) in &loader.scripts {
             builder.add(script)?;
@@ -742,7 +742,7 @@ pub(crate) fn prepare_with(
         }
         Some(builder.finish()?)
     } else {
-        let mut builder = Builder::default();
+        let mut builder = Builder::with_linker_version(options.linker_version != Some(false));
         builder.add(&defsyms)?;
         if !explicit_override {
             let text = default_script(&loader.out);

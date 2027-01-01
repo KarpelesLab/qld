@@ -1274,6 +1274,7 @@ impl GnuParser {
             Action::ExecuteOnly(on) => o.execute_only = on,
             Action::EhFrameHdr(on) => o.eh_frame_hdr = on,
             Action::BuildId => o.build_id = build_id(m)?,
+            Action::LinkerVersion(value) => o.linker_version = Some(value),
             Action::HashStyle => {
                 o.hash_style = match text(m)?.as_str() {
                     "sysv" => HashStyle::Sysv,

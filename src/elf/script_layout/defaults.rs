@@ -624,7 +624,7 @@ pub fn relocatable_script(arch: Arch, embedded: bool) -> String {
         plain(&mut s, name);
     }
     s.push_str(
-        ".comment 0 (INFO) : { *(.comment) }\n\
+        ".comment 0 (INFO) : { *(.comment); LINKER_VERSION; }\n\
          .gnu.build.attributes : { *(.gnu.build.attributes) }\n",
     );
     // GNU ld 2.47 names it for every emulation; the x86 family follows 2.46,

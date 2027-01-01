@@ -181,7 +181,6 @@ above `--warn-*` are in `qld --help` too.
 | `--warn-ifunc-textrel` | Nothing, as in current lld |
 | `-z pauth-report=` | No report |
 | `--disable-multiple-abs-defs`, `--error-handling-script`, `--qmagic`, `-z noreloc-overflow` | Nothing |
-| `--enable-linker-version`, `--disable-linker-version` | `.comment` always names qld |
 | `--toc-optimize`, `--tls-get-addr-optimize`, `--power10-stubs`, `--pcrel-optimize` and their `no-` forms | qld chooses by itself |
 | `--lto-*`, `--thinlto-*`, `--opt-remarks-*`, `-mllvm`, `--save-temps`, `--load-pass-plugin` | The LTO plugin takes its options from `-plugin-opt` |
 
@@ -301,6 +300,13 @@ succeed. The error message names the missing search path.
   btrfs and ext4. `--no-atomic-output` restores the default. The ELF
   driver completes maps, dependency files, traces and debug companions
   before publishing the main output. Each file is committed separately.
+- **Linker identification.** qld adds its version to `.comment` by default
+  on final ELF links and honors `LINKER_VERSION` in explicit scripts.
+  The built-in `-r` script omits the identification by default.
+  Use `--enable-linker-version` or `--disable-linker-version` to control
+  the insertion in either kind of link. The last flag wins. Comments from
+  input files survive either setting. GNU ld's default depends on how
+  binutils was configured.
 - **Build ID values.** `--build-id=md5` and `--build-id=sha1` produce digests
   of the right length and kind, but not the same values as GNU ld: qld hashes
   1 MiB blocks in parallel and then hashes the block digests.

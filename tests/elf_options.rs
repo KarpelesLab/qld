@@ -1619,6 +1619,47 @@ fn output_backings_agree_on_build_ids_and_file_contents() {
 }
 
 #[test]
+fn linker_version_flags_preserve_input_comments_and_script_data() {
+    require!("as");
+    let dir = scratch("linker-version");
+    let asm = function("_start", &[]) + "\n.ident \"Compiler comment\"\n";
+    assemble(&dir, "start", &asm);
+    fs::write(
+        dir.join("version.ld"),
+        "SECTIONS { .text : { *(.text) } .tag (INFO) : { BYTE(0x41) LINKER_VERSION; BYTE(0x42) } \
+         .comment (INFO) : { *(.comment) } }\n",
+    )
+    .unwrap();
+    let on = "--enable-linker-version";
+    let off = "--disable-linker-version";
+    let marker = format!("Linker: {}\0", qld::version_line());
+    for partial in [false, true] {
+        for script in [false, true] {
+            for flags in [&[][..], &[off, on], &[on, off]] {
+                let enabled = flags.last().map_or(script || !partial, |flag| *flag == on);
+                let mut args = vec!["-o", "out", "start.o"];
+                if partial {
+                    args.push("-r");
+                }
+                if script {
+                    args.extend(["-T", "version.ld"]);
+                }
+                args.extend(flags);
+                run_ok(&dir, QLD, &args);
+                let bytes = fs::read(dir.join("out")).unwrap();
+                let has = |s: &[u8]| bytes.windows(s.len()).any(|w| w == s);
+                assert!(has(b"Compiler comment\0"), "{args:?}");
+                assert_eq!(has(marker.as_bytes()), enabled, "{args:?}");
+                if script {
+                    let text = if enabled { marker.as_str() } else { "" };
+                    assert!(has(format!("A{text}B").as_bytes()), "{args:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn failed_side_outputs_do_not_publish_the_executable() {
     require!("as");
     let dir = scratch("late-errors");

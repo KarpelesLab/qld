@@ -1704,6 +1704,10 @@ pub struct LinkOptions {
     pub retain_symbols_file: Option<PathBuf>,
     /// Build ID generation.
     pub build_id: BuildId,
+    /// `--enable-linker-version` or `--disable-linker-version` controls
+    /// `LINKER_VERSION`. By default qld emits its name on a final ELF link
+    /// and in explicit scripts, and omits it from the built-in `-r` layout.
+    pub linker_version: Option<bool>,
     /// Dynamic symbol hash tables to emit.
     pub hash_style: HashStyle,
     /// `--eh-frame-hdr`: create `.eh_frame_hdr` and `PT_GNU_EH_FRAME`.
@@ -2301,6 +2305,7 @@ impl LinkOptions {
             discard: Default::default(),
             retain_symbols_file: Default::default(),
             build_id: Default::default(),
+            linker_version: None,
             hash_style: Default::default(),
             eh_frame_hdr: Default::default(),
             export_dynamic: Default::default(),

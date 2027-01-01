@@ -882,7 +882,9 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
                 _ => {}
             }
             list.extend(keys.iter().map(|k| k.member));
-            if synthetic_goes_last(synthetic) {
+            if synthetic_goes_last(synthetic)
+                && (synthetic != Synthetic::Comment || input.options.linker_version != Some(false))
+            {
                 list.push(Member::Synthetic(synthetic));
             }
             if synthetic == Synthetic::Got && !input.synth.toc.is_empty() {
