@@ -228,6 +228,37 @@ if test "$3" = --threads=1; then : > "$2"; else echo ok > "$2"; fi
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list((self.root / "output").iterdir()), [])
 
+    def test_comparison_retains_all_thread_counts_and_reports_missing_data(self):
+        base = self.root / "before.json"
+        current = self.root / "after.json"
+        row = dict(bench="compiler", linker="qld", threads="2", wall_min=0.25,
+                   wall_median=0.5, size=1200, rss_kib=500, cpu=None,
+                   minflt=0, load_min=1, load_max=2)
+        base.write_text(json.dumps([row, dict(row, threads="4")]))
+        current.write_text(json.dumps([
+            dict(row, wall_median=0.375, size=1320, minflt=25, rss_kib=400),
+            dict(row, linker="custom", threads="16"),
+            dict(row, threads="4", broken="bad image"),
+        ]))
+        cmd = [sys.executable, HERE / "report.py", current]
+        full = subprocess.check_output(cmd, text=True)
+        self.assertIn("| qld | 2 |", full)
+        self.assertIn("| qld | 4 |", full)
+        self.assertIn("| custom | 16 |", full)
+        comparison = subprocess.check_output([*cmd, "--baseline", base], text=True)
+        self.assertIn("500 ms | 375 ms | -25.0% | - | -20.0% | - | +10.0%", comparison)
+        self.assertIn("| custom | 16 | missing |", comparison)
+        self.assertIn("| qld | 4 | 500 ms | fails |", comparison)
+        filtered = subprocess.check_output(
+            [*cmd, "--baseline", base, "--threads", "2", "--label", "qld=new"], text=True)
+        self.assertIn("| new | 2 |", filtered)
+        self.assertNotIn("custom", filtered)
+        self.assertNotIn("fails", filtered)
+        repeated = subprocess.run([*cmd, "--baseline", base, current],
+                                  text=True, capture_output=True)
+        self.assertNotEqual(repeated.returncode, 0)
+        self.assertIn("duplicate result", repeated.stderr)
+
     def test_relative_paths_and_strict_smoke_checks(self):
         self.capture("argv", "--cwd", ".", "--", "-o", "out")
         driver = self.root / "driver"

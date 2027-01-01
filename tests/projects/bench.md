@@ -43,6 +43,26 @@ mold and wild the resource samples come from separate `--no-fork` runs.
 `--rusage-runs 0` skips those runs and records missing values as JSON
 `null`. The full tables show a dash for missing measurements.
 
+### Comparing saved results
+
+Use the same benchmark inputs, options and hardware for both runs.
+Compare their `timings.json` files with
+
+```sh
+python3 benches/report.py --baseline before/timings.json after/timings.json
+```
+
+Each row matches a benchmark, linker name and thread count. The table
+shows median wall times and percentage changes from the baseline.
+Negative values mean a decrease. Missing and failed runs remain visible.
+A dash indicates an unavailable measurement or a change from a zero
+baseline that cannot be expressed as a percentage.
+
+Pass multiple result files, or repeat `--baseline`, to combine separate
+benchmarks or thread counts. Duplicate configurations on either side
+are errors. All measured linkers and thread counts appear by default.
+Use `--linkers qld --threads 1,4` to select a subset.
+
 ## Capturing Chromium and other Ninja links
 
 Use an existing Linux Chromium output directory with native Clang objects.
