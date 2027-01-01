@@ -1518,3 +1518,32 @@ fn archive_reports_match_the_reference_chain_and_preserve_duplicate_paths() {
     assert_eq!(report.archives, silent.archives);
     assert_eq!(report.extractions, silent.extractions);
 }
+
+#[test]
+fn just_symbols_uses_the_input_provider() {
+    use qld::elf::read::{Elf64Le, ElfFile, SectionIndex, Source};
+    let mut options = LinkOptions::new();
+    options.kind = OutputKind::Relocatable;
+    options.input_provider = Some(Arc::new(
+        MemoryFiles::new().with("virtual.rom", objects::answer_object(17)),
+    ));
+    options.push_input(
+        InputKind::JustSymbols("virtual.rom".into()),
+        InputAttrs::default(),
+    );
+    options.push_input(
+        InputKind::bytes("main.o", objects::main_object()),
+        InputAttrs::default(),
+    );
+    let image = link_to_memory(&mut options).unwrap();
+    let elf = ElfFile::<Elf64Le>::parse(&image, Source::new(Path::new("image"))).unwrap();
+    let (index, _) = elf.section_by_name(b".symtab").unwrap();
+    let table = elf.symbol_table(index).unwrap();
+    let answer = table
+        .globals()
+        .map(Result::unwrap)
+        .find(|s| s.name == b"answer")
+        .unwrap();
+    assert_eq!(answer.section, SectionIndex::Absolute);
+    assert_eq!(elf.section_by_name(b".text").unwrap().1.sh_size, 14);
+}

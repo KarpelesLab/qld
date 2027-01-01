@@ -448,6 +448,18 @@ fn binary_input(
 /// I/O errors reading scripts and binary inputs, [`Error::NotFound`] for a
 /// `-T` script that does not exist, and script syntax errors.
 pub fn prepare(options: &LinkOptions) -> Result<Prepared> {
+    // Resolve the dual meaning of -R before inferring an ELF target.
+    // The PE driver shares prepare_with but does not support -R.
+    if options
+        .inputs
+        .iter()
+        .any(|spec| matches!(spec.kind, InputKind::JustSymbols(_)))
+    {
+        let (options, files) = crate::elf::just_symbols::prepare(options)?;
+        let mut prepared = prepare_with(&options, &super::defaults::default_script)?;
+        prepared.files.extend(files);
+        return Ok(prepared);
+    }
     prepare_with(options, &super::defaults::default_script)
 }
 

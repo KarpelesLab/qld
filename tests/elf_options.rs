@@ -1967,3 +1967,131 @@ fn spare_program_headers_cover_the_whole_table() {
         );
     }
 }
+
+#[test]
+fn just_symbols_imports_addresses_without_contents() {
+    require!("as", "ld.bfd", "readelf");
+    let dir = scratch("just-symbols");
+    assemble(
+        &dir,
+        "rom",
+        r#"
+        .section .firmware,"ax",@progbits
+        .local local_only
+        local_only: nop
+        .globl hook
+        .type hook,@function
+        hook: ret
+        .size hook,.-hook
+        .weak weak_api
+        weak_api: ret
+        .hidden state
+        .globl state
+        .type state,@object
+        state: .long 99
+        .size state,4
+        .globl revision
+        revision = 0x3579
+    "#,
+    );
+    assemble(
+        &dir,
+        "main",
+        r#"
+        .globl _start
+        _start: ret
+        .data
+        .quad hook,weak_api,state,revision
+    "#,
+    );
+    for (source, mode) in [("image", "-e"), ("part.o", "-r")] {
+        let mut params = vec![mode];
+        if mode == "-e" {
+            params.push("hook");
+        }
+        params.extend(["--section-start=.firmware=0x8a0000", "rom.o", "-o", source]);
+        run_ok(&dir, "ld.bfd", &params);
+        for linker in ["ld.bfd", QLD] {
+            for spelling in [format!("--just-symbols={source}"), format!("-R{source}")] {
+                run_ok(&dir, linker, &[&spelling, "main.o", "-o", "out"]);
+                let image = Image::read(&dir, "out");
+                assert!(image.section(".firmware").is_none());
+                assert_eq!(
+                    image.words(".data"),
+                    [0x8a0001, 0x8a0002, 0x8a0003, 0x3579],
+                    "{linker} {source}"
+                );
+                let symbols = run_ok(&dir, "readelf", &["-Ws", "out"]);
+                assert!(!symbols.contains("local_only"));
+                for (name, props) in [
+                    ("hook", "1 FUNC GLOBAL DEFAULT ABS"),
+                    ("weak_api", "0 NOTYPE WEAK DEFAULT ABS"),
+                    ("state", "4 OBJECT GLOBAL HIDDEN ABS"),
+                ] {
+                    let line = symbols.lines().find(|l| l.ends_with(name)).unwrap();
+                    assert!(
+                        line.split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .contains(props),
+                        "{line}"
+                    );
+                }
+                let boundary = symbols.lines().find(|l| l.ends_with(" _end")).unwrap();
+                assert!(!boundary.contains(" ABS "), "{boundary}");
+            }
+        }
+    }
+    run_ok(
+        &dir,
+        QLD,
+        &["-r", "-R", "rom.o", "main.o", "-o", "combined.o"],
+    );
+    run_ok(&dir, QLD, &["combined.o", "-o", "final"]);
+    assert_eq!(Image::read(&dir, "final").words(".data"), [1, 2, 3, 0x3579]);
+    run_ok(
+        &dir,
+        QLD,
+        &[
+            "--dependency-file=deps",
+            "--remap-inputs=alias=image",
+            "-Ralias",
+            "main.o",
+            "-o",
+            "mapped",
+        ],
+    );
+    let deps = fs::read_to_string(dir.join("deps")).unwrap();
+    assert!(deps.contains("image") && !deps.contains("alias"), "{deps}");
+    assert_eq!(Image::read(&dir, "mapped").words(".data")[0], 0x8a0001);
+}
+
+#[test]
+fn just_symbols_distinguishes_runtime_paths_and_rejects_dsos() {
+    require!("as", "readelf");
+    let dir = scratch("just-symbols-paths");
+    assemble(&dir, "main", ".globl entry\nentry: ret");
+    fs::create_dir(dir.join("libs")).unwrap();
+    run_ok(
+        &dir,
+        QLD,
+        &[
+            "-shared", "-rpath", "first", "-Rlibs", "-rpath", "between", "-R", "future", "-rpath",
+            "last", "main.o", "-o", "lib.so",
+        ],
+    );
+    let dynamic = run_ok(&dir, "readelf", &["-dW", "lib.so"]);
+    assert!(
+        dynamic.contains("[first:libs:between:future:last]"),
+        "{dynamic}"
+    );
+    for (file, message) in [
+        ("lib.so", "may not be used on DSO"),
+        ("main.s", "requires an ELF"),
+    ] {
+        let result = run(&dir, QLD, &["-R", file, "main.o"]);
+        assert!(!result.status.success());
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(err.contains(file) && err.contains(message), "{err}");
+    }
+}

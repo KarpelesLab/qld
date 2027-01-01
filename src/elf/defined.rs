@@ -322,14 +322,18 @@ pub fn register<F: crate::elf::read::ElfFormat>(
         if !dynamic && value == Value::Dynamic {
             continue;
         }
-        if let Some(id) = symbols.lookup(&SymbolName::new(name.as_bytes()))
-            && (wanted(symbols, id)
-                || (always.contains(&name)
-                    && matches!(
-                        symbols.definition_kind(id),
-                        DefinitionKind::Undefined | DefinitionKind::Lazy | DefinitionKind::Shared
-                    )))
-        {
+        let Some(id) = symbols.lookup(&SymbolName::new(name.as_bytes())) else {
+            continue;
+        };
+        // The default executable script assigns boundary symbols
+        // unconditionally. A -R file can carry another image's boundaries.
+        // Keep explicit --defsym assignments (the internal input).
+        let assigned = always.contains(&name)
+            && (matches!(
+                symbols.definition_kind(id),
+                DefinitionKind::Undefined | DefinitionKind::Lazy | DefinitionKind::Shared
+            ) || (value != Value::Dynamic && symbols.definition(id).file.index() != 0));
+        if assigned || wanted(symbols, id) {
             define(id, value, &mut result);
         }
     }

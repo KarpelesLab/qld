@@ -109,6 +109,24 @@ on the command line. qld records them as attributes on each input.
 `--start-lib`/`--end-lib` (lld). Unbalanced groups, lib markers and
 `--pop-state` are errors.
 
+### Importing symbol values
+
+`-R FILE` and `--just-symbols=FILE` read global definitions from an ELF
+object or executable without linking its contents. For example,
+`qld -R bootloader.elf application.o -o application.elf` can resolve
+calls to fixed firmware addresses. Section definitions become absolute
+symbols. A relocatable object contributes its section address plus the
+symbol offset. Absolute definitions keep their values. Common symbols
+stay common under `-r` and have value zero in a final link.
+
+qld uses the regular symbol table, skips local and undefined symbols and
+keeps the source binding, visibility, type and size. As for other inputs,
+conflicting strong definitions are errors. The default executable layout
+assigns its own `_end`, `_edata` and `__bss_start`. Shared objects and PIEs
+are rejected. As in GNU ld, a directory or a path that does not exist at
+link time adds a runtime search path, in order with explicit `-rpath`
+options. Use `-rpath` to request that meaning unconditionally.
+
 ### Output kind
 
 - The last of `-shared` and `-pie`/`-no-pie` wins, as in GNU ld. `-r`

@@ -590,7 +590,7 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         V,
         A::JustSymbols,
         "FILE",
-        "Use only the symbol values from FILE",
+        "Import ELF symbol values from FILE, or add a runtime search path",
     ),
     alias("just-symbols", V, A::JustSymbols),
     imp(

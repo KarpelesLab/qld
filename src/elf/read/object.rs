@@ -52,6 +52,12 @@ impl<'a, F: ElfFormat> ObjectFile<'a, F> {
             return Err(source.malformed(16, "ELF file type (expected a relocatable object)"));
         }
 
+        Self::with_symbols(elf)
+    }
+
+    /// Also used for `--just-symbols` after checking the file type.
+    pub(crate) fn with_symbols(elf: ElfFile<'a, F>) -> Result<Self> {
+        let source = elf.source();
         let mut symtab: Option<(u32, SectionHeader)> = None;
         let mut shndx: Option<(u32, SectionHeader)> = None;
         for (index, hdr) in elf.enumerate_sections() {

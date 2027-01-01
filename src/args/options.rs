@@ -1607,6 +1607,9 @@ pub struct LinkOptions {
     pub no_dynamic_linker: bool,
     /// `-rpath` entries, in order.
     pub rpaths: Vec<PathBuf>,
+    /// Number of explicit runtime paths preceding each `-R`. The ELF
+    /// driver determines which of those inputs are paths at link time.
+    pub(crate) rpaths_before_symbols: Vec<usize>,
     /// `-rpath-link` entries, in order.
     pub rpath_links: Vec<PathBuf>,
     /// `--enable-new-dtags` (`Some(true)`, `DT_RUNPATH`) or
@@ -2214,6 +2217,7 @@ impl LinkOptions {
             dynamic_linker: Default::default(),
             no_dynamic_linker: Default::default(),
             rpaths: Default::default(),
+            rpaths_before_symbols: Vec::new(),
             rpath_links: Default::default(),
             new_dtags: Default::default(),
             undefined: Default::default(),
@@ -2542,6 +2546,9 @@ impl LinkOptions {
     /// Appends an input with the given attributes.
     pub fn push_input(&mut self, kind: InputKind, attrs: InputAttrs) {
         let position = self.inputs.len();
+        if matches!(kind, InputKind::JustSymbols(_)) {
+            self.rpaths_before_symbols.push(self.rpaths.len());
+        }
         self.inputs.push(InputSpec {
             kind,
             attrs,
