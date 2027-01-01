@@ -69,10 +69,14 @@ def main():
             "--only", "qld,gnu", "--threads", "default,1,2,4",
             "--runs", str(args.runs), "--strict", "--json", results / "timings.json",
         ))
+        summary.append(run(
+            *replay, "--linker", f"qld={qld}", "--only", "qld", "--threads", "1,4",
+            "--laps", "--runs", str(args.runs), "--strict", "--json", results / "stages.json",
+        ))
         hashes = work / "hashes.json"
         summary.append(run(
             *replay, "--determinism", qld, "--det-threads", "1,2,4",
-            "--hashes", hashes,
+            "--strict", "--hashes", hashes,
         ))
         (results / "hashes.json").write_bytes(hashes.read_bytes())
         for title, unit, stage, patterns, sizes in [

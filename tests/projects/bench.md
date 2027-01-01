@@ -25,12 +25,15 @@ python3 benches/ci.py target/release/qld /tmp/qld-results --runs 3
 
 `summary.md` includes a debug qld link replayed with qld and GNU ld,
 followed by the synthetic measurements below. `timings.json` contains
-the replay results and `hashes.json` records the determinism check at
-one, two and four threads. `sections.json` covers five section patterns,
+the replay results. `stages.json` adds per-run stage timings with one
+and four workers. `hashes.json` records the determinism check at
+one, two and four threads. Each of these links includes a version
+check on the resulting executable. `sections.json` covers five section patterns,
 `pairs.json` covers mergeable records and `pointers.json` compares
 RELA with RELR. `depth.json` measures identical code folding and
-`exports.json` compares dynamic hash tables. These files include the
-commit, tool versions and CPU
+`exports.json` compares dynamic hash tables. `groups.json` measures
+garbage collection and `symbols.json` covers version rules and dynamic
+lists. The synthetic results include the commit, tool versions and CPU
 count. CI checks the outputs and reports timings without a speed threshold.
 
 Use `python3 benches/report.py --resources /tmp/qld-results/timings.json`
@@ -161,6 +164,31 @@ across the five thread counts above. The same check passed for Clang
 22.1.8, libclang-cpp, LLVM count, Linux 7.2 and a qld debug build.
 
 ## Clang and Rust compiler driver comparison
+
+### Before and after the ELF changes
+
+The same Clang 22.1.8 and Rust 1.98.1 driver inputs were linked with
+release builds from `1f7b4c6` and `0d49132`. Each row shows the earlier
+and later values. The runner interleaved 11 wall time samples per
+configuration with `--no-sync`. Five additional `--no-fork` samples
+provided CPU time, page faults and peak RSS. Both builds passed the
+smoke tests and produced byte-identical output across builds and at
+one, two and eight workers.
+
+| Input | Workers | Median wall (ms) | Median CPU (ms) | Median minor faults | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clang | 1 | 1,145 → 1,160 | 1,097 → 1,059 | 58,846 → 56,579 | 482 → 479 |
+| Clang | 8 | 823 → 694 | 1,226 → 1,242 | 65,704 → 63,044 | 504 → 506 |
+| Rust driver | 1 | 1,482 → 1,349 | 1,339 → 1,249 | 76,382 → 71,962 | 609 → 609 |
+| Rust driver | 8 | 843 → 761 | 1,540 → 1,588 | 83,245 → 80,379 | 631 → 633 |
+
+Minor faults fell in all four comparisons. The eight-worker links
+finished sooner while using slightly more CPU and memory. The
+single-worker Clang link took 1.3% longer. The host had 64 logical
+CPUs and a one-minute load average of 126–132 during these runs.
+Scheduling delays make the wall time changes particularly uncertain.
+
+### Other linkers
 
 These are five-run median elapsed times and peak RSS on a shared
 64-logical-CPU x86-64 Linux host. The one-minute load average ranged
