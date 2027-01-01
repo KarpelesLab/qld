@@ -67,7 +67,41 @@ The initial standard library build received SIGSEGV in LLVM's
 `JumpThreadingPass`. Repeating `x.py test --stage 1 library/std` with
 `RUST_MIN_STACK=33554432` passed 2,469 tests with 29 ignored. Replaying
 the failing compile directly with each linker’s compiler driver also
-succeeded without that override. The cause remains unresolved.
+succeeded without that override. A subsequent stage 1 bootstrap and
+standard library run with the default stack passed 2,470 tests with
+29 ignored. The original crash has no confirmed cause.
+
+To exercise the linker again on an existing tree, force compiletest
+to rebuild the UI cases. With qld at `d463af2`, the following run
+passed 21,288 tests with 264 ignored. The wrapper recorded 6,056
+linker invocations.
+
+```sh
+python3 x.py test --stage 1 --no-fail-fast --force-rerun tests/ui
+```
+
+### Run-make checks
+
+Some upstream run-make cases invoke `cc` directly. Put a link to
+`$SCRATCH/bin/qclang` named `cc` in a separate directory at the front
+of `PATH` to cover these calls too. Run from the bootstrap source tree.
+
+```sh
+mkdir -p "$SCRATCH/run-make-bin"
+ln -sf "$SCRATCH/bin/qclang" "$SCRATCH/run-make-bin/cc"
+PATH="$SCRATCH/run-make-bin:$PATH" python3 x.py test --stage 1 \
+  --no-fail-fast --set rust.debuginfo-level-std=1 --force-rerun tests/run-make
+```
+
+With the standard library's debug level set to 1, this passed 359
+cases, failed one and ignored 128. The default debug level of zero also
+fails `remap-path-prefix-std`, which checks debug paths in the library.
+
+The remaining `embed-source-dwarf` case checks for exactly one embedded
+source file. With the bootstrap sysroot's source link present, the
+unmodified test counted seven with each of qld, GNU ld and lld.
+Using a separate sysroot containing only `lib/rustlib/$TARGET` from
+stage 1 made the same test pass with all three linkers.
 
 ## Dynamic symbol tables against GNU ld
 

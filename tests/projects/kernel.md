@@ -52,7 +52,12 @@ A run with `KERNEL_VERSION=7.2 JOBS=8` and GCC 15.3 linked all nine
 outputs with qld, passed objtool and booted to the initramfs marker in
 QEMU. A replay with `qld -O2` and GNU ld 2.46.1 matched all 43 allocated
 sections and 238,849 symbol addresses, with no binding differences in
-`nm`. The earlier 7.2.5 results below used GNU ld for ELF32 and `-r`.
+`nm`.
+
+A 7.2.5 rerun also used qld for all nine outputs, including the ELF32
+and relocatable links. It booted in QEMU and matched GNU ld on all
+43 allocated section addresses and sizes, all 238,897 symbol addresses
+and all bindings. The original 7.2.5 run used GNU ld for ELF32 and `-r`.
 
 ## Layout comparison
 
