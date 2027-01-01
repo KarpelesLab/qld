@@ -14,7 +14,8 @@ of the M2 project set link with qld and pass their test suites.
 - **How LTO reaches qld:** the compiler driver passes `-plugin` and its
   `-plugin-opt`s. The scripts count the IR objects ("IR check": every
   object is IR, except assembly sources), and qld refuses IR it cannot hand
-  to a plugin, so a successful link went through the plugin.
+  to a plugin. A run with no IR objects fails. The qld runs also fail if
+  no ELF output is found or any linked output lacks the qld marker.
 
 ## Results
 

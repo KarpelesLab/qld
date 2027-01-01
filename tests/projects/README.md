@@ -55,6 +55,14 @@ For the other builds, `common.sh` writes wrappers into `$SCRATCH/bin`:
 - every script checks `readelf -p .comment` for `Linker: qld` on the
   executables and shared objects it built (`check_linked_by_qld`).
 
+For curl, OpenSSL, CPython and the LTO builds, a missing linker marker
+now fails the project run even when the upstream tests pass. At least
+one qld-linked ELF output must be present. LTO runs also require at
+least one object containing IR. The GNU ld reference mode skips the
+qld marker check. Run `sh tests/projects/test-common.sh target/release/qld`
+to test both the successful and failed marker checks without downloading
+project sources.
+
 `kernel.sh` is the exception: the kernel is built with `LD=` pointing at its
 own shim (`$SCRATCH/bin/ld-kernel`), which logs each call, sends version
 probes to GNU ld and uses qld for all output links by default. See [kernel.md](kernel.md).

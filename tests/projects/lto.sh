@@ -39,14 +39,21 @@ jobs=${JOBS:-$(nproc)}
 count_ir_objects() {
   ir=0
   total=0
-  for f in $(find "$@" -type f -name '*.o' 2>/dev/null); do
+  list=$(mktemp "$SCRATCH/.ir.XXXXXXXX") || return 1
+  if ! find "$@" -type f -name '*.o' > "$list"; then
+    rm -f "$list"
+    return 1
+  fi
+  while IFS= read -r f; do
     total=$((total + 1))
     if [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' ')" = 4243c0de ] ||
       grep -q "\.gnu\.lto_" "$f" 2>/dev/null; then
       ir=$((ir + 1))
     fi
-  done
+  done < "$list"
+  rm -f "$list"
   echo "IR check: $ir of $total objects are LTO IR"
+  [ "$ir" -gt 0 ]
 }
 
 dir="$SCRATCH/build/$PROJECT-lto-$LTO-$MODE"
@@ -147,8 +154,8 @@ case "$PROJECT" in
 esac
 t2=$(now)
 # shellcheck disable=SC2086
-[ "$MODE" = gnu ] || check_linked_by_qld $outputs || true
+[ "$MODE" = gnu ] || check_linked_by_qld $outputs || status=1
 # shellcheck disable=SC2086
-count_ir_objects $outputs
+count_ir_objects $outputs || status=1
 echo "$PROJECT $version, LTO $LTO, $MODE: build $((t1 - t0))s, test $((t2 - t1))s, test exit $status"
 exit $status

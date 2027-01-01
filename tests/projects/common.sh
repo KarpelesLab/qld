@@ -118,8 +118,18 @@ fetch() {
 # Lists the executables and shared objects under the given directories that
 # were not linked by qld (no "Linker: qld" in .comment). Require at
 # least one ELF file to verify.
+# A bootstrap may copy tools built elsewhere. With --allow-unmarked,
+# call the supplied predicate for each ELF file lacking the marker.
+# An accepted copy does not count toward the required qld outputs.
 check_linked_by_qld() (
+  allow=
+  if [ "${1:-}" = --allow-unmarked ]; then
+    allow=$2
+    shift 2
+  fi
+  [ "$#" -gt 0 ] || return 1
   bad=0
+  skipped=0
   total=0
   # Keep paths containing spaces and shell metacharacters intact. The
   # loop must run in this shell so that its counters survive.
@@ -130,13 +140,20 @@ check_linked_by_qld() (
   fi
   while IFS= read -r f; do
     LC_ALL=C readelf -h "$f" 2>/dev/null | grep -Eq 'Type: +(EXEC|DYN)' || continue
-    total=$((total + 1))
-    if ! readelf -p .comment "$f" 2>/dev/null | grep -q 'Linker: qld'; then
+    if ! LC_ALL=C readelf -p .comment "$f" 2>/dev/null | grep -Eq 'Linker: qld([[:space:]]|$)'; then
+      if [ -n "$allow" ] && "$allow" "$f"; then
+        skipped=$((skipped + 1))
+        continue
+      fi
       echo "not linked by qld: $f"
       bad=$((bad + 1))
     fi
+    total=$((total + 1))
   done < "$list"
   rm -f "$list"
+  if [ "$skipped" -gt 0 ]; then
+    echo "linked-by-qld check: skipped $skipped external tools and compiler probes"
+  fi
   echo "linked-by-qld check: $total ELF outputs, $bad not linked by qld"
   [ "$total" -gt 0 ] && [ "$bad" -eq 0 ]
 )

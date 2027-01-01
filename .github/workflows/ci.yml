@@ -31,6 +31,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features --no-fail-fast
       - run: cargo build --release
+      - name: Check that project builds detect a fallback to GNU ld
+        if: runner.os == 'Linux'
+        run: sh tests/projects/test-common.sh target/release/qld
       - name: Benchmark the debug binary link, section placement and dynamic relocations
         if: runner.os == 'Linux'
         run: |

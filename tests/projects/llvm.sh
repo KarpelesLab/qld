@@ -40,7 +40,7 @@ cxx=${LLVM_CXX:-clang++}
 if [ "$KIND" = shared ]; then shared=ON; else shared=OFF; fi
 jobs=${JOBS:-$(nproc)}
 
-if [ -n "${RELINK:-}" ] && [ -f build.ninja ]; then
+if [ "${RELINK:-0}" = 1 ] && [ -f build.ninja ]; then
   # Delete every linked output so that ninja relinks them (and only them)
   # with the current qld. Skip lit's Output directories, which contain
   # temporary binaries and deliberately unreadable test inputs.

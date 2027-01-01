@@ -24,7 +24,7 @@ t0=$(now)
 t1=$(now)
 make -j"$jobs" > make.log 2>&1
 t2=$(now)
-[ "$MODE" = gnu ] || check_linked_by_qld . || true
+[ "$MODE" = gnu ] || check_linked_by_qld .
 set +e
 make test HARNESS_JOBS="$jobs" > check.log 2>&1
 status=$?

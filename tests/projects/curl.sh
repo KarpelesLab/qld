@@ -27,7 +27,7 @@ make -j"$jobs" > make.log 2>&1
 # up front so that link failures show up here.
 make -j"$jobs" -C tests > make-tests.log 2>&1
 t2=$(now)
-[ "$MODE" = gnu ] || check_linked_by_qld lib src tests || true
+[ "$MODE" = gnu ] || check_linked_by_qld lib src tests
 set +e
 make test TFLAGS="-j$jobs -a" > check.log 2>&1
 status=$?

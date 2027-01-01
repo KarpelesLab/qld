@@ -30,7 +30,7 @@ make -j"$jobs" > make.log 2>&1
 t2=$(now)
 # Modules that failed to build or to import are listed at the end of make.
 sed -n '/^The necessary bits/,$p;/^Following modules built successfully but were removed/,$p;/^Failed to build these modules/,$p' make.log
-[ "$MODE" = gnu ] || check_linked_by_qld . || true
+[ "$MODE" = gnu ] || check_linked_by_qld .
 set +e
 # -u all minus the network and very slow resources; --timeout guards hangs.
 LD_LIBRARY_PATH="$dir" ./python -m test -j"$jobs" --timeout 1800 -u all,-network,-urlfetch,-largefile \

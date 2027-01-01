@@ -9,8 +9,9 @@
   -DLLVM_INCLUDE_BENCHMARKS=OFF [-DBUILD_SHARED_LIBS=ON]`
 - **Build:** `ninja -j64`; **tests:** `ninja check-llvm`, `ninja check-clang`,
   `ninja check-lld` (full suites, `LIT_OPTS="-sv"`)
-- `RELINK=1` deletes every linked output of an existing build so that ninja
-  relinks them with the current qld (ninja does not track the linker).
+- `RELINK=1` deletes linked outputs from an existing build so that Ninja
+  relinks them with the current qld. Ninja does not track the linker.
+  Leave `RELINK` unset or set it to `0` to keep existing outputs.
 
 Set `LLVM_BUILD_NAME` to override the build subdirectory. For example,
 `LLVM_VERSION=22.1.8 LLVM_BUILD_NAME=llvm-22.1.8-dylibs JOBS=8` keeps
