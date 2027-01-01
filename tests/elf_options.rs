@@ -2413,3 +2413,104 @@ fn allocate_tls_commons_separately_and_honor_script_keep() {
         assert_eq!(segments.contains(" TLS "), has_tls, "{segments}");
     }
 }
+
+#[test]
+fn x86_call_padding_moves_the_emitted_displacement() {
+    require!("as", "objcopy", "readelf");
+    let dir = scratch("call-nop");
+    for (mode, emulation, operand, kind) in [
+        (
+            "--64",
+            "elf_x86_64",
+            "target@GOTPCREL(%rip)",
+            "R_X86_64_PC32",
+        ),
+        (
+            "--x32",
+            "elf32_x86_64",
+            "target@GOTPCREL(%rip)",
+            "R_X86_64_PC32",
+        ),
+        ("--32", "elf_i386", "target@GOT(%ebx)", "R_386_PC32"),
+    ] {
+        fs::write(dir.join("in.s"), format!(
+            ".text\n.globl _start, target\n_start: call *{operand}\n jmp *{operand}\ntarget: ret\n"
+        )).unwrap();
+        run_ok(&dir, "as", &[mode, "in.s", "-o", "in.o"]);
+        for linker in linkers("ld.bfd") {
+            if linker != QLD {
+                let help = run_ok(&dir, linker, &["--help"]);
+                if !help.contains("call-nop=") || !help.contains(emulation) {
+                    continue;
+                }
+            }
+            for (option, first, offset) in [
+                ("prefix-addr", [0x67u8, 0xe8, 6, 0, 0, 0], 2u64),
+                ("prefix-0x2e", [0x2e, 0xe8, 6, 0, 0, 0], 2),
+                ("suffix-nop", [0xe8, 7, 0, 0, 0, 0x90], 1),
+                ("suffix-204", [0xe8, 7, 0, 0, 0, 0xcc], 1),
+            ] {
+                run_ok(
+                    &dir,
+                    linker,
+                    &[
+                        "-m",
+                        emulation,
+                        "--emit-relocs",
+                        "-z",
+                        &format!("call-nop={option}"),
+                        "in.o",
+                        "-o",
+                        "out",
+                    ],
+                );
+                run_ok(
+                    &dir,
+                    "objcopy",
+                    &["-O", "binary", "-j", ".text", "out", "text"],
+                );
+                let bytes = fs::read(dir.join("text")).unwrap();
+                assert_eq!(&bytes[..6], &first, "{linker} {mode} {option}");
+                assert_eq!(&bytes[6..], &[0xe9, 1, 0, 0, 0, 0x90, 0xc3]);
+                let rels = run_ok(&dir, "readelf", &["-Wr", "out"]);
+                let places: Vec<_> = rels
+                    .lines()
+                    .filter(|line| line.contains(kind))
+                    .map(|l| u64::from_str_radix(l.split_whitespace().next().unwrap(), 16).unwrap())
+                    .collect();
+                let syms = run_ok(&dir, "readelf", &["-Ws", "out"]);
+                let start = syms.lines().find(|l| l.ends_with(" _start")).unwrap();
+                let base =
+                    u64::from_str_radix(start.split_whitespace().nth(1).unwrap(), 16).unwrap();
+                assert_eq!(places, [base + offset, base + 7], "{linker} {mode} {rels}");
+            }
+        }
+    }
+    for bad in ["prefix-bad", "nop", "before-0x90", "suffix-"] {
+        let output = run(&dir, QLD, &["-z", &format!("call-nop={bad}"), "in.o"]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("call-nop"));
+    }
+}
+
+#[test]
+fn emitted_immediate_relocations_lose_the_pc_relative_bias() {
+    require!("as", "readelf");
+    let dir = scratch("got-immediate");
+    assemble(
+        &dir,
+        "in",
+        ".text\n.globl _start, target\n_start: add target@GOTPCREL(%rip), %rax\n test %rax, target@GOTPCREL(%rip)\ntarget: ret",
+    );
+    for linker in linkers("ld.bfd") {
+        run_ok(&dir, linker, &["-q", "in.o", "-o", "out"]);
+        let rels = run_ok(&dir, "readelf", &["-Wr", "out"]);
+        assert_eq!(
+            rels.lines()
+                .filter(|l| l.contains("R_X86_64_32S") && l.ends_with("target + 0"))
+                .count(),
+            2,
+            "{linker} {rels}"
+        );
+    }
+}

@@ -253,10 +253,27 @@ pub struct DynamicFlags {
     pub group: bool,
 }
 
-/// x86 control-flow enforcement options (`-z ibt`, `-z shstk`, …).
+/// One byte of padding for an x86 GOT call relaxed to a direct call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallNop {
+    /// The byte precedes the direct call. The default is the address-size prefix.
+    Prefix(u8),
+    /// The byte follows the direct call.
+    Suffix(u8),
+}
+
+impl Default for CallNop {
+    fn default() -> Self {
+        Self::Prefix(0x67)
+    }
+}
+
+/// x86 branch relaxation and control-flow enforcement options.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct X86Features {
+    /// `-z call-nop=` selects the padding byte and position.
+    pub call_nop: CallNop,
     /// `-z ibt`: mark the output as IBT-compatible.
     pub ibt: bool,
     /// `-z force-ibt`: also diagnose live inputs missing the IBT property.

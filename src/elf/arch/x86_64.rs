@@ -329,6 +329,17 @@ pub(crate) fn write_i32(out: &mut [u8], at: u64, value: i64) -> Result<(), Apply
 /// [`ApplyError`] if the instruction is not one that was classified as
 /// relaxable, or the value does not fit.
 pub fn relax_got(out: &mut [u8], offset: u64, kind: Kind, value: i64) -> Result<(), ApplyError> {
+    relax_got_with_padding(out, offset, kind, value, crate::args::CallNop::default())
+}
+
+pub(super) fn relax_got_with_padding(
+    out: &mut [u8],
+    offset: u64,
+    kind: Kind,
+    value: i64,
+    padding: crate::args::CallNop,
+) -> Result<(), ApplyError> {
+    use crate::args::CallNop;
     let op = get(out, offset, 2)?;
     let modrm = get(out, offset, 1)?;
     if kind == Kind::RelaxGotPcNoPic {
@@ -355,10 +366,20 @@ pub fn relax_got(out: &mut [u8], offset: u64, kind: Kind, value: i64) -> Result<
             write_i32(out, offset, value)
         }
         (0xff, 0x15) => {
-            // call *foo@GOTPCREL(%rip) -> addr32 call foo
-            put(out, offset, -2, 0x67)?;
-            put(out, offset, -1, 0xe8)?;
-            write_i32(out, offset, value)
+            // A suffix moves the displacement and the return PC one byte earlier.
+            match padding {
+                CallNop::Prefix(byte) => {
+                    put(out, offset, -2, byte)?;
+                    put(out, offset, -1, 0xe8)?;
+                    write_i32(out, offset, value)
+                }
+                CallNop::Suffix(byte) => {
+                    put(out, offset, -2, 0xe8)?;
+                    put(out, offset, 3, byte)?;
+                    let at = offset.checked_sub(1).ok_or(ApplyError::OutOfBounds)?;
+                    write_i32(out, at, value.checked_add(1).ok_or(ApplyError::Overflow)?)
+                }
+            }
         }
         (0xff, 0x25) => {
             // jmp *foo@GOTPCREL(%rip) -> jmp foo; nop

@@ -1447,6 +1447,13 @@ headers, the hybrid metadata and the import tables.
 
 ## x86-64 differences settled against GNU ld and lld
 
+- **`-z call-nop=`** selects the spare byte when a GOT-indirect call
+  becomes a direct call on x86-64, x32 and i386. The default `prefix-addr`
+  writes the address-size prefix. `suffix-nop` writes a trailing NOP.
+  `prefix-N` and `suffix-N` use the low byte of the given number, as in
+  GNU ld. A custom byte can change instruction semantics. A relaxed jump
+  always ends with a NOP. `--emit-relocs` follows the new displacement
+  position and removes the PC-relative bias from relaxed immediates.
 - **`GOTPCRELX` in position-dependent output:** GNU ld rewrites a GOT load
   of a non-preemptible symbol to `mov $addr, %reg`; qld writes
   `lea addr(%rip), %reg`, as lld does. Same address, same length.

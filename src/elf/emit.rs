@@ -20,15 +20,15 @@
 //! `Elf_Rela` in `.rela<name>` sections everywhere except i386 and 32-bit
 //! Arm, whose `Elf_Rel` entries go into `.rel<name>` sections and carry no
 //! addend (the value is in the field the relocation patched, as the link
-//! left it). Relocation types are the input's, except that `GOTPCRELX`
-//! relocations the link relaxed become `R_X86_64_PC32` (or
-//! `R_X86_64_32S`/`R_X86_64_32` for immediates), as in GNU ld; TLS
-//! relaxations are not reflected.
+//! left it). The emitted records follow x86 GOT relaxation, including
+//! shifted call and jump displacements, and RISC-V instruction shrinking.
+//! TLS relaxations are not reflected.
 
 #![deny(clippy::arithmetic_side_effects)]
 
 use rayon::prelude::*;
 
+use crate::elf::read::consts::i386::{R_386_32, R_386_GOT32X, R_386_GOTOFF, R_386_PC32};
 use crate::elf::read::consts::x86_64::{
     R_X86_64_32, R_X86_64_32S, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_NONE, R_X86_64_PC32,
     R_X86_64_REX_GOTPCRELX,
@@ -219,24 +219,31 @@ fn output_symbol<F: crate::elf::read::ElfFormat>(
     Some((header as usize, addend))
 }
 
-/// The type GNU ld writes for a relocation: its `GOTPCRELX` conversions
-/// show, other relaxations do not.
-fn output_type<F: crate::elf::read::ElfFormat>(
+/// Match the relocation record to the instruction the x86 writer chose.
+/// The offset names the displacement field, which can move within a
+/// fixed-size instruction. The addend can already include a section offset.
+fn output_relocation<F: crate::elf::read::ElfFormat>(
     input: &WriteInput<'_, '_, '_, F>,
     file: usize,
     section: &InputSection<'_>,
     data: &[u8],
     rel: &Relocation,
-) -> u32 {
-    if !matches!(
-        rel.r_type,
-        R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX
-    ) {
-        return rel.r_type;
-    }
+    place: u64,
+    addend: i64,
+) -> (u64, u32, i64) {
+    use super::arch::Arch;
+    let original = (place, rel.r_type, addend);
+    let i386 = match (input.context.arch, rel.r_type) {
+        (Arch::I386, R_386_GOT32X) => true,
+        (
+            Arch::X86_64 | Arch::X32,
+            R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX,
+        ) => false,
+        _ => return original,
+    };
     let refs = &input.addresses.refs;
     let Some(target) = refs.target(file, rel.symbol as usize) else {
-        return rel.r_type;
+        return original;
     };
     let flags = target
         .global
@@ -249,19 +256,29 @@ fn output_type<F: crate::elf::read::ElfFormat>(
         flags,
         section.header.sh_flags,
     ) else {
-        return rel.r_type;
+        return original;
+    };
+    let byte = |back: usize| {
+        usize::try_from(rel.offset)
+            .ok()
+            .and_then(|o| o.checked_sub(back))
+            .and_then(|o| data.get(o))
+            .copied()
+            .unwrap_or(0)
     };
     match decision.class.kind {
-        Kind::RelaxGotPc => R_X86_64_PC32,
+        Kind::RelaxGotPc => {
+            // The jump always gets a trailing nop. A direct call can
+            // put the spare byte on either side of its displacement.
+            let shift = byte(2) == 0xff
+                && (byte(1) & 0x38 == 0x20
+                    || matches!(input.options.x86.call_nop, crate::args::CallNop::Suffix(_)));
+            let kind = if i386 { R_386_PC32 } else { R_X86_64_PC32 };
+            (place.wrapping_sub(u64::from(shift)), kind, addend)
+        }
+        Kind::RelaxGotOff if i386 => (place, R_386_GOTOFF, addend),
+        Kind::RelaxGotPcNoPic if i386 => (place, R_386_32, addend),
         Kind::RelaxGotPcNoPic => {
-            let byte = |back: usize| {
-                usize::try_from(rel.offset)
-                    .ok()
-                    .and_then(|o| o.checked_sub(back))
-                    .and_then(|o| data.get(o))
-                    .copied()
-                    .unwrap_or(0)
-            };
             let rex = byte(3);
             // x32 clears REX.W of a load, whose immediate is an unsigned
             // 32-bit address; `test` and the binary operators keep their
@@ -271,9 +288,11 @@ fn output_type<F: crate::elf::read::ElfFormat>(
             } else {
                 rex & 0x08 != 0
             };
-            if wide { R_X86_64_32S } else { R_X86_64_32 }
+            let kind = if wide { R_X86_64_32S } else { R_X86_64_32 };
+            // Immediates no longer have the PC-relative -4 bias.
+            (place, kind, addend.wrapping_add(4))
         }
-        _ => rel.r_type,
+        _ => original,
     }
 }
 
@@ -376,23 +395,34 @@ pub fn write<F: crate::elf::read::ElfFormat>(
         };
         if let Some(relas) = relocations(object, index) {
             let emit = |(index, entry): (usize, &mut [u8])| {
-                let Some(rel) = relas.get(index) else { return };
+                let Some(mut rel) = relas.get(index) else {
+                    return;
+                };
+                if input.context.arch == super::arch::Arch::I386
+                    && !relas.is_rela()
+                    && rel.r_type == R_386_GOT32X
+                {
+                    rel.addend = input
+                        .context
+                        .arch
+                        .implicit_addend(rel.r_type, data, rel.offset);
+                }
                 // Linker relaxation (RISC-V) moves offsets in code.
                 let relax = &addresses.layout.relax;
                 let place = base.wrapping_add(relax.map(id, rel.offset));
                 match output_symbol(addresses, plan, section_symbols, file, &rel) {
-                    Some((symbol, addend)) => put::<F>(
-                        entry,
-                        use_rel,
-                        place,
-                        symbol,
-                        relax.emitted_type(
-                            id,
-                            index,
-                            output_type(input, file, section, data, &rel),
-                        ),
-                        addend,
-                    ),
+                    Some((symbol, addend)) => {
+                        let (place, kind, addend) =
+                            output_relocation(input, file, section, data, &rel, place, addend);
+                        put::<F>(
+                            entry,
+                            use_rel,
+                            place,
+                            symbol,
+                            relax.emitted_type(id, index, kind),
+                            addend,
+                        );
+                    }
                     None => put::<F>(entry, use_rel, place, 0, R_X86_64_NONE, 0),
                 }
             };

@@ -2238,7 +2238,8 @@ fn relocate_input<F: crate::elf::read::ElfFormat>(
             written
         };
         let relax_got = |out: &mut [u8], value: i64| {
-            let written = arch.relax_got(out, at, class.kind, value);
+            let written =
+                arch.relax_got_with_padding(out, at, class.kind, value, input.options.x86.call_nop);
             if written == Err(ApplyError::Overflow) {
                 overflow.set(Some(Refused::Field(value as u64)));
             }

@@ -1647,6 +1647,23 @@ impl GnuParser {
                         .ok_or_else(bad)?,
                 );
             }
+            ZAction::CallNop => {
+                use super::CallNop;
+                // GNU ld uses the low byte of a numeric padding value.
+                o.x86.call_nop = match value {
+                    "prefix-addr" => CallNop::default(),
+                    "suffix-nop" => CallNop::Suffix(0x90),
+                    _ => {
+                        let (where_, number) = value.split_once('-').ok_or_else(bad)?;
+                        let byte = parse_int(number).ok_or_else(bad)? as u8;
+                        match where_ {
+                            "prefix" => CallNop::Prefix(byte),
+                            "suffix" => CallNop::Suffix(byte),
+                            _ => return Err(bad()),
+                        }
+                    }
+                };
+            }
             ZAction::StackSize => {
                 let size = parse_int(value).ok_or_else(bad)?;
                 o.stack_size = Some(size);

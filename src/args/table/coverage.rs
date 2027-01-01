@@ -348,6 +348,7 @@ fn z_sample(name: &str) -> &'static str {
     match name {
         "max-page-size" | "common-page-size" => "0x1000",
         "stack-size" => "0x100000",
+        "call-nop" => "suffix-nop",
         "start-stop-visibility" => "hidden",
         "isa-level-report" => "all",
         _ if name.ends_with("-report") => "error",

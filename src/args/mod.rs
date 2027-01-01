@@ -78,9 +78,9 @@ pub use darwin::{
 };
 pub use options::{
     Aarch64Features, AndroidMemtagMode, ArmOptions, ArmTarget2, AutoImageBase, BuildId,
-    CallGraphSort, CancelToken, ColorChoice, CompressSections, DebugCompression, DiscardMode,
-    DynamicFlags, ExecStack, FeatureMark, Flavor, FunctionPad, GotType, HashStyle, IcfMode,
-    InputAttrs, InputFormat, InputKind, InputSpec, LandingPads, LinkOptions, MagicMode,
+    CallGraphSort, CallNop, CancelToken, ColorChoice, CompressSections, DebugCompression,
+    DiscardMode, DynamicFlags, ExecStack, FeatureMark, Flavor, FunctionPad, GotType, HashStyle,
+    IcfMode, InputAttrs, InputFormat, InputKind, InputSpec, LandingPads, LinkOptions, MagicMode,
     OrphanHandling, OutputBacking, OutputBuffer, OutputCompleteHook, OutputFormat, OutputKind,
     PeArgs, PeExplicit, PeHybrid, Ppc64PltOptions, PropertyReport, ReportLevel, RiscvFeatures,
     SectionGroup, SectionOrder, SeparateCode, SortCommon, SortSection, Stm32l4xxFix, StripMode,

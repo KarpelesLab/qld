@@ -1823,7 +1823,7 @@ impl Arch {
         }
     }
 
-    /// Rewrites a relaxed GOT-indirect instruction (x86-64 only).
+    /// Rewrites a relaxed GOT-indirect instruction with default x86 padding.
     ///
     /// # Errors
     ///
@@ -1836,10 +1836,25 @@ impl Arch {
         kind: Kind,
         value: i64,
     ) -> Result<(), ApplyError> {
+        self.relax_got_with_padding(out, offset, kind, value, crate::args::CallNop::default())
+    }
+
+    pub(crate) fn relax_got_with_padding(
+        self,
+        out: &mut [u8],
+        offset: u64,
+        kind: Kind,
+        value: i64,
+        padding: crate::args::CallNop,
+    ) -> Result<(), ApplyError> {
         match self {
-            Self::I386 => i386::relax_got(out, offset, kind, value),
-            Self::X86_64 => x86_64::relax_got(out, offset, kind, value),
-            Self::X32 => x86_64::relax_got_x32(out, offset, kind, value),
+            Self::I386 => i386::relax_got_with_padding(out, offset, kind, value, padding),
+            Self::X32 if kind == Kind::RelaxGotPcNoPic => {
+                x86_64::relax_got_x32(out, offset, kind, value)
+            }
+            Self::X32 | Self::X86_64 => {
+                x86_64::relax_got_with_padding(out, offset, kind, value, padding)
+            }
             Self::AArch64
             | Self::RiscV64
             | Self::RiscV32

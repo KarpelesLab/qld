@@ -434,6 +434,7 @@ pub(crate) enum ZAction {
     MaxPageSize,
     CommonPageSize,
     StackSize,
+    CallNop,
     CopyReloc(bool),
     CombReloc(bool),
     PackRelativeRelocs(bool),
@@ -3623,7 +3624,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
         Z::PropertyReport(&[PropertyReport::Zicfiss]),
         "Report RISC-V inputs lacking shadow stacks: none, warning or error",
     ),
-    zign("call-nop", ZV),
+    zimp(
+        "call-nop",
+        ZV,
+        Z::CallNop,
+        "Set x86 relaxed call padding (prefix-addr, suffix-nop, prefix-N, suffix-N)",
+    ),
     zuns("rel", ZF, NOT_PLANNED),
     zimp(
         "rodynamic",
