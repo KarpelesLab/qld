@@ -238,6 +238,38 @@ For both workloads, the driver compares the default and traced single-thread
 outputs after every link. CI saves the timings in `groups.json` and
 `symbols.json`.
 
+### Export planning and GC measurements
+
+On Linux x86-64, Callgrind measured these user-space instruction counts
+in millions with release binaries, one worker and `--no-fork`. The
+first build includes the ELF section reader changes at `606355d`.
+The second includes strict version validation and version-script
+compilation changes. The third includes the indexed GC edges and local
+mark bits at `14cd70d`. These are cumulative measurements. All three
+builds produced identical outputs on each input.
+
+| Link | Reader | Version changes | GC changes |
+| --- | ---: | ---: | ---: |
+| Rust compiler driver | 4,925 | 4,764 | 4,758 |
+| Driver with section GC | 5,066 | 4,905 | 4,859 |
+| 150,000 exact export rules | 1,702 | 1,623 | 1,548 |
+| 98,304 COMDAT groups | 917 | 916 | 904 |
+
+For the groups case, 11 interleaved runs before and after the GC
+changes gave median CPU times of 198.72 and 191.91 ms at one thread,
+223.81 and 214.55 ms at four and 234.73 and 220.85 ms at eight.
+The output hash was identical across thread counts.
+
+In a separate comparison, caching the last eight name bytes for
+`.dynstr` suffix sorting and remapping first occurrences in order
+reduced the exact-rule link from 1,557 to 1,359 million instructions.
+The driver link went from 4,778 to 4,761 million. Both sides of this
+comparison used the same experimental export planner. The sort uses
+12 extra bytes per distinct name on a 64-bit host. Across nine
+interleaved runs of the exact-rule link, median peak RSS rose by
+0.7–1.7 MiB. Wall times on the busy build host varied in both
+directions. All outputs compared byte for byte.
+
 ## Deep call chains and identical code folding
 
 ```sh

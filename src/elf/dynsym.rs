@@ -388,6 +388,20 @@ impl StrTab {
     }
 }
 
+/// The first eight bytes of the reversed name, most significant first.
+/// NUL never occurs inside a name, so zero padding sorts a short suffix
+/// before any longer string ending in it.
+fn suffix_key(name: &[u8]) -> u64 {
+    if let Some(bytes) = name.last_chunk::<8>() {
+        return u64::from_le_bytes(*bytes);
+    }
+    let mut bytes = [0; 8];
+    for (dest, &byte) in bytes.iter_mut().rev().zip(name.iter().rev()) {
+        *dest = byte;
+    }
+    u64::from_le_bytes(bytes)
+}
+
 impl StrTab {
     /// The offset of `text` if it is in the table.
     fn lookup(&self, text: &[u8]) -> Option<u32> {
@@ -424,19 +438,28 @@ impl StrTab {
                 .unwrap_or_default()
         };
         // By reversed contents, a string sorts just before the strings it
-        // is a tail of.
-        let mut order: Vec<u32> =
-            (0..u32::try_from(strings.len()).map_err(|_| too_large())?).collect();
-        order.par_sort_unstable_by(|&a, &b| {
-            let (a, b) = (text(&strings[a as usize]), text(&strings[b as usize]));
-            a.iter().rev().cmp(b.iter().rev())
+        // is a tail of. Most comparisons need only the cached suffix and
+        // avoid following two offsets back into the string table.
+        let count = u32::try_from(strings.len()).map_err(|_| too_large())?;
+        let mut order: Vec<_> = (0..count)
+            .into_par_iter()
+            .with_min_len(STRINGS_PER_TASK)
+            .map(|i| (suffix_key(text(&strings[i as usize])), i))
+            .collect();
+        let rest = |i: u32| {
+            let name = text(&strings[i as usize]);
+            &name[..name.len().saturating_sub(8)]
+        };
+        order.par_sort_unstable_by(|&(a, i), &(b, j)| {
+            a.cmp(&b)
+                .then_with(|| rest(i).iter().rev().cmp(rest(j).iter().rev()))
         });
         // Walking back, each string is either a tail of the last one kept
         // (which every string between them is a tail of, too) or kept.
         const KEPT: u32 = u32::MAX;
         let mut holder = vec![KEPT; strings.len()];
         let mut last: Option<u32> = None;
-        for &index in order.iter().rev() {
+        for &(_, index) in order.iter().rev() {
             match last {
                 Some(kept)
                     if text(&strings[kept as usize]).ends_with(text(&strings[index as usize])) =>
@@ -485,6 +508,20 @@ struct TailMerged {
 }
 
 impl TailMerged {
+    /// Bulk names were appended consecutively in first-occurrence order.
+    /// Only pre-existing names and repeated names need a binary search.
+    fn remap_names(&self, names: &mut [u32], start: usize) {
+        let mut next = self.old.partition_point(|&o| (o as usize) < start);
+        for offset in names {
+            if self.old.get(next) == Some(offset) {
+                *offset = self.new[next];
+                next = next.saturating_add(1);
+            } else {
+                *offset = self.offset(*offset);
+            }
+        }
+    }
+
     /// The offset in the merged table of the string at `offset` of the
     /// table it was made from; 0 (the empty string) for any other offset.
     fn offset(&self, offset: u32) -> u32 {
@@ -1073,6 +1110,7 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     // The hash tables need no string offset and the string table no hash:
     // they are built side by side (clang exports 150,000 symbols, and each
     // takes about the same time).
+    let names_start = dynstr.data.len();
     let (names, hashes) = rayon::join(
         || dynstr.add_all(&texts),
         || -> Result<(Vec<u8>, Vec<u8>)> {
@@ -1091,7 +1129,7 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     );
     drop(hashed);
     drop(texts);
-    let names = names?;
+    plan.names = names?;
     (plan.gnu_hash, plan.sysv_hash) = hashes?;
 
     // The version tables' strings, then the table is complete: names that
@@ -1127,7 +1165,7 @@ pub fn plan_chosen<F: crate::elf::read::ElfFormat>(
     }
     let merged = dynstr.tail_merge()?;
     let string = |text: &[u8]| -> u32 { dynstr.lookup(text).map_or(0, |o| merged.offset(o)) };
-    plan.names = names.par_iter().map(|&o| merged.offset(o)).collect();
+    merged.remap_names(&mut plan.names, names_start);
     let moved =
         |offsets: Vec<u32>| -> Vec<u32> { offsets.into_iter().map(|o| merged.offset(o)).collect() };
     let needed_names = moved(needed_names);
@@ -2033,13 +2071,47 @@ mod tests {
             table.add(b"sym5").unwrap();
         }
         let expected: Vec<u32> = refs.iter().map(|t| one.add(t).unwrap()).collect();
-        let offsets = all.add_all(&refs).unwrap();
+        let start = all.data.len();
+        let mut offsets = all.add_all(&refs).unwrap();
         assert_eq!(offsets, expected);
         assert_eq!(all.data, one.data);
         // Later single additions still find the batch's strings.
         assert_eq!(all.add(b"sym42").unwrap(), one.add(b"sym42").unwrap());
         assert_eq!(all.add(b"new").unwrap(), one.add(b"new").unwrap());
         assert_eq!(all.data, one.data);
+        let merged = all.tail_merge().unwrap();
+        merged.remap_names(&mut offsets, start);
+        for (&got, &old) in offsets.iter().zip(&expected) {
+            assert_eq!(got, merged.offset(old));
+        }
+    }
+
+    #[test]
+    fn tail_merge_orders_colliding_suffixes_by_the_remaining_bytes() {
+        let mut table = StrTab::new();
+        let names: &[&[u8]] = &[
+            b"\x81abcdefgh",
+            b"abcdefgh",
+            b"\x80abcdefgh",
+            b"\xff\x81abcdefgh",
+            b"bcdefgh",
+            b"gh",
+            b"h",
+            b"\x01\x81abcdefgh",
+        ];
+        let offsets = table.add_all(names).unwrap();
+        let merged = table.tail_merge().unwrap();
+        // Equal cached suffixes are resolved in full reversed-byte order.
+        // Each tail uses the first surviving name after it in that order.
+        assert_eq!(
+            merged.data,
+            b"\0\x80abcdefgh\0\xff\x81abcdefgh\0\x01\x81abcdefgh\0"
+        );
+        let end = |i: usize| merged.offset(offsets[i]) as usize + names[i].len();
+        assert_eq!(end(0), end(7));
+        for i in [1, 4, 5, 6] {
+            assert_eq!(end(i), end(2));
+        }
     }
 
     #[test]
