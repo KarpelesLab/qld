@@ -39,8 +39,8 @@ no differences in the normalized dynamic symbols or dynamic tags. GNU ld
 rejected `--long-plt` for a configure probe and for `clang-repl`, so those
 two attempts were excluded.
 
-A separate 22.1.8 static build and forced relinks at `b47455c` and
-`cc849dd` each verified 127 qld outputs and passed the same 83,070
+A separate 22.1.8 static build and forced relinks at `b47455c`,
+`cc849dd` and `0d49132` each verified 127 qld outputs and passed the same 83,070
 cases. Across the three suites each run had 88 expected failures and
 no unexpected ones.
 Run `RELINK=1` with the same build directory to repeat the links. The

@@ -147,10 +147,10 @@ Set `SQLITE_RELR=1` to add two more runs using qld with
 `-z pack-relative-relocs`. This mode requires a loader that supports
 `DT_RELR`. The script checks that the dynamic tag is present in both
 executables and the shared library. It compares all six runs against
-the direct GNU ld build. SQLite 3.46.0 passed these checks on all ten
+the direct GNU ld build. SQLite 3.46.0 and 3.53.3 passed these checks on all ten
 targets listed below, using the same object files for all three links.
 
-SQLite 3.53.2 ran successfully on x86-64 and under QEMU on i386, Arm
+SQLite 3.53.2 and 3.53.3 ran successfully on x86-64 and under QEMU on i386, Arm
 hard-float, AArch64, LoongArch64, m68k, PowerPC64 (both byte orders),
 RISC-V 64 and s390x. These are targeted execution checks. They do not
 run SQLite's upstream test suite.

@@ -123,22 +123,28 @@ itself is compared as usual.
 A Linux run with cross GCC 13, 15 and 16, GNU binutils 2.42 and 2.46, and
 QEMU user mode 8.2 and 10.2 originally matched 76 jobs and found 52
 strict differences across 135 jobs. With the ELF changes through
-`82e22a5` and three additional jobs, all 138 fixture jobs passed for
+`0d49132` and three additional jobs, all 138 fixture jobs passed for
 each linker. The runtime comparison passed 129 jobs. Seven fixtures
 opt out of differential testing or intentionally fail with GNU ld, and
 two have no run command. GNU ld matched itself in all 131 comparable
-jobs. The strict comparison with qld matched 103 jobs and
-reported the following 28 differences, including intentional layout
+jobs. The strict comparison with qld matched 105 jobs and
+reported the following 26 differences, including intentional layout
 and relaxation choices described in [compatibility.md](compatibility.md).
 
 | Target | Jobs differing | Examples |
 | --- | ---: | --- |
-| AArch64 | 2 | qld retains `.ARM.attributes` for a mixed LTO archive, GNU ld retains an unused TLS PLT slot |
+| AArch64 | 1 | GNU ld retains an unused TLS PLT slot |
 | Arm | 2 | separate `.got.plt` in a shared library, `R_ARM_NONE` padding in a PIE |
 | LoongArch64 | 1 | `STATIC_TLS` flag after initial-exec TLS relaxation |
 | PowerPC64 BE | 8 | PLT storage, relative relocation counts, TLS resolver version |
 | PowerPC64 LE | 11 | PLT storage, `.branch_lt`, TLS resolver version |
-| RISC-V 64 | 4 | linker-defined dynamic symbols, GOT layout and `R_RISCV_NONE` padding |
+| RISC-V 64 | 3 | GOT layout and `R_RISCV_NONE` padding |
+
+Since `82e22a5`, the mixed AArch64 LTO fixture passes with the
+version-aware feature comparison above. The RISC-V executable export
+fixture now matches after the changes to small-data boundary symbols.
+The strict command still exits with a failure for the differences in
+the table. The runtime comparison exercises the programs independently.
 
 Repeated i386 TLS runs used to receive signal 11 intermittently under
 both QEMU versions with both linkers. QEMU's syscall trace showed the
