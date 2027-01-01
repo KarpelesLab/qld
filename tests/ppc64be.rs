@@ -785,6 +785,74 @@ fn dotted(name: &str, body: &str) -> String {
     )
 }
 
+#[test]
+fn powerpc64_version_patterns_follow_the_dotsyms_setting_at_each_option() {
+    let tools = require!();
+    let dir = scratch("dot-patterns");
+    let source = "\t.abiversion 1\n".to_string()
+        + &dotted("alpha", "")
+        + &dotted("beta", "")
+        + &dotted("gamma", "")
+        + "\t.data\n\t.globl datum\ndatum: .quad 1\n";
+    compile(tools, &dir, "names.s", &source, &[]);
+    fs::write(
+        dir.join("exports.map"),
+        "API { global: alpha; be*; datum; local: *; };",
+    )
+    .unwrap();
+    fs::write(dir.join("beta.list"), "{ beta; };").unwrap();
+    fs::write(dir.join("gamma.list"), "{ gamma; };").unwrap();
+    let mut linkers = vec![PathBuf::from(env!("CARGO_BIN_EXE_qld"))];
+    linkers.extend(tools.reference.iter().cloned());
+    for linker in linkers {
+        let defined = |args: &[&str]| {
+            run_ok(&dir, &linker, &[args, &["-o", "out", "names.o"]].concat());
+            let mut names: Vec<_> = elf::Elf::read(&dir.join("out"))
+                .dynsym()
+                .into_iter()
+                .map(|s| s.name)
+                .filter(|s| !s.is_empty() && s != "API")
+                .collect();
+            names.sort();
+            names
+        };
+        let script = "--version-script=exports.map";
+        let on = "--dotsyms";
+        let off = "--no-dotsyms";
+        // An implicit .datum must not require a second definition.
+        for args in [
+            &["-shared", "--no-undefined-version", script][..],
+            &["-shared", off, on, script],
+            &["-shared", script, off],
+        ] {
+            assert_eq!(
+                defined(args),
+                [".alpha", ".beta", "alpha", "beta", "datum"],
+                "{linker:?} {args:?}"
+            );
+        }
+        assert_eq!(
+            defined(&["-shared", off, script, on]),
+            ["alpha", "beta", "datum"],
+            "{linker:?}"
+        );
+        assert_eq!(
+            defined(&[
+                "-pie",
+                "-e",
+                "alpha",
+                "--export-dynamic-symbol=alpha",
+                off,
+                "--dynamic-list=beta.list",
+                on,
+                "--export-dynamic-symbol-list=gamma.list",
+            ]),
+            [".alpha", ".gamma", "alpha", "beta", "gamma"],
+            "{linker:?}"
+        );
+    }
+}
+
 /// Calls to `.name`, the code of `name`: a preemptible one binds through
 /// the descriptor's symbol, and one nothing defines is the code of a
 /// function that has only a descriptor symbol. As GNU ld does, the output

@@ -528,6 +528,17 @@ pub struct RiscvFeatures {
     pub check_uleb128: bool,
 }
 
+/// GNU ld applies --[no-]dotsyms when it reads a script or a symbol
+/// option. Save the lengths at a change so we can parse files later.
+#[derive(Clone, Debug)]
+pub(crate) struct DotPatternChange {
+    pub(crate) versions: usize,
+    pub(crate) dynamic: usize,
+    pub(crate) exports: usize,
+    pub(crate) symbols: usize,
+    enabled: bool,
+}
+
 /// The shape of PowerPC64 PLT call stubs.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1745,6 +1756,10 @@ pub struct LinkOptions {
     pub exclude_libs: Vec<String>,
     /// `--version-script` files.
     pub version_scripts: Vec<PathBuf>,
+    /// `--dotsyms` (default): include an implicit dotted spelling of PowerPC64
+    /// version and dynamic list patterns.
+    pub ppc64_dotsyms: bool,
+    pub(crate) dot_pattern_changes: Vec<DotPatternChange>,
     /// `--version-exports-section=VERSION`: collect export patterns from
     /// the input objects' `.exports` sections.
     pub version_exports_section: Option<String>,
@@ -2256,6 +2271,29 @@ impl Default for LinkOptions {
 }
 
 impl LinkOptions {
+    pub(crate) fn set_dotsyms(&mut self, enabled: bool) {
+        if enabled != self.ppc64_dotsyms {
+            self.dot_pattern_changes.push(DotPatternChange {
+                versions: self.version_scripts.len(),
+                dynamic: self.dynamic_lists.len(),
+                exports: self.export_dynamic_symbol_lists.len(),
+                symbols: self.export_dynamic_symbols.len(),
+                enabled: self.ppc64_dotsyms,
+            });
+            self.ppc64_dotsyms = enabled;
+        }
+    }
+
+    pub(crate) fn dotsyms_at(
+        &self,
+        index: usize,
+        count: impl Fn(&DotPatternChange) -> usize,
+    ) -> bool {
+        let changes = &self.dot_pattern_changes;
+        let next = changes.partition_point(|change| count(change) <= index);
+        changes.get(next).map_or(self.ppc64_dotsyms, |c| c.enabled)
+    }
+
     /// Creates the options of a link whose command line said nothing: every
     /// field at the default GNU ld uses.
     #[must_use]
@@ -2271,6 +2309,7 @@ impl LinkOptions {
             relax: true,
             merge_exidx_entries: true,
             opd_optimize: true,
+            ppc64_dotsyms: true,
             multi_toc: true,
             be8: false,
             gnu_tls_tag: true,
@@ -2345,6 +2384,8 @@ impl LinkOptions {
             dynamic_list_cpp_typeinfo: Default::default(),
             exclude_libs: Default::default(),
             version_scripts: Default::default(),
+            ppc64_dotsyms: Default::default(),
+            dot_pattern_changes: Vec::new(),
             version_exports_section: None,
             undefined_version: Default::default(),
             default_symver: Default::default(),

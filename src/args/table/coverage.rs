@@ -202,6 +202,7 @@ const SETS_DEFAULT: &[&str] = &[
     "no-export-dynamic",
     "no-warn-common",
     "no-warn-ifunc-textrel",
+    "dotsyms",
     "no-warn-backrefs",
     "no-fatal-warnings",
     "demangle",

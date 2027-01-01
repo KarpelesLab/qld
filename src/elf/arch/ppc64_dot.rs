@@ -97,10 +97,11 @@ fn is_function<F: ElfFormat>(files: &[ElfInput<'_, F>], definition: &Definition)
 /// documentation](self). Runs after resolution and before anything looks
 /// at definitions.
 pub fn bind<F: ElfFormat>(files: &[ElfInput<'_, F>], symbols: &mut SymbolTable<'_>) -> Vec<Pair> {
-    let ids: Vec<SymbolId> = symbols.ids().collect();
     let dots: Vec<SymbolId> = {
         let symbols = &*symbols;
-        ids.into_par_iter()
+        (0..symbols.len())
+            .into_par_iter()
+            .map(SymbolId::new)
             .filter(|&id| is_dot(symbols, id))
             .collect()
     };

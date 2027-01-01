@@ -177,6 +177,13 @@ struct Exact {
     /// Version index, 0 for the anonymous node.
     index: u16,
     local: bool,
+    /// PowerPC64's implicit second spelling is optional even under
+    /// --no-undefined-version.
+    implicit: bool,
+}
+
+fn dotted(name: &[u8]) -> Option<Vec<u8>> {
+    (!name.starts_with(b".") && name != b"*").then(|| [b".".as_slice(), name].concat())
 }
 
 /// Whether `language` (from `extern "lang"`) is C++, which GNU ld compares
@@ -192,7 +199,7 @@ impl VersionScript {
     ///
     /// Returns an error for duplicate or conflicting nodes or too many versions.
     pub fn new(nodes: &[VersionNode]) -> Result<Self> {
-        Self::compile(nodes.to_vec(), None)
+        Self::compile(nodes.to_vec(), None, &[])
     }
 
     /// Gives every exported definition the same version.
@@ -201,13 +208,17 @@ impl VersionScript {
     ///
     /// As for [`VersionScript::new`].
     pub fn default_version(name: Vec<u8>) -> Result<Self> {
-        Self::compile(Vec::new(), Some(name))
+        Self::compile(Vec::new(), Some(name), &[])
     }
 
     /// Compile owned nodes so exact names move into the lookup table.
     /// The implicit soname node precedes explicit nodes, but only applies
     /// after both global and local patterns have had a chance to match.
-    fn compile(nodes: Vec<VersionNode>, default_name: Option<Vec<u8>>) -> Result<Self> {
+    fn compile(
+        nodes: Vec<VersionNode>,
+        default_name: Option<Vec<u8>>,
+        dots: &[bool],
+    ) -> Result<Self> {
         let mut script = Self::default();
         if nodes.len() > 1 && nodes.iter().any(|n| n.name.is_none()) {
             return Err(Error::Option(
@@ -233,7 +244,8 @@ impl VersionScript {
                 }
             }
         }
-        for node in nodes {
+        for (position, node) in nodes.into_iter().enumerate() {
+            let add_dots = dots.get(position) == Some(&true);
             let index = match node.name {
                 Some(name) => {
                     script.defs.push(VersionDef {
@@ -257,17 +269,32 @@ impl VersionScript {
                             .pattern
                             .iter()
                             .any(|b| matches!(b, b'*' | b'?' | b'['));
+                    let name = pattern.pattern;
+                    let extra = if add_dots { dotted(&name) } else { None };
                     if wildcard {
-                        script
-                            .globs
-                            .push((Pattern::file(&pattern.pattern), cxx, index, local));
+                        script.globs.push((Pattern::file(&name), cxx, index, local));
+                        if let Some(extra) = extra {
+                            script
+                                .globs
+                                .push((Pattern::file(&extra), cxx, index, local));
+                        }
                     } else {
                         script.exact.push(Exact {
-                            name: pattern.pattern,
+                            name,
                             cxx,
                             index,
                             local,
+                            implicit: false,
                         });
+                        if let Some(name) = extra {
+                            script.exact.push(Exact {
+                                name,
+                                cxx,
+                                index,
+                                local,
+                                implicit: true,
+                            });
+                        }
                     }
                 }
             }
@@ -312,7 +339,7 @@ impl VersionScript {
         let mut missing: Vec<&Exact> = self
             .exact
             .iter()
-            .filter(|e| !e.local)
+            .filter(|e| !e.local && !e.implicit)
             .filter(|e| {
                 !symbols
                     .lookup(&SymbolName::new(&e.name))
@@ -464,7 +491,12 @@ impl Exports {
 ///
 /// Returns I/O and script errors.
 pub fn read_scripts(options: &LinkOptions) -> Result<(Option<VersionScript>, DynamicList)> {
-    scripts_for_link(options, &[], None)
+    scripts_for_link(
+        options,
+        &[],
+        None,
+        options.target.and_then(super::arch::Arch::from_target),
+    )
 }
 
 /// GNU `--version-exports-section` creates a node even if no object
@@ -515,17 +547,27 @@ pub(super) fn scripts_for_link(
     options: &LinkOptions,
     embedded: &[VersionNode],
     exports: Option<VersionNode>,
+    arch: Option<super::arch::Arch>,
 ) -> Result<(Option<VersionScript>, DynamicList)> {
+    use super::arch::Arch;
+    let powerpc = matches!(arch, Some(Arch::Ppc64 | Arch::Ppc64Be));
     let mut nodes = Vec::new();
-    for path in &options.version_scripts {
+    let mut dots = Vec::new();
+    for (i, path) in options.version_scripts.iter().enumerate() {
         let data = options.read_input(path)?;
         nodes.extend(
             crate::script::parse_version_script(&data, path)
                 .map_err(|e| Error::Script(Box::new(e)))?,
         );
+        if powerpc {
+            dots.resize(nodes.len(), options.dotsyms_at(i, |c| c.versions));
+        }
     }
     nodes.extend_from_slice(embedded);
     nodes.extend(exports);
+    if powerpc {
+        dots.resize(nodes.len(), options.ppc64_dotsyms);
+    }
     let default_name = (options.default_symver && options.kind == OutputKind::Shared).then(|| {
         options
             .soname
@@ -542,19 +584,26 @@ pub(super) fn scripts_for_link(
     let script = if nodes.is_empty() && default_name.is_none() {
         None
     } else {
-        Some(VersionScript::compile(nodes, default_name)?)
+        Some(VersionScript::compile(nodes, default_name, &dots)?)
     };
     let mut list = DynamicList::default();
-    for name in &options.export_dynamic_symbols {
-        list.plain.insert_symbol(name.as_bytes().to_vec(), false);
+    for (i, name) in options.export_dynamic_symbols.iter().enumerate() {
+        let dots = powerpc && options.dotsyms_at(i, |c| c.symbols);
+        add_dynamic_pattern(&mut list.plain, name.as_bytes().to_vec(), false, dots);
     }
     // The two options use the same grammar. Only --dynamic-list changes
     // binding of symbols outside the list (see has_dynamic_list).
-    for path in options
+    let dynamic = options
         .dynamic_lists
         .iter()
-        .chain(&options.export_dynamic_symbol_lists)
-    {
+        .enumerate()
+        .map(|(i, path)| (path, powerpc && options.dotsyms_at(i, |c| c.dynamic)));
+    let exports = options
+        .export_dynamic_symbol_lists
+        .iter()
+        .enumerate()
+        .map(|(i, path)| (path, powerpc && options.dotsyms_at(i, |c| c.exports)));
+    for (path, dots) in dynamic.chain(exports) {
         let data = options.read_input(path)?;
         for node in crate::script::parse_version_script(&data, path)
             .map_err(|e| Error::Script(Box::new(e)))?
@@ -565,7 +614,7 @@ pub(super) fn scripts_for_link(
                 } else {
                     &mut list.plain
                 };
-                set.insert_symbol(pattern.pattern, pattern.literal);
+                add_dynamic_pattern(set, pattern.pattern, pattern.literal, dots);
             }
         }
     }
@@ -584,6 +633,13 @@ pub(super) fn scripts_for_link(
         }
     }
     Ok((script, list))
+}
+
+fn add_dynamic_pattern(set: &mut PatternSet, name: Vec<u8>, literal: bool, dots: bool) {
+    if dots && let Some(extra) = dotted(&name) {
+        set.insert_symbol(extra, literal);
+    }
+    set.insert_symbol(name, literal);
 }
 
 /// The symbols `--dynamic-list`, `--export-dynamic-symbol` and their

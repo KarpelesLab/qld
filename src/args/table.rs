@@ -205,6 +205,7 @@ pub(crate) enum Action {
     /// PowerPC64 `--no-multi-toc`.
     NoMultiToc,
     NoTlsOptimize,
+    DotSyms(bool),
     SaveRestoreFuncs(bool),
     CheckUleb128(bool),
     /// PowerPC64 `--plt-align[=N]` and `--no-plt-align`.
@@ -2014,16 +2015,24 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Turn off --check-uleb128 (default)",
     ),
+    imp(
+        "dotsyms",
+        F,
+        A::DotSyms(true),
+        "",
+        "PowerPC64: also match dotted names in version scripts and dynamic lists (default)",
+    ),
+    imp(
+        "no-dotsyms",
+        F,
+        A::DotSyms(false),
+        "",
+        "PowerPC64: use only the written version and dynamic list patterns",
+    ),
     // What qld does anyway.
-    ign("dotsyms", F),
     ign("no-emit-stub-syms", F),
     ign("no-tls-get-addr-regsave", F),
     ign("no-toc-sort", F),
-    uns(
-        "no-dotsyms",
-        F,
-        "qld hides and exports dot symbols with their descriptors",
-    ),
     uns("emit-stub-syms", F, "qld gives stubs no symbols"),
     uns("tls-get-addr-regsave", F, "qld has no __tls_get_addr stub"),
     uns(

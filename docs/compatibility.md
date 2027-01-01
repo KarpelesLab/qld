@@ -205,11 +205,9 @@ and `-z text` still apply.
 
 Options for one PowerPC or RISC-V linker that are still errors:
 
-- PowerPC64: `--no-dotsyms`, `--emit-stub-syms`, `--tls-get-addr-regsave` and
-  `--no-inline-optimize`. Their opposites, and `--no-toc-sort`, say what qld
-  does anyway: a dot symbol is exported with its descriptor, stubs have no
-  symbols, there is no `__tls_get_addr` stub, and TOC sections stay in input
-  order.
+- PowerPC64: `--emit-stub-syms`, `--tls-get-addr-regsave` and
+  `--no-inline-optimize`. Stubs have no symbols, there is no
+  `__tls_get_addr` stub and TOC sections stay in input order.
 - 32-bit PowerPC, which qld does not link for: `--bss-plt`, `--sdata-got`,
   `--ppc476-workaround`, `--no-ppc476-workaround`, `--no-pic-fixup` and
   `--vle-reloc-fixup` are unrecognized options.
@@ -858,6 +856,14 @@ differences:
   Leave a wildcard unquoted to select multiple symbols. Exact names in
   these files and repeated `--export-dynamic-symbol` arguments are indexed
   separately from wildcard patterns.
+- **`--dotsyms`** is the PowerPC64 default on both byte orders. A
+  version rule for `foo` also matches `.foo`, and `foo*` also matches
+  `.foo*`. This works for local and global rules, dynamic lists and
+  `--export-dynamic-symbol`. Names starting with a dot keep their
+  literal prefix. `--no-undefined-version` checks only the names written
+  in the script. Use **`--no-dotsyms`** before a script or export option
+  to disable this expansion. The final setting applies to embedded
+  `VERSION` blocks. Other architectures use only the written patterns.
 - **`--dynamic-list-cpp-new` and `--dynamic-list-cpp-typeinfo`** match the
   mangled prefixes `_Znw*`, `_Zna*`, `_Zdl*`, `_Zda*`, `_ZTI*` and `_ZTS*`.
   GNU ld matches the demangled names through `extern "C++"`; under Itanium

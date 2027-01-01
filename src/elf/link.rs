@@ -883,6 +883,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         options,
         script.map_or(&[], |s| s.version.as_slice()),
         section_exports,
+        Some(arch),
     )?;
     let retained = read_retained(options)?;
     let exports = narrow.run(|| {
