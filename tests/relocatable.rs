@@ -2093,4 +2093,21 @@ fn relocatable_output_matches_kept_sections_by_their_symbols() {
     );
     run_ok(&dir, &suite.ld, &["-r", "one.o", "two.o", "-o", "g.o"]);
     assert_eq!(ours, relocations("g.o"));
+
+    // Many workers encounter a relocation against the same discarded
+    // group concurrently. The per-file symbol cache must make progress
+    // even if every worker requests it at once.
+    let mut serial = None;
+    for threads in ["--threads=1", "--threads=2", "--threads=4", "--threads=8"] {
+        let mut args = vec!["-r", threads, "-o", "many.o"];
+        args.extend(std::iter::repeat_n("one.o", 128));
+        qld(&dir, &args);
+        let bytes = std::fs::read(dir.join("many.o")).unwrap();
+        if let Some(expected) = &serial {
+            assert!(&bytes == expected, "different output for {threads}");
+        } else {
+            assert_eq!(relocations("many.o").len(), 256);
+            serial = Some(bytes);
+        }
+    }
 }

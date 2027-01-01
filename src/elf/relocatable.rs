@@ -1919,11 +1919,19 @@ impl<F: crate::elf::read::ElfFormat> Context<'_, '_, '_, F> {
         let &(kept_file, kept_group) = self.kept.get(group.signature)?;
         let kept_object = self.refs.files.get(kept_file as usize)?.object.as_ref()?;
         let kept_group = kept_object.groups.get(kept_group as usize)?;
-        let symbols = self
-            .member_symbols
-            .get_or_init(|| member_symbols(self.refs));
+        // A worker initializing a OnceLock must not wait for Rayon work
+        // that may be on another worker waiting for that same lock. The
+        // outer initializer only allocates slots. Each file's initializer
+        // reads that object alone, without spawning work or taking another
+        // file's lock. Unrelated files need no symbol scan.
+        let symbols = self.member_symbols.get_or_init(|| {
+            (0..self.refs.files.len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect()
+        });
         let defined = |file: usize, section: u32| -> Option<(u32, u64)> {
-            let list = symbols.get(file)?;
+            let object = self.refs.files.get(file)?.object.as_ref()?;
+            let list = symbols.get(file)?.get_or_init(|| member_symbols(object));
             let at = list.binary_search_by_key(&section, |entry| entry.0).ok()?;
             list.get(at).map(|entry| (entry.1, entry.2))
         };
@@ -1945,48 +1953,39 @@ impl<F: crate::elf::read::ElfFormat> Context<'_, '_, '_, F> {
 /// define symbols, sorted by section: how many symbol table entries are in
 /// the section, and a hash of their names, `st_info` and `st_other`,
 /// sorted by name.
-type MemberSymbols = Vec<Vec<(u32, u32, u64)>>;
+type MemberSymbols = Vec<std::sync::OnceLock<Vec<(u32, u32, u64)>>>;
 
 /// What GNU ld's `bfd_elf_match_symbols_in_sections` compares to tell
 /// which member of a kept COMDAT group stands for a member of a discarded
 /// copy: two sections match when they define the same number of symbols
 /// (at least one; locals and section symbols count) with the same names,
-/// bindings, types and visibilities. Computed once per link, when the
-/// first relocation to a discarded member is met.
-fn member_symbols<F: ElfFormat>(refs: &Refs<'_, '_, F>) -> MemberSymbols {
-    refs.files
-        .par_iter()
-        .map(|file| {
-            let Some(object) = file.object.as_ref().filter(|o| !o.groups.is_empty()) else {
-                return Vec::new();
-            };
-            let symbols = object.elf.symbols();
-            let mut defined: Vec<(u32, &[u8], u8, u8)> = Vec::new();
-            for index in 1..symbols.len() {
-                let Some(raw) = symbols.get_raw(index) else {
-                    break;
-                };
-                let Ok(SectionIndex::Section(section)) = symbols.section(index, &raw) else {
-                    continue;
-                };
-                if object.section(section).is_none_or(|s| s.group == 0) {
-                    continue;
-                }
-                let name = symbols.name(index, &raw).unwrap_or_default();
-                defined.push((section, name, raw.st_info, raw.st_other));
-            }
-            defined.sort_unstable();
-            defined
-                .chunk_by(|a, b| a.0 == b.0)
-                .filter_map(|run| {
-                    let section = run.first()?.0;
-                    let hash = run.iter().fold(0u64, |hash, (_, name, info, other)| {
-                        let hash = crate::output::hash::xxh64(name, hash);
-                        crate::output::hash::xxh64(&[*info, *other], hash)
-                    });
-                    Some((section, u32::try_from(run.len()).unwrap_or(u32::MAX), hash))
-                })
-                .collect()
+/// bindings, types and visibilities. Computed once per referenced file.
+fn member_symbols<F: ElfFormat>(object: &ObjectInput<'_, F>) -> Vec<(u32, u32, u64)> {
+    let symbols = object.elf.symbols();
+    let mut defined: Vec<(u32, &[u8], u8, u8)> = Vec::new();
+    for index in 1..symbols.len() {
+        let Some(raw) = symbols.get_raw(index) else {
+            break;
+        };
+        let Ok(SectionIndex::Section(section)) = symbols.section(index, &raw) else {
+            continue;
+        };
+        if object.section(section).is_none_or(|s| s.group == 0) {
+            continue;
+        }
+        let name = symbols.name(index, &raw).unwrap_or_default();
+        defined.push((section, name, raw.st_info, raw.st_other));
+    }
+    defined.sort_unstable();
+    defined
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter_map(|run| {
+            let section = run.first()?.0;
+            let hash = run.iter().fold(0u64, |hash, (_, name, info, other)| {
+                let hash = crate::output::hash::xxh64(name, hash);
+                crate::output::hash::xxh64(&[*info, *other], hash)
+            });
+            Some((section, u32::try_from(run.len()).unwrap_or(u32::MAX), hash))
         })
         .collect()
 }
