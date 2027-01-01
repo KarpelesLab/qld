@@ -443,3 +443,86 @@ fn symbols_of_folded_sections_order_the_kept_section() {
     assert_eq!(first.0, g1.0, "{symbols:?}");
     compare_with_lld(&dir, &args, &symbols);
 }
+
+fn numbered_functions(count: usize) -> String {
+    let mut source = String::new();
+    for n in 0..count {
+        source.push_str(&format!(
+            ".section .text.f{n:03},\"ax\",@progbits\n.globl f{n:03}\n.type f{n:03},@function\nf{n:03}: ret\n"
+        ));
+    }
+    source
+}
+
+#[test]
+fn seeded_shuffle_matches_lld_and_is_deterministic() {
+    let Some(cc) = compiler() else { return };
+    let dir = scratch("shuffle");
+    // More than one full MT19937 cycle.
+    assemble(&cc, &dir, "a", &numbered_functions(700));
+    let args = [
+        "a.o",
+        "-e",
+        "f000",
+        "--shuffle-sections=.text.f*=42",
+        "--shuffle-sections=.text.f1*=-1",
+    ];
+    let mut previous = None;
+    for threads in ["--threads=1", "--threads=4"] {
+        let mut ours = args.to_vec();
+        ours.extend([threads, "-o", "qld.out"]);
+        qld(&dir, &ours);
+        let data = fs::read(dir.join("qld.out")).unwrap();
+        if let Some(previous) = previous.replace(data.clone()) {
+            assert_eq!(data, previous);
+        }
+    }
+    let symbols = symbols_by_address(&dir.join("qld.out"));
+    assert_eq!(symbols.len(), 700);
+    assert!(!names(&symbols).is_sorted());
+    compare_with_lld(&dir, &args, &symbols);
+}
+
+#[test]
+fn shuffle_preserves_unmatched_slots_and_explicit_order() {
+    let Some(cc) = compiler() else { return };
+    let dir = scratch("reverse");
+    assemble(&cc, &dir, "a", &numbered_functions(6));
+    fs::write(dir.join("order"), "f002\nf005\n").unwrap();
+    fs::write(
+        dir.join("script"),
+        "SECTIONS { . = 0x400000; .text : { *(.text.*) } }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sort"),
+        "SECTIONS { . = 0x400000; .text : { *(SORT_BY_NAME(.text.*)) } }",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["a.o", "-e", "f000", "-o", "app"];
+        args.extend(extra);
+        qld(&dir, &args);
+        symbols_by_address(&dir.join("app"))
+    };
+    let reverse_odds = "--shuffle-sections=.text.f00[135]=-1";
+    for script in [&[][..], &["-Tscript"]] {
+        let mut args = vec![reverse_odds];
+        args.extend(script);
+        assert_eq!(
+            names(&run(&args)),
+            ["f000", "f005", "f002", "f003", "f004", "f001"]
+        );
+        let mut args = vec!["--reverse-sections", "--symbol-ordering-file=order"];
+        args.extend(script);
+        assert_eq!(
+            names(&run(&args)),
+            ["f002", "f005", "f004", "f003", "f001", "f000"]
+        );
+    }
+    assert_eq!(
+        names(&run(&["--reverse-sections", "-Tsort"])),
+        ["f000", "f001", "f002", "f003", "f004", "f005"]
+    );
+    assert_eq!(names(&run(&[reverse_odds, reverse_odds])), names(&run(&[])));
+}

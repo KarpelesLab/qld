@@ -129,6 +129,13 @@ impl LinkOptions {
             return Ok(Cow::Borrowed(self));
         }
         let mut prepared = self.clone();
+        if prepared.reproduce.is_some() {
+            // Freeze fresh seeds for this link only. The reproducer and
+            // the final layout must use exactly the same permutation.
+            for (_, seed) in &mut prepared.shuffle_sections {
+                *seed = crate::output::random::shuffle_seed(*seed);
+            }
+        }
         prepared.input_paths = Some(Arc::new(Paths::load(self)?));
         Ok(Cow::Owned(prepared))
     }

@@ -1905,6 +1905,10 @@ pub struct LinkOptions {
     pub orphan_handling: OrphanHandling,
     /// `--sort-section=`.
     pub sort_section: SortSection,
+    /// GNU ELF section shuffles as (input section glob, seed), in command
+    /// line order. Zero requests a fresh seed. `u32::MAX` reverses the
+    /// matched sections. Applies at the final link.
+    pub shuffle_sections: Vec<(String, u32)>,
     /// `--compress-debug-sections=`.
     pub compress_debug_sections: DebugCompression,
     /// `--compress-sections`: compression of the non-allocated output
@@ -2309,6 +2313,7 @@ impl LinkOptions {
             ldata_segment: Default::default(),
             orphan_handling: Default::default(),
             sort_section: Default::default(),
+            shuffle_sections: Vec::new(),
             compress_debug_sections: Default::default(),
             compress_sections: Default::default(),
             section_ordering_files: Default::default(),

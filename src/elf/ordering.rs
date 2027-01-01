@@ -52,12 +52,15 @@ use super::refs::{Def, Refs};
 
 pub mod callgraph;
 pub mod cdsort;
+mod shuffle;
 
 /// A priority for input sections: negative values go first.
 #[derive(Clone, Debug, Default)]
 pub struct SectionOrder {
     /// By section ID; 0 for sections without a priority.
     priority: Vec<i32>,
+    /// Input order after shuffling. Empty for an ordinary link.
+    ranks: Vec<u32>,
     /// Whether any section has a priority.
     any: bool,
 }
@@ -68,6 +71,7 @@ impl SectionOrder {
     pub fn new(count: usize) -> Self {
         Self {
             priority: vec![0; count],
+            ranks: Vec::new(),
             any: false,
         }
     }
@@ -82,7 +86,16 @@ impl SectionOrder {
     /// Whether no section has a priority.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        !self.any
+        !self.any && self.ranks.is_empty()
+    }
+
+    pub(crate) fn shuffled(&self) -> bool {
+        !self.ranks.is_empty()
+    }
+
+    /// Final tie-breaker within a placement or explicit sort group.
+    pub(crate) fn rank(&self, id: SectionId) -> u32 {
+        self.ranks.get(id.index()).copied().unwrap_or(id.as_u32())
     }
 
     /// Lowers the priority of `id` to `priority` if that is smaller.
@@ -249,7 +262,14 @@ pub fn for_link<F: crate::elf::read::ElfFormat>(
         (None, Some(_)) => CallGraphSort::default(),
         (None, None) => CallGraphSort::None,
     };
+    if algorithm == CallGraphSort::None
+        && options.symbol_ordering_file.is_none()
+        && options.shuffle_sections.is_empty()
+    {
+        return Ok(None);
+    }
     let mut order = SectionOrder::new(refs.sections.len());
+    order.ranks = shuffle::ranks(refs, placement, &options.shuffle_sections)?;
     let mut graph_sections = 0usize;
     if algorithm != CallGraphSort::None {
         let profile = match &options.call_graph_ordering_file {

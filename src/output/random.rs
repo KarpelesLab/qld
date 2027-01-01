@@ -1,8 +1,4 @@
-//! Random bytes for `--build-id=uuid`, without a dependency.
-//!
-//! A UUID build-id is deliberately not reproducible: it changes on every
-//! link, which is its whole point, so this is the one place in the writer
-//! where output depends on something other than the inputs.
+//! Random bytes for UUID build IDs and unseeded section shuffles.
 //!
 //! Sources, in order:
 //!
@@ -24,6 +20,16 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Replace a request for a fresh shuffle with a replayable seed.
+/// Neither 0 (random) nor u32::MAX (reverse) is a regular seed.
+pub(crate) fn shuffle_seed(seed: u32) -> u32 {
+    if seed != 0 {
+        return seed;
+    }
+    let [a, b, c, d, ..] = random_uuid();
+    u32::from_le_bytes([a, b, c, d]).clamp(1, u32::MAX - 1)
+}
 
 /// Returns a random version 4 UUID (RFC 9562), in byte order.
 #[must_use]

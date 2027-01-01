@@ -2065,7 +2065,14 @@ fn build_entries<F: crate::elf::read::ElfFormat>(
                         None => core::cmp::Ordering::Equal,
                     }
                 })
-                .then(sa.id.cmp(&sb.id))
+                .then_with(|| {
+                    let rank = |s: &SortInfo<'_>| {
+                        order
+                            .and_then(|o| ordered(s).map(|id| o.rank(id)))
+                            .unwrap_or(s.id)
+                    };
+                    rank(sa).cmp(&rank(sb))
+                })
                 .then(sa.class.cmp(&sb.class))
         });
         let mut entries: Vec<Entry> = list.into_iter().map(|(e, _)| e).collect();

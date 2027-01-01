@@ -1015,6 +1015,20 @@ What the readers do where GNU ld, lld and MSVC differ:
   section description of the output section of that name in the layout,
   given by `-T` or built in. The last file named counts, with a warning.
 
+- **`--shuffle-sections=GLOB=SEED`** permutes matching ELF input sections
+  to help detect dependencies on link order. For example,
+  `--shuffle-sections='.text.*=42'` uses lld's seeded permutation for
+  the same ordered inputs. Repeated patterns act in command-line order.
+  Use `-1` for reverse order and `0` for a new seed on each link.
+  `--shuffle-sections=SEED` applies to all eligible sections and a bare
+  `--shuffle-sections` picks a fresh seed. `--reverse-sections` is
+  equivalent to `--shuffle-sections='*=-1'`. A
+  [replay archive](testing.md#reproducing-a-link) records the chosen seed.
+  Placement groups, explicit sorts, constructor priorities and symbol
+  ordering take precedence. The final link keeps `.init`, `.fini`,
+  link-order sections, merged data and unwind records in their normal
+  order. As with other symbol ordering options, `-r` leaves this to
+  the final link.
 - **`--symbol-ordering-file`** follows lld, including its warnings and
   `--no-warn-symbol-ordering`. Ties keep input order, where lld's order is
   unspecified.

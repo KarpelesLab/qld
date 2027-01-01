@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--shuffle-sections` and `--reverse-sections` vary ELF input section
+  order. Reproducers retain the seed for an unseeded shuffle.
 - `--reproduce=FILE` records an ELF or MinGW link in a tar archive
   with a response file for replay, including on link errors.
 - GNU-flavor links support `--remap-inputs`, `--remap-inputs-file` and

@@ -115,6 +115,16 @@ fn response(options: &LinkOptions, files: &Inputs) -> Result<Vec<u8>> {
         word.extend(member(i, name).as_bytes());
         emit(&word);
     }
+    // Random shuffles get a concrete seed during input preparation.
+    // Store all the rules together in their original relative order.
+    for (pattern, seed) in &options.shuffle_sections {
+        let signed = if *seed == u32::MAX {
+            -1
+        } else {
+            i64::from(*seed)
+        };
+        emit(format!("--shuffle-sections={pattern}={signed}").as_bytes());
+    }
     for arg in args {
         emit(arg);
     }

@@ -4344,3 +4344,39 @@ fn reproduce_records_failed_links_and_rejects_path_conflicts() {
         assert_eq!(fs::read(dir.join("out")).unwrap(), b"existing");
     }
 }
+
+#[test]
+fn unseeded_shuffle_records_the_chosen_seed_for_replay() {
+    require!("as", "tar");
+    let dir = scratch("shuffle-replay");
+    let mut source = EXIT_42.to_owned();
+    for i in 0..128 {
+        source.push_str(&format!(
+            ".section .text.x{i},\"ax\",@progbits\n.byte {i}\n"
+        ));
+    }
+    assemble(&dir, "words", &source);
+    qld_ok(
+        &dir,
+        &[
+            "--shuffle-sections=.text.x*=0",
+            "--shuffle-sections=.text.x1*=-1",
+            "words.o",
+            "--reproduce=case.tar",
+            "-o",
+            "app",
+        ],
+    );
+    run_ok(&dir, "tar", &["xf", "case.tar"]);
+    fs::remove_file(dir.join("words.o")).unwrap();
+    let replay = dir.join("repro");
+    let command = fs::read_to_string(replay.join("response.txt")).unwrap();
+    assert_eq!(command.matches("--shuffle-sections=").count(), 2);
+    assert!(!command.contains(".text.x*=0\""));
+    assert!(command.contains(".text.x1*=-1\""));
+    qld_ok(&replay, &["@response.txt"]);
+    assert_eq!(
+        fs::read(dir.join("app")).unwrap(),
+        fs::read(replay.join("app")).unwrap()
+    );
+}

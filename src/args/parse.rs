@@ -607,6 +607,8 @@ struct Matched {
 fn replay_option(out: &mut Vec<Vec<u8>>, arg: &[u8], m: &Matched) {
     match m.def.action {
         Action::Reproduce
+        | Action::ShuffleSections
+        | Action::ReverseSections
         | Action::Output
         | Action::RemapInputs
         | Action::RemapInputsFile
@@ -1213,6 +1215,30 @@ impl GnuParser {
                 Some(_) => o.unique_sections.push(text(m)?),
                 None => o.unique_orphans = true,
             },
+            Action::ShuffleSections => {
+                let spec = m.value.as_ref().map(|_| text(m)).transpose()?;
+                let spec = spec.as_deref().unwrap_or("0");
+                let (pattern, seed) = spec.split_once('=').unwrap_or(("*", spec));
+                if pattern.is_empty()
+                    || crate::debug::tombstone::Glob::new(pattern.as_bytes()).is_none()
+                {
+                    return Err(bad_value(m, spec));
+                }
+                let seed = if seed == "-1" {
+                    u32::MAX
+                } else {
+                    parse_int(seed)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            Error::Option(format!(
+                                "{}: expected [GLOB=]SEED, got {spec}",
+                                m.spelling
+                            ))
+                        })?
+                };
+                o.shuffle_sections.push((pattern.to_owned(), seed));
+            }
+            Action::ReverseSections => o.shuffle_sections.push(("*".into(), u32::MAX)),
             Action::SortSection => {
                 o.sort_section = match one_of(m, &["name", "alignment"])?.as_str() {
                     "alignment" => SortSection::Alignment,

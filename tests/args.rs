@@ -1913,3 +1913,37 @@ fn gnu_input_remapping_options() {
         assert!(error(&["--remap-inputs", bad, "obj"]).contains("FROM=TO"));
     }
 }
+
+#[test]
+fn shuffle_rules_accept_lld_and_mold_spellings() {
+    let parsed = link(&[
+        "--shuffle-sections=.text.*=0x2a",
+        "--shuffle-sections",
+        "--shuffle-sections=42",
+        "--shuffle-sections=.data.*=-1",
+        "--reverse-sections",
+        "in.o",
+    ]);
+    assert_eq!(
+        parsed.shuffle_sections,
+        [
+            (".text.*".into(), 42),
+            ("*".into(), 0),
+            ("*".into(), 42),
+            (".data.*".into(), u32::MAX),
+            ("*".into(), u32::MAX),
+        ]
+    );
+    for spec in [
+        "",
+        "=1",
+        ".text",
+        "x=",
+        ".text.**=word",
+        "x[=4",
+        "x=4294967296",
+    ] {
+        let arg = format!("--shuffle-sections={spec}");
+        assert!(error(&[&arg, "in.o"]).contains("shuffle-sections"), "{arg}");
+    }
+}

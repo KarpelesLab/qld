@@ -773,6 +773,14 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
                     keys.append(&mut bucket);
                 }
             }
+            let shuffled = input.order.filter(|o| o.shuffled());
+            if let Some(order) = shuffled {
+                // Preserve placement groups, constructor priorities and
+                // explicit name ordering. Only their ties use the new rank.
+                for run in keys.chunk_by_mut(|a, b| a.sub == b.sub && a.priority == b.priority) {
+                    run.sort_unstable_by_key(|k| order.rank(k.id));
+                }
+            }
             if by_name {
                 let named = |sub: u16| {
                     rule.and_then(|r| r.inputs.get(usize::from(sub)))
@@ -784,7 +792,10 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
                             name_of(a.id)
                                 .cmp(name_of(b.id))
                                 .then(a.priority.cmp(&b.priority))
-                                .then(a.id.cmp(&b.id))
+                                .then_with(|| match shuffled {
+                                    Some(order) => order.rank(a.id).cmp(&order.rank(b.id)),
+                                    None => a.id.cmp(&b.id),
+                                })
                         });
                     }
                 }

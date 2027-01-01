@@ -1522,6 +1522,7 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
             options.call_graph_ordering_file.is_some(),
             "--call-graph-ordering-file",
         ),
+        (!options.shuffle_sections.is_empty(), "--shuffle-sections"),
         (options.s390_pgste, "--s390-pgste"),
     ] {
         if given {
