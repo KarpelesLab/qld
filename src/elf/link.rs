@@ -798,6 +798,11 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     let arch = super::arch::Arch::of(options, files);
     let mode =
         Mode::new(options, files.iter().any(|f| f.shared.is_some())).weak_undefined(options, arch);
+    let section_exports = options
+        .version_exports_section
+        .as_deref()
+        .map(|name| export::collect_exports(name, files, &mut sections))
+        .transpose()?;
     let mut rule_set = RuleSet::for_link(script, arch);
     rule_set.by_name = script.is_none() && crate::hunk::wanted(options);
     dso::mark_forced_undefined(symbols, options);
@@ -856,8 +861,11 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     super::absolute::mark(
         symbols, files, &sections, &placement, script, options, &linker,
     );
-    let (version_script, dynamic_patterns) =
-        export::scripts_for_link(options, script.map_or(&[], |s| s.version.as_slice()))?;
+    let (version_script, dynamic_patterns) = export::scripts_for_link(
+        options,
+        script.map_or(&[], |s| s.version.as_slice()),
+        section_exports,
+    )?;
     let retained = read_retained(options)?;
     let exports = narrow.run(|| {
         export::plan(

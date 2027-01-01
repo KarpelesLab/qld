@@ -652,6 +652,9 @@ mod plugin_link {
                     && mode.dynamic
                     && mode.kind != crate::args::OutputKind::StaticPie);
             let (script, patterns) = export::read_scripts(options)?;
+            // Generated objects can add .exports entries that override a
+            // script's local wildcard. Defer localization until then.
+            let script = script.filter(|_| options.version_exports_section.is_none());
             Ok(Self {
                 export_all,
                 relocatable: options.kind == crate::args::OutputKind::Relocatable,

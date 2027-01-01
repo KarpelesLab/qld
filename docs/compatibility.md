@@ -889,6 +889,15 @@ differences:
     `-T*-segment` options too, not only with `--section-start`.
 - **`--optimize-bb-jumps`** is an error: it deletes jumps between the
   sections of `-fbasic-block-sections`, which qld has no other support for.
+- **`--version-exports-section=VERSION`** reads NUL-separated symbol
+  names and wildcard patterns from `.exports` in selected input objects.
+  It appends a version node with those globals and a `local: *;` rule.
+  Without any matching names this hides all otherwise unversioned
+  definitions. A partial link preserves the sections for the final link,
+  which consumes them before garbage collection. With LTO, qld defers
+  localization by version scripts until the plugin has produced its
+  objects. This can preserve an export that GNU ld 2.46 and GCC LTO
+  remove when another script contains `local: *;`.
 - **`--default-symver`** assigns the soname (or output basename) to
   unmatched exports in a shared library. Explicit versions and local
   rules take precedence. qld combines `--version-script` files in

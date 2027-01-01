@@ -44,7 +44,7 @@ use crate::elf::read::consts::{
 };
 use crate::error::{Error, Result};
 use crate::ids::{FileId, SymbolId};
-use crate::script::{Pattern, VersionNode};
+use crate::script::{Pattern, VersionNode, VersionPattern};
 use crate::symbols::{DefinitionKind, Resolution, SymbolFlags, SymbolName, SymbolTable, SymbolUse};
 
 use super::defined::LinkerSymbols;
@@ -454,12 +454,57 @@ impl Exports {
 ///
 /// Returns I/O and script errors.
 pub fn read_scripts(options: &LinkOptions) -> Result<(Option<VersionScript>, DynamicList)> {
-    scripts_for_link(options, &[])
+    scripts_for_link(options, &[], None)
+}
+
+/// GNU `--version-exports-section` creates a node even if no object
+/// supplies a name. Consume the sections after archive and COMDAT
+/// selection but before placement or GC can treat them as ordinary data.
+pub(super) fn collect_exports<F: crate::elf::read::ElfFormat>(
+    version: &str,
+    files: &[ElfInput<'_, F>],
+    sections: &mut super::sections::Sections,
+) -> Result<VersionNode> {
+    let pattern = |name: &[u8]| VersionPattern {
+        pattern: name.to_vec(),
+        language: None,
+        literal: false,
+    };
+    let mut node = VersionNode {
+        name: (!version.is_empty()).then(|| version.as_bytes().to_vec()),
+        locals: vec![pattern(b"*")],
+        ..VersionNode::default()
+    };
+    for (file_index, file) in files.iter().enumerate() {
+        let Some(object) = &file.object else { continue };
+        for (index, section) in object.sections.iter().enumerate() {
+            if section.name != b".exports" {
+                continue;
+            }
+            let live = u32::try_from(index)
+                .ok()
+                .and_then(|i| sections.id(file_index, i))
+                .and_then(|id| sections.live.get_mut(id.index()));
+            if let Some(live) = live
+                && *live
+            {
+                *live = false;
+                let data = object.section_data(section)?;
+                node.globals.extend(
+                    data.split(|&b| b == 0)
+                        .filter(|name| !name.is_empty())
+                        .map(pattern),
+                );
+            }
+        }
+    }
+    Ok(node)
 }
 
 pub(super) fn scripts_for_link(
     options: &LinkOptions,
     embedded: &[VersionNode],
+    exports: Option<VersionNode>,
 ) -> Result<(Option<VersionScript>, DynamicList)> {
     let mut nodes = Vec::new();
     for path in &options.version_scripts {
@@ -470,6 +515,7 @@ pub(super) fn scripts_for_link(
         );
     }
     nodes.extend_from_slice(embedded);
+    nodes.extend(exports);
     let default_name = (options.default_symver && options.kind == OutputKind::Shared).then(|| {
         options
             .soname

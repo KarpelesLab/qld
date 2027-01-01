@@ -561,6 +561,40 @@ mod linux {
         assert_eq!(s("hidden_qld"), PREVAILING_DEF_IRONLY);
         assert_eq!(s("script_local_qld"), PREVAILING_DEF_IRONLY);
 
+        // An exact .exports entry in the generated object can override a
+        // local wildcard. The plugin must still emit the definition.
+        std::fs::write(work.join("local.map"), "PRIVATE { local: *; };").unwrap();
+        assemble(
+            &cc,
+            &work,
+            "api",
+            r#"
+            .section .exports,"a",@progbits
+            .asciz "exported_qld"
+            .text
+            .globl exported_qld
+            exported_qld: ret
+        "#,
+        );
+        let exported = link(
+            &work,
+            &[
+                "-shared",
+                "--version-script=local.map",
+                "--version-exports-section=API",
+                &plugin,
+                "-plugin-opt=add-file=api.o",
+                "-o",
+                "api.so",
+                "s.bc",
+            ],
+        );
+        assert!(exported.success, "{}", exported.stderr);
+        assert_eq!(
+            exported.resolution("s.bc@0", "exported_qld"),
+            PREVAILING_DEF_IRONLY_EXP
+        );
+
         let relocatable = link(
             &work,
             &[

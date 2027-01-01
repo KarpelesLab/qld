@@ -162,6 +162,7 @@ pub(crate) enum Action {
     BGroup,
     ExcludeLibs,
     VersionScript,
+    VersionExportsSection,
     UndefinedVersion(bool),
     DefaultSymver,
     Symbolic(SymbolicMode),
@@ -990,7 +991,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "FILE",
         "Read a symbol version script",
     ),
-    uns("version-exports-section", V, DYNAMIC),
+    imp(
+        "version-exports-section",
+        V,
+        A::VersionExportsSection,
+        "VERSION",
+        "Assign VERSION to symbols listed in .exports sections",
+    ),
     imp(
         "undefined-version",
         F,

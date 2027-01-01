@@ -1740,6 +1740,9 @@ pub struct LinkOptions {
     pub exclude_libs: Vec<String>,
     /// `--version-script` files.
     pub version_scripts: Vec<PathBuf>,
+    /// `--version-exports-section=VERSION`: collect export patterns from
+    /// the input objects' `.exports` sections.
+    pub version_exports_section: Option<String>,
     /// `--undefined-version` (`Some(true)`) or `--no-undefined-version`
     /// (`Some(false)`).
     pub undefined_version: Option<bool>,
@@ -2327,6 +2330,7 @@ impl LinkOptions {
             dynamic_list_cpp_typeinfo: Default::default(),
             exclude_libs: Default::default(),
             version_scripts: Default::default(),
+            version_exports_section: None,
             undefined_version: Default::default(),
             default_symver: Default::default(),
             symbolic: Default::default(),

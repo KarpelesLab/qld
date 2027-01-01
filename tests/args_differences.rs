@@ -751,6 +751,92 @@ fn retain_symbols_file_limits_the_symbol_table() {
     });
 }
 
+/// An export section acts like a version node ending in `local: *;`.
+/// Partial links pass the section through to the final linker.
+#[test]
+fn versions_from_input_export_sections() {
+    require!("as", "readelf", "ar");
+    let dir = scratch("version-exports-section");
+    assemble(&dir, "a", TWO_FUNCTIONS);
+    assemble(
+        &dir,
+        "names",
+        r#".section .exports,"a",@progbits
+        .asciz "", "f"
+        .ascii "_st*"
+    "#,
+    );
+    assemble(
+        &dir,
+        "unused",
+        r#".section .exports,"a",@progbits
+        .asciz "g"
+    "#,
+    );
+    run_ok(&dir, "ar", &["rcs", "libunused.a", "unused.o"]);
+    let flag = "--version-exports-section=API";
+    let check = |file: &str| {
+        let table = readelf(&dir, &["--dyn-syms", file]);
+        assert!(table.contains(" f@@API"), "{file}: {table}");
+        assert!(table.contains(" _start@@API"), "{file}: {table}");
+        assert!(!table.contains(" g"), "{file}: {table}");
+        assert!(!readelf(&dir, &["-S", file]).contains(".exports"));
+    };
+    with_gnu_ld(
+        &dir,
+        &[
+            "-shared",
+            "--gc-sections",
+            flag,
+            "a.o",
+            "names.o",
+            "libunused.a",
+        ],
+        &check,
+    );
+    with_gnu_ld(&dir, &["-r", flag, "a.o", "names.o"], &|file| {
+        assert!(readelf(&dir, &["-S", file]).contains(".exports"));
+    });
+    fs::rename(dir.join("qld.out"), dir.join("partial.o")).unwrap();
+    with_gnu_ld(&dir, &["-shared", flag, "partial.o"], &check);
+    fs::write(dir.join("map"), "V1 { global: g; };").unwrap();
+    with_gnu_ld(
+        &dir,
+        &["-shared", flag, "--version-script=map", "a.o", "names.o"],
+        &|file| {
+            let table = readelf(&dir, &["--dyn-syms", file]);
+            assert!(
+                table.contains(" f@@API") && table.contains(" g@@V1"),
+                "{file}: {table}"
+            );
+        },
+    );
+    with_gnu_ld(&dir, &["-shared", flag, "a.o"], &|file| {
+        let table = readelf(&dir, &["--dyn-syms", file]);
+        assert!(
+            table.contains(" ABS API") && !table.contains(" f"),
+            "{file}: {table}"
+        );
+    });
+    let out = qld(
+        &dir,
+        &[
+            "-shared",
+            flag,
+            "--no-undefined-version",
+            "names.o",
+            "-o",
+            "bad",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("f: undefined version: API"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("_st*"), "{stderr}");
+}
+
 /// Named versions and the soname fallback can coexist. An explicit
 /// local rule still hides a definition from both.
 #[test]

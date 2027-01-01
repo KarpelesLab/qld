@@ -1081,6 +1081,7 @@ impl GnuParser {
                     .map(str::to_owned),
             ),
             Action::VersionScript => o.version_scripts.push(path(m)?),
+            Action::VersionExportsSection => o.version_exports_section = Some(text(m)?),
             Action::UndefinedVersion(on) => o.undefined_version = Some(on),
             Action::DefaultSymver => o.default_symver = true,
             Action::Symbolic(mode) => o.symbolic = mode,
