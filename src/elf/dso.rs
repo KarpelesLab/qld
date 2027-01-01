@@ -131,6 +131,10 @@ impl<'a, F: ElfFormat> SharedInput<'a, F> {
     ///
     /// Returns [`Error::Malformed`] for malformed symbol or version tables.
     pub fn load_symbols(&mut self) -> Result<()> {
+        self.load_symbols_with_default(None)
+    }
+
+    pub(super) fn load_symbols_with_default(&mut self, fallback: Option<&'a [u8]>) -> Result<()> {
         let symbols = *self.elf.symbols();
         let first = symbols.first_global().max(1);
         let count = symbols.len().saturating_sub(first);
@@ -173,7 +177,8 @@ impl<'a, F: ElfFormat> SharedInput<'a, F> {
                 .info
                 .filter(|info| version.index > VER_NDX_GLOBAL && !info.is_base())
                 .filter(|info| info.kind == VersionKind::Defined)
-                .map(|info| info.name);
+                .map(|info| info.name)
+                .or(fallback);
             let first_name = names.len();
             if !version.hidden || versioned.is_none() {
                 names.push(SymbolName::new(name));

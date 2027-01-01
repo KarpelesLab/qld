@@ -165,6 +165,7 @@ pub(crate) enum Action {
     VersionExportsSection,
     UndefinedVersion(bool),
     DefaultSymver,
+    DefaultImportedSymver,
     Symbolic(SymbolicMode),
     NoUndefined,
     AllowShlibUndefined(bool),
@@ -555,7 +556,6 @@ const NOT_PLANNED: &str = "not supported by qld";
 const BB_SECTIONS: &str = "it edits the jumps between the basic block sections of \
     -fbasic-block-sections=all, which qld does not relax";
 const REPORT: &str = "writing this report is not supported yet";
-const DYNAMIC: &str = "not supported by qld's dynamic linking yet";
 
 use Action as A;
 use PeAction as P;
@@ -1020,7 +1020,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Version exported symbols with the soname",
     ),
-    uns("default-imported-symver", F, DYNAMIC),
+    imp(
+        "default-imported-symver",
+        F,
+        A::DefaultImportedSymver,
+        "",
+        "Use the library name as the version of imports from unversioned libraries",
+    ),
     imp(
         "Bsymbolic",
         F,

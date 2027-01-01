@@ -602,7 +602,11 @@ pub fn import_version<'a, F: crate::elf::read::ElfFormat>(
         return None;
     }
     let file = def.file.index();
-    let shared = refs.files.get(file)?.shared.as_ref()?;
+    let input = refs.files.get(file)?;
+    if let Some(name) = input.import_version {
+        return Some((file, name));
+    }
+    let shared = input.shared.as_ref()?;
     let index = *shared.symbols.get(def.index as usize)?;
     let version = shared.elf.symbol_version(index as usize).ok()?;
     let info = version.info?;

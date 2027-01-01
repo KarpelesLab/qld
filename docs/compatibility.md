@@ -903,6 +903,11 @@ differences:
   localization by version scripts until the plugin has produced its
   objects. This can preserve an export that GNU ld 2.46 and GCC LTO
   remove when another script contains `local: *;`.
+- **`--default-imported-symver`** gives imports from a library without
+  a symbol version table the library's `DT_NEEDED` name as their version.
+  For example, if the library has soname `libapi.so.1`, either `api` or
+  `api@libapi.so.1` can bind to it. A library with a `.gnu.version` table
+  retains all its own versions, including unversioned globals.
 - **`--default-symver`** assigns the soname (or output basename) to
   unmatched exports in a shared library. Explicit versions and local
   rules take precedence. qld combines `--version-script` files in

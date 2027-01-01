@@ -140,6 +140,8 @@ pub struct ElfInput<'a, F: ElfFormat = Elf64Le> {
     pub internal: InternalSymbols<'a>,
     /// For shared objects, the parsed library.
     pub shared: Option<SharedInput<'a, F>>,
+    /// Synthetic default for a DSO without a symbol version table.
+    pub(super) import_version: Option<&'a [u8]>,
     /// For IR inputs an LTO plugin claimed, the symbols it reported.
     pub ir: Option<Box<IrSymbols<'a>>>,
     thin: Option<ThinMember<'a>>,
@@ -158,6 +160,30 @@ pub struct ElfInput<'a, F: ElfFormat = Elf64Le> {
 }
 
 impl<'a, F: ElfFormat> ElfInput<'a, F> {
+    /// Make the implicit version available before resolution, so a
+    /// reference spelled `foo@lib.so` can extract the same definition
+    /// as `foo`. A library with version indices keeps its own policy,
+    /// even for symbols with the unversioned global index.
+    fn set_shared(&mut self, shared: SharedInput<'a, F>, default_version: bool) -> Result<()> {
+        if default_version && !shared.elf.has_versym() {
+            // Symbol names borrow for the whole link. A library without
+            // a soname uses the spelling it was found under, which may
+            // differ from its path after a search or remapping.
+            self.import_version = Some(match shared.elf.soname() {
+                Some(soname) => soname,
+                None => {
+                    let id = self.table.add_bytes(
+                        "<import version>",
+                        std::sync::Arc::from(shared.needed_name.as_slice()),
+                    )?;
+                    self.table.data(id)
+                }
+            });
+        }
+        self.shared = Some(shared);
+        Ok(())
+    }
+
     /// A display name for diagnostics: `path` or `path(member)`.
     #[must_use]
     pub fn display(&self) -> String {
@@ -294,6 +320,7 @@ impl<'a, F: ElfFormat> ElfInput<'a, F> {
             object: None,
             internal: InternalSymbols::default(),
             shared: None,
+            import_version: None,
             ir: None,
             thin: None,
             table: self.table,
@@ -322,7 +349,7 @@ impl<'a, F: ElfFormat> ResolveFile<'a> for ElfInput<'a, F> {
 
     fn load(&mut self) -> Result<()> {
         if let Some(shared) = &mut self.shared {
-            return shared.load_symbols();
+            return shared.load_symbols_with_default(self.import_version);
         }
         if self.role == InputRole::Internal || self.object.is_some() {
             return Ok(());
@@ -716,6 +743,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         object: None,
         internal: internal_symbols,
         shared: None,
+        import_version: None,
         ir: None,
         thin: None,
         table,
@@ -735,6 +763,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         strip_gdb: options.strip == crate::args::StripMode::Gdb,
         diagnostics,
         warn_search_mismatch: options.warn_search_mismatch,
+        default_imported_symver: options.default_imported_symver,
         files,
         ordinal: 0,
         target: options.target,
@@ -953,6 +982,7 @@ struct Walker<'a, 's, F: crate::elf::read::ElfFormat = crate::elf::read::Elf64Le
     sonames: Vec<Vec<u8>>,
     /// The output is a static executable or static PIE.
     static_output: bool,
+    default_imported_symver: bool,
     /// How new inputs treat IR.
     lto: LtoMode,
     /// Archives whose symbol index is read by [`Walker::finish`].
@@ -1051,6 +1081,7 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
             object: None,
             internal: InternalSymbols::default(),
             shared: None,
+            import_version: None,
             ir: None,
             thin: None,
             table: self.table,
@@ -1363,7 +1394,7 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
         let mut input = self.input(InputPosition::new(input_number, 0), InputRole::Shared);
         input.file = Some(file);
         input.live_at_start = true;
-        input.shared = Some(shared);
+        input.set_shared(shared, self.default_imported_symver)?;
         self.files.push(input);
         Ok(())
     }
@@ -1410,7 +1441,7 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
             let mut input = self.input(InputPosition::new(input_number, 0), InputRole::Shared);
             input.file = Some(file);
             input.live_at_start = true;
-            input.shared = Some(shared);
+            input.set_shared(shared, self.default_imported_symver)?;
             self.files.push(input);
         }
         Ok(())
@@ -1898,6 +1929,7 @@ fn later_walker<'a, 's, F: crate::elf::read::ElfFormat>(
         strip_gdb: options.strip == crate::args::StripMode::Gdb,
         diagnostics,
         warn_search_mismatch: options.warn_search_mismatch,
+        default_imported_symver: options.default_imported_symver,
         sonames: files
             .iter()
             .filter_map(|file| Some(file.shared.as_ref()?.needed_name.clone()))

@@ -1084,6 +1084,7 @@ impl GnuParser {
             Action::VersionExportsSection => o.version_exports_section = Some(text(m)?),
             Action::UndefinedVersion(on) => o.undefined_version = Some(on),
             Action::DefaultSymver => o.default_symver = true,
+            Action::DefaultImportedSymver => o.default_imported_symver = true,
             Action::Symbolic(mode) => o.symbolic = mode,
             Action::NoUndefined => o.no_undefined = Some(true),
             Action::AllowShlibUndefined(on) => o.allow_shlib_undefined = Some(on),

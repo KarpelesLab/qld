@@ -319,6 +319,11 @@ impl<'a, F: ElfFormat> SharedObject<'a, F> {
         &self.versions
     }
 
+    /// Whether the object provides version indices for its symbols.
+    pub(crate) fn has_versym(&self) -> bool {
+        !self.versym.is_empty()
+    }
+
     /// Returns the version of dynamic symbol `index`.
     ///
     /// Without a `.gnu.version` section every symbol is global (index 1).

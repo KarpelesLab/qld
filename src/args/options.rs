@@ -1748,6 +1748,9 @@ pub struct LinkOptions {
     pub undefined_version: Option<bool>,
     /// `--default-symver`: version exported symbols with the soname.
     pub default_symver: bool,
+    /// `--default-imported-symver`: version imports from unversioned
+    /// libraries with their `DT_NEEDED` name.
+    pub default_imported_symver: bool,
     /// `-Bsymbolic` and variants.
     pub symbolic: SymbolicMode,
     /// `--no-undefined` / `-z defs` (`Some(true)`) or `-z undefs`
@@ -2335,6 +2338,7 @@ impl LinkOptions {
             version_exports_section: None,
             undefined_version: Default::default(),
             default_symver: Default::default(),
+            default_imported_symver: false,
             symbolic: Default::default(),
             no_undefined: Default::default(),
             allow_shlib_undefined: Default::default(),

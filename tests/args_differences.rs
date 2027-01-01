@@ -837,6 +837,83 @@ fn versions_from_input_export_sections() {
     assert!(!stderr.contains("_st*"), "{stderr}");
 }
 
+#[test]
+fn default_imported_symver_uses_only_unversioned_libraries() {
+    require!("as", "readelf");
+    let dir = scratch("imported-symver");
+    assemble(&dir, "lib", ".globl api\n.type api,@function\napi: ret");
+    assemble(&dir, "plain", ".globl _start\n_start: call api@PLT");
+    assemble(
+        &dir,
+        "explicit",
+        ".symver ref,api@libapi.so.1\n.globl _start\n_start: call ref@PLT",
+    );
+    fs::write(dir.join("api.map"), "LIB { api; };").unwrap();
+    fs::write(dir.join("other.map"), "LIB { other; };").unwrap();
+    for (file, args) in [
+        ("libapi.so", &["-soname", "libapi.so.1"][..]),
+        ("bare.so", &[]),
+        ("versioned.so", &["--version-script=api.map"]),
+        ("partial.so", &["--version-script=other.map"]),
+    ] {
+        qld_ok(
+            &dir,
+            &[&["-shared", "lib.o", "-o", file][..], args].concat(),
+        );
+    }
+    let flag = "--default-imported-symver";
+    for (object, library, version) in [
+        ("plain.o", "libapi.so", "libapi.so.1"),
+        ("explicit.o", "libapi.so", "libapi.so.1"),
+        ("plain.o", "./bare.so", "./bare.so"),
+        ("plain.o", "versioned.so", "LIB"),
+    ] {
+        with_gnu_ld(&dir, &[flag, object, "--as-needed", library], &|file| {
+            let table = readelf(&dir, &["-sV", file]);
+            assert_eq!(
+                table.matches(&format!(" api@{version}")).count(),
+                2,
+                "{file}: {table}"
+            );
+            assert!(
+                table.contains(&format!("Name: {version} ")),
+                "{file}: {table}"
+            );
+        });
+    }
+    for flags in [
+        &["plain.o", "libapi.so"][..],
+        &[flag, "plain.o", "partial.so"],
+    ] {
+        with_gnu_ld(&dir, flags, &|file| {
+            let table = readelf(&dir, &["--dyn-syms", file]);
+            assert!(
+                table.lines().any(|line| line.ends_with(" api")),
+                "{file}: {table}"
+            );
+        });
+    }
+    with_gnu_ld(
+        &dir,
+        &[
+            "-shared",
+            flag,
+            "--default-symver",
+            "-soname",
+            "app.so",
+            "plain.o",
+            "libapi.so",
+        ],
+        &|file| {
+            let table = readelf(&dir, &["--dyn-syms", file]);
+            assert!(
+                table.contains(" _start@@app.so") && table.contains(" api@libapi.so.1"),
+                "{file}: {table}"
+            );
+        },
+    );
+}
+
 /// Named versions and the soname fallback can coexist. An explicit
 /// local rule still hides a definition from both.
 #[test]
