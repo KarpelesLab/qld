@@ -1020,17 +1020,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     // For each file with groups that are not COMDAT, the output section
     // list index plus one of the group each input section is in.
     let mut file_plain_groups: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
-    // The sections a linker script placed.
-    let mut script_placed = vec![false; sections.len()];
-    if let Some(script) = input.script {
-        for member in script.outputs.iter().flat_map(|o| &o.members) {
-            if let Some(id) = sections.id(member.file as usize, member.section)
-                && let Some(slot) = script_placed.get_mut(id.index())
-            {
-                *slot = true;
-            }
-        }
-    }
+    let script_output = |id| input.script.and_then(|s| s.output_index(id));
     let mut file_plans: Vec<FilePlan> = (0..files.len()).map(|_| FilePlan::default()).collect();
     let mut os_abi = 0u8;
     // `-m`, else the first object's, else the default (`-b binary` inputs
@@ -1105,7 +1095,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                             && sections.is_live_in(file_index, m)
                             && sections
                                 .id(file_index, m)
-                                .is_some_and(|id| !slot(&script_placed, id.index()))
+                                .is_some_and(|id| script_output(id).is_none())
                     })
                     .collect();
                 if members.is_empty() {
@@ -1262,31 +1252,6 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     // an output section.
     let mut base_keys: HashMap<Key<'a>, u32, foldhash::fast::FixedState> =
         HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x6c69_6e6b));
-    let mut section_key = vec![NONE; sections.len()];
-    for (file_index, file) in files.iter().enumerate() {
-        let Some(object) = &file.object else {
-            continue;
-        };
-        for (index, section) in object.sections.iter().enumerate() {
-            let Some(id) = sections.id(file_index, index_u32(index)?) else {
-                continue;
-            };
-            if !sections.is_live(id) || section.header.sh_flags & SHF_LINK_ORDER != 0 {
-                continue;
-            }
-            let key = match slot(&assign, id.index()) {
-                NONE if unique.orphan(section) => Key::Unique(id.as_u32()),
-                NONE => content_key(section, group_of(file_index, index, section), bss_apart),
-                script => Key::Script(script),
-            };
-            let next = index_u32(base_keys.len())?;
-            let number = *base_keys.entry(key).or_insert(next);
-            if let Some(slot) = section_key.get_mut(id.index()) {
-                *slot = number;
-            }
-        }
-    }
-
     // Content sections, in order of first appearance.
     let mut keys: HashMap<Key<'a>, u32, foldhash::fast::FixedState> =
         HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x0072_656c_6f63));
@@ -1331,22 +1296,44 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                 continue;
             }
             let group = group_of(file_index, index as usize, section);
-            let key = if header.sh_flags & SHF_LINK_ORDER != 0 {
-                let linked = sections
-                    .id(file_index, link)
-                    .map(|linked| slot(&section_key, linked.index()))
-                    .filter(|&k| k != NONE && group == NONE);
-                match linked {
-                    Some(linked) => Key::LinkOrder {
+            let key = if group == NONE && unique.orphan(section) {
+                Key::Unique(id.as_u32())
+            } else if header.sh_flags & SHF_LINK_ORDER != 0 {
+                // Intern only keys that are actually referenced. A target
+                // may follow its link-order metadata, so use the script's
+                // original assignment, independent of traversal order.
+                if group == NONE
+                    && let Some(target) = object.section(link)
+                    && target.header.sh_flags & SHF_LINK_ORDER == 0
+                    && let Some(target_id) = sections.id(file_index, link)
+                {
+                    let key = match script_output(target_id) {
+                        Some(out) => Key::Script(out),
+                        None if unique.orphan(target) => Key::Unique(target_id.as_u32()),
+                        None => content_key(
+                            target,
+                            group_of(file_index, link as usize, target),
+                            bss_apart,
+                        ),
+                    };
+                    let next = index_u32(base_keys.len())?;
+                    let key = Key::LinkOrder {
                         name: section.name,
                         sh_type: header.sh_type,
                         flags: header.sh_flags & (SHF_ALLOC | SHF_TLS),
-                        linked,
-                    },
-                    None => Key::Unique(id.as_u32()),
+                        linked: *base_keys.entry(key).or_insert(next),
+                    };
+                    // GNU ld cannot attach this orphan to an earlier
+                    // output until its target has an output section.
+                    // The first copy remains available to later inputs.
+                    if slot(&assign, target_id.index()) == NONE && keys.contains_key(&key) {
+                        Key::Unique(id.as_u32())
+                    } else {
+                        key
+                    }
+                } else {
+                    Key::Unique(id.as_u32())
                 }
-            } else if group == NONE && unique.orphan(section) {
-                Key::Unique(id.as_u32())
             } else {
                 content_key(section, group, bss_apart)
             };
@@ -1449,52 +1436,30 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     // Sections with SHF_LINK_ORDER go last, ordered by where the sections
     // they link to ended up (GNU ld's `elf_fixup_link_order`).
     let mut offsets = vec![0u64; sections.len()];
-    let link_order = |out: &OutSection<'_>| {
-        !out.members.is_empty()
-            && out.members.iter().all(|m| {
-                files
-                    .get(m.file as usize)
-                    .and_then(|f| f.object.as_ref())
-                    .and_then(|o| o.section(m.section))
-                    .is_some_and(|s| s.header.sh_flags & SHF_LINK_ORDER != 0)
-            })
-    };
-    // The addresses GNU ld gives script outputs while it runs the script;
-    // link-order sections sort by them.
-    let addresses: Vec<u64> = {
-        let mut addresses = vec![0u64; sections.len()];
-        for out in &outs {
-            let Some(vma) = out
-                .script
-                .and_then(|i| input.script?.outputs.get(i as usize))
-                .map(|o| o.vma)
-            else {
-                continue;
-            };
-            for member in &out.members {
-                if let Some(id) = sections.id(member.file as usize, member.section)
-                    && let Some(slot) = addresses.get_mut(id.index())
-                {
-                    *slot = vma;
-                }
-            }
-        }
-        addresses
-    };
-    let order: Vec<usize> = (0..outs.len())
-        .filter(|&i| outs.get(i).is_some_and(|o| !link_order(o)))
-        .chain((0..outs.len()).filter(|&i| outs.get(i).is_some_and(link_order)))
-        .collect();
-    for out_index in order {
-        let Some(out) = outs.get_mut(out_index) else {
-            continue;
-        };
-        if out.kind != OutKind::Content {
-            continue;
-        }
-        let keep_offsets = out.script.is_some() && !link_order(out);
-        if link_order(out) {
-            sort_link_order(files, sections, &offsets, &addresses, &mut out.members);
+    // Only a script can mix ordinary and link-order inputs. A section
+    // whose first member lacks SHF_LINK_ORDER cannot be wholly ordered.
+    let (ordinary, ordered): (Vec<_>, Vec<_>) = outs
+        .iter_mut()
+        .filter(|out| out.kind == OutKind::Content)
+        .partition(|out| {
+            out.link_source.is_none()
+                || (out.script.is_some()
+                    && !out.members.iter().all(|m| {
+                        files
+                            .get(m.file as usize)
+                            .and_then(|f| f.object.as_ref())
+                            .and_then(|o| o.section(m.section))
+                            .is_some_and(|s| s.header.sh_flags & SHF_LINK_ORDER != 0)
+                    }))
+        });
+    for (out, link_order) in ordinary
+        .into_iter()
+        .map(|out| (out, false))
+        .chain(ordered.into_iter().map(|out| (out, true)))
+    {
+        let keep_offsets = out.script.is_some() && !link_order;
+        if link_order {
+            sort_link_order(files, sections, &offsets, input.script, &mut out.members);
         }
         let (merge_flags, merge_entsize, mixed) = out.merge;
         if !mixed {
@@ -1565,7 +1530,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                 shift = add(shift, input_size.saturating_sub(member_size))?;
                 grown = add(grown, member_size.saturating_sub(input_size))?;
             }
-            if let Some(id) = sections.id(member.file as usize, member.section)
+            if let Some(id) = id
                 && let Some(slot) = offsets.get_mut(id.index())
             {
                 *slot = offset;
@@ -1889,7 +1854,7 @@ fn sort_link_order<F: crate::elf::read::ElfFormat>(
     files: &[ElfInput<'_, F>],
     sections: &Sections,
     offsets: &[u64],
-    addresses: &[u64],
+    script: Option<&RelocatableScript<'_>>,
     members: &mut [Member],
 ) {
     members.sort_by_cached_key(|member| {
@@ -1899,7 +1864,10 @@ fn sort_link_order<F: crate::elf::read::ElfFormat>(
             .and_then(|o| {
                 let link = o.link(member.section);
                 let id = sections.id(member.file as usize, link)?;
-                Some(slot(addresses, id.index()).wrapping_add(slot(offsets, id.index())))
+                let address = script
+                    .and_then(|s| s.outputs.get(s.output_index(id)? as usize))
+                    .map_or(0, |out| out.vma);
+                Some(address.wrapping_add(slot(offsets, id.index())))
             });
         let id = sections
             .id(member.file as usize, member.section)

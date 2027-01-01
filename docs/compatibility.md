@@ -530,6 +530,11 @@ succeed. The error message names the missing search path.
   `--force-group-allocation` or `FORCE_GROUP_ALLOCATION` in a script places
   the surviving members like ordinary sections, including wildcard matches,
   and drops `SHT_GROUP` and `SHF_GROUP`. COMDAT selection still applies.
+- **`-r` and `SHF_LINK_ORDER`** follow GNU ld's target placement order.
+  A metadata section that precedes its target cannot join an earlier
+  orphan until the target has an output section. `--unique` applies to
+  the metadata and to its target. When a script combines metadata, qld
+  sorts it by the target's script address and offset.
 - **`-r` and discarded COMDAT copies:** a reference to a section of a
   discarded copy is pointed at the member of the kept copy that defines
   the same symbols and has the same size, as GNU ld does (not from

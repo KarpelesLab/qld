@@ -135,6 +135,14 @@ pub struct RelocatableScript<'a> {
 }
 
 impl RelocatableScript<'_> {
+    /// The index of the output statement that placed the section.
+    pub(crate) fn output_index(&self, id: SectionId) -> Option<u32> {
+        self.assign
+            .get(id.index())
+            .copied()
+            .filter(|&out| out != NONE)
+    }
+
     /// The definition of symbol `id`, if the script defines it.
     #[must_use]
     pub fn symbol(&self, id: SymbolId) -> Option<&ScriptDefinition> {
@@ -797,12 +805,10 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
         }
     }
 
-    let mut assign_out = vec![NONE; sections.len()];
-    for (index, stmt) in assign_stmt.iter().enumerate() {
-        if *stmt != NONE
-            && let Some(slot) = assign_out.get_mut(index)
-        {
-            *slot = output_of_stmt.get(*stmt as usize).copied().unwrap_or(NONE);
+    // Reuse the statement index vector now that layout has settled.
+    for stmt in &mut assign_stmt {
+        if *stmt != NONE {
+            *stmt = output_of_stmt.get(*stmt as usize).copied().unwrap_or(NONE);
         }
     }
     let mut definitions: Vec<ScriptDefinition> = applied
@@ -830,7 +836,7 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
     definitions.dedup_by_key(|d| d.id);
     Ok(RelocatableScript {
         outputs,
-        assign: assign_out,
+        assign: assign_stmt,
         symbols: definitions,
         discarded_synthetic: placed
             .into_iter()

@@ -836,6 +836,64 @@ fn force_group_allocation() {
     }
 }
 
+/// A link-order orphan can precede the code it describes. GNU ld
+/// coalesces backward references once it knows the target section.
+#[test]
+fn link_order_in_partial_links() {
+    let Some(suite) = gnu_suite() else { return };
+    let dir = scratch("link-order");
+    for i in 1..=2 {
+        let source = format!(
+            r#"
+.section meta,"ao",@progbits,.text.fun
+.byte {i}
+.section .text.fun,"ax"
+.byte {i}
+.section .text.other,"ax"
+.byte {i}
+.section meta,"ao",@progbits,.text.other
+.byte 10+{i}
+"#
+        );
+        if !assemble(&dir, &suite.cc, &i.to_string(), &source, &[]) {
+            skip("assembler lacks SHF_LINK_ORDER");
+            return;
+        }
+    }
+    fs::write(
+        dir.join("order.ld"),
+        "SECTIONS {
+        .ordered 0x200 : { 2.o(.text.fun) 1.o(.text.fun) }
+        .other 0x100 : { *(.text.other) }
+        .metadata 0 : { *(meta) }
+    }",
+    )
+    .unwrap();
+    for (flags, name, count) in [
+        (&[][..], "meta", 3),
+        (&["--unique=meta"][..], "meta", 4),
+        (&["--unique=.text.*"][..], "meta", 4),
+        (&["-T", "order.ld"][..], ".metadata", 1),
+    ] {
+        let args = [&["-r"][..], flags, &["1.o", "2.o", "-o"]].concat();
+        qld(&dir, &[&args[..], &["q.o"]].concat());
+        run_ok(&dir, &suite.ld, &[&args[..], &["g.o"]].concat());
+        let ours = section_list(&dir, &suite, "q.o");
+        assert_eq!(
+            ours.iter()
+                .filter(|s| s.starts_with(&format!("{name} PROGBITS AL")))
+                .count(),
+            count,
+            "{flags:?}: {ours:?}"
+        );
+        assert_eq!(
+            contents_and_relocs(&dir, &suite.readelf, "q.o", &[name]),
+            contents_and_relocs(&dir, &suite.readelf, "g.o", &[name]),
+            "{flags:?}"
+        );
+    }
+}
+
 /// The contents of the named sections of `path` and its relocations
 /// (offset, type, symbol value and name, by relocation section name):
 /// what two `-r` outputs of the same inputs must agree on wherever each
