@@ -79,7 +79,7 @@ fn i386() -> Option<Kit> {
 impl Kit {
     /// Links `delayed.dll` and `libdelayed.dll.a` with qld, and compiles the
     /// client; `None` when the toolchain cannot.
-    fn prepare(&self, dir: &Path) -> Option<String> {
+    fn prepare(&self, dir: &Path, kill_at: bool) -> Option<String> {
         let library = compile_via(&self.gcc, dir, "delayed", LIBRARY, &[])?;
         std::fs::write(
             dir.join("exports.def"),
@@ -99,6 +99,7 @@ impl Kit {
         options.kind = qld::args::OutputKind::Shared;
         let mut pe = PeOptions::from_link_options(&options);
         pe.def_file = Some(dir.join("exports.def"));
+        pe.kill_at = kill_at;
         pe.out_implib = Some(dir.join("libdelayed.dll.a"));
         qld_link(&options, &pe).unwrap_or_else(|error| panic!("the DLL: {error}"));
         compile_via(&self.gcc, dir, "client", CLIENT, &[])
@@ -144,7 +145,7 @@ fn tables(text: &str, heading: &str) -> Vec<(String, Vec<String>)> {
 
 /// Checks that `file` delay-loads the DLL's three functions, and nothing
 /// imports it the usual way.
-fn check_tables(dir: &Path, file: &str, kit: &Kit) {
+fn check_tables(dir: &Path, file: &str, mix: &str) {
     let Some(imports) = readobj(dir, file, &["--coff-imports"]) else {
         return;
     };
@@ -164,14 +165,13 @@ fn check_tables(dir: &Path, file: &str, kit: &Kit) {
         .map(|symbol| symbol.split(" (").next().unwrap())
         .collect();
     symbols.sort_unstable();
-    let mix = if kit.is_64 { "mix" } else { "mix@24" };
     assert_eq!(symbols, ["", "add_one", mix], "{imports}");
 }
 
 /// Every kind of import library, and the DLL itself.
 fn check_kinds(kit: &Kit, name: &str) {
     let dir = scratch(name);
-    let Some(object) = kit.prepare(&dir) else {
+    let Some(object) = kit.prepare(&dir, false) else {
         return;
     };
     // Case does not matter.
@@ -211,7 +211,7 @@ fn check_kinds(kit: &Kit, name: &str) {
             };
             assert!(!messages.contains("delay"), "{messages}");
             if kind != "direct" {
-                check_tables(&dir, &output, kit);
+                check_tables(&dir, &output, if kit.is_64 { "mix" } else { "mix@24" });
             }
             check_output(&dir, &output, kit.is_64, EXPECTED);
         }
@@ -262,7 +262,9 @@ fn check_dlltool(kit: &Kit, name: &str) {
         return;
     }
     let dir = scratch(name);
-    let Some(object) = kit.prepare(&dir) else {
+    // dlltool -y always enables --kill-at. Its i386 thunk resolves
+    // _mix@24 at link time and looks up "mix" in the DLL at run time.
+    let Some(object) = kit.prepare(&dir, !kit.is_64) else {
         return;
     };
     let args = ["-m", kit.machine, "-d", "exports.def", "-y", "delay.a"];
@@ -284,7 +286,7 @@ fn check_dlltool(kit: &Kit, name: &str) {
         };
         assert!(!messages.contains("delay"), "{messages}");
         if didat {
-            check_tables(&dir, "client.exe", kit);
+            check_tables(&dir, "client.exe", "mix");
         }
         // An older `dlltool` has the address table there.
         let bytes = std::fs::read(dir.join("client.exe")).unwrap();
