@@ -522,15 +522,28 @@ impl Synth {
         let mut bss = (0u64, 1u64);
         let mut relro = (0u64, 1u64);
         let mut copies: Vec<CopyReloc> = Vec::with_capacity(symbols.len());
-        let mut keys: Vec<((usize, u16, u64), usize)> = Vec::with_capacity(symbols.len());
+        // Index the canonical copy by address. Allocation order comes from
+        // the symbol IDs, never from the order of the hash table.
+        let mut keys = hashbrown::HashMap::with_capacity_and_hasher(
+            symbols.len(),
+            foldhash::fast::FixedState::with_seed(0x636f_7079),
+        );
+        let mut files = Vec::new();
         let mut aliases: Vec<(SymbolId, usize)> = Vec::new();
         for id in symbols {
-            let symbol_key = key(id);
-            if let Some(symbol_key) = symbol_key
-                && let Some(&(_, copy)) = keys.iter().find(|(k, _)| *k == symbol_key)
-            {
-                aliases.push((id, copy));
-                continue;
+            if let Some(address) = key(id) {
+                match keys.entry(address) {
+                    hashbrown::hash_map::Entry::Occupied(entry) => {
+                        aliases.push((id, *entry.get()));
+                        continue;
+                    }
+                    hashbrown::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(copies.len());
+                        if files.last() != Some(&address.0) {
+                            files.push(address.0);
+                        }
+                    }
+                }
             }
             let (size, align, read_only) = copy_shape(refs, id);
             let block = if read_only { &mut relro } else { &mut bss };
@@ -538,9 +551,6 @@ impl Synth {
             let offset = block.0.checked_add(mask).map_or(block.0, |v| v & !mask);
             block.0 = offset.saturating_add(size);
             block.1 = block.1.max(align);
-            if let Some(symbol_key) = symbol_key {
-                keys.push((symbol_key, copies.len()));
-            }
             copies.push(CopyReloc {
                 symbol: id,
                 offset,
@@ -549,8 +559,7 @@ impl Synth {
             });
         }
         // Other symbols the libraries define at the copied addresses.
-        keys.sort_unstable();
-        let mut files: Vec<usize> = keys.iter().map(|((file, _, _), _)| *file).collect();
+        files.sort_unstable();
         files.dedup();
         for file in files {
             let Some(shared) = refs.files.get(file).and_then(|f| f.shared.as_ref()) else {
@@ -569,13 +578,10 @@ impl Synth {
                 let Some(raw) = shared.elf.symbols().get_raw(index as usize) else {
                     continue;
                 };
-                let Ok(at) =
-                    keys.binary_search_by_key(&(file, raw.st_shndx, raw.st_value), |(k, _)| *k)
-                else {
+                let Some(&copy) = keys.get(&(file, raw.st_shndx, raw.st_value)) else {
                     continue;
                 };
                 let def = refs.symbols.definition(id);
-                let copy = keys.get(at).map_or(0, |(_, copy)| *copy);
                 if def.file.index() == file && copies.get(copy).is_some_and(|c| c.symbol != id) {
                     aliases.push((id, copy));
                 }

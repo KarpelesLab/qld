@@ -1089,7 +1089,6 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         );
         nonempty
     });
-    narrow.run(|| synth.plan_entries(&refs, &scan, mode));
     if options.multi_toc
         && matches!(
             context.arch,

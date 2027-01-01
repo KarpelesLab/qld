@@ -3998,3 +3998,59 @@ fn print_dependencies_uses_file_names_for_shared_libraries() {
         );
     }
 }
+
+#[test]
+fn copy_relocations_share_addresses_only_within_one_library() {
+    require!("as", "readelf");
+    let dir = scratch("copy-addresses");
+    let mut main = String::from(".text\n.globl _start\n_start:\n");
+    // Libraries have the same layout. Each address has two referenced
+    // names and one unreferenced alias that must bind to the copy too.
+    for lib in ["a", "b"] {
+        let mut data = String::from(".data\n");
+        for i in 0..64 {
+            for prefix in ["first", "second", "unused"] {
+                let name = format!("{prefix}_{lib}_{i}");
+                data.push_str(&format!(
+                    ".globl {name}\n.type {name},@object\n.size {name},4\n{name}:\n"
+                ));
+                if prefix != "unused" {
+                    main.push_str(&format!("mov {name}(%rip),%eax\n"));
+                }
+            }
+            data.push_str(".long 42\n");
+        }
+        assemble(&dir, lib, &data);
+        qld_ok(
+            &dir,
+            &["-shared", &format!("{lib}.o"), "-o", &format!("{lib}.so")],
+        );
+    }
+    assemble(&dir, "main", &main);
+    let mut images = Vec::new();
+    for threads in ["--threads=1", "--threads=4"] {
+        qld_ok(&dir, &[threads, "main.o", "a.so", "b.so", "-o", "out"]);
+        images.push(fs::read(dir.join("out")).unwrap());
+    }
+    assert_eq!(images[0], images[1]);
+    let relocs = readelf(&dir, &["-r", "out"]);
+    assert_eq!(relocs.matches("R_X86_64_COPY").count(), 128);
+    let table = readelf(&dir, &["--dyn-syms", "out"]);
+    let symbols: std::collections::BTreeMap<_, _> = table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let value = fields.nth(1)?;
+            Some((fields.next_back()?, value))
+        })
+        .collect();
+    let mut addresses = std::collections::BTreeSet::new();
+    for lib in ["a", "b"] {
+        for i in 0..64 {
+            let get = |prefix: &str| symbols[format!("{prefix}_{lib}_{i}").as_str()];
+            assert_eq!(get("first"), get("second"));
+            assert_eq!(get("first"), get("unused"));
+            assert!(addresses.insert(get("first")));
+        }
+    }
+}
