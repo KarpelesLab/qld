@@ -505,10 +505,12 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                     warnings.push(index);
                     SectionKind::Ignored
                 }
-                _ if config.strip_debug && flags & SHF_ALLOC == 0 && is_debug_name(name) => {
-                    SectionKind::Ignored
+                _ if stripped => SectionKind::Ignored,
+                _ if flags & SHF_ALLOC != 0
+                    && (name == b".eh_frame" || elf.is_unwind_type(&header)) =>
+                {
+                    SectionKind::EhFrame
                 }
-                _ if elf.is_eh_frame(&header)? && flags & SHF_ALLOC != 0 => SectionKind::EhFrame,
                 _ if flags & SHF_MERGE != 0
                     && !config.no_merge
                     && header.sh_entsize != 0

@@ -333,10 +333,15 @@ impl<'a, F: ElfFormat> ObjectFile<'a, F> {
     ///
     /// Returns `Error::Malformed` if the section name cannot be read.
     pub fn is_eh_frame(&self, header: &SectionHeader) -> Result<bool> {
-        if header.sh_type == SHT_X86_64_UNWIND && self.elf.header().e_machine == EM_X86_64 {
+        if self.is_unwind_type(header) {
             return Ok(true);
         }
         Ok(self.section_name(header)? == b".eh_frame")
+    }
+
+    /// Whether the type alone identifies an unwind section.
+    pub(crate) fn is_unwind_type(&self, header: &SectionHeader) -> bool {
+        header.sh_type == SHT_X86_64_UNWIND && self.elf.header().e_machine == EM_X86_64
     }
 
     /// Splits `.eh_frame` section `index` into records, associating the
