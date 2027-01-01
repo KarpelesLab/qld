@@ -440,6 +440,7 @@ pub(crate) enum ZAction {
     MaxPageSize,
     CommonPageSize,
     StackSize,
+    WxNeeded,
     CallNop,
     CopyReloc(bool),
     CombReloc(bool),
@@ -3708,7 +3709,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
         Z::ReadOnlyDynamic,
         "Make the ELF dynamic table read-only and omit DT_DEBUG",
     ),
-    zuns("wxneeded", ZF, NOT_PLANNED),
+    zimp(
+        "wxneeded",
+        ZF,
+        Z::WxNeeded,
+        "Mark an ELF image as requiring writable executable mappings on OpenBSD",
+    ),
     zuns("lrodata-after-bss", ZF, NOT_PLANNED),
     zimp(
         "dead-reloc-in-nonalloc",

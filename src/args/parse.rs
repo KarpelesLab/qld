@@ -1670,6 +1670,7 @@ impl GnuParser {
                     }
                 };
             }
+            ZAction::WxNeeded => o.wxneeded = true,
             ZAction::StackSize => {
                 let size = parse_int(value).ok_or_else(bad)?;
                 o.stack_size = Some(size);

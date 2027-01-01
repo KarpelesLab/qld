@@ -1295,6 +1295,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         .saturating_add(usize::from(has_property))
         .saturating_add(usize::from(has_eh_hdr))
         .saturating_add(usize::from(gnu_stack))
+        .saturating_add(usize::from(input.options.wxneeded))
         .saturating_add(usize::from(has_relro))
         .saturating_add(usize::from(has_attributes))
         .saturating_add(usize::from(has_pgste))
@@ -1759,6 +1760,13 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             filesz: 0,
             memsz: input.options.stack_size.unwrap_or(0),
             align: 16,
+        });
+    }
+    if input.options.wxneeded {
+        segments.push(Segment {
+            p_type: crate::elf::read::consts::PT_OPENBSD_WXNEEDED,
+            flags: PF_X,
+            ..Segment::default()
         });
     }
     if has_relro {

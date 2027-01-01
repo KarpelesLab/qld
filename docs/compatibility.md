@@ -862,6 +862,11 @@ differences:
   function counts as taken when anything but a direct branch refers to it,
   when it is exported from a dynamic output, and when it is an entry point.
   Other architectures ignore it, as in mold.
+- **`-z wxneeded`** adds an empty, execute-only `PT_OPENBSD_WXNEEDED`
+  header to request writable executable mappings on OpenBSD. It leaves
+  stack and load permissions unchanged. As in lld, `-r` emits no marker
+  and an explicit `PHDRS` block controls the entire table. In a block,
+  use `wx PT_OPENBSD_WXNEEDED FLAGS(1);` to request the header explicitly.
 - **`--spare-program-headers=COUNT`** reserves trailing zero-filled
   `PT_NULL` entries for post-link tools, as in mold. They count toward
   `SIZEOF_HEADERS` and the size of `PT_PHDR`, including with an explicit

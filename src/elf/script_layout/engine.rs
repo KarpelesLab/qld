@@ -2399,7 +2399,7 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
                 .saturating_mul(u64::try_from(phdrs.len()).unwrap_or(0)),
         )
     } else {
-        let mut segs: u64 = 2;
+        let mut segs = 2u64.saturating_add(u64::from(options.wxneeded));
         let synth_exists = |kind: Synthetic| {
             input.synth.size_align(kind).0 > 0 && placed.synthetic_place(kind).is_some()
         };

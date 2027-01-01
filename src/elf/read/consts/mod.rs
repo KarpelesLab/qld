@@ -411,6 +411,8 @@ pub const PT_GNU_RELRO: u32 = 0x6474_e552;
 pub const PT_GNU_PROPERTY: u32 = 0x6474_e553;
 /// SFrame stack trace information.
 pub const PT_GNU_SFRAME: u32 = 0x6474_e554;
+/// OpenBSD image requiring writable executable mappings.
+pub const PT_OPENBSD_WXNEEDED: u32 = 0x65a3_dbe7;
 
 /// Segment is executable.
 pub const PF_X: u32 = 0x1;

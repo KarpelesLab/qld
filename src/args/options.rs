@@ -1827,6 +1827,8 @@ pub struct LinkOptions {
     pub exec_stack: ExecStack,
     /// `-z nognustack` clears this: omit `PT_GNU_STACK`.
     pub gnu_stack: bool,
+    /// `-z wxneeded`: emit OpenBSD's `PT_OPENBSD_WXNEEDED` marker.
+    pub wxneeded: bool,
     /// `-z stack-size=`: the `PT_GNU_STACK` size.
     pub stack_size: Option<u64>,
     /// `-z max-page-size=`.
@@ -2365,6 +2367,7 @@ impl LinkOptions {
             execute_only: Default::default(),
             exec_stack: Default::default(),
             gnu_stack: Default::default(),
+            wxneeded: false,
             stack_size: Default::default(),
             max_page_size: Default::default(),
             common_page_size: Default::default(),

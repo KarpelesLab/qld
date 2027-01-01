@@ -3270,3 +3270,70 @@ fn section_alignment_warnings_use_final_addresses_once() {
         }
     }
 }
+
+#[test]
+fn openbsd_wxneeded_is_an_independent_empty_header() {
+    require!("as");
+    let dir = scratch("openbsd-wxneeded");
+    assemble(&dir, "main", ".globl _start\n_start: ret");
+    fs::write(dir.join("implicit.ld"), "extra = 1;").unwrap();
+    for (name, header) in [
+        ("explicit.ld", ""),
+        ("marker.ld", "wx PT_OPENBSD_WXNEEDED FLAGS(1);"),
+    ] {
+        fs::write(
+            dir.join(name),
+            format!(
+                "PHDRS {{ text PT_LOAD FILEHDR PHDRS FLAGS(5); {header} }}
+             SECTIONS {{ . = 0x400000 + SIZEOF_HEADERS; .text : {{ *(.text) }} :text }}"
+            ),
+        )
+        .unwrap();
+    }
+    for linker in linkers("ld.lld") {
+        let check = |flags: &[&str], expected: usize| {
+            run_ok(&dir, linker, &[flags, &["main.o", "-o", "out"]].concat());
+            let bytes = fs::read(dir.join("out")).unwrap();
+            let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+            let count = usize::from(u16::from_le_bytes(bytes[56..58].try_into().unwrap()));
+            let headers = bytes[phoff..phoff + count * 56].as_chunks::<56>().0;
+            let of_type = |kind: u32| {
+                headers
+                    .iter()
+                    .filter(move |ph| ph[..4] == kind.to_le_bytes())
+            };
+            let mut markers = of_type(0x65a3_dbe7);
+            assert_eq!(markers.clone().count(), expected, "{linker} {flags:?}");
+            if let Some(header) = markers.next() {
+                assert_eq!(header[4..8], 1u32.to_le_bytes());
+                assert!(
+                    header[8..].iter().all(|&b| b == 0),
+                    "{linker} {flags:?}: {header:?}"
+                );
+            }
+            for stack in of_type(0x6474_e551) {
+                assert_eq!(stack[4..8], 6u32.to_le_bytes());
+            }
+        };
+        check(&[], 0);
+        check(&["-z", "wxneeded", "-zwxneeded"], 1);
+        check(&["-shared", "-z", "wxneeded"], 1);
+        check(&["-r", "-z", "wxneeded"], 0);
+        check(&["-T", "explicit.ld", "-zwxneeded"], 0);
+        if linker == QLD {
+            check(&["-T", "marker.ld"], 1);
+            check(
+                &["-zwxneeded", "implicit.ld", "--spare-program-headers=2"],
+                1,
+            );
+            check(
+                &[
+                    "-zwxneeded",
+                    "-znognustack",
+                    "--section-order=EHDR PHDR RODATA TEXT DATA BSS",
+                ],
+                1,
+            );
+        }
+    }
+}

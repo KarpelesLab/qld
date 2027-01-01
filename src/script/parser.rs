@@ -486,6 +486,7 @@ fn phdr_type_value(name: &[u8]) -> Option<u64> {
         b"PT_GNU_STACK" => 0x6474_e551,
         b"PT_GNU_RELRO" => 0x6474_e552,
         b"PT_GNU_PROPERTY" => 0x6474_e553,
+        b"PT_OPENBSD_WXNEEDED" => 0x65a3_dbe7,
         _ => return None,
     })
 }

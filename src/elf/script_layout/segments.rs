@@ -455,6 +455,14 @@ pub(super) fn default_maps(
             ..Map::default()
         });
     }
+    if options.wxneeded {
+        maps.push(Map {
+            p_type: crate::elf::read::consts::PT_OPENBSD_WXNEEDED,
+            flags: Some(PF_X),
+            align: Some(0),
+            ..Map::default()
+        });
+    }
     if options.relro
         && let Some((relro_start, relro_end)) = input.relro
     {
@@ -505,6 +513,9 @@ fn user_maps(
         maps.push(Map {
             p_type: spec.p_type,
             flags: spec.flags,
+            align: (spec.p_type == crate::elf::read::consts::PT_OPENBSD_WXNEEDED
+                && list.is_empty())
+            .then_some(0),
             paddr: spec.at,
             filehdr: spec.filehdr,
             phdrs: spec.phdrs,
