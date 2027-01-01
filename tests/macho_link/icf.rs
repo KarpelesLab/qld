@@ -279,6 +279,14 @@ _slots:
             // One four-byte step to the second 26-bit rebase.
             assert_eq!(u64::from(super::u32_le(slots, 0)), a | (1 << 26));
             assert_eq!(u64::from(super::u32_le(slots, 4)), a);
+        } else if !super::arm64e::has_authenticated_pointers(&obj) {
+            // LLVM 18 and 19 accept @AUTH in assembly but emit UNSIGNED
+            // relocations. Both rebases must then remain unauthenticated.
+            assert_eq!(
+                u64::from_le_bytes(slots[..8].try_into().unwrap()),
+                (1 << 51) | a
+            );
+            assert_eq!(u64::from_le_bytes(slots[8..].try_into().unwrap()), a);
         } else {
             // Authenticated rebases share a target but keep the address
             // diversity flag and discriminator of their own storage slot.

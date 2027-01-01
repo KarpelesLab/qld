@@ -221,9 +221,9 @@ fn decode(format: u16, raw: u64, base: u64, imports: &[(String, i64)]) -> (Point
 }
 
 /// Whether clang signed the object's pointers
-/// (`ARM64_RELOC_AUTHENTICATED_POINTER`). Upstream clang does for arm64e
-/// from LLVM 19; older versions emit plain pointers.
-fn has_authenticated_pointers(object: &Path) -> bool {
+/// (`ARM64_RELOC_AUTHENTICATED_POINTER`). Support depends on both the
+/// frontend and the assembler, so check the actual input relocations.
+pub(super) fn has_authenticated_pointers(object: &Path) -> bool {
     let data = std::fs::read(object).unwrap();
     let file = qld::macho::read::ObjectFile::parse(&data, Source::new(object)).unwrap();
     (0..file.sections().len()).any(|index| {
