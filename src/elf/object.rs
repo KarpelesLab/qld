@@ -444,7 +444,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
     /// Returns [`Error::Malformed`] for malformed files, and
     /// [`Error::Unimplemented`] for objects qld cannot link yet.
     pub fn parse(data: &'a [u8], source: Source<'a>, config: &ParseConfig<'a>) -> Result<Self> {
-        Self::parse_for_link(data, source, config, false, false)
+        Self::parse_for_link(data, source, config, false, crate::args::StripMode::None)
     }
 
     pub(super) fn parse_for_link(
@@ -452,7 +452,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
         source: Source<'a>,
         config: &ParseConfig<'a>,
         relocatable: bool,
-        strip_gdb: bool,
+        strip: crate::args::StripMode,
     ) -> Result<Self> {
         let elf = ObjectFile::<F>::parse(data, source)?;
         let machine = elf.elf().header().e_machine;
@@ -485,7 +485,13 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             let mut contents = 0;
             let stripped = header.sh_flags & SHF_ALLOC == 0
                 && ((config.strip_debug && is_debug_name(name))
-                    || (strip_gdb && crate::debug::section::legacy_lookup_table(name)));
+                    || match strip {
+                        crate::args::StripMode::Gdb => {
+                            crate::debug::section::legacy_lookup_table(name)
+                        }
+                        crate::args::StripMode::Lines => crate::debug::lines::discard(name),
+                        _ => false,
+                    });
             if !stripped && (header.is_compressed() || name.starts_with(ZDEBUG_PREFIX)) {
                 if header.sh_flags & SHF_ALLOC != 0 {
                     return Err(source.malformed(

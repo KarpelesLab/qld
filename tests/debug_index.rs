@@ -324,6 +324,87 @@ fn strip_debug_gdb_keeps_source_locations_and_index_inputs() {
 }
 
 #[test]
+fn strip_non_line_rebuilds_units_and_preserves_source_lookup() {
+    let Some((cc, cxx)) = compilers() else { return };
+    let dir = scratch("strip-lines");
+    let flag = "--strip-debug-non-line";
+    for version in ["-gdwarf-4", "-gdwarf-5"] {
+        compile(&dir, &cc, &cxx, &[version, "-O0", "-ffunction-sections"]);
+        qld(&dir, &["a.o", "b.o", "-o", "full"]);
+        let full = dir.join("full");
+        let out = dir.join("out");
+        for compression in ["none", "zlib"] {
+            qld(
+                &dir,
+                &[
+                    flag,
+                    &format!("--compress-debug-sections={compression}"),
+                    "a.o",
+                    "b.o",
+                    "-o",
+                    "out",
+                ],
+            );
+            for section in [".debug_info", ".debug_abbrev"] {
+                let reduced = section_bytes(&out, section.as_bytes()).unwrap();
+                assert!(reduced.len() < section_bytes(&full, section.as_bytes()).unwrap().len());
+            }
+            assert!(has_section(&out, b".debug_line"));
+            for section in [
+                ".debug_aranges",
+                ".debug_loc",
+                ".debug_loclists",
+                ".debug_macro",
+            ] {
+                assert!(!has_section(&out, section.as_bytes()));
+            }
+            if let Some(readelf) = find_program("readelf") {
+                let dump = run_ok(&dir, &readelf, &["-wi", "out"]);
+                let text = String::from_utf8_lossy(&dump.stdout);
+                assert_eq!(text.matches("DW_TAG_compile_unit").count(), 2, "{text}");
+                for child in [
+                    "DW_TAG_variable",
+                    "DW_TAG_subprogram",
+                    "DW_TAG_structure_type",
+                ] {
+                    assert!(!text.contains(child), "{text}");
+                }
+            }
+            for tool in ["addr2line", "llvm-addr2line"] {
+                let Some(program) = find_program(tool) else {
+                    continue;
+                };
+                let symbols = functions(&out);
+                for (name, file) in [("add", "a.c:"), ("_start", "b.cc:")] {
+                    let (address, _) = symbols.iter().find(|(_, n)| n == name).unwrap();
+                    let addr = format!("0x{address:x}");
+                    let expected = run_ok(&dir, &program, &["-e", "full", &addr]);
+                    let got = run_ok(&dir, &program, &["-e", "out", &addr]);
+                    let line = String::from_utf8_lossy(&got.stdout);
+                    assert!(
+                        line.contains(file) && !line.contains(":?"),
+                        "{tool} {version} {line}"
+                    );
+                    assert_eq!(got.stdout, expected.stdout, "{tool} {version} {name}");
+                }
+            }
+        }
+        qld(&dir, &[flag, "-S", "a.o", "b.o", "-o", "stripped"]);
+        assert!(!has_section(&dir.join("stripped"), b".debug_info"));
+    }
+    for arg in ["-r", "--emit-relocs", "--gdb-index", "--debug-names"] {
+        let failed = run(
+            &dir,
+            Path::new(env!("CARGO_BIN_EXE_qld")),
+            &[flag, arg, "a.o", "b.o"],
+        );
+        assert!(!failed.status.success());
+        let msg = String::from_utf8_lossy(&failed.stderr);
+        assert!(msg.contains(flag) && msg.contains(arg), "{msg}");
+    }
+}
+
+#[test]
 fn gdb_index_lists_units_ranges_and_names() {
     let Some((cc, cxx)) = compilers() else { return };
     let dir = scratch("pubnames");

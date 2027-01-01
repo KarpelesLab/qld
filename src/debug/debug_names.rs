@@ -220,7 +220,7 @@ fn uleb_len(mut value: u64) -> u64 {
     len
 }
 
-fn push_uleb(out: &mut Vec<u8>, mut value: u64) {
+pub(super) fn push_uleb(out: &mut Vec<u8>, mut value: u64) {
     loop {
         let byte = (value & 0x7f) as u8;
         value >>= 7;

@@ -50,5 +50,6 @@ pub mod compress;
 pub mod debug_names;
 pub mod dwarf;
 pub mod gdb_index;
+pub(crate) mod lines;
 pub mod section;
 pub mod tombstone;

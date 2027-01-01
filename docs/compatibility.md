@@ -1152,6 +1152,12 @@ What the readers do where GNU ld, lld and MSVC differ:
 
 ## Debug indexes and section ordering
 
+- Gold's `--strip-debug-non-line` reduces DWARF 2 through 5 compilation
+  units on final ELF links. qld retains address and range lists and
+  indexed strings for DWARF 5 producers. Debug string tables can still
+  contain unreferenced strings. See [debug output](formats.md) for
+  incompatible options.
+
 - **`--compress-sections=GLOB={none,zlib,zstd}[:LEVEL]`** follows lld: the
   last rule that matches a section counts, over `--compress-debug-sections`
   too, and an allocated section is an error. The level is used for zlib;

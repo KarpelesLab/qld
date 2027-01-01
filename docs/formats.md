@@ -103,6 +103,15 @@ every output format:
   type information. This includes compressed inputs. The strongest strip
   option wins regardless of order. Unlike gold 2.42, qld preserves
   DWARF 5 tables such as `.debug_line_str` needed by `addr2line`.
+- For final ELF links, `--strip-debug-non-line` keeps source lines,
+  compilation unit headers and the string, address and range tables
+  needed for lookup. It removes child entries for types, functions,
+  inlined calls and variables. Use the usual `.debug_info` and
+  `.debug_abbrev` output section names. This can be combined with
+  `--compress-debug-sections` and `--separate-debug-file`. The linker
+  rejects `-r`, `--emit-relocs`, `--gdb-index` and `--debug-names` with
+  this option because their offsets would refer to the original units.
+  `-S` and `-s` take precedence.
 - Separate debug files: `--separate-debug-file` plus `.gnu_debuglink` (M5).
 - PE (MinGW): DWARF in named PE sections (M7). CodeView/PDB belongs to the
   future MSVC flavor.

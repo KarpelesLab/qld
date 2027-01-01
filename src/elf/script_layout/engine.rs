@@ -37,9 +37,8 @@ use crate::args::MagicMode;
 use crate::diag::Diagnostic;
 use crate::elf::arch::thunk::{self, Thunks};
 use crate::elf::layout::{
-    CompressedOutput, Layout, LayoutInput, Member, OutSection, Placed, Trailer, add_trailers,
-    arm_mapping_symbols, entsize_of, mapping_names, member_size, reserve_mapping_symbols,
-    set_links, synthetic_flags,
+    Layout, LayoutInput, Member, OutSection, Placed, Trailer, add_trailers, arm_mapping_symbols,
+    entsize_of, mapping_names, member_size, reserve_mapping_symbols, set_links, synthetic_flags,
 };
 use crate::elf::object::SectionKind;
 use crate::elf::read::consts::{
@@ -2213,15 +2212,25 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
     script: &LayoutScript,
     placed: &ScriptPlacement,
 ) -> Result<Layout<'a>> {
+    layout_resized(input, script, placed, &[])
+}
+
+/// Script layout after reduction of uncompressed debug sections.
+pub(crate) fn layout_resized<'a, F: crate::elf::read::ElfFormat>(
+    input: &LayoutInput<'_, 'a, F>,
+    script: &LayoutScript,
+    placed: &ScriptPlacement,
+    resized: &[(u32, u64)],
+) -> Result<Layout<'a>> {
     if !input.synth.arch.needs_thunks() {
-        return layout_round(input, script, placed, &Thunks::default());
+        return layout_round(input, script, placed, resized, &Thunks::default());
     }
     // As in the default layout: reserving thunk space moves what follows,
     // and script expressions (`ALIGN`, `ADDR`, `SIZEOF`, symbols) with it,
     // so repeat the whole assignment until the plan stops changing.
     let mut thunks = Thunks::default();
     for _ in 0..thunk::MAX_ROUNDS {
-        let layout = layout_round(input, script, placed, &thunks)?;
+        let layout = layout_round(input, script, placed, resized, &thunks)?;
         let next = thunk::plan(input, &layout);
         if next == thunks {
             return Ok(layout);
@@ -2238,9 +2247,10 @@ fn layout_round<'a, F: crate::elf::read::ElfFormat>(
     input: &LayoutInput<'_, 'a, F>,
     script: &LayoutScript,
     placed: &ScriptPlacement,
+    resized: &[(u32, u64)],
     thunks: &Thunks,
 ) -> Result<Layout<'a>> {
-    let mut layout = layout_with(input, script, placed, None, true, thunks)?;
+    let mut layout = layout_with(input, script, placed, resized, None, true, thunks)?;
     if script.phdrs.is_some() || !engine_used_sizeof_headers(script, placed) {
         return Ok(layout);
     }
@@ -2259,7 +2269,15 @@ fn layout_round<'a, F: crate::elf::read::ElfFormat>(
             break;
         }
         let may_retry = attempt.saturating_add(1) < HEADER_TRIES;
-        layout = layout_with(input, script, placed, Some(needed), may_retry, thunks)?;
+        layout = layout_with(
+            input,
+            script,
+            placed,
+            resized,
+            Some(needed),
+            may_retry,
+            thunks,
+        )?;
     }
     Ok(layout)
 }
@@ -2268,6 +2286,7 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
     input: &LayoutInput<'_, 'a, F>,
     script: &LayoutScript,
     placed: &ScriptPlacement,
+    resized: &[(u32, u64)],
     headers_override: Option<u64>,
     may_retry: bool,
     thunks: &Thunks,
@@ -2706,7 +2725,7 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         let errors = std::mem::take(&mut engine.errors);
         return Err(fail(input, script, &errors));
     }
-    assemble(engine, relro)
+    assemble(engine, relro, resized)
 }
 
 /// The thread-local output sections GNU's `_bfd_elf_tls_setup` looks at:
@@ -2906,6 +2925,7 @@ fn size_segment(seg: &mut DataSeg) -> bool {
 fn assemble<'a, F: crate::elf::read::ElfFormat>(
     engine: Engine<'_, '_, 'a, F>,
     relro: Option<(u64, u64)>,
+    resized: &[(u32, u64)],
 ) -> Result<Layout<'a>> {
     let input = engine.input;
     let placement = input.placement;
@@ -3125,21 +3145,7 @@ fn assemble<'a, F: crate::elf::read::ElfFormat>(
     }
 
     crate::elf::layout::add_debug_strings(input, &mut out_sections);
-    // Compressed debug sections.
-    let compressed: &[CompressedOutput] = input.compressed;
-    for c in compressed {
-        if let Some(section) = out_sections.iter_mut().find(|s| s.output == c.output) {
-            section.size = c.size;
-            if c.gnu {
-                section.name_prefix = b".z";
-                section.name = section.name.get(1..).unwrap_or(section.name);
-                section.align = 1;
-            } else {
-                section.flags |= crate::elf::read::consts::SHF_COMPRESSED;
-                section.align = 8;
-            }
-        }
-    }
+    crate::elf::layout::adjust_debug_sizes(&mut out_sections, input.compressed, resized);
     let (section_symbols, shstrtab) = add_trailers(input, &mut out_sections)?;
     // Arm's mapping symbols for the PLT and the thunks: room for them now,
     // their addresses once the sections have theirs.

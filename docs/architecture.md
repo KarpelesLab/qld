@@ -246,6 +246,12 @@ bytes per entry use binary search.
   size-changing relaxation such as RISC-V) repeat address assignment until
   the result stops changing. Each iteration is incremental, and the number of
   iterations is capped.
+- **Debug sections** can change size after relocation. For ELF,
+  `--strip-debug-non-line` rebuilds the root entries of compilation units
+  and their abbreviations after their line, address and range references
+  have been resolved. Output compression follows this step. Both automatic
+  and script layouts account for the new sizes before the writer copies
+  these sections into the file.
 
 ### 11. Output writing
 

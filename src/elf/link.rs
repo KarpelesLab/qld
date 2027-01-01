@@ -365,6 +365,20 @@ fn check_supported(options: &LinkOptions) -> Result<()> {
             )));
         }
     }
+    if options.strip == StripMode::Lines {
+        for (enabled, flag) in [
+            (options.kind == OutputKind::Relocatable, "-r"),
+            (options.emit_relocs, "--emit-relocs"),
+            (options.gdb_index, "--gdb-index"),
+            (options.debug_names, "--debug-names"),
+        ] {
+            if enabled {
+                return Err(Error::Option(format!(
+                    "--strip-debug-non-line and {flag} may not be used together"
+                )));
+            }
+        }
+    }
     if options.no_define_common && options.kind != OutputKind::Shared {
         // Also `INHIBIT_COMMON_ALLOCATION` in a script.
         return Err(Error::Option(
@@ -1374,7 +1388,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     // (they follow every allocated section, so no address moves).
     let compression = crate::debug::section::CompressionRules::new(options);
     let mut prerendered = Vec::new();
-    if !compression.is_empty() {
+    if !compression.is_empty() || options.strip == StripMode::Lines {
         let addresses = Addresses::new(
             refs, &layout, &merged, &eh_frames, &synth, &commons, &placement, &linker, options,
         );
@@ -1395,6 +1409,15 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             },
             &compression,
         )?;
+        let resized: Vec<_> = prerendered
+            .iter()
+            .filter(|p| !p.compressed)
+            .filter_map(|p| {
+                let section = layout.sections.get(p.position as usize)?;
+                let size = u64::try_from(p.bytes.len()).ok()?;
+                (section.size != size).then_some((section.output, size))
+            })
+            .collect();
         let sizes: Vec<layout::CompressedOutput> = prerendered
             .iter()
             .filter(|p| p.compressed)
@@ -1415,24 +1438,27 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             trailers.debug_names_compressed = Some(gnu);
         }
         drop(addresses);
-        if !sizes.is_empty() || trailers.debug_names_compressed.is_some() {
-            layout = layout::layout(&LayoutInput {
-                options,
-                refs,
-                rules: &rule_set,
-                files,
-                sections: &sections,
-                placement: &placement,
-                merged: &merged,
-                eh_frames: &eh_frames,
-                synth: &synth,
-                trailers,
-                exec_stack,
-                mode,
-                compressed: &sizes,
-                order: order.as_ref(),
-                relax: None,
-            })?;
+        if !resized.is_empty() || !sizes.is_empty() || trailers.debug_names_compressed.is_some() {
+            layout = layout::layout_resized(
+                &LayoutInput {
+                    options,
+                    refs,
+                    rules: &rule_set,
+                    files,
+                    sections: &sections,
+                    placement: &placement,
+                    merged: &merged,
+                    eh_frames: &eh_frames,
+                    synth: &synth,
+                    trailers,
+                    exec_stack,
+                    mode,
+                    compressed: &sizes,
+                    order: order.as_ref(),
+                    relax: None,
+                },
+                &resized,
+            )?;
         }
         lap("compress");
         options.check_cancelled()?;

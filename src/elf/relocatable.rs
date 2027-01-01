@@ -159,6 +159,7 @@ fn kept_when_ignored(section: &InputSection<'_>, strip: StripMode) -> bool {
         && (section.is_alloc()
             || match strip {
                 StripMode::None => true,
+                StripMode::Lines => !crate::debug::lines::discard(section.name),
                 StripMode::Gdb => !crate::debug::section::legacy_lookup_table(section.name),
                 StripMode::Debug | StripMode::All => !is_debug_name(section.name),
             })

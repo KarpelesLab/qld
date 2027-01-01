@@ -381,6 +381,11 @@ fn link_once<'a>(
                 && globs.matches(symbols.name(id).bytes())
         }));
     }
+    if options.strip == StripMode::Lines {
+        return Err(Error::Option(
+            "--strip-debug-non-line requires ELF output".into(),
+        ));
+    }
     if options.strip != StripMode::None {
         for file in files.iter_mut() {
             file.strip_debug(options.strip);

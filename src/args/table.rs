@@ -1279,7 +1279,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "Strip debug information",
     ),
     alias("strip-debug", F, A::Strip(StripMode::Debug)),
-    uns("strip-debug-non-line", F, NOT_PLANNED),
+    imp(
+        "strip-debug-non-line",
+        F,
+        A::Strip(StripMode::Lines),
+        "",
+        "Keep source line information only (final ELF links)",
+    ),
     imp(
         "strip-debug-gdb",
         F,

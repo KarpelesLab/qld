@@ -52,6 +52,8 @@ pub enum StripMode {
     None,
     /// Drop legacy DWARF lookup tables unused by GDB (`--strip-debug-gdb`).
     Gdb,
+    /// Retain source lines and their compilation units in final ELF output.
+    Lines,
     /// Drop debug sections (`-S`, `--strip-debug`).
     Debug,
     /// Drop debug sections and the symbol table (`-s`, `--strip-all`).

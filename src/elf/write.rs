@@ -460,7 +460,8 @@ fn emit_collected<F: crate::elf::read::ElfFormat>(
     Ok(())
 }
 
-/// Renders the non-allocated output sections that `rules` compress
+/// Renders the non-allocated output sections that line-only DWARF needs
+/// to reduce or that `rules` compress
 /// (`--compress-debug-sections` and `--compress-sections`) and compresses
 /// them. A section keeps its uncompressed bytes
 /// when compression does not make it smaller, as with GNU ld; either way
@@ -481,14 +482,18 @@ pub fn prerender_debug_sections<F: crate::elf::read::ElfFormat>(
         ..*input
     };
     let mut out = Vec::new();
+    let lines = input.options.strip == crate::args::StripMode::Lines;
+    let mut info = None;
+    let mut abbrev = None;
     for (position, section) in layout.sections.iter().enumerate() {
         if section.trailer != Trailer::None || section.size == 0 {
             continue;
         }
-        let Some(compression) = rules.of(section.name, section.is_alloc())? else {
-            continue;
-        };
-        if !section.has_file_bytes() {
+        let compression = rules.of(section.name, section.is_alloc())?;
+        let reduce = lines
+            && !section.is_alloc()
+            && matches!(section.name, b".debug_info" | b".debug_abbrev");
+        if (compression.is_none() && !reduce) || !section.has_file_bytes() {
             continue;
         }
         let size = usize::try_from(section.size)
@@ -525,28 +530,67 @@ pub fn prerender_debug_sections<F: crate::elf::read::ElfFormat>(
                 dest.copy_from_slice(data);
             }
         }
-        let compressed =
-            crate::debug::section::compress_section::<F>(&bytes, compression, section.align);
         let position =
             u32::try_from(position).map_err(|_| Error::Limit("too many output sections".into()))?;
+        if reduce {
+            let pending = if section.name == b".debug_info" {
+                &mut info
+            } else {
+                &mut abbrev
+            };
+            if pending
+                .replace((position, bytes, compression, section.align))
+                .is_some()
+            {
+                return Err(Error::Option(
+                    "--strip-debug-non-line requires one .debug_info and .debug_abbrev output"
+                        .into(),
+                ));
+            }
+        } else {
+            out.push(pack_debug::<F>(position, bytes, compression, section.align));
+        }
+    }
+    emit_collected(collected, input)?;
+    if let Some((position, bytes, compression, align)) = info {
+        let Some((ap, ab, ac, aa)) = abbrev else {
+            return Err(Error::Option(
+                "--strip-debug-non-line needs .debug_abbrev for .debug_info".into(),
+            ));
+        };
+        let big = <F::Endian as Endian>::ENDIANNESS == crate::target::Endianness::Big;
+        let (units, tables) = crate::debug::lines::reduce(&bytes, &ab, big)?;
+        out.push(pack_debug::<F>(position, units, compression, align));
+        out.push(pack_debug::<F>(ap, tables, ac, aa));
+    } else if let Some((position, bytes, compression, align)) = abbrev {
+        out.push(pack_debug::<F>(position, bytes, compression, align));
+    }
+    Ok(out)
+}
+
+fn pack_debug<F: ElfFormat>(
+    position: u32,
+    bytes: Vec<u8>,
+    compression: Option<crate::debug::section::OutputCompression>,
+    align: u64,
+) -> Prerendered {
+    if let Some(compression) = compression {
+        let compressed = crate::debug::section::compress_section::<F>(&bytes, compression, align);
         if compressed.len() < bytes.len() {
-            out.push(Prerendered {
+            return Prerendered {
                 position,
                 bytes: compressed,
                 compressed: true,
                 gnu: !compression.is_gabi(),
-            });
-        } else {
-            out.push(Prerendered {
-                position,
-                bytes,
-                compressed: false,
-                gnu: false,
-            });
+            };
         }
     }
-    emit_collected(collected, input)?;
-    Ok(out)
+    Prerendered {
+        position,
+        bytes,
+        compressed: false,
+        gnu: false,
+    }
 }
 
 fn write_chunk<F: crate::elf::read::ElfFormat>(

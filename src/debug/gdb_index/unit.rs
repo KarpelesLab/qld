@@ -141,14 +141,35 @@ pub(crate) fn unit_header<F: crate::elf::read::ElfFormat>(
     offset: usize,
     types: bool,
 ) -> Parsed<UnitHeader> {
-    let mut r = section.reader(offset);
+    read_header(
+        section.data,
+        section.is_big_endian(),
+        section.index,
+        offset,
+        types,
+        |pos, raw| obj.relocate(section, pos, raw),
+    )
+}
+
+/// Also used on already relocated output by the line-only DWARF writer.
+pub(crate) fn read_header(
+    data: &[u8],
+    big: bool,
+    section: u32,
+    offset: usize,
+    types: bool,
+    relocate: impl Fn(usize, u64) -> (u64, Option<u32>),
+) -> Parsed<UnitHeader> {
+    let mut r = Reader::at(data, offset, big);
     let (length, offset_size) = r.initial_length()?;
     let start = r.pos();
     let end = usize::try_from(length)
         .ok()
         .and_then(|l| start.checked_add(l))
-        .filter(|&e| e <= section.data.len())
+        .filter(|&e| e <= data.len())
         .ok_or_else(|| r.error("unit length (past the end of the section)"))?;
+    // Even a short header must stay within its own unit.
+    let mut r = Reader::at(&data[..end], start, big);
     let version = r.u16()?;
     if !(2..=5).contains(&version) {
         return Err(r.error("unit version (unsupported)"));
@@ -160,7 +181,7 @@ pub(crate) fn unit_header<F: crate::elf::read::ElfFormat>(
         let address_size = r.u8()?;
         let pos = r.pos();
         let raw = r.uint(offset_size)?;
-        let abbrev = obj.relocate(section, pos, raw);
+        let abbrev = relocate(pos, raw);
         match unit_type {
             DW_UT_SKELETON | DW_UT_SPLIT_COMPILE => r.skip(8)?,
             DW_UT_TYPE | DW_UT_SPLIT_TYPE => {
@@ -174,7 +195,7 @@ pub(crate) fn unit_header<F: crate::elf::read::ElfFormat>(
     } else {
         let pos = r.pos();
         let raw = r.uint(offset_size)?;
-        let abbrev = obj.relocate(section, pos, raw);
+        let abbrev = relocate(pos, raw);
         let address_size = r.u8()?;
         if types {
             signature = r.uint(8)?;
@@ -188,7 +209,7 @@ pub(crate) fn unit_header<F: crate::elf::read::ElfFormat>(
         return Err(r.error("address size"));
     }
     Ok(UnitHeader {
-        section: section.index,
+        section,
         offset,
         length,
         version,

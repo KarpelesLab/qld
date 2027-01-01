@@ -593,6 +593,38 @@ pub(crate) fn overlaps(sections: &[OutSection<'_>]) -> Vec<String> {
     messages
 }
 
+/// Apply sizes from already relocated debug sections in either layout.
+pub(crate) fn adjust_debug_sizes(
+    out_sections: &mut [OutSection<'_>],
+    compressed: &[CompressedOutput],
+    resized: &[(u32, u64)],
+) {
+    for &(output, size) in resized {
+        if let Some(section) = out_sections.iter_mut().find(|s| s.output == output) {
+            section.size = size;
+        }
+    }
+    // Compressed debug sections: their input sections keep their offsets in
+    // the uncompressed data, only the section shrinks.
+    for compressed in compressed {
+        let Some(section) = out_sections
+            .iter_mut()
+            .find(|s| s.output == compressed.output)
+        else {
+            continue;
+        };
+        section.size = compressed.size;
+        if compressed.gnu {
+            section.name_prefix = b".z";
+            section.name = section.name.get(1..).unwrap_or(section.name);
+            section.align = 1;
+        } else {
+            section.flags |= crate::elf::read::consts::SHF_COMPRESSED;
+            section.align = 8;
+        }
+    }
+}
+
 /// Runs layout.
 ///
 /// # Errors
@@ -601,7 +633,16 @@ pub(crate) fn overlaps(sections: &[OutSection<'_>]) -> Vec<String> {
 pub fn layout<'a, F: crate::elf::read::ElfFormat>(
     input: &LayoutInput<'_, 'a, F>,
 ) -> Result<Layout<'a>> {
-    let mut layout = layout_virtual(input)?;
+    layout_resized(input, &[])
+}
+
+/// A further layout after reducing uncompressed non-allocated sections.
+/// Only the output sizes change. Every relocation has already been applied.
+pub(crate) fn layout_resized<'a, F: crate::elf::read::ElfFormat>(
+    input: &LayoutInput<'_, 'a, F>,
+    resized: &[(u32, u64)],
+) -> Result<Layout<'a>> {
+    let mut layout = layout_virtual(input, resized)?;
     if let Some(base) = input.options.physical_image_base {
         let page = input
             .options
@@ -623,35 +664,39 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
 /// [`layout`] without `--physical-image-base`.
 fn layout_virtual<'a, F: crate::elf::read::ElfFormat>(
     input: &LayoutInput<'_, 'a, F>,
+    resized: &[(u32, u64)],
 ) -> Result<Layout<'a>> {
     input.synth.arch.check_options(input.options)?;
     if input.relax.is_none() && input.synth.arch.relaxes() {
-        return super::arch::shrink::layout(input, &|input| layout(input));
+        return super::arch::shrink::layout(input, &|input| layout_resized(input, resized));
     }
     // PowerPC64 ELFv1: `.opd` loses the descriptors of dead functions.
     if input.relax.is_none() && input.synth.arch == Arch::Ppc64Be && input.options.opd_optimize {
         let expand = input.options.non_overlapping_opd;
         let edits = super::arch::ppc64_elfv1::opd_edits(&input.refs, expand);
         if !edits.is_empty() {
-            let mut edited = layout(&LayoutInput {
-                relax: Some(&edits),
-                ..*input
-            })?;
+            let mut edited = layout_resized(
+                &LayoutInput {
+                    relax: Some(&edits),
+                    ..*input
+                },
+                resized,
+            )?;
             edited.relax = edits;
             return Ok(edited);
         }
     }
     if let (Some(script), Some(placed)) = (input.rules.script, input.placement.script.as_deref()) {
-        return crate::elf::script_layout::layout(input, script, placed);
+        return crate::elf::script_layout::engine::layout_resized(input, script, placed, resized);
     }
     if !input.synth.arch.needs_thunks() {
-        return layout_once(input, &Thunks::default());
+        return layout_once(input, resized, &Thunks::default());
     }
     // Reserving thunk space moves everything after it, which can put more
     // branches out of range: repeat until the set of thunks stops changing.
     let mut thunks = Thunks::default();
     for _ in 0..thunk::MAX_ROUNDS {
-        let layout = layout_once(input, &thunks)?;
+        let layout = layout_once(input, resized, &thunks)?;
         let next = thunk::plan(input, &layout);
         if next == thunks {
             return Ok(layout);
@@ -666,6 +711,7 @@ fn layout_virtual<'a, F: crate::elf::read::ElfFormat>(
 /// One round of layout, reserving space for `thunks`.
 fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     input: &LayoutInput<'_, 'a, F>,
+    resized: &[(u32, u64)],
     thunks: &Thunks,
 ) -> Result<Layout<'a>> {
     let kind = input.kind();
@@ -1090,25 +1136,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
 
     add_debug_strings(input, &mut out_sections);
 
-    // Compressed debug sections: their input sections keep their offsets in
-    // the uncompressed data, only the section shrinks.
-    for compressed in input.compressed {
-        let Some(section) = out_sections
-            .iter_mut()
-            .find(|s| s.output == compressed.output)
-        else {
-            continue;
-        };
-        section.size = compressed.size;
-        if compressed.gnu {
-            section.name_prefix = b".z";
-            section.name = section.name.get(1..).unwrap_or(section.name);
-            section.align = 1;
-        } else {
-            section.flags |= crate::elf::read::consts::SHF_COMPRESSED;
-            section.align = 8;
-        }
-    }
+    adjust_debug_sizes(&mut out_sections, input.compressed, resized);
 
     let (section_symbols, shstrtab) = add_trailers(input, &mut out_sections)?;
 
