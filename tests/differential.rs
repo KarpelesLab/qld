@@ -90,16 +90,71 @@ fn link_into(
 
 /// Property lines of every output. Keep program output separate. Normalizing
 /// ELF properties sorts lines, which would lose the order of stdout.
-fn observe(fixture: &Fixture, dir: &Path, readelf_path: &Path) -> Result<Vec<String>, Status> {
+fn observe(
+    fixture: &Fixture,
+    dir: &Path,
+    readelf_path: &Path,
+    legacy_aarch64: bool,
+) -> Result<Vec<String>, Status> {
     let mut outputs = fixture.link_outputs();
     outputs.dedup();
     let mut lines = Vec::new();
     for output in &outputs {
-        let properties =
-            readelf::properties(readelf_path, &dir.join(output)).map_err(Status::Fail)?;
+        let path = dir.join(output);
+        let mut properties = readelf::properties(readelf_path, &path).map_err(Status::Fail)?;
+        if legacy_aarch64 {
+            compare_legacy_features(&path, &mut properties).map_err(Status::Fail)?;
+        }
         lines.extend(properties.into_iter().map(|p| format!("[{output}] {p}")));
     }
     Ok(lines)
+}
+
+// GNU ld before 2.46 only knows the GNU property encoding. Compare the
+// actual feature bits on both sides and normalize just an exact duplicate
+// of those bits. Extra tags, vendor subsections and flag changes must
+// still appear in the diff.
+fn compare_legacy_features(path: &Path, properties: &mut Vec<String>) -> Result<(), String> {
+    use qld::elf::read::{Elf64Le, ElfFile, Source};
+
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let elf = ElfFile::<Elf64Le>::parse(&data, Source::new(path)).map_err(|e| e.to_string())?;
+    let bits = elf
+        .gnu_properties()
+        .map_err(|e| e.to_string())?
+        .aarch64_feature_1_and
+        .unwrap_or(0);
+    properties.push(format!("AArch64 GNU feature bits: {bits:#x}"));
+    if let Some((_, section)) = elf.section_by_name(b".ARM.attributes") {
+        let bytes = elf.section_data(&section).map_err(|e| e.to_string())?;
+        if redundant_features(bytes, bits)
+            && let Some(index) = properties
+                .iter()
+                .position(|p| p == "section: .ARM.attributes AARCH64_ATTRIBUTES []")
+        {
+            properties.remove(index);
+        }
+    }
+    Ok(())
+}
+
+fn redundant_features(bytes: &[u8], bits: u32) -> bool {
+    let Some(&[0, bti @ 0..=1, 1, pac @ 0..=1, 2, gcs @ 0..=1]) =
+        bytes.strip_prefix(b"A\x23\0\0\0aeabi_feature_and_bits\0\x01\0")
+    else {
+        return false;
+    };
+    u32::from(bti | (pac << 1) | (gcs << 2)) == bits
+}
+
+#[test]
+fn only_redundant_aarch64_features_match_old_binutils() {
+    let mut data = b"A\x23\0\0\0aeabi_feature_and_bits\0\x01\0\0\x01\x01\0\x02\x01".to_vec();
+    assert!(redundant_features(&data, 5));
+    assert!(!redundant_features(&data, 1));
+    assert!(!redundant_features(&data, 13));
+    data.extend_from_slice(b"\x0b\0\0\0test\0\x01\0");
+    assert!(!redundant_features(&data, 5));
 }
 
 fn compare_runs(
@@ -198,8 +253,11 @@ fn diff_inner(
         .readelf
         .as_deref()
         .ok_or_else(|| Status::missing("readelf"))?;
-    let expected = observe(fixture, &reference_dir, readelf_path)?;
-    let actual = observe(fixture, &candidate_dir, readelf_path)?;
+    let legacy_aarch64 = env.triple.arch == "aarch64"
+        && *reference == Linker::GnuLd
+        && fixture::binutils_version(&reference.binary(&env)?).is_some_and(|v| v < (2, 46));
+    let expected = observe(fixture, &reference_dir, readelf_path, legacy_aarch64)?;
+    let actual = observe(fixture, &candidate_dir, readelf_path, legacy_aarch64)?;
     let (only_reference, only_candidate) =
         readelf::compare(&expected, &actual, &fixture.diff_ignores(&env.triple.arch));
     if only_reference.is_empty() && only_candidate.is_empty() {

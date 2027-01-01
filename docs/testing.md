@@ -106,6 +106,14 @@ including outputs with no run command. It reports differences even when
 both programs work. The third uses GNU ld on both sides to check the
 comparison itself. Use `QLD_FIXTURE=ppc64le-` to isolate a family.
 
+GNU ld before 2.46 uses only GNU property notes for AArch64 features.
+When comparing against those versions, the runner compares the actual
+feature words and accepts an extra unallocated `.ARM.attributes` only
+when its entire contents repeat the BTI, PAC and GCS bits from the note
+(all zero when absent). An additional vendor subsection, an unknown tag
+or a conflicting bit remains a difference. With newer GNU ld the section
+itself is compared as usual.
+
 A Linux run with cross GCC 13, 15 and 16, GNU binutils 2.42 and 2.46, and
 QEMU user mode 8.2 and 10.2 originally matched 76 jobs and found 52
 strict differences across 135 jobs. With the ELF changes through
