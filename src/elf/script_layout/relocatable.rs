@@ -387,7 +387,6 @@ fn applied_symbols(
 ///
 /// Undefined symbols in expressions, failed `ASSERT`s, and values that do
 /// not settle.
-#[allow(clippy::too_many_lines)]
 pub fn layout<'a, F: crate::elf::read::ElfFormat>(
     script: &'a LayoutScript,
     placement: &Placement<'a>,
@@ -395,6 +394,20 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
     sections: &Sections,
     symbols: &SymbolTable<'a>,
     options: &LinkOptions,
+) -> Result<RelocatableScript<'a>> {
+    layout_with_warnings(script, placement, files, sections, symbols, options, None)
+}
+
+/// Only the pass whose section addresses settled can report padding.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn layout_with_warnings<'a, F: crate::elf::read::ElfFormat>(
+    script: &'a LayoutScript,
+    placement: &Placement<'a>,
+    files: &[ElfInput<'a, F>],
+    sections: &Sections,
+    symbols: &SymbolTable<'a>,
+    options: &LinkOptions,
+    diagnostics: Option<&dyn crate::diag::DiagnosticSink>,
 ) -> Result<RelocatableScript<'a>> {
     let placed = placement.script.as_deref();
     let enabled =
@@ -618,6 +631,7 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
     loop {
         pass = pass.saturating_add(1);
         let final_pass = pass >= MAX_PASSES;
+        let mut shifts = Vec::new();
         let mut new_placed: HashMap<SectionId, (u32, u64), _> = HashMap::with_hasher(hasher());
         let mut new_sizes = sizes.clone();
         let mut new_aligns = aligns.clone();
@@ -724,11 +738,12 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
                         })
                         .max()
                         .unwrap_or(1);
-                    let vma = if output.address.is_some() {
-                        align_up(ctx.dot, attr_align)
+                    let (start, alignment) = if output.address.is_some() {
+                        (ctx.dot, attr_align)
                     } else {
-                        align_up(region, attr_align.max(input_align))
+                        (region, attr_align.max(input_align))
                     };
+                    let vma = align_up(start, alignment);
                     if let Some(slot) = ctx.vmas.get_mut(out as usize) {
                         *slot = vma;
                     }
@@ -741,6 +756,13 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
                         sections,
                         &wanted,
                     );
+                    if options.warn_section_align
+                        && !options.no_warnings
+                        && result.size != 0
+                        && vma > start
+                    {
+                        shifts.push((output.name.as_slice(), vma.saturating_sub(start)));
+                    }
                     ctx.dot = vma.wrapping_add(result.size);
                     if alloc.get(out as usize).copied().unwrap_or(false) {
                         region = ctx.dot;
@@ -789,6 +811,13 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
                 return Err(Error::Option(
                     "linker script symbol values do not settle".into(),
                 ));
+            }
+            if let Some(diagnostics) = diagnostics {
+                for (name, delta) in shifts {
+                    diagnostics.emit(crate::diag::Diagnostic::warning(
+                        crate::elf::layout::alignment_warning(name, delta),
+                    ));
+                }
             }
             for (index, output) in outputs.iter_mut().enumerate() {
                 output.members = members

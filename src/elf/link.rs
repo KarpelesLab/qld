@@ -1715,9 +1715,17 @@ fn link_relocatable<'a, F: crate::elf::read::ElfFormat>(
         .define_common
         .then(|| common::allocate(&refs, options.sort_common, false));
     let script_layout = match (script, &script_placement) {
-        (Some(script), Some(placement)) => Some(super::script_layout::relocatable::layout(
-            script, placement, files, &sections, symbols, options,
-        )?),
+        (Some(script), Some(placement)) => {
+            Some(super::script_layout::relocatable::layout_with_warnings(
+                script,
+                placement,
+                files,
+                &sections,
+                symbols,
+                options,
+                Some(diagnostics),
+            )?)
+        }
         _ => None,
     };
     if script_layout.is_some() {

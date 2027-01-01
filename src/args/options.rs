@@ -1769,6 +1769,8 @@ pub struct LinkOptions {
     /// `--warn-execstack`, `--no-warn-execstack` and
     /// `--warn-execstack-objects`.
     pub warn_execstack: WarnExecStack,
+    /// Warn when alignment moves an output section's start address.
+    pub warn_section_align: bool,
     /// `--error-execstack`: what `warn_execstack` reports is an error.
     pub error_execstack: bool,
     /// `--[no-]warn-rwx-segments`: report a loadable segment that is
@@ -2325,6 +2327,7 @@ impl LinkOptions {
             warn_backrefs_exclude: Default::default(),
             warn_textrel: Default::default(),
             warn_execstack: Default::default(),
+            warn_section_align: Default::default(),
             error_execstack: Default::default(),
             warn_rwx_segments: Default::default(),
             error_rwx_segments: Default::default(),

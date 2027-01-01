@@ -176,7 +176,6 @@ above `--warn-*` are in `qld --help` too.
 
 | Option | What qld does instead |
 | --- | --- |
-| `--warn-section-align` | No warning |
 | `--warn-constructors`, `--warn-multiple-gp`, `--warn-alternate-em` | Nothing: they are about targets and formats qld does not have |
 | `--warn-once` | Nothing: an undefined symbol is always reported once, with its references |
 | `--warn-ifunc-textrel` | Nothing, as in current lld |
@@ -386,6 +385,10 @@ succeed. The error message names the missing search path.
   whose relocations need their symbols, and in relocatable output.
 - **`--package-metadata`** does not check that the text is JSON; GNU ld built
   with jansson drops invalid text with a warning.
+- **`--warn-section-align`** reports the alignment padding before each
+  nonempty output section whose start address changes. This includes
+  scripted partial links. qld reports only the settled layout and omits
+  warnings for empty sections that GNU ld can produce during sizing.
 - **`--print-gc-sections` and `--print-icf-sections`** write their lines as
   `qld: note: …` diagnostics.
 - **`--why-live=PATTERN`** with `--gc-sections` reports each matching

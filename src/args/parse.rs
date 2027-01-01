@@ -1456,6 +1456,7 @@ impl GnuParser {
             Action::WarnBackrefsExclude => o.warn_backrefs_exclude.push(text(m)?),
             Action::WarnTextrel => o.warn_textrel = true,
             Action::WarnExecStack(which) => o.warn_execstack = which,
+            Action::WarnSectionAlign => o.warn_section_align = true,
             Action::ErrorExecStack(on) => o.error_execstack = on,
             Action::WarnRwxSegments(on) => o.warn_rwx_segments = Some(on),
             Action::ErrorRwxSegments(on) => o.error_rwx_segments = on,

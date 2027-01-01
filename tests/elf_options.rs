@@ -2766,3 +2766,69 @@ fn implicit_addends_stay_implicit_in_relative_relocation_notes() {
     );
     assert!(!notes.contains("addend:"));
 }
+
+#[test]
+fn section_alignment_warnings_use_final_addresses_once() {
+    require!("as");
+    let dir = scratch("alignment-warnings");
+    assemble(
+        &dir,
+        "align",
+        r#"
+        .globl _start
+        _start: ret
+        .section .one,"a"
+        .byte 1
+        .section .two,"a"
+        .balign 32
+        .byte 2
+        .section .three,"a"
+        .balign 2
+        .byte 3
+    "#,
+    );
+    fs::write(
+        dir.join("layout.ld"),
+        r"
+        SECTIONS {
+            . = 0x500000;
+            .one : { *(.one) }
+            .two : { *(.two) }
+            .three : { *(.three) }
+            .text : { *(.text) }
+            /DISCARD/ : { *(.note*) *(.comment) }
+        }
+    ",
+    )
+    .unwrap();
+    for ld in linkers("ld.bfd") {
+        for extra in [&[][..], &["-T", "layout.ld"], &["-r", "-T", "layout.ld"]] {
+            let mut args = vec!["-o", "out", "align.o"];
+            args.extend_from_slice(extra);
+            let quiet = run(&dir, ld, &args);
+            assert!(quiet.status.success());
+            assert!(!String::from_utf8_lossy(&quiet.stderr).contains("start of section"));
+            let original = fs::read(dir.join("out")).unwrap();
+            args.push("--warn-section-align");
+            let warned = run(&dir, ld, &args);
+            let messages = String::from_utf8_lossy(&warned.stderr);
+            assert!(warned.status.success(), "{ld} {extra:?}: {messages}");
+            assert!(original == fs::read(dir.join("out")).unwrap());
+            for expected in [
+                "start of section .two changed by 31",
+                "start of section .three changed by 1",
+            ] {
+                assert_eq!(
+                    messages.lines().filter(|s| s.ends_with(expected)).count(),
+                    1,
+                    "{ld} {extra:?}: {messages}"
+                );
+            }
+            if ld == QLD {
+                args.push("--no-warnings");
+                let suppressed = run(&dir, ld, &args);
+                assert!(suppressed.status.success() && suppressed.stderr.is_empty());
+            }
+        }
+    }
+}

@@ -466,6 +466,15 @@ pub struct CompressedOutput {
     pub gnu: bool,
 }
 
+/// `--warn-section-align` reports the extra bytes before the section,
+/// excluding any preceding page or segment alignment.
+pub(crate) fn alignment_warning(name: &[u8], delta: u64) -> String {
+    format!(
+        "start of section {} changed by {delta}",
+        String::from_utf8_lossy(name)
+    )
+}
+
 pub(crate) fn align_up(value: u64, align: u64) -> Result<u64> {
     let align = align.max(1);
     if !align.is_power_of_two() {
@@ -1358,6 +1367,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
     // Whether the first writable segment (GNU ld's DATA_SEGMENT_ALIGN) has
     // started.
     let mut data_segment_seen = false;
+    let mut warnings = Vec::new();
     let mut out_iter = order.iter().peekable();
     let mut place_empty_until = |rank_output: u32, dot: u64, places: &mut Vec<(u64, u64, u32)>| {
         // Give dropped outputs ranked before `rank_output` the current
@@ -1447,6 +1457,12 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         }
         place_empty_until(section.output, dot, &mut output_places);
         let address = align_up(dot, section.align)?;
+        if input.options.warn_section_align && address > dot && section.size != 0 {
+            warnings.push(crate::diag::Diagnostic::warning(alignment_warning(
+                section.name,
+                address.saturating_sub(dot),
+            )));
+        }
         section.addr = address;
         section.offset = address.wrapping_sub(delta);
         if fresh_segment {
@@ -1909,7 +1925,7 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         fill_patterns: Vec::new(),
         by_name: input.rules.by_name,
         script_symbols: Vec::new(),
-        warnings: Vec::new(),
+        warnings,
         phoff: kind.ehdr_size(),
         headers_reserved: 0,
         nocrossrefs: Vec::new(),

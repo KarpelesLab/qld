@@ -927,6 +927,17 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
         }
         self.current = previous_current;
         let size = self.dot.wrapping_sub(vma);
+        if self.final_pass
+            && self.input.options.warn_section_align
+            && !ignored
+            && size != 0
+            && dotdelta_align != 0
+        {
+            self.warnings.push(crate::elf::layout::alignment_warning(
+                &stmt.name,
+                dotdelta_align,
+            ));
+        }
         if let Some(out) = self.outs.get_mut(index as usize) {
             out.size = size;
             out.pools = pools;

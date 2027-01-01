@@ -305,6 +305,7 @@ pub(crate) enum Action {
     TimeTrace,
     TimeTraceGranularity,
     WarnExecStack(WarnExecStack),
+    WarnSectionAlign,
     ErrorExecStack(bool),
     WarnRwxSegments(bool),
     ErrorRwxSegments(bool),
@@ -2284,7 +2285,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
     ign("warn-constructors", F),
     ign("warn-multiple-gp", F),
     ign("warn-once", F),
-    ign("warn-section-align", F),
+    imp(
+        "warn-section-align",
+        F,
+        A::WarnSectionAlign,
+        "",
+        "Warn when alignment moves the start of an output section",
+    ),
     ign("warn-alternate-em", F),
     imp(
         "warn-execstack",
