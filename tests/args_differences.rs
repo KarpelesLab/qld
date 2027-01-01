@@ -751,6 +751,55 @@ fn retain_symbols_file_limits_the_symbol_table() {
     });
 }
 
+/// Named versions and the soname fallback can coexist. An explicit
+/// local rule still hides a definition from both.
+#[test]
+fn default_symver_complements_version_scripts() {
+    require!("as", "readelf");
+    let dir = scratch("default-version");
+    assemble(&dir, "a", TWO_FUNCTIONS);
+    fs::write(dir.join("map"), "API { global: f; local: g; };").unwrap();
+    let flags = [
+        "-shared",
+        "a.o",
+        "-soname",
+        "libapi.so",
+        "--default-symver",
+        "--version-script=map",
+    ];
+    with_gnu_ld(&dir, &flags, &|file| {
+        let table = readelf(&dir, &["--dyn-syms", file]);
+        assert!(table.contains(" f@@API"), "{file}: {table}");
+        assert!(table.contains(" _start@@libapi.so"), "{file}: {table}");
+        assert!(!table.contains(" g"), "{file}: {table}");
+    });
+    fs::write(dir.join("second"), "VERSION { NEXT { global: _start; }; }").unwrap();
+    with_gnu_ld(
+        &dir,
+        &["-shared", "a.o", "--version-script=map", "second"],
+        &|file| {
+            let table = readelf(&dir, &["--dyn-syms", file]);
+            assert!(table.contains(" f@@API"), "{file}: {table}");
+            assert!(table.contains(" _start@@NEXT"), "{file}: {table}");
+        },
+    );
+    for (text, expected) in [
+        ("API { _start; };", "duplicate version tag"),
+        ("{ _start; };", "anonymous version tag"),
+    ] {
+        fs::write(dir.join("other"), text).unwrap();
+        let out = qld(
+            &dir,
+            &[&flags[..], &["--version-script=other", "-o", "bad"]].concat(),
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(expected),
+            "{stderr}"
+        );
+    }
+}
+
 /// `--default-symver` versions every export with the library's name, and
 /// `--no-undefined-version` rejects names of the script nothing defines.
 #[test]

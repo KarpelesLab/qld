@@ -856,21 +856,8 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     super::absolute::mark(
         symbols, files, &sections, &placement, script, options, &linker,
     );
-    let (mut version_script, dynamic_patterns) = export::read_scripts(options)?;
-    if version_script.is_none()
-        && let Some(nodes) = script.map(|s| &s.version).filter(|v| !v.is_empty())
-    {
-        version_script = Some(export::VersionScript::new(nodes)?);
-    }
-    if version_script.is_none() && options.default_symver && mode.shared {
-        let name = options.soname.clone().unwrap_or_else(|| {
-            let path = options.output_path();
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        });
-        version_script = Some(export::VersionScript::default_version(name.into_bytes())?);
-    }
+    let (version_script, dynamic_patterns) =
+        export::scripts_for_link(options, script.map_or(&[], |s| s.version.as_slice()))?;
     let retained = read_retained(options)?;
     let exports = narrow.run(|| {
         export::plan(

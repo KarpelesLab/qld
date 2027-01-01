@@ -889,6 +889,11 @@ differences:
     `-T*-segment` options too, not only with `--section-start`.
 - **`--optimize-bb-jumps`** is an error: it deletes jumps between the
   sections of `-fbasic-block-sections`, which qld has no other support for.
+- **`--default-symver`** assigns the soname (or output basename) to
+  unmatched exports in a shared library. Explicit versions and local
+  rules take precedence. qld combines `--version-script` files in
+  argument order followed by linker script `VERSION` blocks. Duplicate
+  names and combinations with an anonymous node are errors.
 - **`--no-undefined-version`** checks exact global patterns against
   regular, weak and common definitions. A versioned definition can
   supply its base name. Local patterns and globs need no matching

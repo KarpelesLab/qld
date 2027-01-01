@@ -154,6 +154,8 @@ pub struct VersionScript {
     /// Named version nodes, in script order; index `i` is version index
     /// `i + 2`.
     pub defs: Vec<VersionDef>,
+    /// Version for unmatched globals under `--default-symver`.
+    fallback: Option<u16>,
     /// Exact patterns, sorted by name and then by script order.
     exact: Vec<Exact>,
     /// `(pattern, C++, version index, local)`, in script order.
@@ -187,15 +189,55 @@ impl VersionScript {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Limit`] for more than 32 000 versions.
+    /// Returns an error for duplicate or conflicting nodes or too many versions.
     pub fn new(nodes: &[VersionNode]) -> Result<Self> {
+        Self::compile(nodes.to_vec(), None)
+    }
+
+    /// Gives every exported definition the same version.
+    ///
+    /// # Errors
+    ///
+    /// As for [`VersionScript::new`].
+    pub fn default_version(name: Vec<u8>) -> Result<Self> {
+        Self::compile(Vec::new(), Some(name))
+    }
+
+    /// Compile owned nodes so exact names move into the lookup table.
+    /// The implicit soname node precedes explicit nodes, but only applies
+    /// after both global and local patterns have had a chance to match.
+    fn compile(nodes: Vec<VersionNode>, default_name: Option<Vec<u8>>) -> Result<Self> {
         let mut script = Self::default();
+        if nodes.len() > 1 && nodes.iter().any(|n| n.name.is_none()) {
+            return Err(Error::Option(
+                "anonymous version tag cannot be combined with other version tags".into(),
+            ));
+        }
+        if let Some(name) = &default_name
+            && !nodes.iter().any(|n| n.name.as_ref() == Some(name))
+        {
+            script.defs.push(VersionDef {
+                name: name.clone(),
+                parents: Vec::new(),
+            });
+        }
+        if nodes.len() > 1 {
+            let mut names = HashSet::with_capacity(nodes.len());
+            for name in nodes.iter().filter_map(|n| n.name.as_deref()) {
+                if !names.insert(name) {
+                    return Err(Error::Option(format!(
+                        "duplicate version tag `{}'",
+                        String::from_utf8_lossy(name)
+                    )));
+                }
+            }
+        }
         for node in nodes {
-            let index = match &node.name {
+            let index = match node.name {
                 Some(name) => {
                     script.defs.push(VersionDef {
-                        name: name.clone(),
-                        parents: node.dependencies.clone(),
+                        name,
+                        parents: node.dependencies,
                     });
                     u16::try_from(script.defs.len())
                         .ok()
@@ -205,7 +247,7 @@ impl VersionScript {
                 }
                 None => 0,
             };
-            for (patterns, local) in [(&node.globals, false), (&node.locals, true)] {
+            for (patterns, local) in [(node.globals, false), (node.locals, true)] {
                 for pattern in patterns {
                     let cxx = is_cxx(pattern.language.as_deref());
                     script.cxx |= cxx;
@@ -221,7 +263,7 @@ impl VersionScript {
                     } else {
                         let order = script.exact.len();
                         script.exact.push(Exact {
-                            name: pattern.pattern.clone(),
+                            name: pattern.pattern,
                             cxx,
                             order,
                             index,
@@ -231,24 +273,12 @@ impl VersionScript {
                 }
             }
         }
-        // Stable: the first node naming a symbol wins.
-        script.exact.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(script)
-    }
-
-    /// The script of `--default-symver`: every definition gets the version
-    /// `name`.
-    ///
-    /// # Errors
-    ///
-    /// As for [`VersionScript::new`].
-    pub fn default_version(name: Vec<u8>) -> Result<Self> {
-        let mut script = Self::new(&[])?;
-        script.defs.push(VersionDef {
-            name,
-            parents: Vec::new(),
-        });
-        script.globs.push((Pattern::file(b"*"), false, 2, false));
+        script.fallback = default_name
+            .as_deref()
+            .and_then(|name| script.index_of(name));
+        script
+            .exact
+            .sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.order.cmp(&b.order)));
         Ok(script)
     }
 
@@ -354,6 +384,13 @@ impl VersionScript {
     /// Looks `name` up: `(version index, local)`.
     #[must_use]
     pub fn lookup(&self, name: &[u8]) -> Option<(u16, bool)> {
+        match self.match_pattern(name) {
+            None | Some((0, false)) if self.fallback.is_some() => self.fallback.map(|v| (v, false)),
+            result => result,
+        }
+    }
+
+    fn match_pattern(&self, name: &[u8]) -> Option<(u16, bool)> {
         let demangled = if self.cxx {
             crate::demangle::try_demangle(name)
         } else {
@@ -417,6 +454,13 @@ impl Exports {
 ///
 /// Returns I/O and script errors.
 pub fn read_scripts(options: &LinkOptions) -> Result<(Option<VersionScript>, DynamicList)> {
+    scripts_for_link(options, &[])
+}
+
+pub(super) fn scripts_for_link(
+    options: &LinkOptions,
+    embedded: &[VersionNode],
+) -> Result<(Option<VersionScript>, DynamicList)> {
     let mut nodes = Vec::new();
     for path in &options.version_scripts {
         let data = options.read_input(path)?;
@@ -425,10 +469,24 @@ pub fn read_scripts(options: &LinkOptions) -> Result<(Option<VersionScript>, Dyn
                 .map_err(|e| Error::Script(Box::new(e)))?,
         );
     }
-    let script = if nodes.is_empty() {
+    nodes.extend_from_slice(embedded);
+    let default_name = (options.default_symver && options.kind == OutputKind::Shared).then(|| {
+        options
+            .soname
+            .clone()
+            .unwrap_or_else(|| {
+                options
+                    .output_path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .into_bytes()
+    });
+    let script = if nodes.is_empty() && default_name.is_none() {
         None
     } else {
-        Some(VersionScript::new(&nodes)?)
+        Some(VersionScript::compile(nodes, default_name)?)
     };
     let mut list = DynamicList::default();
     list.plain.extend(
