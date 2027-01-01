@@ -481,7 +481,7 @@ struct Placer<'p, 'a> {
     statements: Order<'p>,
     /// The outputs of `statements` by name (orphan lookups by name would
     /// otherwise scan every statement for every orphan section).
-    by_name: hashbrown::HashMap<Vec<u8>, Vec<u32>, foldhash::fast::FixedState>,
+    by_name: hashbrown::HashMap<&'a [u8], u32, foldhash::fast::FixedState>,
     orphans: Vec<OutputStmt>,
     orphan_names: Vec<&'a [u8]>,
     /// GNU flags of each output: from its inputs (0 when it has none).
@@ -520,16 +520,27 @@ impl<'a> Placer<'_, 'a> {
         self.stmt(index).map_or(&[][..], |s| s.name.as_slice())
     }
 
-    /// The first enabled output statement named `name`, in statement order.
-    fn find(&self, name: &[u8]) -> Option<u32> {
-        let ids = self.by_name.get(name)?;
-        let enabled = |id| self.enabled.get(id as usize).copied().unwrap_or(false);
-        if let [id] = ids.as_slice() {
-            return enabled(*id).then_some(*id);
+    /// The first enabled matching output in statement order. The usual
+    /// case is a single ID. Multiple outputs of the same name (notably
+    /// COMDAT groups in -r) can be inserted between existing statements.
+    /// Walk those statements once, stopping on the first match, instead
+    /// of scanning from the start to rank each individual candidate.
+    fn find_matching(&self, name: &[u8], matches: impl Fn(usize) -> bool) -> Option<u32> {
+        let &id = self.by_name.get(name)?;
+        let accepts = |id: u32| {
+            let i = id as usize;
+            self.enabled.get(i).copied().unwrap_or(false) && matches(i)
+        };
+        if id != NONE {
+            return accepts(id).then_some(id);
         }
         self.statements
             .outputs()
-            .find_map(|(_, id)| (enabled(id) && self.name(id) == name).then_some(id))
+            .find_map(|(_, id)| (self.name(id) == name && accepts(id)).then_some(id))
+    }
+
+    fn find(&self, name: &[u8]) -> Option<u32> {
+        self.find_matching(name, |_| true)
     }
 
     fn position_of(&self, output: u32) -> Option<Position> {
@@ -686,33 +697,14 @@ impl<'a> Placer<'_, 'a> {
         }
         // An existing statement of this name with compatible flags, in
         // statement order.
-        let mut same_name: Vec<u32> = if orphan.special {
-            Vec::new()
-        } else {
-            self.by_name
-                .get(name)
-                .map(|list| {
-                    list.iter()
-                        .copied()
-                        .filter(|&i| self.enabled.get(i as usize).copied().unwrap_or(false))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        if same_name.len() > 1 {
-            same_name
-                .sort_by_cached_key(|&i| self.statements.outputs().position(|(_, id)| id == i));
-        }
-        for &output in &same_name {
-            let f = self.flags.get(output as usize).copied().unwrap_or(0);
-            let has_input = self
-                .has_input
-                .get(output as usize)
-                .copied()
-                .unwrap_or(false);
-            if !has_input || (f ^ orphan.flags) & (LOAD | ALLOC) == 0 {
-                return self.append(output, orphan.flags, orphan.tentative);
-            }
+        if !orphan.special
+            && let Some(output) = self.find_matching(name, |i| {
+                !self.has_input.get(i).copied().unwrap_or(false)
+                    || (self.flags.get(i).copied().unwrap_or(0) ^ orphan.flags) & (LOAD | ALLOC)
+                        == 0
+            })
+        {
+            return self.append(output, orphan.flags, orphan.tentative);
         }
         // .gnu.warning.SYMBOL goes into .text.
         if self.executable
@@ -813,7 +805,7 @@ impl<'a> Placer<'_, 'a> {
         let index = u32::try_from(self.script.outputs.len().saturating_add(self.orphans.len()))
             .unwrap_or(NONE);
         self.orphans.push(stmt);
-        self.orphan_names.push(name_static_or(orphan.name, name));
+        self.orphan_names.push(name);
         self.flags.push(if orphan.tentative { 0 } else { flags });
         self.types
             .push((!orphan.tentative).then_some(orphan.sh_type));
@@ -822,7 +814,10 @@ impl<'a> Placer<'_, 'a> {
         self.enabled.push(true);
         self.appended_sub.push(0);
         let at = self.statements.insert(at, Step::Output(index));
-        self.by_name.entry(name.to_vec()).or_default().push(index);
+        self.by_name
+            .entry(name)
+            .and_modify(|v| *v = NONE)
+            .or_insert(index);
         if let Some(hold) = hold
             && let Some(slot) = self.last.get_mut(hold.index())
         {
@@ -931,18 +926,6 @@ fn hold_flags(hold: Hold, flags: u32) -> u32 {
     match hold {
         Hold::Rel | Hold::NonAlloc => hold.flags(),
         _ => flags,
-    }
-}
-
-/// Orphan names for `.rela.dyn`/`.rel.dyn` are static; others borrow the
-/// input section's name.
-fn name_static_or<'a>(original: &'a [u8], chosen: &[u8]) -> &'a [u8] {
-    if chosen == b".rela.dyn" {
-        b".rela.dyn"
-    } else if chosen == b".rel.dyn" {
-        b".rel.dyn"
-    } else {
-        original
     }
 }
 
@@ -1466,13 +1449,16 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
         options.kind,
         crate::args::OutputKind::Shared | crate::args::OutputKind::Relocatable
     );
-    let mut by_name: hashbrown::HashMap<Vec<u8>, Vec<u32>, _> =
+    let mut by_name: hashbrown::HashMap<&[u8], u32, _> =
         hashbrown::HashMap::with_hasher(foldhash::fast::FixedState::with_seed(0x6e61_6d65));
     for statement in &script.statements {
         if let Statement::Output(i) = statement
             && let Some(stmt) = script.outputs.get(*i as usize)
         {
-            by_name.entry(stmt.name.clone()).or_default().push(*i);
+            by_name
+                .entry(&stmt.name)
+                .and_modify(|v| *v = NONE)
+                .or_insert(*i);
         }
     }
     let mut placer = Placer {

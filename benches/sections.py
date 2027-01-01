@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure relocatable links of an x86-64 object with many distinct sections."""
+"""Measure relocatable links of an x86-64 object with many input sections."""
 
 import argparse
 import json
@@ -11,6 +11,8 @@ from time import perf_counter_ns
 
 
 def section(index, pattern):
+    if pattern == "groups":
+        return f'.section .repeated,"axG",@progbits,f{index},comdat\n.global f{index}\nf{index}: ret\n'
     if pattern == "mixed" and index % 2:
         return f'.section .data.f{index},"aw",@progbits\n.global f{index}\nf{index}: .long 0\n'
     if pattern == "notes" and index < 2:
@@ -20,6 +22,9 @@ def section(index, pattern):
 
 def measure(linker, directory, count, repeat, pattern):
     source = "".join(section(i, pattern) for i in range(count))
+    if pattern == "groups":
+        # A final ungrouped input needs a lookup among all the equal names.
+        source += '.section .repeated,"ax",@progbits\nret\n'
     subprocess.run(["as", "--64", "-o", "many.o"], cwd=directory, check=True,
                    input=source, text=True)
     normal = [linker, "-r", "-o", "out.o", "many.o"]
@@ -42,8 +47,8 @@ def measure(linker, directory, count, repeat, pattern):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qld", type=Path)
-    parser.add_argument("--pattern", choices=["code", "mixed", "notes"], default="code",
-                        help="functions, alternating functions and data, or two notes then functions")
+    parser.add_argument("--pattern", choices=["code", "mixed", "notes", "groups"], default="code",
+                        help="functions, alternating functions and data, two notes then functions, or same-named COMDAT groups")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--sizes", type=int, nargs="+", default=[4000, 8000, 16000, 32000])
     args = parser.parse_args()

@@ -74,6 +74,9 @@ and the script placement stage in that trace. Use `--repeat 7` for more
 samples or `--sizes 1000 10000 66000` to change the range. Use
 `--pattern mixed` for alternating function and writable data sections
 or `--pattern notes` for two loaded notes followed by functions.
+`--pattern groups` creates same-named sections in separate COMDAT groups
+followed by an ungrouped section of the same name. This exercises the
+search for a compatible output when names repeat.
 
 In a local x86-64 Linux release build, alternating sections took the
 following median times over five runs. Both builds already cache the

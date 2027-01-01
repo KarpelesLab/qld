@@ -2861,3 +2861,46 @@ fn trailing_discard_keeps_orphans_after_end_assignment() {
     );
     compare(&dir, &args);
 }
+
+/// A name can denote several statements. Ignore the non-allocatable
+/// section and append to the first compatible statement, even when the
+/// inputs matched by the script appeared in the opposite order.
+#[test]
+fn orphans_choose_first_compatible_duplicate_output() {
+    require_tools!();
+    let dir = scratch("duplicate-outputs");
+    assemble(
+        &dir,
+        "same",
+        r#"
+.section .nonalloc,""
+.byte 1
+.section .a,"a"
+.byte 2
+.section .b,"a"
+.byte 3
+.section .same,"a"
+.globl orphan
+orphan: .byte 4
+"#,
+    );
+    fs::write(
+        dir.join("same.ld"),
+        r#"
+SECTIONS {
+  . = 0x1000;
+  .same : { *(.nonalloc) }
+  .same : { *(.b) }
+  .same : { *(.a) }
+}
+"#,
+    )
+    .unwrap();
+    let (ok, stderr) = qld_only(
+        &dir,
+        &["-T", "same.ld", "-e", "orphan", "same.o", "-o", "out"],
+    );
+    assert!(ok, "{stderr}");
+    let nm = stdout_ok(&dir, "nm", &["out"]);
+    assert!(nm.contains("0000000000001001 R orphan"), "{nm}");
+}
