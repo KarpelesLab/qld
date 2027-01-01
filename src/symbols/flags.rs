@@ -51,6 +51,9 @@ impl SymbolFlags {
     /// The symbol's address must be canonical across the process, so a PLT
     /// entry doubles as its address.
     pub const NEEDS_CANONICAL_PLT: Self = Self(1 << 11);
+    /// Resolution has finished and the link converted the remaining
+    /// strong references into weak ones. Overrides the input binding.
+    pub const WEAKENED: Self = Self(1 << 12);
 
     /// Index of the first bit available to format backends.
     pub const FIRST_BACKEND_BIT: u32 = 16;
@@ -138,7 +141,7 @@ impl Not for SymbolFlags {
 
 impl fmt::Debug for SymbolFlags {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const NAMES: [&str; 12] = [
+        const NAMES: [&str; 13] = [
             "REFERENCED",
             "WEAK_REFERENCED",
             "ADDRESS_TAKEN",
@@ -151,6 +154,7 @@ impl fmt::Debug for SymbolFlags {
             "NEEDS_GOTTPOFF",
             "NEEDS_DYNSYM",
             "NEEDS_CANONICAL_PLT",
+            "WEAKENED",
         ];
         f.write_str("SymbolFlags(")?;
         let mut first = true;

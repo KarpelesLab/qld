@@ -1543,6 +1543,7 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
         (options.aarch64.memtag_heap, "--android-memtag-heap"),
         (options.aarch64.memtag_stack, "--android-memtag-stack"),
         (options.no_gnu_unique, "--no-gnu-unique"),
+        (options.weak_unresolved_symbols, "--weak-unresolved-symbols"),
         (options.read_only_dynamic, "-z rodynamic"),
         (options.unique_symbol, "-z unique-symbol"),
         (options.common_type == Some(true), "-z common"),

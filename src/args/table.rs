@@ -169,6 +169,7 @@ pub(crate) enum Action {
     AllowShlibUndefined(bool),
     UnresolvedSymbols,
     WarnUnresolvedSymbols(bool),
+    WeakUnresolvedSymbols,
     IgnoreUnresolvedSymbol,
     AllowMultipleDefinition(bool),
     DefineCommon(bool),
@@ -1149,7 +1150,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "FILE",
         "Keep only the symbols listed in FILE",
     ),
-    uns("weak-unresolved-symbols", F, NOT_PLANNED),
+    imp(
+        "weak-unresolved-symbols",
+        F,
+        A::WeakUnresolvedSymbols,
+        "",
+        "Convert unresolved symbols to weak references",
+    ),
     ign("disable-multiple-abs-defs", F),
     // ---- Sections and layout ----
     imp(

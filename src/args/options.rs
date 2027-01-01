@@ -1747,6 +1747,9 @@ pub struct LinkOptions {
     pub unresolved_symbols: Option<UnresolvedSymbols>,
     /// `--warn-unresolved-symbols`: report unresolved symbols as warnings.
     pub warn_unresolved_symbols: bool,
+    /// Convert remaining undefined references to weak references after
+    /// archive and shared-library resolution (`--weak-unresolved-symbols`).
+    pub weak_unresolved_symbols: bool,
     /// `--ignore-unresolved-symbol` names.
     pub ignore_unresolved_symbols: Vec<String>,
     /// `--allow-multiple-definition` / `-z muldefs`.
@@ -2311,6 +2314,7 @@ impl LinkOptions {
             allow_shlib_undefined: Default::default(),
             unresolved_symbols: Default::default(),
             warn_unresolved_symbols: Default::default(),
+            weak_unresolved_symbols: Default::default(),
             ignore_unresolved_symbols: Default::default(),
             allow_multiple_definition: Default::default(),
             warn_common: Default::default(),

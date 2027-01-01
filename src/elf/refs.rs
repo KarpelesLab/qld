@@ -43,7 +43,7 @@ pub enum Def {
     Shared(SymbolId),
     /// Undefined; `weak` tells whether the reference is weak.
     Undefined {
-        /// The reference (in the referring file) is weak.
+        /// The reference is weak in the input or was weakened after resolution.
         weak: bool,
     },
 }
@@ -220,7 +220,16 @@ impl<'r, 'a, F: crate::elf::read::ElfFormat> Refs<'r, 'a, F> {
             raw: None,
         };
         match def.kind {
-            DefinitionKind::Undefined | DefinitionKind::Lazy => undefined,
+            DefinitionKind::Undefined | DefinitionKind::Lazy => Target {
+                def: Def::Undefined {
+                    weak: weak
+                        || self
+                            .symbols
+                            .flags(id)
+                            .contains(crate::symbols::SymbolFlags::WEAKENED),
+                },
+                ..undefined
+            },
             DefinitionKind::Shared => {
                 let raw = self
                     .files

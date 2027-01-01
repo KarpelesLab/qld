@@ -393,6 +393,12 @@ succeed. The error message names the missing search path.
   on a path back to a root, or reports that GC removed it. Repeat the
   option or use shell-style wildcards to inspect more than one symbol.
   The library sends these notes to the diagnostic sink.
+- **`--weak-unresolved-symbols`** follows gold. Ordinary references still
+  extract archive members and keep libraries under `--as-needed`. Remaining
+  undefined references become weak, including in `-r` output. Final links
+  use the target's rules for weak references and retain them in the regular
+  symbol table even when bound to zero. `--require-defined` still requires
+  a definition.
 - **`--undefined-glob=PATTERN`** requests each matching symbol from
   archives. Matching definitions in ordinary objects are GC roots too.
   Repeat the option for more patterns. A pattern that matches nothing

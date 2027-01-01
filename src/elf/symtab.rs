@@ -350,6 +350,7 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                     // configure looks for one in a static executable.)
                     let wanted = if weak {
                         options.emit_relocs
+                            || (options.weak_unresolved_symbols && flags.contains(REF_REGULAR))
                             || super::dynsym::imports_undefined(flags, mode, options)
                     } else {
                         flags.contains(REF_REGULAR) && flags.contains(PREEMPTIBLE)

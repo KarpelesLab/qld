@@ -1096,6 +1096,7 @@ impl GnuParser {
                 });
             }
             Action::WarnUnresolvedSymbols(on) => o.warn_unresolved_symbols = on,
+            Action::WeakUnresolvedSymbols => o.weak_unresolved_symbols = true,
             Action::IgnoreUnresolvedSymbol => o.ignore_unresolved_symbols.push(text(m)?),
             Action::AllowMultipleDefinition(on) => o.allow_multiple_definition = on,
             // GNU ld keeps the two apart: `-d` does not undo

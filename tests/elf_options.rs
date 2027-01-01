@@ -2514,3 +2514,104 @@ fn emitted_immediate_relocations_lose_the_pc_relative_bias() {
         );
     }
 }
+
+#[test]
+fn weaken_only_after_library_resolution() {
+    require!("as", "ar", "readelf");
+    let dir = scratch("weak-unresolved");
+    assemble(
+        &dir,
+        "caller",
+        r"
+        .text
+        .global _start
+        _start:
+            mov hook@GOTPCREL(%rip),%rax
+            xor %edi,%edi
+            test %rax,%rax
+            jz 1f
+            call *%rax
+            mov %eax,%edi
+        1:  mov $60,%eax
+            syscall
+        .data
+        .quad missing
+    ",
+    );
+    assemble(
+        &dir,
+        "provider",
+        ".globl hook\n.type hook,@function\nhook: mov $42,%eax\n ret",
+    );
+    run_ok(&dir, "ar", &["rcs", "libhook.a", "provider.o"]);
+    let option = "--weak-unresolved-symbols";
+    for ld in linkers("ld.gold") {
+        let link = |args: &[&str]| {
+            let mut command = vec!["-o", "out", option, "-u", "requested", "caller.o"];
+            command.extend_from_slice(args);
+            run_ok(&dir, ld, &command);
+            run_ok(&dir, "readelf", &["-Ws", "out"])
+        };
+        let check = |table: &str, name: &str, binding: &str, n: usize| {
+            let entries: Vec<_> = table
+                .lines()
+                .filter(|line| line.split_whitespace().last() == Some(name))
+                .collect();
+            assert_eq!(entries.len(), n, "{ld} {name}: {table}");
+            for entry in entries {
+                assert_eq!(
+                    entry.split_whitespace().nth(4),
+                    Some(binding),
+                    "{ld}: {entry}"
+                );
+                if binding == "WEAK" {
+                    assert_eq!(
+                        entry.split_whitespace().nth(6),
+                        Some("UND"),
+                        "{ld}: {entry}"
+                    );
+                }
+            }
+        };
+        for kind in ["-r", "-static", "-pie", "-shared"] {
+            let table = link(&[kind, "-z", "defs"]);
+            let count = if matches!(kind, "-r" | "-static") {
+                1
+            } else {
+                2
+            };
+            check(&table, "hook", "WEAK", count);
+            check(
+                &table,
+                "missing",
+                "WEAK",
+                if kind == "-shared" { 2 } else { 1 },
+            );
+            assert!(
+                table
+                    .lines()
+                    .any(|l| l.contains("WEAK") && l.ends_with(" requested")),
+                "{ld}: {table}"
+            );
+            if kind == "-static" {
+                run_ok(&dir, "./out", &[]);
+            }
+        }
+        let table = link(&["-static", "libhook.a"]);
+        check(&table, "hook", "GLOBAL", 1);
+        assert_eq!(run(&dir, "./out", &[]).status.code(), Some(42), "{ld}");
+        run_ok(&dir, ld, &["-shared", "provider.o", "-o", "libhook.so"]);
+        let table = link(&["-pie", "--as-needed", "libhook.so"]);
+        check(&table, "hook", "GLOBAL", 2);
+        assert_eq!(needed(&dir, "out"), ["libhook.so"]);
+    }
+    for kind in ["-r", "-static", "-shared"] {
+        let output = run(
+            &dir,
+            QLD,
+            &[kind, option, "--require-defined=hook", "caller.o"],
+        );
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("required symbol 'hook'"));
+    }
+}

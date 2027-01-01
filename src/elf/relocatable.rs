@@ -2439,7 +2439,9 @@ fn plan_globals<F: crate::elf::read::ElfFormat>(
                 place: Place::Undefined,
                 value: 0,
                 size: 0,
-                info: (if flags.contains(SymbolFlags::REFERENCED) {
+                info: (if flags.contains(SymbolFlags::REFERENCED)
+                    && !input.options.weak_unresolved_symbols
+                {
                     STB_GLOBAL
                 } else {
                     STB_WEAK

@@ -602,7 +602,19 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                     }
                 }
                 DefinitionKind::Undefined | DefinitionKind::Lazy => {
-                    let weak_only = !flags.contains(SymbolFlags::REFERENCED);
+                    // gold weakens unresolved references only after archive
+                    // extraction, --as-needed and linker definitions have
+                    // had a chance to supply a strong definition.
+                    let weaken = options.weak_unresolved_symbols
+                        && flags.contains(super::dso::REF_REGULAR_STRONG);
+                    if weaken {
+                        symbols.clear_flags(
+                            id,
+                            SymbolFlags::REFERENCED | super::dso::REF_REGULAR_STRONG,
+                        );
+                        set |= SymbolFlags::WEAK_REFERENCED | SymbolFlags::WEAKENED;
+                    }
+                    let weak_only = weaken || !flags.contains(SymbolFlags::REFERENCED);
                     let bound = if weak_only {
                         mode.weak_undefined == Some(false)
                     } else {
