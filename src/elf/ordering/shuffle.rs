@@ -1,16 +1,19 @@
-//! Apply successive input-section shuffles before any explicit ordering.
-//! Only the ordering keys change. Placement, section IDs, archive order
-//! and symbol resolution stay independent of the seed.
+//! Seeded input-section shuffles and padding. Shuffles change ordering
+//! keys before explicit ordering. Padding changes offsets after ordering.
+//! Both leave section IDs, archive order and symbol resolution intact.
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use crate::args::{LinkOptions, MagicMode, SeparateCode};
 use crate::debug::tombstone::Glob;
+use crate::elf::arch::Arch;
 use crate::elf::object::SectionKind;
 use crate::elf::read::ElfFormat;
-use crate::elf::read::consts::SHF_LINK_ORDER;
+use crate::elf::read::consts::{SHF_EXECINSTR, SHF_LINK_ORDER, SHF_WRITE};
 use crate::elf::refs::Refs;
 use crate::error::{Error, Result};
 use crate::ids::SectionId;
+use crate::passes::BitSet;
 
 use super::Placement;
 
@@ -106,6 +109,111 @@ fn permute<T>(items: &mut [T], positions: &[usize], seed: u32) {
         }
         rest = tail;
     }
+}
+
+/// Drawn in output order before the parallel sizing pass. Member slots
+/// refer to the final order, after any shuffling and explicit ordering.
+pub(crate) struct SectionPadding {
+    leading: u64,
+    extra: BitSet,
+}
+
+impl SectionPadding {
+    /// Extra space before alignment. The leading draw is less than a page,
+    /// the occasional second draw inserts one whole alignment unit.
+    pub(crate) fn before(&self, index: usize, alignment: u64) -> u64 {
+        let leading = if index == 0 { self.leading } else { 0 };
+        if self.extra.get(index) {
+            leading.saturating_add(alignment)
+        } else {
+            leading
+        }
+    }
+}
+
+/// Each triple gives an output index, its member count and, for scripts
+/// with PHDRS, its explicit load segment. Otherwise use the output's load
+/// permissions, which are known before address assignment. Recreating the
+/// same plan on every layout round keeps thunks and relaxation stable.
+pub(crate) fn padding(
+    options: &LinkOptions,
+    arch: Arch,
+    placement: &Placement<'_>,
+    ordered: impl Iterator<Item = (usize, usize, Option<usize>)>,
+) -> Vec<SectionPadding> {
+    let Some(seed) = options.randomize_section_padding else {
+        return Vec::new();
+    };
+    let page = options
+        .max_page_size
+        .filter(|p| p.is_power_of_two())
+        .unwrap_or_else(|| arch.default_max_page());
+    let separate = options.execute_only
+        || options
+            .separate_code
+            .map_or(arch.separate_code_by_default(), |s| s != SeparateCode::None);
+    let mask = if options.magic != MagicMode::Normal {
+        0
+    } else if separate {
+        SHF_EXECINSTR | SHF_WRITE
+    } else {
+        SHF_WRITE
+    };
+    let mut random = Mt19937::new(seed);
+    let mut plan: Vec<_> = (0..placement.outputs.len())
+        .map(|_| SectionPadding {
+            leading: 0,
+            extra: BitSet::new(0),
+        })
+        .collect();
+    let mut load = None;
+    for (index, count, explicit) in ordered {
+        let (Some(output), Some(slot)) = (placement.outputs.get(index), plan.get_mut(index)) else {
+            continue;
+        };
+        if count == 0 || !output.is_alloc() {
+            continue;
+        }
+        let key = (
+            explicit,
+            if explicit.is_some() {
+                0
+            } else {
+                output.flags & mask
+            },
+        );
+        // An intervening output can start a new permission run without
+        // itself taking any padding.
+        if explicit.is_none() && load != Some(key) {
+            load = None;
+        }
+        if !output.name.starts_with(b".text")
+            && !matches!(
+                output.name,
+                b".bss"
+                    | b".data"
+                    | b".data.rel.ro"
+                    | b".lbss"
+                    | b".ldata"
+                    | b".lrodata"
+                    | b".ltext"
+                    | b".rodata"
+            )
+        {
+            continue;
+        }
+        if load != Some(key) {
+            slot.leading = u64::from(random.next()).checked_rem(page).unwrap_or(0);
+            load = Some(key);
+        }
+        slot.extra = BitSet::new(count);
+        for i in 0..count {
+            if random.next() & 15 == 0 {
+                slot.extra.insert(i);
+            }
+        }
+    }
+    plan
 }
 
 /// Standard 32-bit MT19937 for lld-compatible, platform-independent seeds.

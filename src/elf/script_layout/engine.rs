@@ -198,6 +198,7 @@ struct Engine<'e, 'l, 'a, F: crate::elf::read::ElfFormat = crate::elf::read::Elf
     script: &'e LayoutScript,
     placed: &'e ScriptPlacement,
     entries: Vec<Vec<Entry>>,
+    padding: Vec<crate::elf::ordering::SectionPadding>,
     programs: Vec<Vec<Step<'e>>>,
     outs: Vec<OutState>,
     regions: Vec<RegionState>,
@@ -806,13 +807,25 @@ impl<'e, 'l, 'a, F: crate::elf::read::ElfFormat> Engine<'e, 'l, 'a, F> {
                         else {
                             continue;
                         };
+                        let align = subalign.map_or(entry.align, |s| s.max(1));
+                        if let Some(padding) = self.padding.get(index as usize) {
+                            let from = self.dot;
+                            let Some(padded) = from.checked_add(padding.before(i, align)) else {
+                                self.record_error(
+                                    stmt.span,
+                                    "section padding exceeds the address space",
+                                );
+                                return;
+                            };
+                            self.dot = padded;
+                            self.pad(index, from, fill);
+                        }
                         if pool_spacing.pool_before(
                             self.dot.wrapping_sub(vma).saturating_sub(taken),
                             entry.size,
                         ) {
                             self.reserve_pool(index, vma, &mut pools, &mut taken, fill);
                         }
-                        let align = subalign.map_or(entry.align, |s| s.max(1));
                         let from = self.dot;
                         let aligned = align_up(self.dot, align);
                         self.dot = aligned;
@@ -2489,11 +2502,44 @@ fn layout_with<'a, F: crate::elf::read::ElfFormat>(
         ..RegionState::default()
     });
 
+    // Explicit PHDRS may put two outputs with identical permissions
+    // into different loads, or text and data into the same load.
+    let mut load = None;
+    let padding = crate::elf::ordering::padding(
+        options,
+        input.synth.arch,
+        placement,
+        placed.statements.iter().filter_map(|statement| {
+            let Statement::Output(index) = *statement else {
+                return None;
+            };
+            let stmt = placed.stmt(script, index)?;
+            let i = index as usize;
+            if !outs.get(i)?.exists || stmt.is_noalloc_type() {
+                return None;
+            }
+            if let Some(phdrs) = &script.phdrs
+                && !stmt.phdrs.is_empty()
+            {
+                load = phdrs.iter().position(|p| {
+                    stmt.phdrs.contains(&p.name)
+                        && eval_absolute(&p.phdr_type, &mut Probe).ok()
+                            == Some(u64::from(crate::elf::read::consts::PT_LOAD))
+                });
+            }
+            let list = entries.get(i)?;
+            list.iter()
+                .any(|e| e.size != 0)
+                .then_some((i, list.len(), load))
+        }),
+    );
+
     let mut engine = Engine {
         input,
         script,
         placed,
         entries,
+        padding,
         programs,
         outs,
         regions,

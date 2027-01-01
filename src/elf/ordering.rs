@@ -53,6 +53,7 @@ use super::refs::{Def, Refs};
 pub mod callgraph;
 pub mod cdsort;
 mod shuffle;
+pub(crate) use shuffle::{SectionPadding, padding};
 
 /// A priority for input sections: negative values go first.
 #[derive(Clone, Debug, Default)]

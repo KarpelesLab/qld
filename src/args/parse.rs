@@ -1246,6 +1246,11 @@ impl GnuParser {
                 };
                 o.shuffle_sections.push((pattern.to_owned(), seed));
             }
+            Action::RandomizeSectionPadding => {
+                let seed = integer(m)?;
+                o.randomize_section_padding =
+                    Some(u32::try_from(seed).map_err(|_| bad_value(m, &seed.to_string()))?);
+            }
             Action::ReverseSections => o.shuffle_sections.push(("*".into(), u32::MAX)),
             Action::SortSection => {
                 o.sort_section = match one_of(m, &["name", "alignment"])?.as_str() {

@@ -526,3 +526,114 @@ fn shuffle_preserves_unmatched_slots_and_explicit_order() {
     );
     assert_eq!(names(&run(&[reverse_odds, reverse_odds])), names(&run(&[])));
 }
+
+#[test]
+fn seeded_padding_matches_lld_for_the_same_output_order() {
+    let Some(cc) = compiler() else { return };
+    let dir = scratch("padding");
+    let mut source =
+        String::from(".text\n.p2align 2\n.globl _start\n.type _start,@function\n_start: ret\n");
+    source.push_str(&numbered_functions(700));
+    assemble(&cc, &dir, "a", &source);
+    let offsets = |name: &str| {
+        let path = dir.join(name);
+        let data = fs::read(&path).unwrap();
+        let elf = ElfFile::<Elf64Le>::parse(&data, Source::new(&path)).unwrap();
+        let (_, section) = elf.section_by_name(b".text").unwrap();
+        symbols_by_address(&path)
+            .into_iter()
+            .map(|(addr, _)| addr - section.sh_addr)
+            .collect::<Vec<_>>()
+    };
+    let lld = tools().lld.as_ref().filter(|lld| {
+        String::from_utf8_lossy(&run(&dir, lld, &["--help"]).stdout)
+            .contains("--randomize-section-padding")
+    });
+    for (seed, first, size) in [(0, 0xaac, 0xd99), (6, 0xb8c, 0xe70), (46, 0xcc0, 0xfb3)] {
+        let option = format!("--randomize-section-padding={seed}");
+        let args = ["a.o", "-z", "max-page-size=4096", &option];
+        qld(&dir, &[&args[..], &["--threads=1", "-o", "one"]].concat());
+        qld(&dir, &[&args[..], &["--threads=4", "-o", "four"]].concat());
+        assert!(fs::read(dir.join("one")).unwrap() == fs::read(dir.join("four")).unwrap());
+        let ours = offsets("one");
+        assert_eq!(ours.len(), 701);
+        assert_eq!(ours[0], first);
+        assert_eq!(ours[700] + 1, size);
+        if let Some(lld) = lld {
+            run_ok(&dir, lld, &[&args[..], &["-o", "lld"]].concat());
+            assert_eq!(ours, offsets("lld"), "seed {seed}");
+        }
+    }
+    for seed in ["", "xyz", "4294967296"] {
+        let arg = format!("--randomize-section-padding={seed}");
+        let failed = run(&dir, Path::new(env!("CARGO_BIN_EXE_qld")), &["a.o", &arg]);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("randomize-section-padding"));
+    }
+}
+
+#[test]
+fn padding_respects_script_phdrs_fill_and_relocations() {
+    let Some(cc) = compiler() else { return };
+    let dir = scratch("script-padding");
+    let source = r#"
+.section .text,"ax",@progbits
+.p2align 2
+.globl _start
+.type _start,@function
+_start:
+mov value(%rip),%edi
+add counter(%rip),%edi
+mov $60,%eax
+syscall
+.section .data,"aw",@progbits
+.p2align 3
+value: .long 17
+.section .data.b,"aw",@progbits
+.p2align 3
+.quad counter
+.section .bss,"aw",@nobits
+.p2align 2
+counter: .zero 4
+.section .other,"a",@progbits
+.byte 3
+"#;
+    assemble(&cc, &dir, "entry", source);
+    let script = r#"
+PHDRS { text PT_LOAD FLAGS(5); vars PT_LOAD FLAGS(6); zero PT_LOAD FLAGS(6); }
+SECTIONS {
+ . = 0x400000;
+ .text : { *(.text .text.*) } :text
+ .other : { *(.other) } :text
+ . = ALIGN(0x1000);
+ .data : { *(.data) *(.data.b) } :vars =0x9e
+ . = ALIGN(0x1000);
+ .bss : { *(.bss) } :zero
+}
+"#;
+    fs::write(dir.join("layout.ld"), script).unwrap();
+    qld(
+        &dir,
+        &[
+            "-T",
+            "layout.ld",
+            "--emit-relocs",
+            "--randomize-section-padding=0",
+            "--randomize-section-padding=46",
+            "entry.o",
+            "-o",
+            "out",
+        ],
+    );
+    let path = dir.join("out");
+    let data = fs::read(&path).unwrap();
+    let elf = ElfFile::<Elf64Le>::parse(&data, Source::new(&path)).unwrap();
+    let section = |name: &[u8]| elf.section_by_name(name).unwrap().1;
+    assert_eq!(section(b".text").sh_size, 0xcd3);
+    assert_eq!(section(b".other").sh_size, 1);
+    assert_eq!(section(b".data").sh_size, 0x638);
+    assert_eq!(section(b".bss").sh_size, 0x998);
+    let start = section(b".data").sh_offset as usize;
+    assert!(data[start..start + 0x620].iter().all(|&b| b == 0x9e));
+    assert_eq!(run(&dir, &path, &[]).status.code(), Some(17));
+}

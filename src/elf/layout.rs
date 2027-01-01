@@ -735,6 +735,24 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
         }
     }
 
+    // Order outputs.
+    let mut order: Vec<usize> = (0..output_count).collect();
+    order.sort_by_key(|&i| placement.outputs.get(i).map(|o| o.rank));
+
+    let padding = super::ordering::padding(
+        input.options,
+        input.synth.arch,
+        placement,
+        order.iter().filter_map(|&index| {
+            let list = members.get(index)?;
+            // Empty assembler stubs must not create output sections just
+            // to carry padding.
+            list.iter()
+                .any(|k| member_size(input, k.member).is_ok_and(|(size, _)| size != 0))
+                .then_some((index, list.len(), None))
+        }),
+    );
+
     // 2. Sort and size each output section, in parallel.
     let name_of = |id: SectionId| -> &[u8] {
         sections
@@ -893,13 +911,17 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             } else {
                 thunk::Spacing::new(0)
             };
-            for (member, size) in list.into_iter().zip(sizes) {
+            let padding = padding.get(output_index);
+            for (i, (member, size)) in list.into_iter().zip(sizes).enumerate() {
                 let (size, member_align) = match size {
                     Some(size) => size,
                     None => member_size(input, member)?,
                 };
                 if size == 0 && matches!(member, Member::Synthetic(_)) {
                     continue;
+                }
+                if let Some(padding) = padding {
+                    offset = add(offset, padding.before(i, member_align.max(1)))?;
                 }
                 // A pool before the member that would put more than
                 // `spacing` bytes of content after the last one, and
@@ -945,10 +967,6 @@ fn layout_once<'a, F: crate::elf::read::ElfFormat>(
             Ok((placed, offset, align, pools))
         })
         .collect();
-
-    // Order outputs.
-    let mut order: Vec<usize> = (0..output_count).collect();
-    order.sort_by_key(|&i| placement.outputs.get(i).map(|o| o.rank));
 
     let mut out_sections: Vec<OutSection<'a>> = Vec::new();
     let mut index_of_output = vec![NONE; output_count];

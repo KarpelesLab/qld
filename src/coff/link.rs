@@ -1524,6 +1524,10 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
         ),
         (!options.shuffle_sections.is_empty(), "--shuffle-sections"),
         (
+            options.randomize_section_padding.is_some(),
+            "--randomize-section-padding",
+        ),
+        (
             options.spare_program_headers != 0,
             "--spare-program-headers",
         ),

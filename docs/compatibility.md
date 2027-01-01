@@ -1061,6 +1061,17 @@ What the readers do where GNU ld, lld and MSVC differ:
   link-order sections, merged data and unwind records in their normal
   order. As with other symbol ordering options, `-r` leaves this to
   the final link.
+- **`--randomize-section-padding=SEED`** varies offsets within allocated
+  `.text*`, `.rodata`, `.data`, `.data.rel.ro`, `.bss`, `.ltext`, `.lrodata`,
+  `.ldata` and `.lbss` outputs. All 32-bit unsigned seeds, including zero,
+  are repeatable. The first eligible output in a load gets less than one
+  maximum page of leading padding before alignment. Each member has a
+  1-in-16 chance of an extra alignment unit. qld uses lld's random number
+  sequence and its own output order, alignment and fill rules. Empty-only
+  outputs consume no draws. qld uses explicit `PHDRS` load assignments or
+  changes in load permissions, so a script that splits loads by address
+  alone can give different padding. Partial links leave this to the final
+  link.
 - **`--symbol-ordering-file`** follows lld, including its warnings and
   `--no-warn-symbol-ordering`. Ties keep input order, where lld's order is
   unspecified.

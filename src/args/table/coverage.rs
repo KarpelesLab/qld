@@ -79,6 +79,7 @@ fn sample(name: &str) -> &'static str {
     match name {
         "remap-inputs" => "from=to",
         "shuffle-sections" => ".text.*=42",
+        "randomize-section-padding" => "46",
         "sort-common" => "ascending",
         "time-trace-granularity" => "10",
         "m" => "elf_x86_64",

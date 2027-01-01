@@ -233,6 +233,7 @@ pub(crate) enum Action {
     Unique,
     SortSection,
     ShuffleSections,
+    RandomizeSectionPadding,
     ReverseSections,
     Rosegment(bool),
     ExecuteOnly(bool),
@@ -1656,7 +1657,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Reverse ELF input sections within their output groups",
     ),
-    uns("randomize-section-padding", EV, NOT_PLANNED),
+    imp(
+        "randomize-section-padding",
+        EV,
+        A::RandomizeSectionPadding,
+        "SEED",
+        "Vary ELF section padding with a repeatable 32-bit seed",
+    ),
     imp(
         "section-order",
         V,
