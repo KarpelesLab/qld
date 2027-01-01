@@ -944,6 +944,7 @@ mod plugin_link {
             // only an unneeded --as-needed library defines are unbound, so
             // references to them are reported undefined.
             dso::bind_unextracted(&inputs.files, &symbols, &resolution);
+            dso::mark_forced_undefined(&symbols, options);
             let kept = needed_by_ir(&inputs.files, &symbols, &resolution);
             let _ = dso::plan_needed_with(&inputs.files, &symbols, rules, &resolution, &kept);
         }

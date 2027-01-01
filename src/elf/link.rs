@@ -798,6 +798,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
         Mode::new(options, files.iter().any(|f| f.shared.is_some())).weak_undefined(options, arch);
     let mut rule_set = RuleSet::for_link(script, arch);
     rule_set.by_name = script.is_none() && crate::hunk::wanted(options);
+    dso::mark_forced_undefined(symbols, options);
     // Which shared objects the output needs and where input sections go are
     // independent passes; neither keeps every thread busy.
     let (needed, mut placement) = narrow.run(|| {

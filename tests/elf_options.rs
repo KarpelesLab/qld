@@ -2587,12 +2587,7 @@ fn weaken_only_after_library_resolution() {
                 "WEAK",
                 if kind == "-shared" { 2 } else { 1 },
             );
-            assert!(
-                table
-                    .lines()
-                    .any(|l| l.contains("WEAK") && l.ends_with(" requested")),
-                "{ld}: {table}"
-            );
+            check(&table, "requested", "WEAK", 1);
             if kind == "-static" {
                 run_ok(&dir, "./out", &[]);
             }
@@ -2613,5 +2608,52 @@ fn weaken_only_after_library_resolution() {
         );
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("required symbol 'hook'"));
+    }
+}
+
+#[test]
+fn archive_root_alone_is_not_a_dynamic_reference() {
+    require!("as", "readelf");
+    let dir = scratch("forced-undefined");
+    assemble(&dir, "main", &function("_start", &[]));
+    assemble(&dir, "call", &function("_start", &["api"]));
+    assemble(&dir, "provider", &function("api", &[]));
+    for ld in linkers("ld.bfd") {
+        run_ok(&dir, ld, &["-shared", "-o", "libapi.so", "provider.o"]);
+        for mode in ["-shared", "-pie", "-static"] {
+            let mut args = vec![mode, "--gc-sections", "-u", "api", "main.o", "-o", "out"];
+            if mode != "-static" {
+                args.extend(["--as-needed", "libapi.so"]);
+            }
+            run_ok(&dir, ld, &args);
+            assert!(needed(&dir, "out").is_empty(), "{ld} {mode}");
+            let table = run_ok(&dir, "readelf", &["-Ws", "out"]);
+            let api: Vec<_> = table.lines().filter(|l| l.ends_with(" api")).collect();
+            assert_eq!(api.len(), 1, "{ld} {mode}: {table}");
+            assert!(
+                api[0].contains("GLOBAL") && api[0].contains("UND"),
+                "{table}"
+            );
+            let dynamic = run_ok(&dir, "readelf", &["--dyn-syms", "-W", "out"]);
+            assert!(
+                !dynamic.lines().any(|l| l.ends_with(" api")),
+                "{ld} {mode}: {dynamic}"
+            );
+        }
+        run_ok(
+            &dir,
+            ld,
+            &[
+                "-shared",
+                "-u",
+                "api",
+                "call.o",
+                "--as-needed",
+                "libapi.so",
+                "-o",
+                "out",
+            ],
+        );
+        assert_eq!(needed(&dir, "out"), ["libapi.so"]);
     }
 }

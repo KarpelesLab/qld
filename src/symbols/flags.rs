@@ -54,6 +54,9 @@ impl SymbolFlags {
     /// Resolution has finished and the link converted the remaining
     /// strong references into weak ones. Overrides the input binding.
     pub const WEAKENED: Self = Self(1 << 12);
+    /// The user explicitly requested this symbol with `-u`. It roots
+    /// archive extraction without creating an object-file reference.
+    pub const FORCED_UNDEFINED: Self = Self(1 << 13);
 
     /// Index of the first bit available to format backends.
     pub const FIRST_BACKEND_BIT: u32 = 16;
@@ -141,7 +144,7 @@ impl Not for SymbolFlags {
 
 impl fmt::Debug for SymbolFlags {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const NAMES: [&str; 13] = [
+        const NAMES: [&str; 14] = [
             "REFERENCED",
             "WEAK_REFERENCED",
             "ADDRESS_TAKEN",
@@ -155,6 +158,7 @@ impl fmt::Debug for SymbolFlags {
             "NEEDS_DYNSYM",
             "NEEDS_CANONICAL_PLT",
             "WEAKENED",
+            "FORCED_UNDEFINED",
         ];
         f.write_str("SymbolFlags(")?;
         let mut first = true;

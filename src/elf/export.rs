@@ -597,6 +597,11 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
             let mut version = 0u16;
             match def.kind {
                 DefinitionKind::Shared => {
+                    // A library retained independently can supply a -u
+                    // symbol. Its import keeps the strong binding.
+                    if flags.contains(SymbolFlags::FORCED_UNDEFINED) {
+                        set |= super::dso::REF_REGULAR | super::dso::REF_REGULAR_STRONG;
+                    }
                     if mode.dynamic {
                         set |= PREEMPTIBLE;
                     }
@@ -606,13 +611,17 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                     // extraction, --as-needed and linker definitions have
                     // had a chance to supply a strong definition.
                     let weaken = options.weak_unresolved_symbols
-                        && flags.contains(super::dso::REF_REGULAR_STRONG);
+                        && flags.intersects(
+                            super::dso::REF_REGULAR_STRONG | SymbolFlags::FORCED_UNDEFINED,
+                        );
                     if weaken {
                         symbols.clear_flags(
                             id,
                             SymbolFlags::REFERENCED | super::dso::REF_REGULAR_STRONG,
                         );
                         set |= SymbolFlags::WEAK_REFERENCED | SymbolFlags::WEAKENED;
+                    } else if flags.contains(SymbolFlags::FORCED_UNDEFINED) {
+                        set |= super::dso::REF_REGULAR_STRONG;
                     }
                     let weak_only = weaken || !flags.contains(SymbolFlags::REFERENCED);
                     let bound = if weak_only {

@@ -355,7 +355,8 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
                     } else {
                         flags.contains(REF_REGULAR) && flags.contains(PREEMPTIBLE)
                     };
-                    wanted && (!options.gc_sections || live_import(flags))
+                    flags.contains(SymbolFlags::FORCED_UNDEFINED)
+                        || wanted && (!options.gc_sections || live_import(flags))
                 }
             };
             if !emit

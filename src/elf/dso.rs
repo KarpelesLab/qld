@@ -246,6 +246,16 @@ fn shared_owner(symbols: &SymbolTable<'_>, id: SymbolId) -> Option<usize> {
     (def.kind == DefinitionKind::Shared).then(|| def.file.index())
 }
 
+/// Keep command-line archive roots separate from regular object uses.
+/// Unknown names still belong in the regular output symbol table.
+pub(crate) fn mark_forced_undefined(symbols: &SymbolTable<'_>, options: &LinkOptions) {
+    for name in &options.undefined {
+        if let Some(id) = symbols.lookup(&SymbolName::new(name.as_bytes())) {
+            symbols.set_flags(id, SymbolFlags::FORCED_UNDEFINED);
+        }
+    }
+}
+
 /// Decides which shared objects are needed (see the module documentation),
 /// rebinds symbols defined only by unneeded ones, and sets
 /// [`REF_REGULAR`] and [`REF_DYNAMIC`].
@@ -294,6 +304,9 @@ pub fn plan_needed_with<F: crate::elf::read::ElfFormat>(
                     None => file.internal.uses.get(local).copied(),
                 };
                 match use_ {
+                    Some(SymbolUse::Reference { .. })
+                        if file.role == super::inputs::InputRole::Internal
+                            && symbols.flags(id).contains(SymbolFlags::FORCED_UNDEFINED) => {}
                     Some(SymbolUse::Reference { weak }) => {
                         if weak {
                             symbols.set_flags(id, REF_REGULAR);
