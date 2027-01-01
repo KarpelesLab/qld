@@ -1833,6 +1833,9 @@ pub struct LinkOptions {
     pub emit_relocs: bool,
     /// `-d`, `-dc`, `-dp`: allocate common symbols even for `-r`.
     pub define_common: bool,
+    /// `--force-group-allocation`: in a partial link, turn members of
+    /// retained section groups into ordinary input sections.
+    pub force_group_allocation: bool,
     /// `--no-define-common`: a shared object leaves its common symbols
     /// undefined, for another module to define. An error in any other kind
     /// of output.
@@ -2301,6 +2304,7 @@ impl LinkOptions {
             spare_dynamic_tags: Default::default(),
             emit_relocs: Default::default(),
             define_common: Default::default(),
+            force_group_allocation: false,
             no_define_common: Default::default(),
             fortran_common: true,
             unique_orphans: Default::default(),

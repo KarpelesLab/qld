@@ -476,7 +476,8 @@ succeed. The error message names the missing search path.
 - **The link map** has lld's format. `--print-map-locals` adds the local
   symbols, except those of merged sections, and `--print-map-discarded` a
   list of the sections left out, which GNU ld prints by default.
-  Relocatable ELF maps show offsets within each output section. A requested
+  Relocatable ELF maps add each section's script address to its offsets.
+  The built-in script uses zero for these addresses. A requested
   `--cref` table follows the map in both final and relocatable links.
 - **RISC-V `R_RISCV_SUB_ULEB128`** has its addend ignored, as in GNU ld since
   2.42: GNU as 2.41 wrote a wrong one. lld subtracts it. `--check-uleb128`
@@ -524,8 +525,11 @@ succeed. The error message names the missing search path.
   GNU ld.
 - **`-r` and section groups:** groups that are not COMDAT are kept, one
   per input, as in GNU ld and lld, and `--gc-sections` keeps or drops a
-  group as a whole (in final links too). Under a `-T` script no group
-  member matches a wildcard, as in GNU ld.
+  group as a whole (in final links too). By default each retained group
+  member stays separate and can only match `/DISCARD/`.
+  `--force-group-allocation` or `FORCE_GROUP_ALLOCATION` in a script places
+  the surviving members like ordinary sections, including wildcard matches,
+  and drops `SHT_GROUP` and `SHF_GROUP`. COMDAT selection still applies.
 - **`-r` and discarded COMDAT copies:** a reference to a section of a
   discarded copy is pointed at the member of the kept copy that defines
   the same symbols and has the same size, as GNU ld does (not from
@@ -726,9 +730,9 @@ differences:
   GNU ld does, at the option; nothing is printed without one, as by a GNU
   ld configured without a sysroot.
 - **`-r` with `-T`** runs the script for relocatable output, with GNU's rules:
-  section group members (COMDAT or not) never match wildcards, orphans
-  follow the script's sections,
-  and `. = ALIGN(n)` pads as GNU does. Without a script, `-r` uses GNU's
+  orphans follow the script's sections and `. = ALIGN(n)` pads as GNU does.
+  Section headers retain script addresses. Symbol values and relocation
+  offsets remain relative to their sections. Without a script, `-r` uses GNU's
   built-in section order (the `.xr` script of the emulation; `-m armelf`
   and `-m armelfb` take the bare-metal one, with `.persistent`, `.noinit`
   and `.stack`, and `-m aarch64elf` one with `.stack`). The order is that of GNU ld 2.46 for the x86
@@ -744,9 +748,7 @@ differences:
   executables and become local in shared objects; linker and script symbols
   that are hidden are local without visibility; each input contributes a
   `FILE` symbol.
-- Remaining `-r` differences from GNU ld: section addresses are written as 0.
-  In PIEs, hidden functions called through `PLT32` stay
-  `GLOBAL HIDDEN`.
+- In PIEs, hidden functions called through `PLT32` stay `GLOBAL HIDDEN`.
 - Other known differences, with the reason for each:
   - `.dynamic` with `--spare-dynamic-tags=0` still ends with a null tag
     when `DT_RELACOUNT` is written: GNU ld sizes the section before it

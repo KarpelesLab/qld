@@ -1429,6 +1429,21 @@ fn report_tracks_each_link_and_preserves_the_output_contract() {
     );
     assert!(partial.sections.iter().all(|s| s.address == 0));
     assert!(partial.stages.iter().any(|s| s.name == "script placement"));
+
+    options.push_input(
+        InputKind::bytes(
+            "partial.ld",
+            &b"SECTIONS { .text 0x4500 : { *(.text) } }"[..],
+        ),
+        InputAttrs::default(),
+    );
+    let scripted = options.link_with_report(&sink).unwrap();
+    let text = scripted
+        .sections
+        .iter()
+        .find(|s| s.name == b".text")
+        .unwrap();
+    assert_eq!(text.address, 0x4500);
 }
 
 #[test]

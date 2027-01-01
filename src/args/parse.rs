@@ -1086,6 +1086,7 @@ impl GnuParser {
             // `--no-define-common`.
             Action::DefineCommon(true) => o.define_common = true,
             Action::DefineCommon(false) => o.no_define_common = true,
+            Action::ForceGroupAllocation => o.force_group_allocation = true,
             Action::FortranCommon(on) => o.fortran_common = on,
             Action::RetainSymbolsFile => o.retain_symbols_file = Some(path(m)?),
 

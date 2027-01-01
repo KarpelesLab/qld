@@ -782,6 +782,60 @@ fn relocatable_output_keeps_plain_section_groups() {
     assert!(kept.contains(".rela.data.a"), "{kept}");
 }
 
+/// Group selection still happens, but the winning members can now
+/// share sections with other inputs, including under script wildcards.
+#[test]
+fn force_group_allocation() {
+    let Some(suite) = gnu_suite() else { return };
+    let dir = scratch("force-groups");
+    if !assemble(&dir, &suite.cc, "g1", GROUPS_ONE_S, &[])
+        || !assemble(&dir, &suite.cc, "g2", GROUPS_TWO_S, &[])
+    {
+        skip("the C compiler cannot assemble x86-64 sources");
+        return;
+    }
+    fs::write(dir.join("groups.ld"),
+        "FORCE_GROUP_ALLOCATION\nSECTIONS { .code : { *(.text .text.*) } .vars : { *(.data .data.*) } }\n",
+    ).unwrap();
+    for (flags, sections) in [
+        (
+            &["--force-group-allocation"][..],
+            &[".text.a", ".data.a", ".rodata.c"][..],
+        ),
+        (
+            &["--force-group-allocation", "--gc-sections", "-e", "main"],
+            &[".text.a", ".data.a"][..],
+        ),
+        (&["-T", "groups.ld"], &[".code", ".vars", ".rodata.c"][..]),
+    ] {
+        let args = [&["-r"][..], flags, &["g1.o", "g2.o", "-o"]].concat();
+        qld(&dir, &[&args[..], &["q.o"]].concat());
+        run_ok(&dir, &suite.ld, &[&args[..], &["g.o"]].concat());
+        let mut ours = section_list(&dir, &suite, "q.o");
+        let mut reference = section_list(&dir, &suite, "g.o");
+        // Orphan order varies with the version of GNU ld.
+        ours.sort();
+        reference.sort();
+        assert_eq!(ours, reference, "{flags:?}");
+        assert!(!ours.iter().any(|s| s.contains(" GROUP ")));
+        for name in sections {
+            assert_eq!(
+                ours.iter()
+                    .filter(|s| s.split_whitespace().next() == Some(name))
+                    .count(),
+                1,
+                "{flags:?} {ours:?}"
+            );
+        }
+        assert_eq!(
+            contents_and_relocs(&dir, &suite.readelf, "q.o", sections),
+            contents_and_relocs(&dir, &suite.readelf, "g.o", sections),
+            "{flags:?}"
+        );
+        run_ok(&dir, &suite.ld, &["-e", "main", "-o", "final", "q.o"]);
+    }
+}
+
 /// The contents of the named sections of `path` and its relocations
 /// (offset, type, symbol value and name, by relocation section name):
 /// what two `-r` outputs of the same inputs must agree on wherever each
@@ -2093,6 +2147,18 @@ fn relocatable_output_matches_kept_sections_by_their_symbols() {
     );
     run_ok(&dir, &suite.ld, &["-r", "one.o", "two.o", "-o", "g.o"]);
     assert_eq!(ours, relocations("g.o"));
+    qld(
+        &dir,
+        &[
+            "-r",
+            "--force-group-allocation",
+            "one.o",
+            "two.o",
+            "-o",
+            "forced.o",
+        ],
+    );
+    assert_eq!(ours, relocations("forced.o"));
 
     // Many workers encounter a relocation against the same discarded
     // group concurrently. The per-file symbol cache must make progress

@@ -1090,9 +1090,9 @@ fn corrupted_scripts_never_panic() {
 // Relocatable output with a script (`-r -T`), as the kernel links modules.
 // ---------------------------------------------------------------------------
 
-/// One section of a relocatable file: name, type, flags, size, alignment,
+/// One section of a relocatable file: name, type, flags, address, size, alignment,
 /// entry size and contents.
-type RelSection = (String, u32, u64, u64, u64, u64, Vec<u8>);
+type RelSection = (String, u32, u64, u64, u64, u64, u64, Vec<u8>);
 
 /// The sections of a relocatable ELF file in header order. Contents are
 /// left empty for `SHT_NOBITS`, groups, relocations (compared through
@@ -1130,6 +1130,7 @@ fn relocatable_sections(path: &Path) -> Vec<RelSection> {
             name,
             sh_type,
             word(h + 8, 8),
+            word(h + 16, 8),
             size,
             word(h + 48, 8),
             word(h + 56, 8),
@@ -1200,8 +1201,7 @@ fn relocatable_relocations(dir: &Path, file: &str) -> Vec<String> {
 }
 
 /// Links `-r` with both linkers and compares sections (in order, with
-/// contents), symbols and relocations. Addresses are not compared:
-/// relocatable outputs have none.
+/// contents and script addresses), section-relative symbols and relocations.
 fn compare_relocatable(dir: &Path, args: &[&str]) {
     let Some(ld) = comparable_gnu_ld() else {
         println!("SKIPPED: no GNU ld 2.44 or newer to compare against");

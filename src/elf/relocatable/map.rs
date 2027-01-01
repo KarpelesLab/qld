@@ -1,4 +1,4 @@
-//! An ET_REL map uses the same section-relative offsets as its symbol table.
+//! An ET_REL map adds the script's output section address to each offset.
 
 use super::{Def, ElfFormat, Place, Plan, RelocatableInput, member_size};
 use crate::elf::read::consts::{STT_FILE, STT_SECTION};
@@ -62,17 +62,18 @@ pub(super) fn render<'a, F: ElfFormat>(
         }
     }
     symbols.sort_unstable();
-    let print_symbols = |map: &mut Map, owner| {
+    let print_symbols = |map: &mut Map, owner, address: u64| {
         let start = symbols.partition_point(|&(s, ..)| s < owner);
         let end = symbols.partition_point(|&(s, ..)| s <= owner);
         for &(_, value, name, local) in symbols.get(start..end).unwrap_or_default() {
-            map.symbol(value, name, local);
+            map.symbol(address.wrapping_add(value), name, local);
         }
     };
     let mut map = Map::new();
     for (index, out) in plan.outs.iter().enumerate() {
+        let address = out.address(input.script);
         map.section(
-            0,
+            address,
             out.size,
             out.align,
             format_args!(
@@ -81,7 +82,7 @@ pub(super) fn render<'a, F: ElfFormat>(
                 String::from_utf8_lossy(out.name)
             ),
         );
-        print_symbols(&mut map, Owner::Output(index));
+        print_symbols(&mut map, Owner::Output(index), address);
         for member in &out.members {
             let file = member.file as usize;
             let Some(input) = refs.files.get(file) else {
@@ -97,7 +98,7 @@ pub(super) fn render<'a, F: ElfFormat>(
             let id = refs.sections.id(file, member.section);
             let size = member_size(plan.attributes.as_ref(), &plan.eh_edits, id, section);
             map.input(
-                member.offset,
+                address.wrapping_add(member.offset),
                 size,
                 section.alignment(),
                 format_args!(
@@ -107,7 +108,7 @@ pub(super) fn render<'a, F: ElfFormat>(
                 ),
             );
             if let Some(id) = id {
-                print_symbols(&mut map, Owner::Input(id));
+                print_symbols(&mut map, Owner::Input(id), address);
             }
         }
     }

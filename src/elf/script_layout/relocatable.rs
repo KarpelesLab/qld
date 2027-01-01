@@ -1,7 +1,7 @@
 //! Linker scripts in relocatable links (`-r`).
 //!
-//! A relocatable link has no addresses, but GNU ld still runs a script: the
-//! one `-T` names (the Linux kernel links every module with
+//! A relocatable link runs a script, as GNU ld does. It uses the
+//! script `-T` names (the Linux kernel links every module with
 //! `-r -T scripts/module.lds`), or else its built-in relocatable layout
 //! ([`super::defaults::relocatable_script`]). Either way, output section statements collect the input sections their patterns
 //! match, in description order and with `SORT_*` applied; `/DISCARD/`
@@ -11,20 +11,17 @@
 //!
 //! [`place`] matches input sections with the final-link matcher, which
 //! knows what a relocatable link differs in: as in GNU ld's
-//! `unique_section_p`, members of section groups (COMDAT or not) only
-//! match `/DISCARD/`, and
-//! they get an orphan statement each. The relocatable writer
+//! `unique_section_p`, each retained group member gets an orphan statement
+//! and only matches `/DISCARD/` unless `--force-group-allocation` is set. The relocatable writer
 //! ([`crate::elf::relocatable`]) groups orphans itself and writes them
 //! after the script's sections in input order, as GNU ld does. [`layout`]
 //! then lays out each statement's members and evaluates the script's
 //! expressions, repeating until symbol values settle.
 //!
-//! Relocatable output keeps no addresses, but expressions see the ones GNU
-//! ld computes while it runs the script, and `. = ALIGN(n)` pads by them:
+//! Expressions, `. = ALIGN(n)` and section headers use the script addresses:
 //! a section without an address starts where the last allocated section
 //! of the default memory region ended, and orphans (placed among the
-//! statements as in final links) start at 0. Header addresses are written
-//! as 0.
+//! statements as in final links) start at 0. Symbols stay section-relative.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -108,8 +105,7 @@ pub struct ScriptOutput<'a> {
     pub size: u64,
     /// Its alignment: the largest of its members' and its `ALIGN`.
     pub align: u64,
-    /// The address GNU ld gives it while running the script (relocatable
-    /// output keeps none; link-order sections sort by it).
+    /// Script address used by link-order sorting and the section header.
     pub vma: u64,
     /// The flags it has without input sections: `SHF_ALLOC` for data
     /// commands, `SHF_WRITE` for a section created by assignments alone

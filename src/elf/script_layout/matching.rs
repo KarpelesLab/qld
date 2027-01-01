@@ -1107,6 +1107,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     let output_count = script.outputs.len();
     let total = sections.len();
     let relocatable = options.kind == crate::args::OutputKind::Relocatable;
+    let keep_groups = relocatable && !options.force_group_allocation;
 
     // 1. Constraints: a statement whose patterns match a writable section
     // fails ONLY_IF_RO, one matching only read-only sections fails
@@ -1274,12 +1275,12 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                         continue;
                     }
                     let header = &section.header;
-                    // In a relocatable link, the members of a section group,
+                    // When preserving groups in a partial link, their members,
                     // COMDAT or not, only match `/DISCARD/` (GNU ld's
                     // `unique_section_p`).
                     // The sections `--unique=SECTION` names match nothing,
                     // not even `/DISCARD/`.
-                    let found = if relocatable && in_group(section) {
+                    let found = if keep_groups && in_group(section) {
                         descs.iter().find(|d| {
                             discard_output(d.output)
                                 && matches_desc(
@@ -1591,7 +1592,7 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
                 ),
                 align: section.alignment().max(1),
                 tentative: false,
-                special: relocatable && in_group(section) || unique_sections.orphan(section),
+                special: keep_groups && in_group(section) || unique_sections.orphan(section),
                 what: OrphanWhat::Section(id),
                 file: Some(file_index),
             });

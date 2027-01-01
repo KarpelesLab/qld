@@ -1,8 +1,8 @@
 //! Relocatable output (`-r`).
 //!
-//! A relocatable link combines objects into one object: nothing gets an
-//! address, relocations are rewritten rather than applied, and symbols stay
-//! symbols. The pipeline shares input collection, resolution, COMDAT
+//! A relocatable link combines objects into one object. Section headers
+//! retain script addresses, while symbols and relocation offsets stay
+//! section-relative. Relocations are rewritten for the next link. The pipeline shares input collection, resolution, COMDAT
 //! deduplication and (only when asked) `--gc-sections` with final links; this
 //! module then plans and writes the output.
 //!
@@ -19,7 +19,9 @@
 //! in order of first appearance. Members of a section group — a COMDAT
 //! group that was kept, or any other group — stay in sections of their
 //! own, listed by an output `SHT_GROUP` section (all group sections come
-//! first, as with GNU ld). `SHF_LINK_ORDER` sections outside
+//! first, as with GNU ld). With `--force-group-allocation` only selection
+//! and garbage collection use the groups. The surviving members follow
+//! ordinary placement rules. `SHF_LINK_ORDER` sections outside
 //! groups are combined when the sections they link to share an output
 //! section (GNU ld's `elf_orphan_compatible`), ordered by where those
 //! sections ended up; one whose linked-to section is gone is dropped.
@@ -402,6 +404,12 @@ impl<'a> OutSection<'a> {
             self.sh_type = SHT_PROGBITS;
         }
         self.align = self.align.max(section.alignment().max(1));
+    }
+
+    fn address(&self, script: Option<&RelocatableScript<'_>>) -> u64 {
+        self.script
+            .and_then(|i| script?.outputs.get(i as usize))
+            .map_or(0, |o| o.vma)
     }
 
     fn has_file_bytes(&self) -> bool {
@@ -976,7 +984,12 @@ pub fn write<F: crate::elf::read::ElfFormat>(
     let output = write_file(input, &plan)?;
     if let Some(report) = &input.options.report {
         report.sections(plan.outs.iter().map(|s| {
-            crate::args::LinkSection::new([s.name_prefix, s.name].concat(), 0, s.size, s.align)
+            crate::args::LinkSection::new(
+                [s.name_prefix, s.name].concat(),
+                s.address(input.script),
+                s.size,
+                s.align,
+            )
         }));
     }
     crate::output::map::write(input.options, input.cref, || map::render(input, &plan))?;
@@ -1039,6 +1052,21 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
             os_abi = ELFOSABI_GNU;
         }
         let file_u32 = index_u32(file_index)?;
+        if input.options.force_group_allocation {
+            // Debug relocations can still need a discarded COMDAT's
+            // counterpart. No output group or membership index is needed.
+            for (index, group) in object.groups.iter().enumerate() {
+                if group
+                    .members
+                    .iter()
+                    .any(|&m| sections.is_live_in(file_index, m))
+                {
+                    kept.entry(group.signature)
+                        .or_insert((file_u32, index_u32(index)?));
+                }
+            }
+            continue;
+        }
         // Every group keeps a group section: COMDAT groups that won
         // deduplication, and the others always (their members are never
         // combined with another file's, as with GNU ld and lld).
@@ -1157,6 +1185,12 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
                 SHT_PROGBITS
             };
             let mut new = OutSection::new(output.name, OutKind::Content, sh_type);
+            if F::WORD_SIZE == 4 && output.vma > u64::from(u32::MAX) {
+                return Err(Error::Limit(format!(
+                    "address of section {} exceeds ELF32",
+                    String::from_utf8_lossy(output.name)
+                )));
+            }
             new.script = Some(index_u32(script_index)?);
             new.flags = output.flags;
             new.align = output.align.max(1);
@@ -3121,6 +3155,7 @@ fn put_shdr<F: ElfFormat>(
     name: u32,
     sh_type: u32,
     flags: u64,
+    address: u64,
     offset: u64,
     size: u64,
     link: u32,
@@ -3132,7 +3167,7 @@ fn put_shdr<F: ElfFormat>(
         sh_name: name,
         sh_type,
         sh_flags: flags,
-        sh_addr: 0,
+        sh_addr: address,
         sh_offset: offset,
         sh_size: size,
         sh_link: link,
@@ -3216,6 +3251,7 @@ fn write_section_headers<'a, F: crate::elf::read::ElfFormat>(
             SHT_NULL,
             0,
             0,
+            0,
             u64::from(plan.section_count),
             plan.shstrtab_index,
             0,
@@ -3248,6 +3284,7 @@ fn write_section_headers<'a, F: crate::elf::read::ElfFormat>(
             out_section.name_offset,
             out_section.sh_type,
             out_section.flags,
+            out_section.address(input.script),
             out_section.offset,
             out_section.stored_size(),
             link,
@@ -3273,6 +3310,7 @@ fn write_section_headers<'a, F: crate::elf::read::ElfFormat>(
                     SHT_RELA
                 },
                 SHF_INFO_LINK | group,
+                0,
                 out_section.rela_offset,
                 out_section
                     .relocs
@@ -3291,6 +3329,7 @@ fn write_section_headers<'a, F: crate::elf::read::ElfFormat>(
             symtab_name,
             SHT_SYMTAB,
             0,
+            0,
             plan.symtab_offset,
             plan.symbol_count.saturating_mul(sym_size::<F>()),
             plan.strtab_index,
@@ -3307,6 +3346,7 @@ fn write_section_headers<'a, F: crate::elf::read::ElfFormat>(
             shndx_name,
             SHT_SYMTAB_SHNDX,
             0,
+            0,
             plan.shndx_offset,
             plan.symbol_count.saturating_mul(4),
             plan.symtab_index,
@@ -3321,6 +3361,7 @@ fn write_section_headers<'a, F: crate::elf::read::ElfFormat>(
             strtab_name,
             SHT_STRTAB,
             0,
+            0,
             plan.strtab_offset,
             plan.strtab_size,
             0,
@@ -3334,6 +3375,7 @@ fn write_section_headers<'a, F: crate::elf::read::ElfFormat>(
             entry,
             shstrtab_name,
             SHT_STRTAB,
+            0,
             0,
             plan.shstrtab_offset,
             plan.shstrtab.len() as u64,

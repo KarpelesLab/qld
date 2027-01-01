@@ -110,7 +110,8 @@ pub struct StageTiming {
 pub struct LinkSection {
     /// Section name, preserving non-UTF-8 bytes.
     pub name: Vec<u8>,
-    /// Virtual address from the map, zero for section-relative ELF and COFF.
+    /// Virtual address from the map, including any ELF script address.
+    /// Zero for COFF partial links.
     pub address: u64,
     /// Size in memory, in bytes.
     pub size: u64,

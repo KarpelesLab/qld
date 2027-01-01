@@ -171,6 +171,7 @@ pub(crate) enum Action {
     IgnoreUnresolvedSymbol,
     AllowMultipleDefinition(bool),
     DefineCommon(bool),
+    ForceGroupAllocation,
     FortranCommon(bool),
     RetainSymbolsFile,
     // Sections and layout.
@@ -1617,7 +1618,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Warn about surprises of --enable-non-contiguous-regions",
     ),
-    uns("force-group-allocation", F, NOT_PLANNED),
+    imp(
+        "force-group-allocation",
+        F,
+        A::ForceGroupAllocation,
+        "",
+        "With -r, place group members as ordinary sections and omit group headers",
+    ),
     uns("split-by-file", OV, NOT_PLANNED),
     uns("split-by-reloc", OV, NOT_PLANNED),
     imp(
