@@ -420,6 +420,7 @@ pub(crate) enum ZAction {
     None,
     Now(bool),
     ReadOnlyDynamic,
+    UniqueSymbol(bool),
     Relro(bool),
     Defs(bool),
     Muldefs,
@@ -3510,7 +3511,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
     ),
     zign("nocommon", ZF),
     zign("noindirect-extern-access", ZF),
-    zign("nounique-symbol", ZF),
+    zimp(
+        "nounique-symbol",
+        ZF,
+        Z::UniqueSymbol(false),
+        "Keep local symbol names unchanged (default)",
+    ),
     zign("rela", ZF),
     zign("noreloc-overflow", ZF),
     zimp(
@@ -3634,7 +3640,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
     zuns("bndplt", ZF, NOT_PLANNED),
     zuns("common", ZF, NOT_PLANNED),
     zuns("indirect-extern-access", ZF, NOT_PLANNED),
-    zuns("unique-symbol", ZF, NOT_PLANNED),
+    zimp(
+        "unique-symbol",
+        ZF,
+        Z::UniqueSymbol(true),
+        "Append a sequence number to each local symbol name",
+    ),
     zimp(
         "globalaudit",
         ZF,

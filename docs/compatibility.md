@@ -438,6 +438,12 @@ succeed. The error message names the missing search path.
   placed as lld does it. lld does this by default; qld, like GNU ld, only
   when asked, and otherwise copies the section to the output. The names in
   LLVM bitcode are read from the objects LTO makes of it.
+- **`-z unique-symbol`** appends `.0`, `.1`, … to named input locals in
+  `.symtab`, including in `-r` output. Each spelling has its own hexadecimal
+  counter in input order, even if it occurs only once. File and section symbols,
+  globals, and globals made local by the linker keep their names. As with
+  GNU ld, a numbered local can have the same name as a global.
+  `-z nounique-symbol` restores the default.
 - **`--no-gnu-unique`** changes `STB_GNU_UNIQUE` to `STB_GLOBAL` in
   the final ELF symbol table and dynamic symbol table. `--gnu-unique`
   restores the default. As in lld, a partial link keeps the original

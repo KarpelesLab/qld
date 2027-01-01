@@ -1752,6 +1752,8 @@ pub struct LinkOptions {
     /// `-z rodynamic`: request a read-only ELF dynamic table without
     /// the loader-written DT_DEBUG entry.
     pub read_only_dynamic: bool,
+    /// `-z unique-symbol` numbers retained ELF local symbol names.
+    pub unique_symbol: bool,
     /// `-z relro` (default) / `-z norelro`.
     pub relro: bool,
     /// `-z separate-code` and friends. `None` means the target default.
@@ -2287,6 +2289,7 @@ impl LinkOptions {
             error_textrel: Default::default(),
             bind_now: Default::default(),
             read_only_dynamic: false,
+            unique_symbol: false,
             relro: Default::default(),
             separate_code: Default::default(),
             rosegment: Default::default(),

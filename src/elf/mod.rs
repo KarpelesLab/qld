@@ -90,6 +90,7 @@ mod just_symbols;
 pub mod landing_pads;
 pub mod layout;
 pub mod link;
+mod local_names;
 pub mod lto;
 pub mod map;
 pub mod merge;

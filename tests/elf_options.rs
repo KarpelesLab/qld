@@ -2228,3 +2228,86 @@ fn read_only_dynamic_table_has_no_loader_write_slot() {
         }
     }
 }
+
+#[test]
+fn number_kept_local_names_in_input_order() {
+    require!("as", "readelf");
+    let dir = scratch("unique-symbol");
+    assemble(
+        &dir,
+        "locals",
+        ".file \"foo\"\n.text\n.type foo,@function\nfoo: ret\nbar.7: ret\n.set fixed, 42",
+    );
+    assemble(
+        &dir,
+        "main",
+        ".text\n.globl _start, foo.0\n_start: ret\nfoo.0: ret\nonly: ret\n.globl hid\n.hidden hid\nhid: ret",
+    );
+    for linker in linkers("ld.bfd") {
+        if linker != QLD && !run_ok(&dir, linker, &["--help"]).contains("unique-symbol") {
+            continue;
+        }
+        for mode in [&["-r"][..], &["-shared"], &["--emit-relocs"], &[]] {
+            let mut args = vec!["-o", "out", "-z", "unique-symbol"];
+            args.extend_from_slice(mode);
+            args.extend(["locals.o"; 18]);
+            args.push("main.o");
+            for numbered in [true, false] {
+                if !numbered {
+                    args.extend(["-z", "nounique-symbol"]);
+                }
+                run_ok(&dir, linker, &args);
+                let table = run_ok(&dir, "readelf", &["-Ws", "out"]);
+                let locals: Vec<_> = table
+                    .lines()
+                    .filter(|line| line.contains(" LOCAL "))
+                    .filter(|line| !line.contains(" FILE "))
+                    .filter_map(|line| line.split_whitespace().nth(7))
+                    .collect();
+                for base in ["foo", "bar.7", "fixed", "only"] {
+                    let names: Vec<_> = locals
+                        .iter()
+                        .copied()
+                        .filter(|name| {
+                            *name == base
+                                || name.strip_prefix(base).is_some_and(|s| s.starts_with('.'))
+                        })
+                        .collect();
+                    let expected: Vec<_> = (0..if base == "only" { 1 } else { 18 })
+                        .map(|i| {
+                            if numbered {
+                                format!("{base}.{i:x}")
+                            } else {
+                                base.to_owned()
+                            }
+                        })
+                        .collect();
+                    assert_eq!(names, expected, "{linker} {args:?}\n{table}");
+                }
+                assert_eq!(
+                    table
+                        .lines()
+                        .filter(|line| line.contains(" FILE ") && line.ends_with(" foo"))
+                        .count(),
+                    18
+                );
+                assert!(
+                    table
+                        .lines()
+                        .any(|line| line.contains(" GLOBAL ") && line.ends_with(" foo.0"))
+                );
+                assert!(table.lines().any(|line| line.ends_with(" hid")));
+            }
+        }
+    }
+    for threads in ["1", "8"] {
+        let option = format!("--threads={threads}");
+        let mut args = vec!["-r", "-o", threads, &option, "-z", "unique-symbol"];
+        args.extend(["locals.o"; 18]);
+        run_ok(&dir, QLD, &args);
+    }
+    assert_eq!(
+        fs::read(dir.join("1")).unwrap(),
+        fs::read(dir.join("8")).unwrap()
+    );
+}

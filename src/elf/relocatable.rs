@@ -491,6 +491,7 @@ struct Plan<'a> {
     /// Offset of each input section in its output section, by section ID.
     offsets: Vec<u64>,
     files: Vec<FilePlan>,
+    suffixes: super::local_names::Suffixes,
     globals: Vec<Global>,
     /// Output symbol index of each global symbol, 0 if not written.
     global_index: Vec<u32>,
@@ -1642,10 +1643,23 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         .zip(&file_plans)
         .map(|((file_index, file), plan)| keep_locals(&context, file_index, file, plan, discard))
         .collect();
+    let suffixes = super::local_names::Suffixes::plan(
+        input.options.unique_symbol,
+        files,
+        kept_locals
+            .iter()
+            .map(|r| r.as_ref().map_or(&[][..], |(kept, _)| kept.as_slice())),
+    );
     let mut next_symbol = add(1, outs.len() as u64)?;
     let mut names = 1u64;
-    for ((plan, result), file) in file_plans.iter_mut().zip(kept_locals).zip(files) {
+    for (i, ((plan, result), file)) in file_plans
+        .iter_mut()
+        .zip(kept_locals)
+        .zip(files)
+        .enumerate()
+    {
         let (locals, mut names_size) = result?;
+        names_size = add(names_size, suffixes.size(i) as u64)?;
         plan.file_name = file
             .object
             .as_ref()
@@ -1809,6 +1823,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         assign,
         offsets,
         files: file_plans,
+        suffixes,
         globals,
         global_index,
         first_global,
@@ -3589,7 +3604,12 @@ fn write_symtab<'a, F: crate::elf::read::ElfFormat>(
                     .saturating_add(file_name.len() as u64)
                     .saturating_add(1);
             }
-            for (&index, entry) in file_plan.locals.iter().zip(entries) {
+            for ((&index, entry), suffix) in file_plan
+                .locals
+                .iter()
+                .zip(entries)
+                .zip(plan.suffixes.file(file_index))
+            {
                 let Some(raw) = symbols.get_raw(index as usize) else {
                     continue;
                 };
@@ -3613,7 +3633,10 @@ fn write_symtab<'a, F: crate::elf::read::ElfFormat>(
                     value,
                     raw.st_size,
                 );
-                name = name.saturating_add(len as u64).saturating_add(1);
+                name = name
+                    .saturating_add(len as u64)
+                    .saturating_add(suffix.len() as u64)
+                    .saturating_add(1);
             }
         },
     );
@@ -3731,12 +3754,12 @@ fn write_strtab<'a, F: crate::elf::read::ElfFormat>(
             if let Some(file_name) = &file_plan.file_name {
                 at = put_bytes(out, at, file_name).saturating_add(1);
             }
-            for &index in &file_plan.locals {
+            for (&index, suffix) in file_plan.locals.iter().zip(plan.suffixes.file(file_index)) {
                 let name = symbols
                     .get_raw(index as usize)
                     .and_then(|raw| symbols.name(index as usize, &raw).ok())
                     .unwrap_or_default();
-                at = put_bytes(out, at, name).saturating_add(1);
+                at = suffix.write(out, at, name);
             }
         });
     let mut at = 0usize;

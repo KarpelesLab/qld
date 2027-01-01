@@ -64,6 +64,7 @@ pub struct SymtabPlan {
     local_base: Vec<usize>,
     /// String table offset where each file's local names start.
     local_names: Vec<usize>,
+    suffixes: super::local_names::Suffixes,
     /// Index of the first entry after file locals.
     hidden_base: usize,
     /// String table offset where hidden global names start.
@@ -386,17 +387,24 @@ pub fn plan<F: crate::elf::read::ElfFormat>(
 
     let mut plan = SymtabPlan {
         kind,
+        suffixes: super::local_names::Suffixes::plan(
+            options.unique_symbol,
+            refs.files,
+            per_file.iter().map(|(kept, ..)| kept.as_slice()),
+        ),
         ..SymtabPlan::default()
     };
     let mut index = 1usize;
     let mut offset = 1usize;
-    for (kept, names, file_name) in per_file {
+    for (file, (kept, names, file_name)) in per_file.into_iter().enumerate() {
         plan.local_base.push(index);
         plan.local_names.push(offset);
         index = index
             .saturating_add(kept.len())
             .saturating_add(usize::from(file_name.is_some()));
-        offset = offset.saturating_add(names);
+        offset = offset
+            .saturating_add(names)
+            .saturating_add(plan.suffixes.size(file));
         plan.locals.push(kept);
         plan.file_names.push(file_name);
     }
@@ -779,7 +787,11 @@ fn write_symtab_as<F: ElfFormat>(
                 name_offset = name_offset.saturating_add(name.len()).saturating_add(1);
                 slice = rest;
             }
-            for (entry, &index) in slice.chunks_exact_mut(entry_size).zip(kept) {
+            for ((entry, &index), suffix) in slice
+                .chunks_exact_mut(entry_size)
+                .zip(kept)
+                .zip(plan.suffixes.file(file_index))
+            {
                 let index = index as usize;
                 let Some(raw) = symbols.get_raw(index) else {
                     continue;
@@ -810,7 +822,10 @@ fn write_symtab_as<F: ElfFormat>(
                     value,
                     size,
                 );
-                name_offset = name_offset.saturating_add(name_len).saturating_add(1);
+                name_offset = name_offset
+                    .saturating_add(name_len)
+                    .saturating_add(suffix.len())
+                    .saturating_add(1);
             }
         });
 
@@ -1011,12 +1026,12 @@ pub fn write_strtab<F: crate::elf::read::ElfFormat>(
             if let Some(Some(name)) = plan.file_names.get(file_index) {
                 cursor = put_name(slice, cursor, name);
             }
-            for &index in kept {
+            for (&index, suffix) in kept.iter().zip(plan.suffixes.file(file_index)) {
                 let name = symbols
                     .get_raw(index as usize)
                     .and_then(|raw| symbols.name(index as usize, &raw).ok())
                     .unwrap_or_default();
-                cursor = put_name(slice, cursor, name);
+                cursor = suffix.write(slice, cursor, name);
             }
         }
         Task::Versions => {
