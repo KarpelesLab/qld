@@ -1858,7 +1858,6 @@ impl<'r, 's> Parser<'r, 's> {
                 ..VersionNode::default()
             };
             self.version_body(&mut node, None, 0)?;
-            self.expect_punct(Mode::VersionNode, Punct::RBrace)?;
             loop {
                 let d = self.next(V)?;
                 match d.kind {
@@ -1873,7 +1872,7 @@ impl<'r, 's> Parser<'r, 's> {
         }
     }
 
-    /// Patterns of a version node up to (not including) its `}`.
+    /// Patterns of a version node through its closing `}`.
     fn version_body(
         &mut self,
         node: &mut VersionNode,
@@ -1883,31 +1882,28 @@ impl<'r, 's> Parser<'r, 's> {
         const N: Mode = Mode::VersionNode;
         let mut local = false;
         loop {
-            let t = self.peek(N)?;
+            // A Rust cdylib can export tens of thousands of long names.
+            // Consume each one just once. Only the three possible keywords
+            // require a look ahead, and only an extern block may backtrack.
+            let t = self.next(N)?;
             match t.kind {
                 TokenKind::Punct(Punct::RBrace) => return Ok(()),
-                TokenKind::Punct(Punct::Semi) => {
-                    self.next(N)?;
-                }
+                TokenKind::Punct(Punct::Semi) => {}
                 TokenKind::Name | TokenKind::Quoted => {
                     let word = self.owned_text(&t);
-                    let second = self.peek2(N)?;
                     if t.kind == TokenKind::Name
                         && language.is_none()
                         && matches!(word.as_slice(), b"global" | b"local")
-                        && Self::is_punct(&second, Punct::Colon)
+                        && self.eat_punct(N, Punct::Colon)?
                     {
-                        self.next(N)?;
-                        self.next(N)?;
                         local = word == b"local";
                         continue;
                     }
                     if t.kind == TokenKind::Name
                         && word == b"extern"
-                        && matches!(second.kind, TokenKind::Name | TokenKind::Quoted)
+                        && matches!(self.peek(N)?.kind, TokenKind::Name | TokenKind::Quoted)
                     {
                         let saved = self.lex.save();
-                        self.next(N)?;
                         let lang_token = self.next(N)?;
                         if Self::is_punct(&self.peek(N)?, Punct::LBrace) {
                             if depth >= MAX_LIST_DEPTH {
@@ -1922,7 +1918,6 @@ impl<'r, 's> Parser<'r, 's> {
                             // the block itself is in.
                             let mut inner = VersionNode::default();
                             self.version_body(&mut inner, Some(&lang), depth.saturating_add(1))?;
-                            self.expect_punct(N, Punct::RBrace)?;
                             let target = if local {
                                 &mut node.locals
                             } else {
@@ -1933,7 +1928,6 @@ impl<'r, 's> Parser<'r, 's> {
                         }
                         self.lex.restore(saved);
                     }
-                    self.next(N)?;
                     let pattern = VersionPattern {
                         pattern: word,
                         language: language.map(<[u8]>::to_vec),

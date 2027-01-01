@@ -239,7 +239,7 @@ pub(crate) struct Lexer<'s> {
     line_starts: Vec<usize>,
 }
 
-fn is_alpha(b: u8) -> bool {
+const fn is_alpha(b: u8) -> bool {
     b.is_ascii_alphabetic()
 }
 
@@ -273,7 +273,7 @@ fn is_vers_tag(b: u8) -> bool {
     is_alpha(b) || b.is_ascii_digit() || matches!(b, b'.' | b'_')
 }
 
-fn is_vers_ident1(b: u8) -> bool {
+const fn is_vers_ident1(b: u8) -> bool {
     is_alpha(b)
         || matches!(
             b,
@@ -282,7 +282,19 @@ fn is_vers_ident1(b: u8) -> bool {
 }
 
 fn is_vers_ident(b: u8) -> bool {
-    is_vers_ident1(b) || b.is_ascii_digit()
+    // Long mangled names are common. Check all continuation characters
+    // with one lookup per byte, using the same grammar as the first byte.
+    const IDENT: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut i = 0usize;
+        while i < table.len() {
+            let c = i as u8;
+            table[i] = is_vers_ident1(c) || c.is_ascii_digit();
+            i = i.wrapping_add(1);
+        }
+        table
+    };
+    IDENT[usize::from(b)]
 }
 
 /// Length of the run of bytes at the start of `s` satisfying `pred`.
@@ -509,6 +521,12 @@ impl<'s> Lexer<'s> {
             return Ok(self.finish(TokenKind::Quoted, start, len));
         }
 
+        // Version patterns have no overlap with punctuation in this
+        // mode. Avoid searching the full punctuation table for each one.
+        if mode == Mode::VersionNode && is_vers_ident1(first) {
+            return Ok(self.finish(TokenKind::Name, start, vers_ident_len(rest)));
+        }
+
         // Candidates, in flex rule order: earlier rules win ties.
         let mut best: Option<(usize, TokenKind)> = None;
         let mut offer = |len: usize, kind: TokenKind| {
@@ -590,11 +608,7 @@ impl<'s> Lexer<'s> {
                     offer(run(rest, is_vers_tag), TokenKind::Name);
                 }
             }
-            Mode::VersionNode => {
-                if is_vers_ident1(first) {
-                    offer(vers_ident_len(rest), TokenKind::Name);
-                }
-            }
+            Mode::VersionNode => {}
         }
 
         match best {
@@ -643,17 +657,17 @@ impl<'s> Lexer<'s> {
     }
 }
 
-/// Length of a `V_IDENTIFIER`, which may contain `::`.
+/// Length of a `V_IDENTIFIER` after the caller checked its first byte.
+/// A single colon ends a name, but C++ scope qualifiers belong to it.
 fn vers_ident_len(s: &[u8]) -> usize {
-    let mut i = 0usize;
+    let mut rest = s;
     loop {
-        match s.get(i..) {
-            Some([b, ..]) if (i == 0 && is_vers_ident1(*b)) || (i > 0 && is_vers_ident(*b)) => {
-                i = i.saturating_add(1);
-            }
-            Some([b':', b':', ..]) if i > 0 => i = i.saturating_add(2),
-            _ => return i,
-        }
+        let n = run(rest, is_vers_ident);
+        let tail = rest.get(n..).unwrap_or_default();
+        let Some(after) = tail.strip_prefix(b"::") else {
+            return s.len().saturating_sub(tail.len());
+        };
+        rest = after;
     }
 }
 

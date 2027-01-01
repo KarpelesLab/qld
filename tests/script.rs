@@ -1489,3 +1489,43 @@ fn sweep_script_directories() {
     }
     println!("parsed {ok}, failed {failed}");
 }
+
+#[test]
+fn version_patterns_preserve_keyword_and_scope_boundaries() {
+    let nodes = parse_version_script(
+        br#"VERSION_1 {
+          global: global; local; extern; extern followed_by_name;
+          extern "C++" { ns::foo*; "ns::bar(int)"; extern "C" { inner; }; };
+          local: last; "global";
+        };"#,
+        Path::new("keywords.map"),
+    )
+    .unwrap();
+    let node = &nodes[0];
+    let globals: Vec<_> = node
+        .globals
+        .iter()
+        .map(|p| std::str::from_utf8(&p.pattern).unwrap())
+        .collect();
+    assert_eq!(
+        globals,
+        [
+            "global",
+            "local",
+            "extern",
+            "extern",
+            "followed_by_name",
+            "ns::foo*",
+            "ns::bar(int)",
+            "inner"
+        ]
+    );
+    assert_eq!(node.globals[5].language.as_deref(), Some(b"C++".as_slice()));
+    assert!(node.globals[6].literal);
+    assert_eq!(node.globals[7].language.as_deref(), Some(b"C".as_slice()));
+    assert_eq!(node.locals[0].pattern, b"last");
+    assert!(node.locals[1].literal);
+    for src in [b"V { a;".as_slice(), br#"V { extern "C" { x; };"#] {
+        assert!(parse_version_script(src, Path::new("bad.map")).is_err());
+    }
+}
