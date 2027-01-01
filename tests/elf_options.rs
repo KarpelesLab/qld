@@ -2179,6 +2179,74 @@ fn just_symbols_imports_addresses_without_contents() {
 }
 
 #[test]
+fn duplicates_distinguish_imported_sections_and_absolute_values() {
+    require!("as", "readelf");
+    let dir = scratch("absolute-duplicates");
+    assemble(
+        &dir,
+        "rom",
+        ".extern absent\n.quad absent\n.globl api\napi: .quad 1\n.globl version\nversion = 42",
+    );
+    assemble(&dir, "obj", ".globl api\napi: .quad 2");
+    assemble(&dir, "equal", ".globl version\nversion = 42");
+    assemble(&dir, "different", ".globl version\nversion = 43");
+    assemble(&dir, "value", ".globl api\napi = 8");
+    let strict = "--disable-multiple-abs-defs";
+    for linker in linkers("ld.bfd") {
+        let supports_strict = linker == QLD || run_ok(&dir, linker, &["--help"]).contains(strict);
+        for mode in ["-r", "-static"] {
+            for (inputs, success, imported) in [
+                (&["-Rrom.o", "obj.o"][..], true, Some(true)),
+                (&["obj.o", "--just-symbols=rom.o"], true, Some(false)),
+                (&["-Rrom.o", "value.o"], true, Some(true)),
+                (&["-Rrom.o", "equal.o"], true, None),
+                (&["-Rrom.o", "different.o"], false, None),
+                (&["equal.o", "equal.o"], true, None),
+                (&["equal.o", "different.o"], false, None),
+                (&["obj.o", "obj.o"], false, None),
+                (&[strict, "-Rrom.o", "obj.o"], false, None),
+                (&["obj.o", "-Rrom.o", strict], false, None),
+                (&[strict, "-Rrom.o", "value.o"], false, None),
+                (&[strict, "-Rrom.o", "equal.o"], true, None),
+                (
+                    &[strict, "-Rrom.o", "obj.o", "--allow-multiple-definition"],
+                    true,
+                    Some(true),
+                ),
+            ] {
+                if !supports_strict && inputs.contains(&strict) {
+                    continue;
+                }
+                let mut args = vec![mode, "-o", "out"];
+                args.extend_from_slice(inputs);
+                let output = run(&dir, linker, &args);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(
+                    output.status.success(),
+                    success,
+                    "{linker} {args:?}: {stderr}"
+                );
+                if !success {
+                    assert!(
+                        stderr.contains("duplicate symbol")
+                            || stderr.contains("multiple definition"),
+                        "{linker} {args:?}: {stderr}"
+                    );
+                }
+                if let Some(imported) = imported {
+                    let syms = run_ok(&dir, "readelf", &["-Ws", "out"]);
+                    let api = syms.lines().find(|l| l.ends_with(" api")).unwrap();
+                    assert_eq!(api.contains(" ABS "), imported, "{linker} {args:?}: {api}");
+                    if imported {
+                        assert!(api.contains("0000000000000008"), "{linker} {args:?}: {api}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn just_symbols_distinguishes_runtime_paths_and_rejects_dsos() {
     require!("as", "readelf");
     let dir = scratch("just-symbols-paths");

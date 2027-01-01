@@ -172,6 +172,7 @@ pub(crate) enum Action {
     WeakUnresolvedSymbols,
     IgnoreUnresolvedSymbol,
     AllowMultipleDefinition(bool),
+    DisableMultipleAbsDefs,
     DefineCommon(bool),
     ForceGroupAllocation,
     FortranCommon(bool),
@@ -1161,7 +1162,13 @@ pub static GNU_OPTIONS: &[OptionDef] = &[
         "",
         "Convert unresolved symbols to weak references",
     ),
-    ign("disable-multiple-abs-defs", F),
+    imp(
+        "disable-multiple-abs-defs",
+        F,
+        A::DisableMultipleAbsDefs,
+        "",
+        "Report duplicate definitions of section symbols imported by --just-symbols",
+    ),
     // ---- Sections and layout ----
     imp(
         "gc-sections",

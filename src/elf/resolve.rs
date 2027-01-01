@@ -7,7 +7,8 @@
 //! going to the earlier input. Two strong definitions are a duplicate-symbol
 //! error, unless both come from COMDAT group sections (C++ inline functions,
 //! static locals and template instances are emitted once per object; only
-//! one group survives).
+//! one group survives), are equal absolute values, or qualify for the
+//! `--just-symbols` exemption in [`report_duplicates`].
 //!
 //! Between a shared library and an unextracted archive member, the earlier
 //! one on the command line wins, as in GNU ld: a member of an archive that
@@ -435,25 +436,61 @@ pub fn deduplicate_comdat<F: crate::elf::read::ElfFormat>(
     discarded
 }
 
-/// Whether the definition `def` lies in a dead section.
-fn in_dead_section<F: crate::elf::read::ElfFormat>(
+/// GNU ld accepts equal absolute definitions. A section definition
+/// converted to absolute by `-R` follows a separate rule, even at the
+/// same address. Check origins only for the resolver's duplicate list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Discarded,
+    ImportedSection,
+    Absolute(u64),
+    Other,
+}
+
+impl Origin {
+    fn conflicts(self, other: Self, strict: bool) -> bool {
+        match (self, other) {
+            (Self::Discarded, _) | (_, Self::Discarded) => false,
+            (Self::ImportedSection, _) | (_, Self::ImportedSection) => strict,
+            (Self::Absolute(a), Self::Absolute(b)) => a != b,
+            _ => true,
+        }
+    }
+}
+
+fn origin<F: crate::elf::read::ElfFormat>(
     files: &[ElfInput<'_, F>],
     sections: &Sections,
     def: &Definition,
-) -> bool {
+) -> Origin {
+    let index = def.index as usize;
     let file_index = def.file.index();
-    let Some(object) = files.get(file_index).and_then(|f| f.object.as_ref()) else {
-        return false;
+    let Some(input) = files.get(file_index) else {
+        return Origin::Other;
     };
-    let Some(symbol_index) = (def.index as usize).checked_add(object.first_global) else {
-        return false;
+    if input
+        .imported_sections
+        .as_ref()
+        .and_then(|flags| flags.get(index))
+        == Some(&true)
+    {
+        return Origin::ImportedSection;
+    }
+    let Some(object) = &input.object else {
+        return Origin::Other;
+    };
+    let Some(symbol_index) = index.checked_add(object.first_global) else {
+        return Origin::Other;
     };
     let Some(raw) = object.elf.symbols().get_raw(symbol_index) else {
-        return false;
+        return Origin::Other;
     };
     match object.elf.symbols().section(symbol_index, &raw) {
-        Ok(SectionIndex::Section(section)) => !sections.is_live_in(file_index, section),
-        _ => false,
+        Ok(SectionIndex::Section(section)) if !sections.is_live_in(file_index, section) => {
+            Origin::Discarded
+        }
+        Ok(SectionIndex::Absolute) => Origin::Absolute(raw.st_value),
+        _ => Origin::Other,
     }
 }
 
@@ -462,20 +499,25 @@ pub fn report_duplicates<F: crate::elf::read::ElfFormat>(
     files: &[ElfInput<'_, F>],
     resolution: &Resolution<'_>,
     sections: &Sections,
-    demangle: bool,
+    options: &crate::args::LinkOptions,
     diagnostics: &dyn DiagnosticSink,
 ) -> usize {
+    let demangle = options.demangle;
     let mut errors = 0usize;
     let mut extractions = Extractions::new(files, resolution, demangle);
     for duplicate in resolution.duplicates() {
-        // A definition whose section was discarded with its COMDAT group is
-        // not a real conflict.
+        let winner = origin(files, sections, &duplicate.winner);
         let others: Vec<&Definition> = duplicate
             .others
             .iter()
-            .filter(|def| !in_dead_section(files, sections, def))
+            .filter(|def| {
+                winner.conflicts(
+                    origin(files, sections, def),
+                    options.disable_multiple_abs_defs,
+                )
+            })
             .collect();
-        if others.is_empty() || in_dead_section(files, sections, &duplicate.winner) {
+        if others.is_empty() {
             continue;
         }
         let mut diagnostic = Diagnostic::error(format!(

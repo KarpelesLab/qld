@@ -132,6 +132,8 @@ pub struct ElfInput<'a, F: ElfFormat = Elf64Le> {
     pub live_at_start: bool,
     /// Names a lazy member would define.
     pub lazy_names: Vec<SymbolName<'a>>,
+    /// Global section definitions converted to absolute symbols by `-R`.
+    pub imported_sections: Option<std::sync::Arc<[bool]>>,
     /// The parsed object, once loaded.
     pub object: Option<ObjectInput<'a, F>>,
     /// For the internal file, its symbols.
@@ -288,6 +290,7 @@ impl<'a, F: ElfFormat> ElfInput<'a, F> {
             file: Some(file),
             live_at_start: true,
             lazy_names: Vec::new(),
+            imported_sections: None,
             object: None,
             internal: InternalSymbols::default(),
             shared: None,
@@ -709,6 +712,7 @@ pub fn collect<'a, F: crate::elf::read::ElfFormat>(
         file: None,
         live_at_start: true,
         lazy_names: Vec::new(),
+        imported_sections: None,
         object: None,
         internal: internal_symbols,
         shared: None,
@@ -1043,6 +1047,7 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
             file: None,
             live_at_start: false,
             lazy_names: Vec::new(),
+            imported_sections: None,
             object: None,
             internal: InternalSymbols::default(),
             shared: None,
@@ -1248,6 +1253,7 @@ impl<'a, F: crate::elf::read::ElfFormat> Walker<'a, '_, F> {
                 let input_number = self.next_position()?;
                 let mut input = self.input(InputPosition::new(input_number, 0), InputRole::Object);
                 input.file = Some(file);
+                input.imported_sections = attrs.imported_sections;
                 if attrs.lazy {
                     let (names, gcc_lto) = defined_names::<F>(file)?;
                     if gcc_lto && self.lto == LtoMode::Claim {

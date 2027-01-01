@@ -647,20 +647,15 @@ fn link_inputs<'a, F: crate::elf::read::ElfFormat>(
     }
     let (mut errors, cref) = narrow.run(|| {
         resolve::deduplicate_comdat(files, &mut sections);
-        let errors = resolve::report_duplicates(
-            files,
-            &resolution,
-            &sections,
-            options.demangle,
-            diagnostics,
-        )
-        .saturating_add(super::tls_mismatch::report(
-            files,
-            &symbols,
-            &resolution,
-            options.demangle,
-            diagnostics,
-        ));
+        let errors =
+            resolve::report_duplicates(files, &resolution, &sections, options, diagnostics)
+                .saturating_add(super::tls_mismatch::report(
+                    files,
+                    &symbols,
+                    &resolution,
+                    options.demangle,
+                    diagnostics,
+                ));
         report_gnu_warnings(files, &symbols, diagnostics);
         xref::trace_symbols(files, &resolution, options, diagnostics);
         xref::warn_common(files, &resolution, options, diagnostics);

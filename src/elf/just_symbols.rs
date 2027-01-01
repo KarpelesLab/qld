@@ -45,8 +45,14 @@ pub(super) fn prepare(options: &LinkOptions) -> Result<(LinkOptions, Vec<PathBuf
                     path.display()
                 ))
             })?;
+            let mut imported_sections = Vec::new();
             let object = super::read::format::with_format!(kind, |F| {
-                convert::<F>(data, path, options.kind == OutputKind::Relocatable)?
+                convert::<F>(
+                    data,
+                    path,
+                    options.kind == OutputKind::Relocatable,
+                    &mut imported_sections,
+                )?
             });
             files.push(path.clone());
             spec.kind = InputKind::Bytes {
@@ -54,6 +60,7 @@ pub(super) fn prepare(options: &LinkOptions) -> Result<(LinkOptions, Vec<PathBuf
                 data: object.into(),
             };
             spec.attrs.format = InputFormat::Auto;
+            spec.attrs.imported_sections = Some(imported_sections.into());
         }
         out.inputs.push(spec);
     }
@@ -67,7 +74,12 @@ fn too_large() -> Error {
 /// The new symbol table shares the original string offsets. Its sole
 /// local is STN_UNDEF. Neither undefined references nor local symbols
 /// from the source participate in the link.
-fn convert<F: ElfFormat>(data: &[u8], path: &Path, partial: bool) -> Result<Vec<u8>> {
+fn convert<F: ElfFormat>(
+    data: &[u8],
+    path: &Path,
+    partial: bool,
+    imported_sections: &mut Vec<bool>,
+) -> Result<Vec<u8>> {
     let source = Source::new(path);
     let elf = ElfFile::<F>::parse(data, source)?;
     let header = *elf.header();
@@ -90,7 +102,8 @@ fn convert<F: ElfFormat>(data: &[u8], path: &Path, partial: bool) -> Result<Vec<
         if raw.binding() == STB_LOCAL || symbols.name(index, &raw)?.is_empty() {
             continue;
         }
-        match symbols.section(index, &raw)? {
+        let original = symbols.section(index, &raw)?;
+        match original {
             SectionIndex::Undefined => continue,
             SectionIndex::Section(section) => {
                 let sh = elf.section_header(section)?;
@@ -112,6 +125,7 @@ fn convert<F: ElfFormat>(data: &[u8], path: &Path, partial: bool) -> Result<Vec<
             SectionIndex::Common | SectionIndex::Absolute => {}
             SectionIndex::Reserved(_) => continue,
         }
+        imported_sections.push(matches!(original, SectionIndex::Section(_)));
         out.extend_from_slice(F::encode_sym(&raw).as_bytes());
     }
 

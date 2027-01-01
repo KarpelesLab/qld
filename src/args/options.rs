@@ -844,6 +844,9 @@ pub struct InputAttrs {
     /// How a Mach-O link loads this input (`-weak-l`, `-reexport_library`,
     /// `-needed_framework`, `-hidden-l`). Other formats ignore it.
     pub load: crate::args::darwin::LoadMode,
+    /// Only for the temporary ELF object made from a `-R` file. Which
+    /// global definitions originally belonged to sections, in symbol order.
+    pub(crate) imported_sections: Option<std::sync::Arc<[bool]>>,
 }
 
 /// What an input entry refers to.
@@ -1760,6 +1763,9 @@ pub struct LinkOptions {
     pub ignore_unresolved_symbols: Vec<String>,
     /// `--allow-multiple-definition` / `-z muldefs`.
     pub allow_multiple_definition: bool,
+    /// `--disable-multiple-abs-defs`: diagnose conflicts with section
+    /// symbols imported by `-R` even though their values are now absolute.
+    pub disable_multiple_abs_defs: bool,
     /// `--warn-common`.
     pub warn_common: bool,
     /// `--warn-search-mismatch` (default) / `--no-warn-search-mismatch`:
@@ -2329,6 +2335,7 @@ impl LinkOptions {
             weak_unresolved_symbols: Default::default(),
             ignore_unresolved_symbols: Default::default(),
             allow_multiple_definition: Default::default(),
+            disable_multiple_abs_defs: false,
             warn_common: Default::default(),
             warn_search_mismatch: true,
             warn_backrefs: Default::default(),

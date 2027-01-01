@@ -1099,6 +1099,7 @@ impl GnuParser {
             Action::WeakUnresolvedSymbols => o.weak_unresolved_symbols = true,
             Action::IgnoreUnresolvedSymbol => o.ignore_unresolved_symbols.push(text(m)?),
             Action::AllowMultipleDefinition(on) => o.allow_multiple_definition = on,
+            Action::DisableMultipleAbsDefs => o.disable_multiple_abs_defs = true,
             // GNU ld keeps the two apart: `-d` does not undo
             // `--no-define-common`.
             Action::DefineCommon(true) => o.define_common = true,

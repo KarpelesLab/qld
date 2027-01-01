@@ -120,9 +120,15 @@ symbol offset. Absolute definitions keep their values. Common symbols
 stay common under `-r` and have value zero in a final link.
 
 qld uses the regular symbol table, skips local and undefined symbols and
-keeps the source binding, visibility, type and size. As for other inputs,
-conflicting strong definitions are errors. The default executable layout
-assigns its own `_end`, `_edata` and `__bss_start`. Shared objects and PIEs
+keeps the source binding, visibility, type and size. Like GNU ld, qld
+accepts repeated absolute definitions with the same value. If a definition
+came from a section imported with `-R`, the first strong definition wins
+even when the values differ. Use `--disable-multiple-abs-defs` to report
+such duplicates, including two imports of the same section definition.
+Conflicting values that were already absolute in the original input
+remain errors. `--allow-multiple-definition` permits all these conflicts.
+
+The default executable layout assigns its own `_end`, `_edata` and `__bss_start`. Shared objects and PIEs
 are rejected. As in GNU ld, a directory or a path that does not exist at
 link time adds a runtime search path, in order with explicit `-rpath`
 options. Use `-rpath` to request that meaning unconditionally.
@@ -180,7 +186,7 @@ above `--warn-*` are in `qld --help` too.
 | `--warn-once` | Nothing: an undefined symbol is always reported once, with its references |
 | `--warn-ifunc-textrel` | Nothing, as in current lld |
 | `-z pauth-report=` | No report |
-| `--disable-multiple-abs-defs`, `--error-handling-script`, `--qmagic`, `-z noreloc-overflow` | Nothing |
+| `--error-handling-script`, `--qmagic`, `-z noreloc-overflow` | Nothing |
 | `--toc-optimize`, `--tls-get-addr-optimize`, `--power10-stubs`, `--pcrel-optimize` and their `no-` forms | qld chooses by itself |
 | `--lto-*`, `--thinlto-*`, `--opt-remarks-*`, `-mllvm`, `--save-temps`, `--load-pass-plugin` | The LTO plugin takes its options from `-plugin-opt` |
 
