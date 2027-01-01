@@ -2448,6 +2448,7 @@ pub(crate) fn synthetic_flags(kind: Synthetic) -> (u64, u32) {
     match kind {
         Synthetic::None => (0, SHT_PROGBITS),
         Synthetic::BuildId | Synthetic::GnuProperty => (SHF_ALLOC, SHT_NOTE),
+        Synthetic::Aarch64Attributes => (0, crate::elf::read::consts::SHT_AARCH64_ATTRIBUTES),
         Synthetic::Interp => (SHF_ALLOC, SHT_PROGBITS),
         Synthetic::Hash => (SHF_ALLOC, SHT_HASH),
         Synthetic::GnuHash => (SHF_ALLOC, SHT_GNU_HASH),

@@ -201,6 +201,8 @@ pub struct Synth {
     pub build_id: Option<u64>,
     /// The `.note.gnu.property` contents, if any.
     pub property_note: Option<Vec<u8>>,
+    /// Non-allocated AArch64 .ARM.attributes, including feature AND bits.
+    pub aarch64_attributes: Option<Vec<u8>>,
     /// Whether `.eh_frame_hdr` is written.
     pub eh_frame_hdr: bool,
     /// Number of FDEs in `.eh_frame_hdr`.
@@ -894,6 +896,12 @@ impl Synth {
                 }
             }
             Synthetic::EhFrameEnd => (if self.eh_frame_end { 4 } else { 0 }, 4),
+            Synthetic::Aarch64Attributes => (
+                self.aarch64_attributes
+                    .as_ref()
+                    .map_or(0, |data| data.len() as u64),
+                1,
+            ),
             Synthetic::GnuProperty => (
                 self.property_note
                     .as_ref()
@@ -1209,6 +1217,18 @@ fn mark(features: u32, bit: u32, wanted: FeatureMark) -> u32 {
     }
 }
 
+/// Output feature bits shared by the GNU property and Arm build attributes.
+pub(super) fn aarch64_features(mut features: u32, options: &LinkOptions) -> u32 {
+    if options.aarch64.force_bti {
+        features |= GNU_PROPERTY_AARCH64_FEATURE_1_BTI;
+    }
+    mark(
+        features,
+        GNU_PROPERTY_AARCH64_FEATURE_1_GCS,
+        options.aarch64.gcs,
+    )
+}
+
 /// Whether PLT entries carry a landing pad: x86-64 IBT (`-z ibtplt`,
 /// `-z ibt`, or every object marked), AArch64 BTI (every object marked,
 /// or `-z force-bti`) or RISC-V Zicfilp without labels (the output is so
@@ -1404,17 +1424,7 @@ pub fn plan_property_note<F: crate::elf::read::ElfFormat>(
     }
     let features = input_features(files);
     if aarch64 {
-        // `-z force-bti` marks the output even when an input is not.
-        let features = if options.aarch64.force_bti {
-            features | GNU_PROPERTY_AARCH64_FEATURE_1_BTI
-        } else {
-            features
-        };
-        let features = mark(
-            features,
-            GNU_PROPERTY_AARCH64_FEATURE_1_GCS,
-            options.aarch64.gcs,
-        );
+        let features = aarch64_features(features, options);
         // AArch64 has one feature word; the x86 properties do not apply.
         let properties: Vec<(u32, u32)> = [
             (GNU_PROPERTY_1_NEEDED, needed_1),

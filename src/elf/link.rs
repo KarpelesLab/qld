@@ -1140,6 +1140,7 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
     }
     synth.build_id = synth::plan_build_id(options);
     synth.property_note = synth::plan_property_note(files, options);
+    synth.aarch64_attributes = super::arch::aarch64_attributes::plan(files, options)?;
     synth.interp = synth::plan_interp(options, mode, context.arch);
     synth.fde_count = u64::try_from(eh_frames.live_fdes()).unwrap_or(0);
     synth.eh_frame_hdr = options.eh_frame_hdr && synth.fde_count > 0;

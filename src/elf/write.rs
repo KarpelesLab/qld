@@ -784,6 +784,11 @@ fn write_synthetic_as<F: ElfFormat>(
         Synthetic::BuildId => {
             write_build_id_header::<F::Endian>(out, synth.build_id.unwrap_or(0));
         }
+        Synthetic::Aarch64Attributes => {
+            if let Some(data) = &synth.aarch64_attributes {
+                copy_into(out, data);
+            }
+        }
         Synthetic::GnuProperty => {
             if let Some(note) = &synth.property_note {
                 copy_into(out, note);

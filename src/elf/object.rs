@@ -335,8 +335,9 @@ pub struct ObjectInput<'a, F: ElfFormat = Elf64Le> {
     pub has_gnu_stack_note: bool,
     /// Whether `.note.GNU-stack` requests an executable stack.
     pub exec_stack: bool,
-    /// GNU properties, when the object has a `.note.gnu.property`.
+    /// GNU properties, including their equivalents in AArch64 attributes.
     pub properties: Option<GnuProperties>,
+    pub(crate) aarch64_attributes: Option<Box<super::arch::aarch64_attributes::Input>>,
     /// Index of the `.llvm_addrsig` section, or 0.
     pub addrsig: u32,
     /// Indices of `.gnu.warning*` sections.
@@ -416,6 +417,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
         let mut has_gnu_stack_note = false;
         let mut exec_stack = false;
         let mut has_property_note = false;
+        let mut aarch64_attributes: Option<Box<super::arch::aarch64_attributes::Input>> = None;
         let mut addrsig = 0u32;
         let mut warnings = Vec::new();
         let mut has_lto_ir = false;
@@ -466,6 +468,21 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                 _ if name == b".note.GNU-stack" => {
                     has_gnu_stack_note = true;
                     exec_stack |= flags & SHF_EXECINSTR != 0;
+                    SectionKind::Ignored
+                }
+                crate::elf::read::consts::SHT_AARCH64_ATTRIBUTES
+                    if machine == crate::elf::read::consts::EM_AARCH64
+                        && name == b".ARM.attributes" =>
+                {
+                    let bytes = if contents == 0 {
+                        elf.section_data(&header)?
+                    } else {
+                        decompressed.last().map(AsRef::as_ref).unwrap_or_default()
+                    };
+                    aarch64_attributes
+                        .get_or_insert_default()
+                        .parse(bytes)
+                        .map_err(|what| source.malformed(header.sh_offset, what))?;
                     SectionKind::Ignored
                 }
                 _ if name == b".note.gnu.property" => {
@@ -650,12 +667,15 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             splits.push(split);
         }
 
-        let properties = if has_property_note {
+        let mut properties = if has_property_note {
             Some(elf.gnu_properties()?)
         } else {
             None
         };
 
+        if let Some(attrs) = &aarch64_attributes {
+            attrs.apply(&mut properties);
+        }
         let symbols = *elf.symbols();
         let first_global = symbols.first_global();
         let global_count = symbols.len().saturating_sub(first_global);
@@ -733,6 +753,7 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             has_gnu_stack_note,
             exec_stack,
             properties,
+            aarch64_attributes,
             addrsig,
             warnings,
             splits,

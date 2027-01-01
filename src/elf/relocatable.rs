@@ -171,7 +171,10 @@ pub fn revive_sections<F: crate::elf::read::ElfFormat>(
             continue;
         };
         for (index, section) in object.sections.iter().enumerate() {
-            if section.kind != SectionKind::Ignored || !kept_when_ignored(section, strip_debug) {
+            if section.kind != SectionKind::Ignored
+                || !kept_when_ignored(section, strip_debug)
+                || (object.aarch64_attributes.is_some() && section.name == b".ARM.attributes")
+            {
                 continue;
             }
             let Ok(index) = u32::try_from(index) else {
@@ -238,6 +241,8 @@ enum OutKind {
     Group { file: u32, symbol: u32, flags: u32 },
     /// The merged `.note.gnu.property`.
     Property,
+    /// The AArch64 build attributes.
+    Aarch64Attributes,
     /// `.note.gnu.build-id` (`--build-id`).
     BuildId,
 }
@@ -503,6 +508,7 @@ struct Plan<'a> {
     strtab_size: u64,
     global_names: u64,
     property: Option<Vec<u8>>,
+    aarch64_attributes: Option<Vec<u8>>,
     shstrtab: Vec<u8>,
     /// Name offsets of `.symtab`, `.symtab_shndx`, `.strtab`, `.shstrtab`.
     trailer_names: [u32; 4],
@@ -984,7 +990,16 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     let refs = &input.refs;
     let files = refs.files;
     let sections = refs.sections;
-    let property = plan_property_note(files, input.options);
+    let discarded = |kind| {
+        input
+            .script
+            .is_some_and(|s| s.discarded_synthetic.contains(&kind))
+    };
+    let property = if discarded(super::rules::Synthetic::GnuProperty) {
+        None
+    } else {
+        plan_property_note(files, input.options)
+    };
 
     // Group sections first.
     let mut outs: Vec<OutSection<'a>> = Vec::new();
@@ -1335,6 +1350,20 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
     }
     if let Some(size) = build_id_pending.take() {
         outs.push(make_build_id(size));
+    }
+    let aarch64_attributes = if discarded(super::rules::Synthetic::Aarch64Attributes) {
+        None
+    } else {
+        super::arch::aarch64_attributes::plan(files, input.options)?
+    };
+    if let Some(data) = &aarch64_attributes {
+        let mut section = OutSection::new(
+            b".ARM.attributes",
+            OutKind::Aarch64Attributes,
+            crate::elf::read::consts::SHT_AARCH64_ATTRIBUTES,
+        );
+        section.size = data.len() as u64;
+        outs.push(section);
     }
     let mut property = property;
     if property.is_some() && property_out.is_none() {
@@ -1793,6 +1822,7 @@ fn plan<'a, F: crate::elf::read::ElfFormat>(
         strtab_size: names,
         global_names,
         property,
+        aarch64_attributes,
         shstrtab,
         trailer_names,
         symtab_index,
@@ -2551,6 +2581,7 @@ enum Chunk {
     Header,
     Group(u32),
     Property,
+    Aarch64Attributes,
     Member(u32, u32),
     /// The compressed contents of an output section.
     Compressed(u32),
@@ -2581,6 +2612,12 @@ fn write_file<'a, F: crate::elf::read::ElfFormat>(
         match out.kind {
             OutKind::Group { .. } => {
                 chunks.push((ChunkRange::new(out.offset, out.size), Chunk::Group(out_u32)));
+            }
+            OutKind::Aarch64Attributes => {
+                chunks.push((
+                    ChunkRange::new(out.offset, out.size),
+                    Chunk::Aarch64Attributes,
+                ));
             }
             OutKind::Property => {
                 chunks.push((ChunkRange::new(out.offset, out.size), Chunk::Property));
@@ -2750,8 +2787,13 @@ fn write_chunk<'a, F: crate::elf::read::ElfFormat>(
             }
             Ok(())
         }
-        Chunk::Property => {
-            if let Some(note) = &plan.property
+        Chunk::Aarch64Attributes | Chunk::Property => {
+            let data = if matches!(chunk, Chunk::Property) {
+                &plan.property
+            } else {
+                &plan.aarch64_attributes
+            };
+            if let Some(note) = data
                 && let Some(dest) = out.get_mut(..note.len())
             {
                 dest.copy_from_slice(note);

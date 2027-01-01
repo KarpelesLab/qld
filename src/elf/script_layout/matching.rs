@@ -223,6 +223,7 @@ pub fn synthetic_names(kind: Synthetic, dynamic: bool) -> &'static [&'static [u8
         Synthetic::PltSec => &[b".plt.sec"],
         Synthetic::EhFrameHdr => &[b".eh_frame_hdr"],
         Synthetic::GnuProperty => &[b".note.gnu.property"],
+        Synthetic::Aarch64Attributes => &[b".ARM.attributes"],
         Synthetic::DynRelro => &[b".data.rel.ro"],
         Synthetic::Dynamic => &[b".dynamic"],
         Synthetic::Got => &[b".got", b".igot"],
@@ -251,6 +252,7 @@ pub const SYNTHETIC_KINDS: &[Synthetic] = &[
     Synthetic::PltSec,
     Synthetic::EhFrameHdr,
     Synthetic::GnuProperty,
+    Synthetic::Aarch64Attributes,
     Synthetic::DynRelro,
     Synthetic::Dynamic,
     Synthetic::Got,
@@ -1429,7 +1431,11 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     let mut keep_common = false;
     let dynamic =
         crate::elf::export::Mode::new(options, files.iter().any(|f| f.shared.is_some())).dynamic;
+    let aarch64 = crate::elf::arch::Arch::of_files(files) == Some(crate::elf::arch::Arch::AArch64);
     for &kind in SYNTHETIC_KINDS {
+        if kind == Synthetic::Aarch64Attributes && !aarch64 {
+            continue;
+        }
         let names = synthetic_names(kind, dynamic);
         let (sh_flags, sh_type) = crate::elf::layout::synthetic_flags(kind);
         let found = descs.iter().find(|d| {
@@ -1510,6 +1516,14 @@ pub fn place<'a, F: crate::elf::read::ElfFormat>(
     let synthetic_exists = |kind: Synthetic| match kind {
         Synthetic::BuildId => options.build_id != crate::args::BuildId::None,
         Synthetic::Interp => mode.interp,
+        Synthetic::Aarch64Attributes => {
+            options.aarch64.force_bti
+                || options.aarch64.gcs != crate::args::FeatureMark::Implicit
+                || files.iter().filter_map(|f| f.object.as_ref()).any(|o| {
+                    o.aarch64_attributes.is_some()
+                        || o.properties.and_then(|p| p.aarch64_feature_1_and).is_some()
+                })
+        }
         Synthetic::GnuProperty => {
             has_properties
                 && !options
@@ -1742,7 +1756,7 @@ fn push_synthetic_orphans<'a>(
         };
         let align = match kind {
             Synthetic::BuildId => 4,
-            Synthetic::Interp | Synthetic::DynStr => 1,
+            Synthetic::Interp | Synthetic::DynStr | Synthetic::Aarch64Attributes => 1,
             Synthetic::VerSym => 2,
             _ => 8,
         };

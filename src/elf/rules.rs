@@ -139,6 +139,8 @@ pub enum Synthetic {
     EhFrameHdr,
     /// `.note.gnu.property`.
     GnuProperty,
+    /// AArch64 `.ARM.attributes`.
+    Aarch64Attributes,
     /// Space for copy relocations of read-only data, in `.data.rel.ro`.
     DynRelro,
     /// `.dynamic`.
@@ -483,6 +485,7 @@ macro_rules! default_rules {
                 rule(".comment", &[plain(&[".comment"])]),
                 Synthetic::Comment,
             ),
+            synth(rule(".ARM.attributes", &[]), Synthetic::Aarch64Attributes),
             rule(
                 ".gnu.build.attributes",
                 &[plain(&[".gnu.build.attributes", ".gnu.build.attributes.*"])],

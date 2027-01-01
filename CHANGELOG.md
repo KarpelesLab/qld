@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- AArch64 links merge BTI, PAC and GCS declarations from build attributes
+  and GNU property notes, including partial links and linker script discards.
 - `LinkOptions::link_with_report` and `link_to_memory_with_report` return
   timings, section layouts, input dependencies, archive extractions and
   symbol counts. Callers can capture separate debug and PE side outputs.

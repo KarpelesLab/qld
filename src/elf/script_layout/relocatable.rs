@@ -134,6 +134,8 @@ pub struct RelocatableScript<'a> {
     /// Whether a statement names `.note.gnu.build-id`, which then comes
     /// first (as in GNU ld's built-in `-r` layout).
     pub build_id_first: bool,
+    /// Linker-generated sections that match a /DISCARD/ pattern.
+    pub discarded_synthetic: Vec<crate::elf::rules::Synthetic>,
 }
 
 impl RelocatableScript<'_> {
@@ -834,6 +836,12 @@ pub fn layout<'a, F: crate::elf::read::ElfFormat>(
         outputs,
         assign: assign_out,
         symbols: definitions,
+        discarded_synthetic: placed
+            .into_iter()
+            .flat_map(|p| &p.synthetic)
+            .filter(|p| p.output == NONE)
+            .map(|p| p.kind)
+            .collect(),
         build_id_first: script.find_output(b".note.gnu.build-id").is_some(),
     })
 }

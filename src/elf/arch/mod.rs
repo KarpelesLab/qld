@@ -23,6 +23,7 @@
 //!   copy needs, without naming its number.
 
 pub mod aarch64;
+pub(crate) mod aarch64_attributes;
 pub mod aarch64_errata;
 pub mod aarch64_mapping;
 pub mod arm;

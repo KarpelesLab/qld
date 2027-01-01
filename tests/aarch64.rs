@@ -682,6 +682,84 @@ int exported_qld(int n) { return imported_qld(n); }
     assert!(dynamic.contains("BIND_NOW") || dynamic.contains("NOW"));
 }
 
+/// Raw section syntax works with assemblers older than the .aeabi_attribute
+/// directive. The object has no GNU property note of its own.
+#[test]
+fn aarch64_build_attributes_survive_partial_links() {
+    let tools = require!();
+    let dir = scratch("attributes");
+    compile(
+        &tools,
+        &dir,
+        "attr",
+        r#"
+.section .ARM.attributes,"",%0x70000003
+.ascii "A"
+.long 1f - .
+.asciz "aeabi_feature_and_bits"
+.byte 1,0,0,1,1,0,2,1
+1:
+.text
+.globl example
+example: ret
+"#,
+        &[],
+    );
+    compile(&tools, &dir, "plain", ".text\nnop\n", &[]);
+    let check = |file: &str, bti: u8, gcs: u8| {
+        let bytes = fs::read(dir.join(file)).unwrap();
+        let mut expected = b"A\x23\0\0\0aeabi_feature_and_bits\0\x01\0".to_vec();
+        expected.extend([0, bti, 1, 0, 2, gcs]);
+        assert_eq!(
+            section_size(&tools, &dir, file, ".ARM.attributes"),
+            Some(expected.len() as u64)
+        );
+        assert!(
+            bytes.windows(expected.len()).any(|w| w == expected),
+            "{file}"
+        );
+        let notes = run_ok(&dir, &tools.readelf, &["-nW", file]);
+        assert_eq!(notes.contains("BTI"), bti != 0, "{file}: {notes}");
+    };
+    qld_ok(&dir, &["-r", "attr.o", "-o", "partial.o"]);
+    check("partial.o", 1, 1);
+    qld_ok(&dir, &["-shared", "partial.o", "-o", "final.so"]);
+    check("final.so", 1, 1);
+    for (a, b) in [("partial.o", "plain.o"), ("plain.o", "partial.o")] {
+        qld_ok(&dir, &["-shared", a, b, "-o", "mixed.so"]);
+        check("mixed.so", 0, 0);
+    }
+    qld_ok(
+        &dir,
+        &[
+            "-shared",
+            "-z",
+            "force-bti",
+            "-z",
+            "gcs=never",
+            "partial.o",
+            "plain.o",
+            "-o",
+            "forced.so",
+        ],
+    );
+    check("forced.so", 1, 0);
+    fs::write(dir.join("discard.ld"),"SECTIONS { .text : { *(.text) } /DISCARD/ : { *(.ARM.attributes) *(.note.gnu.property) } }").unwrap();
+    for kind in ["-r", "-shared"] {
+        qld_ok(
+            &dir,
+            &[kind, "-T", "discard.ld", "partial.o", "-o", "discard"],
+        );
+        for section in [".ARM.attributes", ".note.gnu.property"] {
+            assert_eq!(
+                section_size(&tools, &dir, "discard", section),
+                None,
+                "{kind} {section}"
+            );
+        }
+    }
+}
+
 /// BTI: every input marked, so the PLT gets `bti c` and the output keeps
 /// the property.
 #[test]
@@ -709,6 +787,10 @@ int exported_qld(int n) { return imported_qld(n); }
     assert!(
         notes.contains("BTI"),
         "the output lost the BTI property:\n{notes}"
+    );
+    assert_eq!(
+        section_size(&tools, &dir, &ours, ".ARM.attributes"),
+        Some(36)
     );
     // The header starts with `bti c` (0xd503245f), because PLT entries
     // reach it indirectly; the entries themselves do not, as in GNU ld.

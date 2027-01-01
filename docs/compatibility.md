@@ -1047,6 +1047,17 @@ What the readers do where GNU ld, lld and MSVC differ:
 
 ## AArch64 ELF
 
+- **Build attributes** in `.ARM.attributes` and `.note.gnu.property`
+  both contribute to the BTI, PAC and GCS feature intersection. Missing
+  bits count as zero. If both encodings occur in one input and disagree,
+  qld keeps only the bits set in both. Final and partial links emit
+  `aeabi_feature_and_bits` and translate enabled bits to the GNU property.
+  `-z force-bti` and `-z gcs=` apply to both encodings. qld retains an
+  all-zero attributes section when a marked object is combined with an
+  unmarked one, independent of input order. Unknown optional subsections
+  are copied once per distinct byte sequence. Unknown mandatory subsections
+  produce an error.
+
 - **ADRP relaxations** (ADRP+LDR→ADRP+ADD, ADRP+ADD→NOP+ADR) are on by
   default, as in lld. GNU ld does neither; `--no-relax` gives GNU ld's code.
 - **Cortex-A53 843419** is always fixed through a veneer, as in lld. GNU ld
