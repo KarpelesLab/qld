@@ -1536,6 +1536,7 @@ fn check_supported(options: &LinkOptions, pe: &PeOptions) -> Result<()> {
         (!options.audit.is_empty(), "--audit"),
         (!options.depaudit.is_empty(), "--depaudit"),
         (options.android_relr_tags, "--use-android-relr-tags"),
+        (options.report_relative_reloc, "-z report-relative-reloc"),
         (
             options.aarch64.memtag_mode.is_some(),
             "--android-memtag-mode",

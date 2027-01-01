@@ -1451,6 +1451,9 @@ fn link_placed<F: crate::elf::read::ElfFormat>(
             cmse::write_implib(path, options, &addresses, cmse::implib_flags(files))?;
         }
     }
+    if options.report_relative_reloc && mode.dynamic {
+        write::report_relative(&addresses, &context, &dynamic, &scan, options, diagnostics);
+    }
     let entry = entry_address(&addresses, options, mode, diagnostics);
     narrow.run(|| debug_indexes.render(&addresses, &mut prerendered))?;
     let debug_path = super::separate_debug::debug_path(options);

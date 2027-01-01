@@ -180,7 +180,7 @@ above `--warn-*` are in `qld --help` too.
 | `--warn-constructors`, `--warn-multiple-gp`, `--warn-alternate-em` | Nothing: they are about targets and formats qld does not have |
 | `--warn-once` | Nothing: an undefined symbol is always reported once, with its references |
 | `--warn-ifunc-textrel` | Nothing, as in current lld |
-| `-z pauth-report=`, `-z report-relative-reloc` | No report |
+| `-z pauth-report=` | No report |
 | `--disable-multiple-abs-defs`, `--error-handling-script`, `--qmagic`, `-z noreloc-overflow` | Nothing |
 | `--enable-linker-version`, `--disable-linker-version` | `.comment` always names qld |
 | `--toc-optimize`, `--tls-get-addr-optimize`, `--power10-stubs`, `--pcrel-optimize` and their `no-` forms | qld chooses by itself |
@@ -467,6 +467,11 @@ succeed. The error message names the missing search path.
   the final ELF symbol table and dynamic symbol table. `--gnu-unique`
   restores the default. As in lld, a partial link keeps the original
   binding so the final link can choose.
+- **`-z report-relative-reloc`** sends a note to the diagnostic sink
+  for each dynamic relative relocation, including packed RELR entries.
+  Notes give the final offset, relocation type, symbol and source section.
+  RELA targets include the addend. qld identifies linker-created GOT
+  slots as `.got` whether or not the output uses packing.
 - **`--use-android-relr-tags`** with `--pack-dyn-relocs=relr` or
   `-z pack-relative-relocs` writes `SHT_ANDROID_RELR` and the
   `DT_ANDROID_RELR`, `DT_ANDROID_RELRSZ` and `DT_ANDROID_RELRENT` tags.

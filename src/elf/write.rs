@@ -1387,6 +1387,7 @@ fn dyn_reloc(arch: Arch, offset: u64, symbol: u32, kind: DynKind, addend: i64) -
 enum Selection {
     Unpacked,
     PackedPlaces,
+    Report,
 }
 
 impl Selection {
@@ -1394,6 +1395,7 @@ impl Selection {
         match self {
             Self::Unpacked => !(relr && packable),
             Self::PackedPlaces => packable,
+            Self::Report => true,
         }
     }
 
@@ -1406,6 +1408,7 @@ impl Selection {
                     let wanted = match self {
                         Self::Unpacked => !relr || d.symbolic != 0 || d.relative != d.packable,
                         Self::PackedPlaces => d.packable != 0,
+                        Self::Report => d.relative != 0,
                     };
                     wanted.then_some((file, d.section))
                 })
@@ -1479,6 +1482,71 @@ fn visit_got_relocs<F: ElfFormat>(
             entry(owner, kind, start.wrapping_add(offset));
         }
     }
+}
+
+/// `-z report-relative-reloc` after layout has converged. Visit each
+/// source once in input order, including packed records and GOT slots.
+/// Keep names and source locations out of the writer's sort buffers.
+pub(super) fn report_relative<F: ElfFormat>(
+    addresses: &Addresses<'_, '_, F>,
+    context: &Context,
+    plan: &DynamicPlan,
+    scan: &ScanResult,
+    options: &LinkOptions,
+    diagnostics: &dyn DiagnosticSink,
+) {
+    let refs = &addresses.refs;
+    let arch = context.arch;
+    let output = options.output_path();
+    let output = output.to_string_lossy();
+    let relative = arch.dyn_reloc(DynKind::Relative);
+    let kind = arch.reloc_name(relative).unwrap_or("RELATIVE");
+    let report = |record: DynReloc, owner: Owner, section: &str, source: &str| {
+        if record.r_type != relative {
+            return;
+        }
+        let name = match owner {
+            Owner::Global(id) => refs.symbols.name(id).display().to_string(),
+            Owner::Local { file, symbol } => {
+                let file = file as usize;
+                refs.target(file, symbol as usize).map_or_else(
+                    || symbol_name(refs, file, symbol),
+                    |target| cross_reference_name(refs, file, symbol, &target),
+                )
+            }
+        };
+        let addend = if arch.uses_rel() {
+            String::new()
+        } else {
+            format!(", addend: {:#x}", record.addend as u64)
+        };
+        diagnostics.emit(Diagnostic::new(Severity::Note, format!(
+            "{output}: {kind} (offset: {:#x}, info: {relative:#x}{addend}) against '{name}' for section '{section}' in {source}",
+            record.offset
+        )).order(record.offset));
+    };
+    for (file, section) in Selection::Report.sections(scan, addresses.synth.relr) {
+        let Some(input) = refs.files.get(file) else {
+            continue;
+        };
+        let Some(header) = input.object.as_ref().and_then(|o| o.section(section)) else {
+            continue;
+        };
+        let source = input.display();
+        let name = String::from_utf8_lossy(header.name);
+        visit_section_relocs(
+            addresses,
+            context,
+            plan,
+            file,
+            section,
+            Selection::Report,
+            |r, owner| report(r, owner, &name, &source),
+        );
+    }
+    visit_got_relocs(addresses, plan, Selection::Report, |r, owner| {
+        report(r, owner, ".got", &output)
+    });
 }
 
 /// Dynamic relocations outside the PLT and RELR tables, unsorted.

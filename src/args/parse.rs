@@ -1676,6 +1676,7 @@ impl GnuParser {
             ZAction::CopyReloc(on) => o.copy_relocs = on,
             ZAction::CombReloc(on) => o.combine_relocs = on,
             ZAction::PackRelativeRelocs(on) => o.pack_relative_relocs = on,
+            ZAction::ReportRelativeReloc => o.report_relative_reloc = true,
             ZAction::Text(on) => o.error_textrel = on,
             ZAction::DynFlag(flag) => {
                 let flags = &mut o.dynamic_flags;

@@ -2657,3 +2657,112 @@ fn archive_root_alone_is_not_a_dynamic_reference() {
         assert_eq!(needed(&dir, "out"), ["libapi.so"]);
     }
 }
+
+#[test]
+fn relative_relocation_notes_match_the_emitted_records() {
+    use qld::elf::read::{Elf64Le, SharedObject, Source};
+    require!("as");
+    let dir = scratch("report-relative-reloc");
+    assemble(
+        &dir,
+        "records",
+        r"
+        .globl localfn
+        .hidden localfn
+        localfn:
+            mov localfn@GOTPCREL(%rip),%rax
+            ret
+        .data
+        .p2align 3
+        .quad localfn+4
+        .quad .text
+        .quad imported
+        .byte 0
+        .quad localfn
+    ",
+    );
+    for linker in linkers("ld.bfd") {
+        for packed in [false, true] {
+            let mut args = vec!["-shared", "--no-relax", "-o", "out", "records.o"];
+            if packed {
+                args.push("-zpack-relative-relocs");
+            }
+            run_ok(&dir, linker, &args);
+            let image = Image::read(&dir, "out");
+            args.extend(["-z", "report-relative-reloc"]);
+            let output = run(&dir, linker, &args);
+            let notes = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{linker}: {notes}");
+            if linker != QLD && !notes.contains("R_X86_64_RELATIVE") {
+                println!("SKIPPED: {linker} has no relative relocation report");
+                break;
+            }
+            assert!(image.bytes == fs::read(dir.join("out")).unwrap());
+            let mut locations = image
+                .words(".rela.dyn")
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|r| r[1] == u64::from(RELATIVE))
+                .map(|r| (r[0], r[2]))
+                .collect::<Vec<_>>();
+            if packed && image.section(".relr.dyn").is_some() {
+                let shared =
+                    SharedObject::<Elf64Le>::parse(&image.bytes, Source::new(Path::new("out")))
+                        .unwrap();
+                let elf = shared.elf();
+                let (_, header) = elf.section_by_name(b".relr.dyn").unwrap();
+                let words = elf.relr_section(&header).unwrap().unwrap();
+                assert_eq!(locations.len(), 1, "odd offset must stay in .rela.dyn");
+                locations.extend(words.iter().map(|at| (at, image.word(at))));
+            } else if packed && linker == QLD {
+                panic!("missing .relr.dyn");
+            }
+            assert_eq!(locations.len(), 4);
+            assert_eq!(
+                notes.matches("R_X86_64_RELATIVE").count(),
+                4,
+                "{linker}: {notes}"
+            );
+            for (offset, addend) in locations {
+                let record = format!(
+                    "out: R_X86_64_RELATIVE (offset: {offset:#x}, info: 0x8, addend: {addend:#x})"
+                );
+                assert!(
+                    notes.contains(&record),
+                    "{linker} missing {record}: {notes}"
+                );
+            }
+            assert!(
+                notes.contains("against '.text' for section '.data' in records.o"),
+                "{linker}: {notes}"
+            );
+            assert_eq!(
+                notes.matches("against 'localfn'").count(),
+                3,
+                "{linker}: {notes}"
+            );
+            assert!(!notes.contains("imported"));
+        }
+    }
+}
+
+#[test]
+fn implicit_addends_stay_implicit_in_relative_relocation_notes() {
+    require!("as");
+    let dir = scratch("report-rel");
+    fs::write(dir.join("i.s"), ".text\nlabel: ret\n.data\n.long label+1\n").unwrap();
+    run_ok(&dir, "as", &["--32", "-o", "i.o", "i.s"]);
+    let output = run(
+        &dir,
+        QLD,
+        &["-melf_i386", "-shared", "-zreport-relative-reloc", "i.o"],
+    );
+    let notes = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{notes}");
+    assert!(
+        notes.contains("R_386_RELATIVE (offset: ") && notes.contains("info: 0x8) against '.text'"),
+        "{notes}"
+    );
+    assert!(!notes.contains("addend:"));
+}

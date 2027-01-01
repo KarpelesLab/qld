@@ -1820,6 +1820,8 @@ pub struct LinkOptions {
     pub combine_relocs: bool,
     /// `-z pack-relative-relocs` or `--pack-dyn-relocs=relr`: emit `DT_RELR`.
     pub pack_relative_relocs: bool,
+    /// Report each dynamic relative relocation (`-z report-relative-reloc`).
+    pub report_relative_reloc: bool,
     /// Use the original Android ELF section type and tags for RELR.
     /// Independent of whether relative relocation packing is enabled.
     pub android_relr_tags: bool,
@@ -2345,6 +2347,7 @@ impl LinkOptions {
             copy_relocs: Default::default(),
             combine_relocs: Default::default(),
             pack_relative_relocs: Default::default(),
+            report_relative_reloc: Default::default(),
             android_relr_tags: false,
             gnu_tls_tag: Default::default(),
             gnu2_tls_tag: Default::default(),

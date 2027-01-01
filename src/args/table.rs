@@ -439,6 +439,7 @@ pub(crate) enum ZAction {
     CopyReloc(bool),
     CombReloc(bool),
     PackRelativeRelocs(bool),
+    ReportRelativeReloc,
     Text(bool),
     DynFlag(DynFlag),
     StartStopGc(bool),
@@ -3574,7 +3575,12 @@ pub static Z_KEYWORDS: &[ZKeyword] = &[
         Z::IsaLevelReport,
         "Print the x86 ISA levels of the inputs: none, all, needed or used",
     ),
-    zign("report-relative-reloc", ZF),
+    zimp(
+        "report-relative-reloc",
+        ZF,
+        Z::ReportRelativeReloc,
+        "Report dynamic relative relocations and their source symbols",
+    ),
     zimp(
         "lam-report",
         ZV,
