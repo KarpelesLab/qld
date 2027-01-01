@@ -2024,7 +2024,42 @@ fn member_symbols<F: ElfFormat>(object: &ObjectInput<'_, F>) -> Vec<(u32, u32, u
 }
 
 /// Rewrites one relocation of a copied section of `file`.
+/// The common global and null cases need only the file’s cached symbol IDs.
+/// Keep the full local-symbol lookup out of that path.
+#[inline]
 fn rewrite<F: crate::elf::read::ElfFormat>(
+    context: &Context<'_, '_, '_, F>,
+    file: usize,
+    object: &ObjectInput<'_, F>,
+    globals: &[SymbolId],
+    rel: &Relocation,
+    relocated: &InputSection<'_>,
+) -> Result<Rewritten> {
+    let index = rel.symbol as usize;
+    if index == 0 {
+        return Ok(Rewritten::Keep {
+            symbol: SymRef::Null,
+            r_type: rel.r_type,
+            addend: rel.addend,
+        });
+    }
+    if index >= object.first_global {
+        let Some(id) = globals
+            .get(index.wrapping_sub(object.first_global))
+            .copied()
+        else {
+            return Err(object.malformed(0, format!("relocation symbol index {index}")));
+        };
+        return Ok(Rewritten::Keep {
+            symbol: SymRef::Global(id),
+            r_type: rel.r_type,
+            addend: rel.addend,
+        });
+    }
+    rewrite_local(context, file, object, rel, relocated)
+}
+
+fn rewrite_local<F: crate::elf::read::ElfFormat>(
     context: &Context<'_, '_, '_, F>,
     file: usize,
     object: &ObjectInput<'_, F>,
@@ -2042,23 +2077,6 @@ fn rewrite<F: crate::elf::read::ElfFormat>(
         }
     };
     let index = rel.symbol as usize;
-    if index == 0 {
-        return Ok(Rewritten::Keep {
-            symbol: SymRef::Null,
-            r_type: rel.r_type,
-            addend: rel.addend,
-        });
-    }
-    if index >= object.first_global {
-        let Some(id) = context.refs.global_id(file, index) else {
-            return Err(object.malformed(0, format!("relocation symbol index {index}")));
-        };
-        return Ok(Rewritten::Keep {
-            symbol: SymRef::Global(id),
-            r_type: rel.r_type,
-            addend: rel.addend,
-        });
-    }
     let symbols = object.elf.symbols();
     let raw = symbols
         .get_raw(index)
@@ -2072,8 +2090,10 @@ fn rewrite<F: crate::elf::read::ElfFormat>(
             None => {
                 // GNU ld points references to a discarded COMDAT copy at the
                 // kept copy, except from the unwind tables.
-                let pretend = !matches!(relocated.name, b".eh_frame" | b".gcc_except_table");
-                match context.kept_copy(file, section).filter(|_| pretend) {
+                if matches!(relocated.name, b".eh_frame" | b".gcc_except_table") {
+                    return Ok(discarded);
+                }
+                match context.kept_copy(file, section) {
                     Some((out, offset)) => {
                         let value = if raw.kind() == STT_SECTION {
                             0
@@ -2180,6 +2200,11 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
     let Some(object) = &file.object else {
         return Ok((referenced, counts));
     };
+    let globals = context
+        .refs
+        .resolution
+        .symbol_ids(crate::ids::FileId::new(file_index));
+    let symbols = object.elf.symbols();
     for (index, section) in object.sections.iter().enumerate() {
         if section.relocs == 0 {
             continue;
@@ -2195,7 +2220,6 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
             context.eh_edits,
             context.refs.sections.id(file_index, index),
         );
-        let symbols = object.elf.symbols();
         let mut count = 0u64;
         for rel in (0..relas.len()).filter_map(|i| relas.get(i)) {
             // The relocations of a removed `.eh_frame` record go with it.
@@ -2218,7 +2242,7 @@ fn scan_file<F: crate::elf::read::ElfFormat>(
                 count = count.saturating_add(1);
                 continue;
             }
-            match rewrite(context, file_index, object, &rel, section)? {
+            match rewrite(context, file_index, object, globals, &rel, section)? {
                 Rewritten::Drop => {}
                 Rewritten::Keep { symbol, .. } => {
                     count = count.saturating_add(1);
@@ -3098,8 +3122,13 @@ fn adjust_member<'a, F: ElfFormat>(
     let Some(relocations) = relocations_of(object, section, context.arch)? else {
         return Ok(());
     };
+    let globals = context
+        .refs
+        .resolution
+        .symbol_ids(crate::ids::FileId::new(file));
     for rel in (0..relocations.len()).filter_map(|i| relocations.get(i)) {
-        let Rewritten::Keep { r_type, addend, .. } = rewrite(context, file, object, &rel, section)?
+        let Rewritten::Keep { r_type, addend, .. } =
+            rewrite(context, file, object, globals, &rel, section)?
         else {
             continue;
         };
@@ -3452,6 +3481,7 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
     if entries.len() as u64 != member.relocs {
         return Err(count_error());
     }
+    let globals = refs.resolution.symbol_ids(crate::ids::FileId::new(file));
     let mut sorted = (!ordered).then(|| Vec::with_capacity(relas.len()));
     for rel in input_relocs() {
         let offset = match edit {
@@ -3465,7 +3495,7 @@ fn write_rela<'a, F: crate::elf::read::ElfFormat>(
             symbol,
             r_type,
             addend,
-        } = rewrite(&context, file, object, &rel, section)?
+        } = rewrite(&context, file, object, globals, &rel, section)?
         else {
             continue;
         };
