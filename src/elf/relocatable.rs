@@ -2689,137 +2689,138 @@ fn write_file<'a, F: crate::elf::read::ElfFormat>(
     input: &RelocatableInput<'_, 'a, F>,
     plan: &Plan<'a>,
 ) -> Result<OutputFile> {
-    let mut chunks: Vec<(ChunkRange, Chunk)> =
-        vec![(ChunkRange::new(0, ehdr_size::<F>()), Chunk::Header)];
+    // File layout already puts each section immediately before its own
+    // relocations. Emit the two lists in that order, avoiding a file-wide
+    // sort and a second copy of every range.
+    let mut ranges = Vec::with_capacity(plan.outs.len());
+    let mut chunks = Vec::with_capacity(plan.outs.len());
+    let mut push = |range, chunk| {
+        ranges.push(range);
+        chunks.push(chunk);
+    };
+    push(ChunkRange::new(0, ehdr_size::<F>()), Chunk::Header);
     for (out_index, out) in plan.outs.iter().enumerate() {
         let out_u32 = index_u32(out_index)?;
+        let range = ChunkRange::new(out.offset, out.stored_size());
         match out.kind {
-            OutKind::Group { .. } => {
-                chunks.push((ChunkRange::new(out.offset, out.size), Chunk::Group(out_u32)));
-            }
-            OutKind::Aarch64Attributes => {
-                chunks.push((
-                    ChunkRange::new(out.offset, out.size),
-                    Chunk::Aarch64Attributes,
-                ));
-            }
-            OutKind::Property => {
-                chunks.push((ChunkRange::new(out.offset, out.size), Chunk::Property));
-            }
-            OutKind::BuildId => {
-                chunks.push((ChunkRange::new(out.offset, out.size), Chunk::BuildId));
-            }
-            OutKind::Content => {
+            OutKind::Group { .. } => push(range, Chunk::Group(out_u32)),
+            OutKind::Aarch64Attributes => push(range, Chunk::Aarch64Attributes),
+            OutKind::Property => push(range, Chunk::Property),
+            OutKind::BuildId => push(range, Chunk::BuildId),
+            OutKind::Content if out.compressed.is_some() => push(range, Chunk::Compressed(out_u32)),
+            OutKind::Content if out.has_file_bytes() => {
                 let script = out
                     .script
                     .and_then(|i| input.script?.outputs.get(i as usize));
-                // What has bytes, for the gaps between them.
-                let mut covered: Vec<(u64, u64)> = Vec::new();
-                if let Some(script) = script
-                    && out.has_file_bytes()
-                    && out.compressed.is_none()
-                {
-                    for (data_index, (offset, bytes)) in script.data.iter().enumerate() {
-                        let len = bytes.len() as u64;
-                        if len > 0 {
-                            chunks.push((
-                                ChunkRange::new(add(out.offset, *offset)?, len),
-                                Chunk::ScriptData(out_u32, index_u32(data_index)?),
-                            ));
-                            covered.push((*offset, len));
-                        }
-                    }
-                }
-                if out.compressed.is_some() {
-                    chunks.push((
-                        ChunkRange::new(out.offset, out.stored_size()),
-                        Chunk::Compressed(out_u32),
-                    ));
-                }
-                for (member_index, member) in out.members.iter().enumerate() {
-                    let member_u32 = index_u32(member_index)?;
-                    if out.has_file_bytes() && out.compressed.is_none() {
-                        let section = input
-                            .refs
-                            .files
-                            .get(member.file as usize)
-                            .and_then(|f| f.object.as_ref())
-                            .and_then(|o| o.section(member.section));
-                        let id = input.refs.sections.id(member.file as usize, member.section);
-                        let size = section.map_or(0, |section| {
-                            member_size(plan.attributes.as_ref(), &plan.eh_edits, id, section)
-                        });
-                        if let Some(section) = section
-                            && !section.is_nobits()
-                            && size > 0
-                        {
-                            chunks.push((
-                                ChunkRange::new(add(out.offset, member.offset)?, size),
-                                Chunk::Member(out_u32, member_u32),
-                            ));
-                            covered.push((member.offset, section.header.sh_size));
-                        }
-                    }
-                    if member.relocs > 0 {
-                        chunks.push((
-                            ChunkRange::new(
-                                add(out.rela_offset, member.rela_offset)?,
-                                mul(member.relocs, reloc_size::<F>(out.use_rel))?,
-                            ),
-                            Chunk::Rela(out_u32, member_u32),
-                        ));
-                    }
-                }
-                // Code is padded with NOPs unless the script gives a fill.
-                let code = out.has_file_bytes()
-                    && out.flags & SHF_EXECINSTR != 0
-                    && script.is_none_or(|s| s.fill.is_none());
-                if code {
-                    covered.sort_unstable();
-                    let mut cursor = 0u64;
-                    for (offset, len) in covered {
-                        if offset > cursor {
-                            chunks.push((
-                                ChunkRange::new(
-                                    add(out.offset, cursor)?,
-                                    offset.saturating_sub(cursor),
-                                ),
+                // Both lists follow the script's location counter. Merge
+                // them as we go, including data after the last member.
+                let mut data = script
+                    .map_or(&[][..], |s| s.data.as_slice())
+                    .iter()
+                    .enumerate()
+                    .peekable();
+                // Explicit fills are already data chunks. FILL only applies
+                // from its position onward, so earlier gaps still need NOPs.
+                let pad = out.flags & SHF_EXECINSTR != 0;
+                let mut cursor = out.offset;
+                let mut emit = |range: ChunkRange, chunk| -> Result<()> {
+                    if pad {
+                        if range.offset > cursor {
+                            push(
+                                ChunkRange::new(cursor, range.offset.saturating_sub(cursor)),
                                 Chunk::Nops,
-                            ));
+                            );
                         }
-                        cursor = cursor.max(add(offset, len)?);
+                        cursor = cursor.max(add(range.offset, range.size)?);
                     }
+                    push(range, chunk);
+                    Ok(())
+                };
+                let mut members = out.members.iter().enumerate();
+                loop {
+                    let next = members.next();
+                    let limit = next.map_or(u64::MAX, |(_, member)| member.offset);
+                    while let Some((index, (offset, bytes))) =
+                        data.next_if(|(_, (offset, _))| *offset <= limit)
+                    {
+                        if !bytes.is_empty() {
+                            emit(
+                                ChunkRange::new(add(out.offset, *offset)?, bytes.len() as u64),
+                                Chunk::ScriptData(out_u32, index_u32(index)?),
+                            )?;
+                        }
+                    }
+                    let Some((index, member)) = next else { break };
+                    let file = member.file as usize;
+                    let Some(section) = input
+                        .refs
+                        .files
+                        .get(file)
+                        .and_then(|f| f.object.as_ref())
+                        .and_then(|o| o.section(member.section))
+                        .filter(|s| !s.is_nobits())
+                    else {
+                        continue;
+                    };
+                    let id = input.refs.sections.id(file, member.section);
+                    let size = member_size(plan.attributes.as_ref(), &plan.eh_edits, id, section);
+                    if size != 0 {
+                        let range = ChunkRange::new(add(out.offset, member.offset)?, size);
+                        emit(range, Chunk::Member(out_u32, index_u32(index)?))?;
+                    }
+                }
+                if pad && script.is_some() {
+                    let end = add(out.offset, out.size)?;
+                    if cursor < end {
+                        push(
+                            ChunkRange::new(cursor, end.saturating_sub(cursor)),
+                            Chunk::Nops,
+                        );
+                    }
+                }
+            }
+            OutKind::Content => {}
+        }
+        if out.relocs != 0 {
+            let entry_size = reloc_size::<F>(out.use_rel);
+            for (index, member) in out.members.iter().enumerate() {
+                if member.relocs != 0 {
+                    push(
+                        ChunkRange::new(
+                            add(out.rela_offset, member.rela_offset)?,
+                            mul(member.relocs, entry_size)?,
+                        ),
+                        Chunk::Rela(out_u32, index_u32(index)?),
+                    );
                 }
             }
         }
     }
-    chunks.push((
+    push(
         ChunkRange::new(plan.symtab_offset, mul(plan.symbol_count, sym_size::<F>())?),
         Chunk::Symtab,
-    ));
+    );
     if plan.shndx_index != 0 {
-        chunks.push((
+        push(
             ChunkRange::new(plan.shndx_offset, mul(plan.symbol_count, 4)?),
             Chunk::Shndx,
-        ));
+        );
     }
-    chunks.push((
+    push(
         ChunkRange::new(plan.strtab_offset, plan.strtab_size),
         Chunk::Strtab,
-    ));
-    chunks.push((
+    );
+    push(
         ChunkRange::new(plan.shstrtab_offset, plan.shstrtab.len() as u64),
         Chunk::Shstrtab,
-    ));
-    chunks.push((
+    );
+    push(
         ChunkRange::new(
             plan.shoff,
             mul(u64::from(plan.section_count), shdr_size::<F>())?,
         ),
         Chunk::SectionHeaders,
-    ));
-    chunks.sort_by_key(|(range, _)| range.offset);
-    let ranges: Vec<ChunkRange> = chunks.iter().map(|(range, _)| *range).collect();
+    );
 
     let path = input.options.output_path();
     let options = OutputOptions {
@@ -2836,7 +2837,7 @@ fn write_file<'a, F: crate::elf::read::ElfFormat>(
         file.reserve_build_id(&input.options.build_id, offset);
     }
     file.write_chunks(&ranges, |index, out| {
-        let Some(&(_, chunk)) = chunks.get(index) else {
+        let Some(&chunk) = chunks.get(index) else {
             return Err(Error::Internal("chunk index out of range".into()));
         };
         write_chunk(input, plan, chunk, out)

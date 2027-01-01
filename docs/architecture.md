@@ -249,8 +249,12 @@ The final file size is known before any byte is written. The writer then:
    temporary file. Failure to create it leaves the previous output intact.
    The ELF driver commits its main image only after the requested side
    files, diagnostic checks and LTO cleanup have succeeded.
-2. Groups the output chunks into regions of about 1 MiB. Each region gets a
-   zeroed buffer, and its chunks receive disjoint `&mut [u8]` slices of it
+2. Groups the output chunks into regions of about 1 MiB. For ELF partial
+   links, each section's contents and relocation chunks are already in file
+   order. The writer interleaves data commands and fills with the input
+   members by following the script's location counter in a single pass.
+   Each region gets a zeroed buffer, and its chunks receive disjoint
+   `&mut [u8]` slices of it
    (with the mapped backing, slices of the mapping itself).
 3. Writes the chunks in parallel. Each chunk copies its input sections and
    applies relocations in place, reading relocation entries straight from the

@@ -113,8 +113,6 @@ pub struct ScriptOutput<'a> {
     pub flags: u64,
     /// `NOLOAD`: `SHT_NOBITS`.
     pub nobits: bool,
-    /// The fill pattern of gaps between members, when the script gives one.
-    pub fill: Option<Vec<u8>>,
 }
 
 /// The script's part of a relocatable link.
@@ -637,7 +635,6 @@ pub(crate) fn layout_with_warnings<'a, F: crate::elf::read::ElfFormat>(
         let mut new_aligns = aligns.clone();
         let mut members: Vec<Vec<ScriptMember>> = vec![Vec::new(); outputs.len()];
         let mut data: Vec<Vec<(u64, Vec<u8>)>> = vec![Vec::new(); outputs.len()];
-        let mut fills: Vec<Option<Vec<u8>>> = vec![None; outputs.len()];
         let mut ctx = Context {
             script,
             files,
@@ -784,9 +781,6 @@ pub(crate) fn layout_with_warnings<'a, F: crate::elf::read::ElfFormat>(
                     if let Some(slot) = data.get_mut(out as usize) {
                         *slot = result.data;
                     }
-                    if let Some(slot) = fills.get_mut(out as usize) {
-                        *slot = result.fill;
-                    }
                 }
             }
         }
@@ -825,7 +819,6 @@ pub(crate) fn layout_with_warnings<'a, F: crate::elf::read::ElfFormat>(
                     .map(std::mem::take)
                     .unwrap_or_default();
                 output.data = data.get_mut(index).map(std::mem::take).unwrap_or_default();
-                output.fill = fills.get_mut(index).and_then(Option::take);
                 output.size = sizes.get(index).copied().unwrap_or(0);
                 output.vma = vmas.get(index).copied().unwrap_or(0);
                 output.align = aligns.get(index).copied().unwrap_or(1);
@@ -942,7 +935,6 @@ fn assign<F: crate::elf::read::ElfFormat>(
 struct Laid {
     members: Vec<ScriptMember>,
     data: Vec<(u64, Vec<u8>)>,
-    fill: Option<Vec<u8>>,
     size: u64,
     align: u64,
 }
@@ -979,7 +971,6 @@ fn lay_out_output<F: crate::elf::read::ElfFormat>(
     let mut laid = Laid {
         members: Vec::new(),
         data: Vec::new(),
-        fill: None,
         size: 0,
         align: attr_align,
     };
@@ -1104,6 +1095,12 @@ fn lay_out_output<F: crate::elf::read::ElfFormat>(
         let align = subalign.unwrap_or(section.alignment()).max(1);
         laid.align = laid.align.max(align);
         let at = align_up(ctx.dot, align);
+        if at > ctx.dot
+            && let Some(pattern) = &fill
+        {
+            laid.data
+                .push((ctx.dot.wrapping_sub(vma), gap(pattern, ctx.dot, at)));
+        }
         laid.members.push(ScriptMember {
             file: u32::try_from(file_index).unwrap_or(NONE),
             section: section_index,
@@ -1112,7 +1109,6 @@ fn lay_out_output<F: crate::elf::read::ElfFormat>(
         });
         ctx.dot = at.wrapping_add(section.header.sh_size);
     }
-    laid.fill = fill;
     laid.size = ctx.dot.wrapping_sub(vma);
     ctx.current = previous_current;
     laid

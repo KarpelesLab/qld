@@ -440,6 +440,36 @@ fn relocatable_output_follows_a_linker_script() {
     }
 }
 
+/// Member order comes from the script. Even when the object lists the
+/// sections in reverse order, only the alignment hole gets a NOP.
+#[test]
+fn relocatable_script_interleaves_members_and_data() {
+    let Some(suite) = gnu_suite() else { return };
+    let dir = scratch("script-data");
+    let asm = ".section .later,\"ax\"\n.long b\n.section .early,\"ax\"\n.long a\n";
+    assert!(assemble(&dir, &suite.cc, "m", asm, &[]));
+    let args = ["-r", "-T", "combine.ld", "m.o", "-o"];
+    let shown = |file| contents_and_relocs(&dir, &suite.readelf, file, &[".combo"]);
+    for fill in ["", "FILL(0x1234)"] {
+        fs::write(
+            dir.join("combine.ld"),
+            format!(
+                "SECTIONS {{ .combo : {{ BYTE(0x77) *(.early) SHORT(0x1234) \
+                     . = ALIGN(8); {fill} *(.later) BYTE(0x42) . = ALIGN(16); }} }}\n"
+            ),
+        )
+        .unwrap();
+        run_ok(&dir, &suite.ld, &[&args[..], &["gnu.o"]].concat());
+        let expected = shown("gnu.o");
+        assert!(expected.contains("00341290"), "{expected}");
+        assert_eq!(expected.matches("R_X86_64_32").count(), 2);
+        for threads in ["--threads=1", "--threads=4"] {
+            qld(&dir, &[&[threads][..], &args, &["q.o"]].concat());
+            assert_eq!(shown("q.o"), expected, "{fill}");
+        }
+    }
+}
+
 /// `--emit-relocs` writes the form the architecture's inputs use: `.rel`
 /// sections of `Elf_Rel` on i386 and 32-bit Arm, `.rela` sections of
 /// `Elf_Rela` elsewhere.
