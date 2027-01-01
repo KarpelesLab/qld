@@ -27,8 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   support `LINKER_VERSION` and the linker version switches.
 - Capture Clang links from GN or CMake Ninja trees, replay long argument
   lists through response files and report page faults and kernel time.
-  Linux CI checks dynamic lists, version rules, COMDAT groups, hash
-  styles and deep call chains.
+  Benchmark reports can compare saved results with `--baseline`.
+  Linux CI publishes stage timings and checks dynamic lists, version
+  rules, COMDAT groups, hash styles and deep call chains.
+- The native SQLite test runner exercises upstream Tcl tests with
+  regular or packed relative relocations.
 - Mach-O final links can fold identical functions with `-deduplicate`,
   `--icf=all` or the more conservative `--icf=safe`.
 - ELF links can import symbol addresses with `--just-symbols` or `-R`,

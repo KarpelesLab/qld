@@ -208,6 +208,24 @@ single-worker Clang link took 1.3% longer. The host had 64 logical
 CPUs and a one-minute load average of 126–132 during these runs.
 Scheduling delays make the wall time changes particularly uncertain.
 
+Repeating the experiment with both linker order and worker order
+reversed gave the following results. The load average had fallen to
+21–27. The hashes matched the first run, including across worker
+counts.
+
+| Input | Workers | Median wall (ms) | Median CPU (ms) | Median minor faults | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clang | 1 | 567 → 557 | 578 → 586 | 58,849 → 56,579 | 481 → 478 |
+| Clang | 8 | 155 → 153 | 886 → 865 | 65,973 → 63,957 | 497 → 505 |
+| Rust driver | 1 | 730 → 717 | 759 → 716 | 76,382 → 71,962 | 608 → 610 |
+| Rust driver | 8 | 248 → 221 | 1,124 → 1,046 | 85,333 → 80,887 | 637 → 635 |
+
+The eight-worker Rust link took 9.7% and 10.9% less time in these
+two runs. Clang's corresponding changes ranged from 1.1% to 15.8%.
+The small single-worker Clang difference changed sign. Minor faults
+decreased in both experiments, while the eight-worker Clang peak
+RSS increased by up to 8 MiB.
+
 ### Other linkers
 
 These are five-run median elapsed times and peak RSS on a shared
@@ -230,6 +248,24 @@ eight-worker runs and trailed lld on both single-worker runs. These
 samples include substantial scheduling delays. For example, single-worker
 Clang with qld took 1.01 seconds of CPU time in the resource samples.
 Use an otherwise idle host for a speed comparison.
+
+With a lower load average of 16–19 on the same host, an additional
+comparison used `0d49132`, the same lld and mold versions and the same
+two inputs. There were 11 interleaved runs per configuration and five
+additional resource samples for qld and mold. All smoke tests passed.
+
+| Input | Workers | qld ms | lld ms | mold ms | qld MiB | lld MiB | mold MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Clang | 1 | 545 | 534 | 664 | 478 | 723 | 554 |
+| Clang | 8 | 157 | 401 | 234 | 499 | 721 | 557 |
+| Rust driver | 1 | 701 | 731 | 815 | 609 | 748 | 648 |
+| Rust driver | 8 | 223 | 559 | 316 | 635 | 757 | 651 |
+
+In this run qld led both eight-worker links and lld led single-worker
+Clang. The ordering changed across loads. Both runs show lower peak RSS
+for qld on these two inputs. The full M5 comparison still needs more
+workloads including Chromium, measurements against wild and testing on
+both eight-core and 64-core hosts.
 
 ## ELF partial links and compiler driver replay
 
