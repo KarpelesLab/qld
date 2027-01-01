@@ -960,6 +960,106 @@ fn forced_x86_features_mark_output_and_report_missing_inputs() {
 
 /// x86 properties, in GNU ld's words.
 #[test]
+fn relocation_sections_can_precede_their_targets() {
+    require!("as");
+    let dir = scratch("forward-relocations");
+    assemble(
+        &dir,
+        "input",
+        r#"
+        .globl _start
+        _start: ret
+        .section .first,"aw"
+        .quad _start
+        .section .later,"aw"
+        .quad 0
+        .section .tail,"aw"
+        .quad _start + 4
+    "#,
+    );
+    let image = Image::read(&dir, "input.o");
+    let index = |name| image.sections.iter().position(|s| s.0 == name).unwrap();
+    let table = u64::from_le_bytes(image.bytes[40..48].try_into().unwrap()) as usize;
+    let reloc = index(".rela.first");
+    let first = index(".first") as u32;
+    let later = index(".later") as u32;
+    assert!(reloc < later as usize);
+    let redirect = |target: u32| {
+        // Only sh_info determines the target, even when the section name
+        // suggests otherwise. The tail has ordinary backward relocations.
+        let mut bytes = image.bytes.clone();
+        let start = table + reloc * 64 + 44;
+        bytes[start..start + 4].copy_from_slice(&target.to_le_bytes());
+        fs::write(dir.join("changed.o"), bytes).unwrap();
+    };
+    for target in [first, later] {
+        redirect(target);
+        run_ok(&dir, QLD, &["changed.o", "-o", "out"]);
+        let out = Image::read(&dir, "out");
+        let start = out.section(".text").unwrap().1;
+        assert_eq!(
+            out.words(".first"),
+            [if target == first { start } else { 0 }]
+        );
+        assert_eq!(
+            out.words(".later"),
+            [if target == later { start } else { 0 }]
+        );
+        assert_eq!(out.words(".tail"), [start + 4]);
+    }
+    for target in [0, u32::MAX, index(".tail") as u32] {
+        redirect(target);
+        let result = run(&dir, QLD, &["changed.o", "-o", "bad"]);
+        assert!(!result.status.success(), "target {target}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("relocation section target"), "{stderr}");
+        if target == index(".tail") as u32 {
+            assert!(stderr.contains("duplicate"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn multiple_property_sections_are_merged_in_the_section_walk() {
+    require!("as", "readelf");
+    let dir = scratch("multiple-properties");
+    assemble(
+        &dir,
+        "input",
+        r#"
+        .globl _start
+        _start: ret
+        .section .note.gnu.property,"a",@note
+        .balign 8
+        .long 4,16,5
+        .asciz "GNU"
+        .long 0xc0000002,4,3,0
+        .section .note.second,"a",@note
+        .balign 8
+        .long 4,16,5
+        .asciz "GNU"
+        .long 0xc0000002,4,2,0
+    "#,
+    );
+    let image = Image::read(&dir, "input.o");
+    let table = u64::from_le_bytes(image.bytes[40..48].try_into().unwrap()) as usize;
+    let header = |name| table + image.sections.iter().position(|s| s.0 == name).unwrap() * 64;
+    let first = header(".note.gnu.property");
+    let second = header(".note.second");
+    let mut bytes = image.bytes;
+    bytes.copy_within(first..first + 4, second);
+    fs::write(dir.join("two.o"), bytes).unwrap();
+    for flags in [&["-r"][..], &["-static"]] {
+        let mut args = flags.to_vec();
+        args.extend(["two.o", "-o", "out"]);
+        run_ok(&dir, QLD, &args);
+        let notes = run_ok(&dir, "readelf", &["-nW", "out"]);
+        assert_eq!(notes.matches("SHSTK").count(), 1, "{notes}");
+        assert!(!notes.contains("IBT"), "{notes}");
+    }
+}
+
+#[test]
 fn x86_property_reports() {
     require!("as");
     let dir = scratch("x86-reports");

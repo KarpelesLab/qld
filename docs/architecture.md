@@ -94,6 +94,13 @@ section headers, a local symbol table that maps each entry to a global
 until they are needed. Symbol names are hashed during this parallel pass, so
 the resolution phase never hashes a string twice.
 
+During section classification, the ELF linker merges GNU property notes,
+records group header indices and attaches each relocation section to its
+target. If a target appears later in the file, the linker revisits the
+remaining relocation headers in order once all targets exist. This keeps
+duplicate checks deterministic and lets a relocation turn a mergeable
+section into an ordinary one before the linker splits it.
+
 Mergeable sections (`SHF_MERGE`) are split into pieces here too, with each
 piece's hash computed on the same pass. The relocation scan (stage 6) needs
 pieces to exist so it can express a reference into a merge section as
@@ -115,8 +122,8 @@ format backend supplies a precedence function for "which definition wins"
 symbols wins). COMDAT groups are claimed before their definitions are
 inserted, through a per-round hook: the earliest round wins, then the lowest
 input position within the round, and claims from earlier rounds are final.
-Definitions in discarded group copies are never inserted. (The ELF backend
-still deduplicates after resolution until it adopts the hook.)
+Definitions in discarded group copies are never inserted. After resolution
+the ELF backend marks the discarded groups’ sections dead.
 
 Symbol IDs never depend on thread scheduling. Names are interned in batches:
 new names are collected in parallel, then numbered in order of first

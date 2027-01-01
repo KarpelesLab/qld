@@ -13,8 +13,8 @@
 
 use crate::elf::read::consts::{
     SHF_ALLOC, SHF_EXCLUDE, SHF_EXECINSTR, SHF_MERGE, SHF_WRITE, SHT_GROUP, SHT_LLVM_ADDRSIG,
-    SHT_NOBITS, SHT_NULL, SHT_REL, SHT_RELA, SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_LOCAL,
-    STB_WEAK, STT_TLS,
+    SHT_NOBITS, SHT_NOTE, SHT_NULL, SHT_REL, SHT_RELA, SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX,
+    STB_LOCAL, STB_WEAK, STT_TLS,
 };
 use std::sync::Arc;
 
@@ -397,6 +397,45 @@ pub fn is_debug_name(name: &[u8]) -> bool {
         || name.starts_with(b".stab")
 }
 
+/// A mergeable section with relocations must be copied intact. Only
+/// the target section needs to have been parsed at this point.
+fn attach_relocations<F: ElfFormat>(
+    elf: &ObjectFile<'_, F>,
+    sections: &mut [InputSection<'_>],
+    index: u32,
+    header: &SectionHeader,
+) -> Result<()> {
+    let target = usize::try_from(header.sh_info)
+        .ok()
+        .filter(|&t| t != 0)
+        .and_then(|t| sections.get_mut(t));
+    let Some(target) = target else {
+        // GNU as emits relocation sections for nothing only in broken
+        // objects; treat a zero target as malformed.
+        return Err(elf.source().malformed(
+            elf.elf().section_header_offset(index),
+            "relocation section target",
+        ));
+    };
+    if header.sh_link != elf.symbols().section_index() && header.sh_link != 0 {
+        return Err(elf.source().malformed(
+            elf.elf().section_header_offset(index),
+            "relocation section symbol table link",
+        ));
+    }
+    if target.relocs != 0 {
+        return Err(elf.source().malformed(
+            elf.elf().section_header_offset(index),
+            "relocation section target (duplicate)",
+        ));
+    }
+    target.relocs = index;
+    if target.kind == SectionKind::Merge {
+        target.kind = SectionKind::Regular;
+    }
+    Ok(())
+}
+
 impl<'a, F: ElfFormat> ObjectInput<'a, F> {
     /// Parses an object and prepares its symbols for resolution.
     ///
@@ -428,7 +467,9 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
         let mut sections = Vec::with_capacity(count);
         let mut has_gnu_stack_note = false;
         let mut exec_stack = false;
-        let mut has_property_note = false;
+        let mut properties: Option<GnuProperties> = None;
+        let mut deferred = None;
+        let mut group_indices = Vec::new();
         let mut aarch64_attributes: Option<Box<super::arch::aarch64_attributes::Input>> = None;
         let mut addrsig = 0u32;
         let mut warnings = Vec::new();
@@ -467,8 +508,25 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             // does, so both are checked below.
             let mut rebuilt = false;
             let kind = match header.sh_type {
-                SHT_NULL | SHT_SYMTAB | SHT_STRTAB | SHT_REL | SHT_RELA | SHT_GROUP
-                | SHT_SYMTAB_SHNDX => {
+                SHT_REL | SHT_RELA => {
+                    // The usual order is the target immediately followed
+                    // by its relocations. Attach these while both are hot.
+                    if deferred.is_none() {
+                        if header.sh_info < index {
+                            attach_relocations(&elf, &mut sections, index, &header)?;
+                        } else {
+                            deferred = Some(sections.len());
+                        }
+                    }
+                    rebuilt = true;
+                    SectionKind::Ignored
+                }
+                SHT_GROUP => {
+                    group_indices.push(index);
+                    rebuilt = true;
+                    SectionKind::Ignored
+                }
+                SHT_NULL | SHT_SYMTAB | SHT_STRTAB | SHT_SYMTAB_SHNDX => {
                     rebuilt = true;
                     SectionKind::Ignored
                 }
@@ -499,7 +557,18 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                     SectionKind::Ignored
                 }
                 _ if name == b".note.gnu.property" => {
-                    has_property_note = true;
+                    if header.sh_type == SHT_NOTE {
+                        let bytes = if contents == 0 {
+                            elf.section_data(&header)?
+                        } else {
+                            decompressed.last().map(AsRef::as_ref).unwrap_or_default()
+                        };
+                        elf.elf().merge_property_section(
+                            &header,
+                            bytes,
+                            properties.get_or_insert_default(),
+                        )?;
+                    }
                     SectionKind::Ignored
                 }
                 _ if name.starts_with(b".gnu.warning") => {
@@ -574,46 +643,24 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
             });
         }
 
-        // Relocation sections: attach them to their targets. A merge section
-        // with relocations is copied as a regular section instead.
-        for (index, header) in elf.elf().enumerate_sections() {
-            if !matches!(header.sh_type, SHT_REL | SHT_RELA) {
-                continue;
-            }
-            let target = usize::try_from(header.sh_info)
-                .ok()
-                .filter(|&t| t != 0)
-                .and_then(|t| sections.get_mut(t));
-            let Some(target) = target else {
-                // GNU as emits relocation sections for nothing only in broken
-                // objects; treat a zero target as malformed.
-                return Err(source.malformed(
-                    elf.elf().section_header_offset(index),
-                    "relocation section target",
-                ));
-            };
-            if header.sh_link != elf.symbols().section_index() && header.sh_link != 0 {
-                return Err(source.malformed(
-                    elf.elf().section_header_offset(index),
-                    "relocation section symbol table link",
-                ));
-            }
-            if target.relocs != 0 {
-                return Err(source.malformed(
-                    elf.elf().section_header_offset(index),
-                    "relocation section target (duplicate)",
-                ));
-            }
-            target.relocs = index;
-            if target.kind == SectionKind::Merge {
-                target.kind = SectionKind::Regular;
+        // Some producers put relocations before the section they
+        // target. Finish the remaining relocation headers in file order
+        // once all targets exist, retaining duplicate-target diagnostics.
+        if let Some(start) = deferred {
+            for (index, header) in elf.elf().enumerate_sections().skip(start) {
+                if matches!(header.sh_type, SHT_REL | SHT_RELA) {
+                    attach_relocations(&elf, &mut sections, index, &header)?;
+                }
             }
         }
 
         // COMDAT groups.
         let mut groups = Vec::new();
-        for group in elf.groups() {
-            let group = group?;
+        for index in group_indices {
+            let header = elf.elf().section_header(index)?;
+            let Some(group) = elf.group(index, &header)? else {
+                continue;
+            };
             if !group.is_comdat() {
                 continue;
             }
@@ -689,12 +736,6 @@ impl<'a, F: ElfFormat> ObjectInput<'a, F> {
                 .map_err(|_| Error::Limit("too many merge sections in one object".into()))?;
             splits.push(split);
         }
-
-        let mut properties = if has_property_note {
-            Some(elf.gnu_properties()?)
-        } else {
-            None
-        };
 
         if let Some(attrs) = &aarch64_attributes {
             attrs.apply(&mut properties);
